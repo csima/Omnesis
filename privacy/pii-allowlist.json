@@ -12777,6 +12777,16 @@
       "value": "Studio Northstar",
       "paths": ["packages/providers/kondo/src/source.test.ts"],
       "reason": "Invented Kondo provider fixture identity or prose from the AGENTS.md fictional-name list; never personal corpus data."
+    },
+    {
+      "value": "Bad Request",
+      "paths": ["packages/providers/quo/src/client.test.ts"],
+      "reason": "reviewed: invented Quo fixture (made-up workspace name; Quo settings and HTTP status labels, not people)"
+    },
+    {
+      "value": "Workspace Settings",
+      "paths": ["packages/providers/quo/src/source.test.ts"],
+      "reason": "reviewed: invented Quo fixture (made-up workspace name; Quo settings and HTTP status labels, not people)"
     }
   ],
   "secretFixtures": [
