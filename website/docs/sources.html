@@ -630,9 +630,11 @@ WHERE contains(m.text, '&lt;@' || m.self_id || '&gt;')
             directions, one document per message. Each carries whether it was sent or received, the
             Quo number it went through, the conversation it belongs to (so a group text's messages
             group together), its delivery status when it was indexed, and a link that opens the
-            conversation at that message in Quo's web app. Attachments are counted and typed, not
-            downloaded. Calls, voicemails and contacts are not indexed; contacts are read only for
-            their names.
+            conversation at that message in Quo's web app. The number's Quo id and a
+            <code>fromSelf</code> flag sit in the document's metadata beside the conversation id, so
+            a connector that can only send replies knows where to answer and whether you already
+            did. Attachments are counted and typed, not downloaded. Calls, voicemails and contacts
+            are not indexed; contacts are read only for their names.
           </li>
           <li>
             <strong>Your side of the conversation.</strong> A Quo key belongs to the whole
@@ -2109,7 +2111,13 @@ WHERE contains(m.text, '&lt;@' || m.self_id || '&gt;')
                   <strong>Sync</strong>, or <code>omnesis sources sync &lt;id&gt;</code>.<br />
                   Runs an incremental sync without waiting for the next scheduled one.
                   <code>--wait</code> blocks until it finishes. If a sync is already running, it
-                  waits for that sync to finish.
+                  waits for that sync to finish. For a message that expires in minutes, such as a
+                  verification code, <code>omnesis sources sync-now &lt;id&gt;</code> or
+                  <code>--type &lt;type&gt;</code> refreshes just those sources and returns within
+                  <code>--timeout</code> seconds (default 20, at most 60). Concurrent requests for
+                  one source share a single sync, and a source that just finished one is not synced
+                  again for a few seconds. The answer lists each source's sync time, lag and new
+                  items.
                 </td>
               </tr>
               <tr>
