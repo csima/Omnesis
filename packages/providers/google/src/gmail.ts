@@ -60,7 +60,7 @@ import {
   partHeader,
   selfAuthoredMailText,
 } from "./gmail-message.js";
-import { gmailDirection, gmailReplyFields, gmailTriage } from "./gmail-reply.js";
+import { gmailDirection, gmailHeaderFields, gmailReplyFields, gmailTriage } from "./gmail-reply.js";
 import { gmailDraftExternalId } from "./gmail-draft.js";
 import type {
   AttachmentInfo,
@@ -693,6 +693,15 @@ export class GmailSource {
             unread: false,
             archived: false,
             starred: false,
+            ...gmailHeaderFields({
+              from,
+              to,
+              cc,
+              bcc,
+              replyTo: getHeader("Reply-To"),
+              xChiefOperationId: getHeader("X-Chief-Operation-Id"),
+              labelIds: labels,
+            }),
             ...gmailReplyFields({
               messageId: getHeader("Message-ID"),
               inReplyTo: getHeader("In-Reply-To"),
@@ -1203,6 +1212,9 @@ export class GmailSource {
     if (labels.includes("SPAM") || labels.includes("TRASH")) {
       return { documents: [], ...received };
     }
+    // An unsent draft is indexed as `gmail-draft:<draftId>` by the draft sync;
+    // indexing its message too would leave a duplicate that outlives the draft.
+    if (labels.includes("DRAFT")) return { documents: [], ...received };
 
     const payload = msg.payload;
     await this.fetchDeferredBodyText(msg.id, payload);
@@ -1287,6 +1299,15 @@ export class GmailSource {
           threadId: msg.threadId,
           direction: gmailDirection(labels, from, this.accountEmail),
           ...gmailTriage(labels),
+          ...gmailHeaderFields({
+            from,
+            to,
+            cc,
+            bcc,
+            replyTo: getHeader("Reply-To"),
+            xChiefOperationId: getHeader("X-Chief-Operation-Id"),
+            labelIds: labels,
+          }),
           ...gmailReplyFields({
             messageId: getHeader("Message-ID"),
             inReplyTo: getHeader("In-Reply-To"),
