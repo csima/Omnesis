@@ -40,7 +40,7 @@ const GMAIL_SYSTEM_LABELS = [
 ];
 
 export const gmailDocumentEventProfile: DocumentEventProfile = {
-  // One document per message, plus one child document per attachment whose
+  // One document per message, one per unsent draft, plus one child document per attachment whose
   // text was successfully extracted.
   documentTypes: ["email", "attachment"],
   // `From` becomes the sender, `To` + `Cc` become recipients, and email
@@ -86,6 +86,18 @@ export const gmailDocumentEventProfile: DocumentEventProfile = {
       },
     },
     {
+      path: "extra.isDraft",
+      type: "boolean",
+      description:
+        "True on the owner's unsent draft, indexed as its own document with the external id 'gmail-draft:<draftId>' (never the message id the sent mail will have). Reflects the draft as it stands in Gmail, manual edits included, and is deleted when the draft is sent or discarded. Absent, never false, on every other message.",
+    },
+    {
+      path: "extra.draftId",
+      type: "string",
+      description:
+        "Gmail's identifier for the draft, the id a connector passes to send or update it. Present only when isDraft is true. Opaque.",
+    },
+    {
       path: "extra.unread",
       type: "boolean",
       description:
@@ -119,6 +131,47 @@ export const gmailDocumentEventProfile: DocumentEventProfile = {
       type: "string-array",
       description:
         "The RFC 5322 References header as Message-IDs, oldest first. A connector extends it with the message being answered when it replies. Absent when the message has none.",
+    },
+    {
+      path: "extra.fromAddress",
+      type: "string",
+      description:
+        "The sender's bare email address parsed from the From header, without the display name. Absent when the message has no parseable From.",
+    },
+    {
+      path: "extra.toAddresses",
+      type: "string-array",
+      description:
+        "Bare email addresses parsed from the To header, in order. Empty when the header is missing; Cc and Bcc recipients are not included.",
+    },
+    {
+      path: "extra.ccAddresses",
+      type: "string-array",
+      description:
+        "Bare email addresses parsed from the Cc header, in order. Empty when the header is missing.",
+    },
+    {
+      path: "extra.bccAddresses",
+      type: "string-array",
+      description:
+        "Bare email addresses parsed from the Bcc header, which Gmail keeps on the owner's sent mail and drafts. Empty when the header is missing.",
+    },
+    {
+      path: "extra.replyTo",
+      type: "string",
+      description: "The raw Reply-To header value. Absent when the message has none.",
+    },
+    {
+      path: "extra.gmailLabels",
+      type: "string-array",
+      description:
+        "The raw Gmail label ids on the message (INBOX, UNREAD, Label_123), unresolved, unlike tags which carry label names.",
+    },
+    {
+      path: "extra.xChiefOperationId",
+      type: "string",
+      description:
+        "The X-Chief-Operation-Id header a connector stamps on mail it sends or drafts, used to reconcile a send or draft receipt exactly. Absent on all other mail.",
     },
     {
       path: "bulkMail",
