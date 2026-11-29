@@ -174,6 +174,12 @@ export const gmailDocumentEventProfile: DocumentEventProfile = {
         "The X-Chief-Operation-Id header a connector stamps on mail it sends or drafts, used to reconcile a send or draft receipt exactly. Absent on all other mail.",
     },
     {
+      path: "extra.rawHeaders",
+      type: "string-array",
+      description:
+        "Complete non-transport RFC 5322 headers as Name: Value strings, preserving routing and classification headers such as List-Unsubscribe, Auto-Submitted, Precedence, List-Id, X-Autoreply, and X-Autorespond. Absent on pre-capture docs.",
+    },
+    {
       path: "bulkMail",
       type: "boolean",
       description:

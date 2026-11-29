@@ -2,7 +2,13 @@
 // Copyright (c) 2026 Caleb Sima
 
 import { describe, expect, test } from "vitest";
-import { gmailDirection, gmailHeaderFields, gmailReplyFields, gmailTriage } from "./gmail-reply.js";
+import {
+  gmailDirection,
+  gmailHeaderFields,
+  gmailReplyFields,
+  gmailTriage,
+  gmailTriageHeaderFields,
+} from "./gmail-reply.js";
 
 describe("gmailReplyFields", () => {
   test("keeps the RFC 5322 identifiers with their brackets", () => {
@@ -109,5 +115,39 @@ describe("gmailHeaderFields", () => {
       gmailHeaderFields({ ...none, to: "bob@example.com, Bob <bob@example.com>", labelIds: [] })
         .toAddresses,
     ).toEqual(["bob@example.com"]);
+  });
+});
+
+describe("gmailTriageHeaderFields", () => {
+  test("preserves non-transport headers as Name: Value strings and skips transport blobs", () => {
+    const out = gmailTriageHeaderFields([
+      { name: "From", value: "Newsletter <news@example.com>" },
+      { name: "To", value: "alice@example.com" },
+      { name: "Subject", value: "Weekly digest" },
+      { name: "List-Unsubscribe", value: "<mailto:unsub@example.com>" },
+      { name: "List-Id", value: "<weekly.example.com>" },
+      { name: "Auto-Submitted", value: "auto-generated" },
+      { name: "Precedence", value: "bulk" },
+      { name: "X-Autoreply", value: "yes" },
+      { name: "X-Autorespond", value: "true" },
+      { name: "DKIM-Signature", value: "v=1; a=rsa-sha256; b=blob" },
+      { name: "Received", value: "from mail.example.com" },
+      { name: "X-Gm-Message-State", value: "internal-blob" },
+    ]);
+    expect(out.rawHeaders).toEqual([
+      "From: Newsletter <news@example.com>",
+      "To: alice@example.com",
+      "Subject: Weekly digest",
+      "List-Unsubscribe: <mailto:unsub@example.com>",
+      "List-Id: <weekly.example.com>",
+      "Auto-Submitted: auto-generated",
+      "Precedence: bulk",
+      "X-Autoreply: yes",
+      "X-Autorespond: true",
+    ]);
+  });
+
+  test("returns empty object when payload headers are missing", () => {
+    expect(gmailTriageHeaderFields(undefined)).toEqual({});
   });
 });
