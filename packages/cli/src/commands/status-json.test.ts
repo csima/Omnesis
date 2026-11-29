@@ -3,10 +3,11 @@
 
 import { execFile } from "node:child_process";
 import { createServer, type Server } from "node:http";
+import { createRequire } from "node:module";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { runCommand } from "citty";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, test, vi } from "vitest";
@@ -125,6 +126,7 @@ test("--watch --json is refused before gateway calls or terminal side effects", 
 
 const execFileAsync = promisify(execFile);
 const entry = fileURLToPath(new URL("../index.ts", import.meta.url));
+const loader = pathToFileURL(createRequire(import.meta.url).resolve("tsx")).href;
 
 /** Fictional gateway answering only what `omnesis status` reads. */
 const ROUTES: Record<string, unknown> = {
@@ -179,14 +181,18 @@ describe("omnesis status --json", () => {
   });
 
   it("prints the status payload as JSON and exits 0, not the text table", async () => {
-    const { stdout } = await execFileAsync("npx", ["tsx", entry, "status", "--json"], {
-      env: {
-        ...process.env,
-        OMNESIS_CONFIG_DIR: configDir,
-        OMNESIS_GATEWAY_URL: url,
-        OMNESIS_TOKEN: "fictional-test-token",
+    const { stdout } = await execFileAsync(
+      process.execPath,
+      ["--import", loader, entry, "status", "--json"],
+      {
+        env: {
+          ...process.env,
+          OMNESIS_CONFIG_DIR: configDir,
+          OMNESIS_GATEWAY_URL: url,
+          OMNESIS_TOKEN: "fictional-test-token",
+        },
       },
-    });
+    );
     const payload = JSON.parse(stdout) as {
       statuses: Array<{ sourceId: string; state: string }>;
       gatewayVersion: string | null;

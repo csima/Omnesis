@@ -34,27 +34,7 @@ public struct SafariCaptureCredentialProvisioner: Sendable {
         guard pairing.url.scheme?.lowercased() == "https" else {
             throw SafariCaptureCredentialError.insecurePairing
         }
-        let fingerprint: String?
-        var spkiFingerprint: String?
-        switch pairing.tlsMode {
-        case .system:
-            fingerprint = nil
-        case .pinnedKeyStrict:
-            guard let value = pairing.spkiFingerprint,
-                  value.count == 64,
-                  value.allSatisfy(\.isHexDigit)
-            else { throw SafariCaptureCredentialError.insecurePairing }
-            fingerprint = pairing.fingerprint
-            spkiFingerprint = value.lowercased()
-        case .pinnedLeaf, .pinnedLeafStrict:
-            guard let value = pairing.fingerprint,
-                  value.count == 64,
-                  value.allSatisfy(\.isHexDigit)
-            else { throw SafariCaptureCredentialError.insecurePairing }
-            fingerprint = value.lowercased()
-        case .legacy:
-            throw SafariCaptureCredentialError.insecurePairing
-        }
+        let (fingerprint, spkiFingerprint) = try pinnedFingerprints()
         let directCandidates = pairing.directCandidates
         if let stored = try SafariCaptureCredentials.stored(keychain: store),
            stored.deviceId == pairing.deviceId,
@@ -122,6 +102,29 @@ public struct SafariCaptureCredentialProvisioner: Sendable {
             ),
             keychain: store
         )
+    }
+
+    /// The fingerprints the pairing's trust rule pins, as the extension stores
+    /// them. A rule that pins nothing the extension can verify is refused.
+    private func pinnedFingerprints() throws -> (fingerprint: String?, spkiFingerprint: String?) {
+        switch pairing.tlsMode {
+        case .system:
+            return (nil, nil)
+        case .pinnedKeyStrict:
+            guard let value = pairing.spkiFingerprint,
+                  value.count == 64,
+                  value.allSatisfy(\.isHexDigit)
+            else { throw SafariCaptureCredentialError.insecurePairing }
+            return (pairing.fingerprint, value.lowercased())
+        case .pinnedLeaf, .pinnedLeafStrict:
+            guard let value = pairing.fingerprint,
+                  value.count == 64,
+                  value.allSatisfy(\.isHexDigit)
+            else { throw SafariCaptureCredentialError.insecurePairing }
+            return (value.lowercased(), nil)
+        case .legacy:
+            throw SafariCaptureCredentialError.insecurePairing
+        }
     }
 
     private struct MintBody: Encodable {

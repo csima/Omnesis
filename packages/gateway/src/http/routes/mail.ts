@@ -57,7 +57,7 @@ interface MailCursor {
   rowid?: number;
 }
 
-export interface MailFreshness {
+interface MailFreshness {
   lastSyncedAt: string | null;
   lagSec: number | null;
   lastDocumentAt: string | null;
@@ -65,7 +65,7 @@ export interface MailFreshness {
   healthy: boolean;
 }
 
-export interface MailItem {
+interface MailItem {
   id: string;
   externalId: string;
   gmailId: string | null;

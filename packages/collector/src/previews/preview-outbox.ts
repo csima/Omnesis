@@ -38,9 +38,9 @@ import type {
 const log = createLogger("collector:previews");
 
 /** Render-and-upload jobs in flight at once, across every source. */
-export const DEFAULT_PREVIEW_CONCURRENCY = 2;
+const DEFAULT_PREVIEW_CONCURRENCY = 2;
 /** Further tries of an upload the gateway answered as transient. */
-export const DEFAULT_PREVIEW_UPLOAD_RETRIES = 3;
+const DEFAULT_PREVIEW_UPLOAD_RETRIES = 3;
 const RETRY_DELAYS_MS = [2_000, 10_000, 30_000];
 const MAX_RETRY_DELAY_MS = 60_000;
 

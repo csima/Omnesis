@@ -7,7 +7,7 @@ import type { SafariPopupAck, SafariPopupMessage, SafariStatus } from "./message
 
 export const PAUSE_ONE_HOUR_MS = 60 * 60 * 1000;
 
-export type PopupState = "loading" | "unpaired" | "capturing" | "paused" | "waiting" | "blocked";
+type PopupState = "loading" | "unpaired" | "capturing" | "paused" | "waiting" | "blocked";
 
 /**
  * What the open page's own script says about itself: `absent` when Safari has

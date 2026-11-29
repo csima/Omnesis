@@ -58,11 +58,11 @@ export const SAFARI_GATEWAY_HOST_KEY = "omnesis.safari.gatewayHost.v1";
 export const SAFARI_PROFILE_LABEL = "Safari";
 
 export const SAFARI_DRAIN_ALARM = "omnesis.safari.drain";
-export const SAFARI_RETRY_ALARM = "omnesis.safari.retry-drain";
+const SAFARI_RETRY_ALARM = "omnesis.safari.retry-drain";
 const DRAIN_PERIOD_MINUTES = 1;
 
 /** When the app's pairing was last read; kept in storage because the background is not. */
-export const SAFARI_PAIRING_SYNCED_KEY = "omnesis.safari.pairingSyncedAt.v1";
+const SAFARI_PAIRING_SYNCED_KEY = "omnesis.safari.pairingSyncedAt.v1";
 
 /** The app's pairing is re-read at most this often while paired, and while not. */
 const PAIRING_SYNC_INTERVAL_MS = 60_000;

@@ -51,7 +51,7 @@ const reportedFailures = new Set<string>();
  * only ever costs the previews: every caller carries on without them, and the
  * orphan sweep removes whatever a failed delete left behind.
  */
-export function reportPreviewStoreFailure(operation: string, error: unknown): void {
+function reportPreviewStoreFailure(operation: string, error: unknown): void {
   if (reportedFailures.has(operation)) return;
   reportedFailures.add(operation);
   log.error(
@@ -87,13 +87,13 @@ export interface PreviewTarget {
 }
 
 /** A source's refusal of one preview: an HTTP status, a stable code and a reason. */
-export interface PreviewRefusal {
+interface PreviewRefusal {
   status: 409 | 410 | 422;
   code: string;
   message: string;
 }
 
-export interface PreviewAdmissionContext {
+interface PreviewAdmissionContext {
   target: PreviewTarget;
   /** The host name the uploader addressed the gateway by. */
   requestHost: string;

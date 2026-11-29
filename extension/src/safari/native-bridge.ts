@@ -17,7 +17,7 @@ export type NativeMessage =
 export type NativeStatus =
   { paired: true; deviceId: string; gatewayHost: string } | { paired: false };
 
-export type NativeRequestFailure = "unpaired" | "refused" | "network";
+type NativeRequestFailure = "unpaired" | "refused" | "network";
 
 export type NativeResponse =
   | { ok: true; status: number; body: string; retryAfter?: string }
@@ -29,7 +29,7 @@ export type SendNativeMessage = (message: NativeMessage) => Promise<unknown>;
 export const SAFARI_GATEWAY_ORIGIN = "https://gateway.omnesis.invalid";
 
 /** A handler that does not answer must not hold a capture or a drain. */
-export const NATIVE_MESSAGE_TIMEOUT_MS = 20_000;
+const NATIVE_MESSAGE_TIMEOUT_MS = 20_000;
 
 const MAX_DEVICE_ID_CHARS = 128;
 const MAX_GATEWAY_HOST_CHARS = 255;
