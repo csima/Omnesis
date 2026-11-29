@@ -154,6 +154,15 @@ describe("GET /v1/mail routes", () => {
           bccAddresses: [],
           replyTo: "reply-bob@example.com",
           gmailLabels: ["INBOX", "UNREAD", "STARRED", "Label_42"],
+          rawHeaders: [
+            "From: Bob <bob@example.com>",
+            "To: alice@example.com",
+            "Cc: carol@example.com",
+            "Subject: Q4 Planning",
+            "List-Unsubscribe: <mailto:unsub@example.com>",
+            "Auto-Submitted: auto-generated",
+            "X-Autoreply: yes",
+          ],
         },
       },
       sourceUrl: "https://mail.google.com/mail/u/0/#all/199a000000000001",
@@ -252,8 +261,17 @@ describe("GET /v1/mail routes", () => {
       replyTo: "reply-bob@example.com",
       labels: ["INBOX", "UNREAD", "STARRED", "Label_42"],
       hasPr31Metadata: true,
+      headersComplete: true,
+      listUnsubscribe: "<mailto:unsub@example.com>",
+      autoSubmitted: "auto-generated",
+      xAutoreply: "yes",
       fieldsFrom: { addresses: "extra", labels: "extra", flags: "omnesis" },
     });
+    expect(
+      (inbox.items[0]?.headers as Array<{ name: string; value: string }>).some(
+        (h) => h.name === "List-Unsubscribe" && h.value === "<mailto:unsub@example.com>",
+      ),
+    ).toBe(true);
     expect(inbox.items[0]?.body).toBeUndefined();
 
     const sentRes = await req(
@@ -265,6 +283,7 @@ describe("GET /v1/mail routes", () => {
     expect(sent.items[0]).toMatchObject({
       externalId: "199a000000000002",
       xChiefOperationId: "op_chief_12345",
+      headersComplete: false,
       to: ["bob@example.com"],
       cc: ["carol@example.com"],
       bcc: ["audit@example.com"],

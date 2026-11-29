@@ -95,6 +95,7 @@ describe("Gmail drafts", () => {
       messageId: "<d1@mail.example.com>",
       inReplyTo: "<prev@mail.example.com>",
       references: ["<root@mail.example.com>", "<prev@mail.example.com>"],
+      rawHeaders: expect.any(Array),
     });
     expect(draft.metadata.people?.map((p) => p.role).sort()).toEqual([
       "recipient",
