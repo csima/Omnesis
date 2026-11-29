@@ -88,6 +88,14 @@ export interface MailItem {
   inReplyTo: string | null;
   references: string[];
   xChiefOperationId: string | null;
+  listUnsubscribe: string | null;
+  listId: string | null;
+  autoSubmitted: string | null;
+  precedence: string | null;
+  xAutoreply: string | null;
+  xAutorespond: string | null;
+  headersComplete: boolean;
+  headers: Array<{ name: string; value: string }>;
   sourceCreatedAt: string;
   updatedAt: string;
   internalDateMs: number | null;
@@ -182,6 +190,51 @@ function isAttachmentRow(row: RawDocRow, meta: Record<string, unknown>): boolean
   return row.external_id.includes(":att:");
 }
 
+function buildFallbackHeaders(fields: {
+  fromHeader: string | null;
+  from: string | null;
+  to: string[];
+  cc: string[];
+  bcc: string[];
+  replyTo: string | null;
+  subject: string;
+  sourceCreatedAt: string;
+  messageId: string | null;
+  inReplyTo: string | null;
+  references: string[];
+  xChiefOperationId: string | null;
+  listUnsubscribe: string | null;
+  listId: string | null;
+  autoSubmitted: string | null;
+  precedence: string | null;
+  xAutoreply: string | null;
+  xAutorespond: string | null;
+}): Array<{ name: string; value: string }> {
+  const out: Array<{ name: string; value: string }> = [];
+  const push = (name: string, value: string | null) => {
+    if (value && value.trim().length > 0) out.push({ name, value: value.trim() });
+  };
+  push("From", fields.fromHeader ?? fields.from);
+  if (fields.to.length > 0) push("To", fields.to.join(", "));
+  if (fields.cc.length > 0) push("Cc", fields.cc.join(", "));
+  if (fields.bcc.length > 0) push("Bcc", fields.bcc.join(", "));
+  push("Reply-To", fields.replyTo);
+  push("Subject", fields.subject || null);
+  const ms = Date.parse(fields.sourceCreatedAt);
+  if (Number.isFinite(ms)) push("Date", new Date(ms).toUTCString());
+  push("Message-ID", fields.messageId);
+  push("In-Reply-To", fields.inReplyTo);
+  if (fields.references.length > 0) push("References", fields.references.join(" "));
+  push("X-Chief-Operation-Id", fields.xChiefOperationId);
+  push("List-Unsubscribe", fields.listUnsubscribe);
+  push("List-Id", fields.listId);
+  push("Auto-Submitted", fields.autoSubmitted);
+  push("Precedence", fields.precedence);
+  push("X-Autoreply", fields.xAutoreply);
+  push("X-Autorespond", fields.xAutorespond);
+  return out;
+}
+
 function normalizeMailRow(
   row: RawDocRow,
   content: string | undefined,
@@ -265,6 +318,60 @@ function normalizeMailRow(
   const references = asStringArray(extra.references);
   const replyTo = asString(extra.replyTo);
   const xChiefOperationId = asString(extra.xChiefOperationId);
+  const rawHeadersList: Array<{ name: string; value: string }> = [];
+  const rawByLower = new Map<string, string>();
+  if (Array.isArray(extra.rawHeaders)) {
+    for (const entry of extra.rawHeaders) {
+      let name: string | null = null;
+      let value: string | null = null;
+      if (typeof entry === "string") {
+        const sep = entry.indexOf(":");
+        if (sep > 0) {
+          name = asString(entry.slice(0, sep));
+          value = asString(entry.slice(sep + 1));
+        }
+      } else if (entry && typeof entry === "object" && !Array.isArray(entry)) {
+        const rec = entry as Record<string, unknown>;
+        name = asString(rec.name);
+        value = asString(rec.value);
+      }
+      if (name && value) {
+        rawHeadersList.push({ name, value });
+        const lower = name.toLowerCase();
+        if (!rawByLower.has(lower)) rawByLower.set(lower, value);
+      }
+    }
+  }
+  const headersComplete = Array.isArray(extra.rawHeaders);
+  const listUnsubscribe =
+    asString(extra.listUnsubscribe) ?? rawByLower.get("list-unsubscribe") ?? null;
+  const listId = asString(extra.listId) ?? rawByLower.get("list-id") ?? null;
+  const autoSubmitted = asString(extra.autoSubmitted) ?? rawByLower.get("auto-submitted") ?? null;
+  const precedence = asString(extra.precedence) ?? rawByLower.get("precedence") ?? null;
+  const xAutoreply = asString(extra.xAutoreply) ?? rawByLower.get("x-autoreply") ?? null;
+  const xAutorespond = asString(extra.xAutorespond) ?? rawByLower.get("x-autorespond") ?? null;
+  const headers: Array<{ name: string; value: string }> = headersComplete
+    ? rawHeadersList
+    : buildFallbackHeaders({
+        fromHeader,
+        from,
+        to,
+        cc,
+        bcc,
+        replyTo,
+        subject: row.title || "",
+        sourceCreatedAt: row.source_created_at,
+        messageId,
+        inReplyTo,
+        references,
+        xChiefOperationId,
+        listUnsubscribe,
+        listId,
+        autoSubmitted,
+        precedence,
+        xAutoreply,
+        xAutorespond,
+      });
 
   const createdMs = Date.parse(row.source_created_at);
   const internalDateMs = Number.isFinite(createdMs) ? createdMs : null;
@@ -292,6 +399,14 @@ function normalizeMailRow(
     inReplyTo,
     references,
     xChiefOperationId,
+    listUnsubscribe,
+    listId,
+    autoSubmitted,
+    precedence,
+    xAutoreply,
+    xAutorespond,
+    headersComplete,
+    headers,
     sourceCreatedAt: row.source_created_at,
     updatedAt: row.updated_at,
     internalDateMs,
