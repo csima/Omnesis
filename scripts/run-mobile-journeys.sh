@@ -23,10 +23,13 @@
 #
 # A journey that fails is retried once (OMNESIS_JOURNEY_RETRIES), because
 # simulators and emulators have known one-off flakes; a journey that fails
-# every attempt fails the run. The screen is recorded for the whole run.
+# every attempt fails the run. On iOS, an XCTest runner that fails to
+# initialize before any journey starts gets one more xcodebuild run. The
+# screen is recorded for the whole run.
 # Everything worth reading after a failure lands in OMNESIS_JOURNEY_ARTIFACTS:
 # the recording, per-failure screenshots, test reports / the xcresult bundle,
-# and the gateway's logs.
+# the iOS app's touch log, the simulator's trust service and network state
+# at each failure, and the gateway's logs and stall profiles.
 #
 # Overrides:
 #   OMNESIS_CONFIG_DIR               gateway state   (default: /tmp/omnesis-mobile-journeys/gateway)
@@ -36,6 +39,7 @@
 #   OMNESIS_JOURNEY_READY_TIMEOUT    seconds to wait for the corpus to be searchable (default: 900)
 #   OMNESIS_JOURNEY_IOS_SIMULATOR    simulator device name (default: iPhone 17)
 #   OMNESIS_JOURNEY_IOS_UDID         exact prepared simulator (overrides the name)
+#   OMNESIS_JOURNEY_TRUST_TIMEOUT    seconds to wait for the simulator's trust service (default: 600)
 #   OMNESIS_JOURNEY_ONLY             run one journey: an XCTest identifier (iOS) or
 #                                    Class#method (Android)
 
@@ -90,10 +94,27 @@ bounded() {
   fi
 }
 
+# `simctl io recordVideo` stops and writes its file on SIGINT, but only once
+# it has started recording: a job this script starts in the background begins
+# with SIGINT ignored, until the recorder sets up its own handler. So the stop
+# waits (briefly) for "Recording started", and a recorder that still has not
+# exited a while after the interrupt is killed rather than waited on forever.
 RECORDER_PID=""
 stop_recording() {
   if [[ -n "$RECORDER_PID" ]]; then
+    local waited=0
+    while ((waited < 30)) && kill -0 "$RECORDER_PID" 2>/dev/null \
+      && ! grep -q 'Recording started' "$ARTIFACTS/recorder.log" 2>/dev/null; do
+      sleep 1
+      waited=$((waited + 1))
+    done
     kill -INT "$RECORDER_PID" 2>/dev/null || true
+    waited=0
+    while ((waited < 60)) && kill -0 "$RECORDER_PID" 2>/dev/null; do
+      sleep 1
+      waited=$((waited + 1))
+    done
+    kill -KILL "$RECORDER_PID" 2>/dev/null || true
     wait "$RECORDER_PID" 2>/dev/null || true
     RECORDER_PID=""
   fi
@@ -105,6 +126,15 @@ cleanup() {
   "$ROOT/scripts/synth-gateway.sh" stop >/dev/null 2>&1 || true
   mkdir -p "$ARTIFACTS/gateway-logs"
   cp "$OMNESIS_CONFIG_DIR"/logs/*.log "$ARTIFACTS/gateway-logs/" 2>/dev/null || true
+  # The flight recorder's summaries of what held the gateway's event loop; the
+  # gateway log names each one it saved (docs/stall-investigation.md).
+  # Only the file names are a pattern: the config directory is matched as written,
+  # whatever characters its path holds (a Windows path's backslashes, brackets).
+  local profiles=("$OMNESIS_CONFIG_DIR"/diagnostics/stalls/profile-*.json)
+  if [[ -e "${profiles[0]}" ]]; then
+    mkdir -p "$ARTIFACTS/gateway-logs/stall-profiles"
+    cp "${profiles[@]}" "$ARTIFACTS/gateway-logs/stall-profiles/" 2>/dev/null || true
+  fi
   exit "$status"
 }
 trap cleanup EXIT
@@ -189,6 +219,11 @@ print(json.dumps({"gatewayURL": os.environ["URL"], "token": os.environ["TOKEN"],
   local classes=(MobileJourneyUITests)
   local tests=()
   local expected=0
+  # xcodebuild refuses `-test-iterations 1`, so no retry means no flags.
+  local retry=()
+  if ((RETRIES > 0)); then
+    retry=(-retry-tests-on-failure -test-iterations $((RETRIES + 1)))
+  fi
   if [[ -n "${OMNESIS_JOURNEY_ONLY:-}" ]]; then
     tests=("-only-testing:OmnesisDemoUITests/$OMNESIS_JOURNEY_ONLY")
   else
@@ -199,33 +234,62 @@ print(json.dumps({"gatewayURL": os.environ["URL"], "token": os.environ["TOKEN"],
     done
   fi
 
+  # Every TLS handshake in the simulator waits on its trust service, which
+  # replaces its trust store when it gets a new one from Apple (#1206). CI
+  # keeps it from getting any (`scripts/ci/ios-trust-asset-block.sh`); a run
+  # without that block waits here for a replacement in progress.
+  node "$ROOT/scripts/ci/wait-ios-trust-service.mjs" "$udid" || return 1
+
   xcrun simctl io "$udid" recordVideo --codec h264 --force "$ARTIFACTS/ios-journeys.mp4" \
     >"$ARTIFACTS/recorder.log" 2>&1 &
   RECORDER_PID=$!
 
   echo "→ Running the iOS journeys…"
+  # Where this run's part of the simulator's log begins, for the touch log
+  # kept on failure.
+  local log_start
+  log_start="$(date '+%Y-%m-%d %H:%M:%S')"
+  # What the simulator's networking and trust service are doing when a journey
+  # fails (`scripts/ci/ios-journey-stall-watch.sh`).
+  "$ROOT/scripts/ci/ios-journey-stall-watch.sh" "$udid" "$ARTIFACTS/xcodebuild.log" \
+    "$ARTIFACTS/network-stalls" >/dev/null 2>&1 &
+  local watcher=$!
   # The full xcodebuild output goes to the artifacts; the console keeps the
-  # test verdicts and errors.
+  # test verdicts and errors. A UI test runner that fails to initialize before
+  # any journey starts gets one more attempt (`xcodebuild-ui-tests.mjs`, which
+  # says so on stderr); a journey that fails is retried by xcodebuild itself.
   local status=0
   set +e
-  TEST_RUNNER_OMNESIS_JOURNEY_CONFIG="$config" xcodebuild test-without-building \
+  TEST_RUNNER_OMNESIS_JOURNEY_CONFIG="$config" node "$ROOT/scripts/ci/xcodebuild-ui-tests.mjs" \
+    --log "$ARTIFACTS/xcodebuild.log" -- test-without-building \
     -project "$ROOT/ios/Omnesis.xcodeproj" \
     -scheme OmnesisDemoUITests \
     -destination "platform=iOS Simulator,id=$udid" \
     -derivedDataPath "$IOS_DERIVED_DATA" \
     "${IOS_PACKAGE_FLAGS[@]}" \
     -resultBundlePath "$ARTIFACTS/ios-journeys.xcresult" \
-    -retry-tests-on-failure -test-iterations $((RETRIES + 1)) \
-    "${tests[@]}" 2>&1 | tee "$ARTIFACTS/xcodebuild.log" \
+    ${retry[@]+"${retry[@]}"} \
+    "${tests[@]}" \
     | grep -E --line-buffered '^(Test Case|Test Suite|Testing|Executed|\*\*)|error:'
   status="${PIPESTATUS[0]}"
   set -e
+  kill "$watcher" 2>/dev/null || true
+  wait "$watcher" 2>/dev/null || true
   stop_recording
 
   if [[ "$status" != 0 ]]; then
     mkdir -p "$ARTIFACTS/failure-attachments"
     xcrun xcresulttool export attachments --path "$ARTIFACTS/ios-journeys.xcresult" \
       --output-path "$ARTIFACTS/failure-attachments" --only-failures >/dev/null 2>&1 || true
+    # Where each tap landed and which menu actions ran (`AutomationTouchLog`
+    # in the app): it tells a tap the app never received from one it
+    # received and did not act on.
+    xcrun simctl spawn "$udid" log show --start "$log_start" --style compact \
+      --predicate 'subsystem == "dev.omnesis.ios" AND category == "touch"' \
+      >"$ARTIFACTS/app-touch.log" 2>&1 || true
+    # The trust service's own account of the run, from the simulator's boot.
+    xcrun simctl spawn "$udid" log show --last 60m --info --style compact \
+      --predicate 'process == "trustd"' >"$ARTIFACTS/network-stalls/trust-service.log" 2>&1 || true
     echo "✗ iOS journeys failed (xcodebuild exit $status). Artifacts: $ARTIFACTS" >&2
     return "$status"
   fi
@@ -266,6 +330,64 @@ print(",".join(failed))
 PY
 }
 
+# True while the emulator answers. An emulator mid-crash reads as offline for a
+# moment, so one failed probe is not enough.
+emulator_alive() {
+  local probe
+  for probe in 1 2 3; do
+    [[ "$(bounded 30 adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" == 1 ]] && return 0
+    sleep 10
+  done
+  return 1
+}
+
+# Relaunches an emulator whose process died, the way the CI lane first started
+# it. Only the lane sets OMNESIS_JOURNEY_EMULATOR_OPTIONS: locally, the AVD is
+# whichever one the developer started, and it is theirs to restart.
+restart_emulator() {
+  local attempt="$1"
+  if [[ -z "${OMNESIS_JOURNEY_EMULATOR_OPTIONS:-}" ]]; then
+    return 1
+  fi
+  local avd="${OMNESIS_JOURNEY_EMULATOR_AVD:-test}"
+  adb kill-server >/dev/null 2>&1 || true
+  # A process that died leaves these behind, and the next launch then refuses
+  # the AVD as already running.
+  rm -f "$HOME/.android/avd/$avd.avd/"*.lock
+  # shellcheck disable=SC2086 # the options are a list of emulator flags.
+  nohup "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/emulator/emulator" -port 5554 -avd "$avd" \
+    $OMNESIS_JOURNEY_EMULATOR_OPTIONS >"$ARTIFACTS/emulator-restart-$attempt.log" 2>&1 &
+  disown
+  bounded 300 adb wait-for-device || return 1
+  local waited=0
+  while (( waited < 300 )); do
+    if [[ "$(bounded 30 adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" == 1 ]]; then
+      local scale
+      for scale in window_animation_scale transition_animation_scale animator_duration_scale; do
+        bounded 30 adb shell settings put global "$scale" 0 >/dev/null 2>&1 || true
+      done
+      return 0
+    fi
+    sleep 5
+    waited=$((waited + 5))
+  done
+  return 1
+}
+
+# Everything a journey run needs on a booted device, and again on a restarted one.
+prepare_android_device() {
+  # A system app that stalls on a busy emulator (the launcher, typically)
+  # raises an "isn't responding" dialog over whatever the journey is driving.
+  # Those dialogs are about the emulator, not the app under test.
+  bounded 30 adb shell settings put global hide_error_dialogs 1 >/dev/null 2>&1 || true
+  bounded 30 adb shell rm -rf "$device_shots" "$device_video" >/dev/null 2>&1 || true
+  bounded 30 adb shell mkdir -p "$device_video" >/dev/null 2>&1 || true
+  # The device records itself: `screenrecord` stops after three minutes, so the
+  # loop starts a new numbered segment each time one ends.
+  bounded 30 adb shell "nohup sh -c 'i=0; while [ ! -e $device_video/stop ]; do i=\$((i+1)); screenrecord --bit-rate 2000000 --time-limit 180 $device_video/segment-\$(printf %03d \$i).mp4; done' >/dev/null 2>&1 &" \
+    >/dev/null 2>&1 || true
+}
+
 run_android() {
   command -v adb >/dev/null || { echo "adb is not on PATH." >&2; return 1; }
   bounded 120 adb wait-for-device
@@ -276,19 +398,9 @@ run_android() {
   local device_url="https://10.0.2.2:${OMNESIS_GATEWAY_PORT}"
   local results="$ROOT/android/app/build/outputs/androidTest-results/connected"
   local reports="$ROOT/android/app/build/reports/androidTests/connected"
-  local device_shots="/sdcard/omnesis-journeys"
-
-  # A system app that stalls on a busy emulator (the launcher, typically)
-  # raises an "isn't responding" dialog over whatever the journey is driving.
-  # Those dialogs are about the emulator, not the app under test.
-  bounded 30 adb shell settings put global hide_error_dialogs 1 >/dev/null 2>&1 || true
-  local device_video="/sdcard/omnesis-journeys-video"
-  bounded 30 adb shell rm -rf "$device_shots" "$device_video" >/dev/null 2>&1 || true
-  bounded 30 adb shell mkdir -p "$device_video" >/dev/null 2>&1 || true
-  # The device records itself: `screenrecord` stops after three minutes, so the
-  # loop starts a new numbered segment each time one ends.
-  bounded 30 adb shell "nohup sh -c 'i=0; while [ ! -e $device_video/stop ]; do i=\$((i+1)); screenrecord --bit-rate 2000000 --time-limit 180 $device_video/segment-\$(printf %03d \$i).mp4; done' >/dev/null 2>&1 &" \
-    >/dev/null 2>&1 || true
+  device_shots="/sdcard/omnesis-journeys"
+  device_video="/sdcard/omnesis-journeys-video"
+  prepare_android_device
 
   local filter="${OMNESIS_JOURNEY_ONLY:+dev.omnesis.android.journeys.$OMNESIS_JOURNEY_ONLY}"
   local attempt=0 status=0
@@ -318,6 +430,17 @@ run_android() {
     cp -R "$reports" "$ARTIFACTS/test-report-attempt-$attempt" 2>/dev/null || true
     if [[ "$status" == 0 ]]; then
       break
+    fi
+    if ! emulator_alive; then
+      echo "The emulator died during attempt $attempt (adb devices: $(adb devices | tr '\n' ' '))." >&2
+      { free -m; ps -eo pid,etime,rss,args --sort=-rss | head -12; sudo -n dmesg 2>/dev/null | tail -40; } \
+        >"$ARTIFACTS/host-after-emulator-loss-$attempt.txt" 2>&1 || true
+      if (( attempt > RETRIES )) || ! restart_emulator "$attempt"; then
+        break
+      fi
+      prepare_android_device
+      # Its results went with it, so the same journeys run again.
+      continue
     fi
     local failed
     failed="$(failed_journeys "$results")"

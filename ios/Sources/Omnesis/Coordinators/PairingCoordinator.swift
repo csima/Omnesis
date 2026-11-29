@@ -2,8 +2,7 @@
 // Copyright (c) 2026 Adrien Conrath
 
 import Foundation
-
-#if canImport(SwiftUI) && canImport(UIKit)
+import Observation
 
 /// Owns the pairing service + persisted pairing record.
 ///
@@ -42,8 +41,16 @@ final class PairingCoordinator {
     /// QR scanner.
     private(set) var isRepairing: Bool = false
 
+    /// What the last pairing attempt failed with, beside the sentence it sent
+    /// through `onError`. The pairing screen reads it to show a state richer
+    /// than a sentence; nil once a pairing succeeds or another starts.
+    private(set) var lastFailure: PairingFailure?
+
     @ObservationIgnored
-    private let service: PairingService
+    private var operation = UUID()
+
+    @ObservationIgnored
+    let service: PairingService
 
     @ObservationIgnored
     private var onError: @MainActor (String?) -> Void = { _ in }
@@ -124,6 +131,8 @@ final class PairingCoordinator {
     /// coordinator setup (rebuild collector / admin) without re-reading.
     @discardableResult
     func pair(raw: String) -> Pairing? {
+        operation = UUID()
+        lastFailure = nil
         do {
             let p = try service.pair(raw: raw)
             pairing = p
@@ -132,7 +141,7 @@ final class PairingCoordinator {
             onError(nil)
             return p
         } catch {
-            onError(PairingErrorMessage.message(for: error, payload: raw))
+            fail(PairingErrorMessage.failure(for: error, payload: raw))
             return nil
         }
     }
@@ -141,16 +150,49 @@ final class PairingCoordinator {
     /// (POST /devices/pair). Also falls back to V1 for legacy QR payloads.
     @discardableResult
     func pairAsync(raw: String) async -> Pairing? {
+        let generation = UUID()
+        operation = generation
+        lastFailure = nil
         do {
             let p = try await service.pairAsync(raw: raw)
+            guard isCurrent(generation) else { return nil }
             pairing = p
             recovery = nil
             isRepairing = false
             onError(nil)
             return p
         } catch {
-            onError(PairingErrorMessage.message(for: error, payload: raw))
+            guard isCurrent(generation) else { return nil }
+            fail(PairingErrorMessage.failure(for: error, payload: raw))
             return nil
+        }
+    }
+
+    private func fail(_ failure: PairingFailure) {
+        lastFailure = failure
+        onError(failure.message)
+    }
+
+    private func isCurrent(_ generation: UUID) -> Bool {
+        generation == operation
+    }
+
+    func updateGatewayURL(_ url: URL) throws {
+        operation = UUID()
+        try service.updateGatewayURL(url)
+    }
+
+    func hintRefresher(
+        pairing: Pairing,
+        discovery: any GatewayDirectDiscovering = GatewayDirectDiscovery(),
+        onUpdated: @escaping @MainActor @Sendable (Pairing) throws -> Void
+    )
+        -> GatewayPairedHintRefresher? {
+        guard pairing.tlsMode == .pinnedKeyStrict else { return nil }
+        return GatewayPairedHintRefresher(expected: pairing, service: service, discovery: discovery) { [weak self] updated in
+            guard let self, self.pairing?.sameAuthority(as: pairing) == true else { return }
+            self.pairing = updated
+            try onUpdated(updated)
         }
     }
 
@@ -159,6 +201,7 @@ final class PairingCoordinator {
     /// whether to proceed with the rest of the unpair sequence.
     @discardableResult
     func clear() -> Bool {
+        operation = UUID()
         do {
             try service.clear()
             pairing = nil
@@ -174,6 +217,7 @@ final class PairingCoordinator {
     /// the app as unpaired immediately. The returned pairing is safe to use
     /// for this pass; a later launch can reload the same outbox entry.
     func stageUnpair() -> Pairing? {
+        operation = UUID()
         do {
             let staged = try service.stageUnpair()
             pairing = nil
@@ -197,6 +241,7 @@ final class PairingCoordinator {
     /// after `clear()` from `beginRepair` so the OnboardingView jumps
     /// straight to the QR scanner.
     func enterRepairMode() {
+        operation = UUID()
         isRepairing = true
         onError(nil)
     }
@@ -238,6 +283,16 @@ final class PairingCoordinator {
     }
 }
 
+#if canImport(SwiftUI) && canImport(UIKit)
+@available(iOS 17.0, *)
+extension AppStore {
+    /// What the last pairing attempt failed with; `lastError` carries its sentence.
+    var pairingFailure: PairingFailure? {
+        pairingCoord.lastFailure
+    }
+}
+#endif
+
 #if DEBUG
 @available(iOS 17.0, *)
 extension PairingCoordinator {
@@ -246,6 +301,4 @@ extension PairingCoordinator {
         self.recovery = recovery
     }
 }
-#endif
-
 #endif

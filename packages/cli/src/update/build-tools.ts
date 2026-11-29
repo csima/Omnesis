@@ -26,6 +26,7 @@
  */
 
 import { spawnSync } from "node:child_process";
+import { resolveNpmInvocation } from "@omnesis/core";
 
 /** The commands a native build invokes, in the order an operator reads them. */
 export const REQUIRED_BUILD_TOOLS = ["make", "cc", "c++", "python3"] as const;
@@ -84,6 +85,50 @@ export function buildToolsRefusal(missing: readonly BuildTool[], command: string
     `${fix} Then re-run \`omnesis update\`. ` +
     `Nothing has been changed, so the installation is still on its current release.`
   );
+}
+
+/**
+ * The refusal for a machine where `npm` does not run, or null where it does.
+ *
+ * Asked on every platform, unlike the toolchain. The update spawns `npm ci` by
+ * name, and a service's PATH can hold `node` with no `npm` beside it. Once the
+ * checkout has moved that is exit 127, a rollback whose own `npm ci` exits 127
+ * too, and an unfinished update that refuses every later command.
+ *
+ * With `host`, the refusal ends by naming the directory of the Node running
+ * the update and the PATH that was searched. An operator reading a fleet
+ * update's result is not on that machine and cannot see either, and "beside
+ * the node it runs" is that directory. They come last because a PATH can be
+ * any length and a collector relays only the start of a long message.
+ */
+export function npmRefusal(
+  probe: BuildToolProbe,
+  host?: { nodeDir: string; path: string | undefined },
+): string | null {
+  if (probe.runs("npm")) return null;
+  return (
+    "This update runs `npm ci`, and `npm` does not run on this PATH. " +
+    "An update a collector or gateway service runs uses that service's PATH, " +
+    "so put `npm` there, for example beside the `node` it runs, then re-run `omnesis update`. " +
+    "Nothing has been changed, so the installation is still on its current release." +
+    (host ? ` That node is in ${host.nodeDir}, and the PATH is ${host.path || "empty"}.` : "")
+  );
+}
+
+/** Probe npm through its JavaScript entry on Windows, without a batch shell. */
+export async function nodeNpmRefusal(
+  host?: { nodeDir: string; path: string | undefined },
+  resolveNpm: typeof resolveNpmInvocation = resolveNpmInvocation,
+): Promise<string | null> {
+  let available = false;
+  try {
+    const invocation = await resolveNpm(["--version"]);
+    const result = spawnSync(invocation.command, invocation.args, { stdio: "ignore" });
+    available = !result.error && result.status === 0;
+  } catch {
+    // A missing or unreadable npm installation is the same actionable refusal.
+  }
+  return npmRefusal({ platform: process.platform, runs: () => available }, host);
 }
 
 function versionRuns(command: string): boolean {

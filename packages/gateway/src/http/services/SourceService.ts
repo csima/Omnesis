@@ -20,9 +20,12 @@ import {
   trySourceType,
   writeScope,
   hasPerDeviceCursor,
+  memberResyncModes,
   DEVICE_HOSTED_SOURCE_TYPES,
+  RESYNC_MODES,
   SOURCE_HOSTING_DEVICE_KINDS,
   type MultiDeviceMode,
+  type ResyncMode,
   SCOPE_WRITE_ALL,
   DeviceId,
   type DeviceRecord,
@@ -48,6 +51,13 @@ import {
   countRestoredByMember,
   listDeletersByRestorer,
 } from "../../data/repositories/ReplicaDeletionClaimRepository.js";
+import {
+  deviceForgetImpact,
+  isDeviceForgotten,
+  sourceArchivedDevices,
+  type ArchivedSourceDevice,
+  type DeviceForgetOptions,
+} from "../../data/repositories/DeviceRetirementRepository.js";
 import { getDevice } from "../../data/repositories/DeviceRepository.js";
 import { sourceWireFloor } from "../../data/repositories/SourceWireContractRepository.js";
 import {
@@ -75,6 +85,7 @@ import {
 } from "../errors.js";
 import {
   advertisedMemberScopedParamNames,
+  deviceIsDormantUnderContract,
   deviceMatchesMemberConfigContract,
   deviceSupportsMultiDeviceMode,
   resolveDeviceMultiDeviceMode,
@@ -103,12 +114,15 @@ import {
 import { epochScope } from "../../source-write-epoch-fence.js";
 import { listSourceSyncIssues } from "../../data/repositories/SourceSyncIssueRepository.js";
 import { withActivity } from "../../observability/main-activity.js";
+import { getSourceFamilyMeta } from "../../data/repositories/SourceFamilyMetaRepository.js";
+import { gatewayHostedDefinitions } from "../../internal-source-descriptors.js";
 import { assertSourceJoinDiscoverable } from "./source-join-preflight.js";
 import { SourceStreamCleanupCoordinator } from "./SourceStreamCleanupCoordinator.js";
 import {
   SourceModeTransitionCoordinator,
   type SourceModeTransitionAdoption,
 } from "./SourceModeTransitionCoordinator.js";
+import type { DeleteDeviceResult } from "../../push/mobile-permission-operations.js";
 import type { LegacyOwnershipAction, LegacyOwnershipTable } from "../../analytics-db.js";
 import type { AccountDescriptor } from "@omnesis/source-sdk";
 import type { SourceWriteEpochFence } from "../../source-write-epoch-fence.js";
@@ -179,7 +193,8 @@ export interface SourceServiceDeps {
   indexWriteGate?: IndexWriteGate;
   /**
    * The multi-store wipes: a partitioned member's stream goes with the
-   * member on detach and move, and a resync wipes a stream or the source.
+   * member on detach and move, and a from-scratch resync wipes a stream or
+   * the source.
    */
   sourceDataRemoval: SourceDataRemovalService;
   sourceWriteEpochFence?: SourceWriteEpochFence;
@@ -224,6 +239,11 @@ function liveHolder(holder: SyncLeaseHolder | null | undefined): DeviceId | null
   return holder && !holder.expired ? holder.deviceId : null;
 }
 
+/** The types the gateway hosts itself; their data arrives by push only. */
+const GATEWAY_HOSTED_SOURCE_TYPES: ReadonlySet<string> = new Set(
+  gatewayHostedDefinitions().map((definition) => String(definition.id)),
+);
+
 /**
  * Whether a device may host a source of this type. A collector hosts every
  * type unless it advertises `hostableSourceTypes`, in which case only those.
@@ -241,14 +261,17 @@ export function deviceCanHostType(device: DeviceRecord, sourceType: SourceType):
 
 /**
  * Whether a source's data only ever arrives by push, with nothing behind it
- * that a sync command makes re-read a store: a browser extension holds no
- * archive of the pages it captured, and a collector-hosted push source has an
- * inert `sync()` — an external runtime pushes its data. A phone pushes too,
- * but re-reads its own store when told to sync, so its sources are not
- * push-only. Wiping a push-only source is unrecoverable, so a resync of one
- * is refused.
+ * that a sync command makes re-read a store: a source the gateway hosts itself
+ * is fed by clients that hold no archive of what they captured, whichever
+ * device its row names; a browser extension holds none either; and a
+ * collector-hosted push source has an inert `sync()` — an external runtime
+ * pushes its data. A phone pushes too, but re-reads its own store when told to
+ * sync, so the sources it reads from the phone are not push-only. Wiping a
+ * push-only source is unrecoverable and there is no cursor behind it to send
+ * back to the start, so a resync of one is refused in either mode.
  */
 function isPushOnly(host: DeviceRecord, sourceType: SourceType): boolean {
+  if (GATEWAY_HOSTED_SOURCE_TYPES.has(sourceType)) return true;
   if (host.kind === "browser") return true;
   if (host.kind !== "collector") return false;
   return (host.capabilities.pushBasedSourceTypes ?? []).includes(sourceType);
@@ -294,6 +317,9 @@ function cannotHostTypeError(device: DeviceRecord, sourceType: SourceType): Http
 }
 
 export type AdminSourceListEntry = SourceRecord & {
+  /** No device remains to sync this source; its retained content is historical. */
+  archived?: boolean;
+  archivedDevices?: ArchivedSourceDevice[];
   lastSyncedAt: string | null;
   /** Every device contributing to the source, the owner first. */
   members: DeviceId[];
@@ -312,7 +338,23 @@ export type AdminSourceListEntry = SourceRecord & {
    * empty for an `exclusive` source, which admits no second host.
    */
   joinCandidates: DeviceId[];
+  /**
+   * Hosts that cannot act under the source's multi-device contract: revoked,
+   * or running a client that cannot execute it. For a multi-device source
+   * that is the persisted contract; for an exclusive source it is the
+   * contract another paired device announces for the type, so a replacement
+   * device can tell that the current owner will not contribute alongside it.
+   * A dormant host's data stays, and its writes are refused until it is
+   * re-paired or updated.
+   */
+  dormantHosts: DeviceId[];
   pushBased: boolean;
+  /**
+   * The modes a resync of the whole source offers. Empty for a source that
+   * cannot be resynced, because its data only ever arrives by push. A resync
+   * scoped to one member offers `memberResyncModes` of the source's mode.
+   */
+  resyncModes: ResyncMode[];
   /** Durable recovery state while a cross-store mode transition is pending. */
   modeTransition: Pick<
     SourceModeTransition,
@@ -480,6 +522,7 @@ export class SourceService {
     const expected = source.replicaVersionPolicy ?? undefined;
     for (const deviceId of this.membersOf(source)) {
       const member = getDevice(this.deps.db, deviceId);
+      if (member && this.isDormantMember(source, member)) continue;
       if (member && member.capabilities.replicaVersionPolicies?.[source.type] !== expected) {
         throw new HttpError(
           409,
@@ -557,11 +600,18 @@ export class SourceService {
     );
   }
 
-  private memberConfigContractFor(source: SourceRecord): string[] {
+  /**
+   * The source's member-local parameter contract: the pinned one, else the
+   * advertisement of the device that decides it — the owner unless a
+   * transition names another contract authority.
+   */
+  private memberConfigContractFor(
+    source: SourceRecord,
+    authority = getDevice(this.deps.db, source.deviceId),
+  ): string[] {
     const stored = getSourceMemberConfigContract(this.deps.db, source.id);
     if (stored) return stored;
-    const owner = getDevice(this.deps.db, source.deviceId);
-    const advertised = owner ? advertisedMemberScopedParamNames(owner, source.type) : null;
+    const advertised = authority ? advertisedMemberScopedParamNames(authority, source.type) : null;
     if (advertised === null) {
       throw new HttpError(
         409,
@@ -570,6 +620,46 @@ export class SourceService {
       );
     }
     return advertised;
+  }
+
+  /**
+   * The device that decides an exclusive source's partitioned or replicated
+   * contract in place of a dormant owner, or null when the owner decides.
+   * Every host's writes are checked against the persisted contract at
+   * execution, so an owner that is revoked, or whose app cannot act under
+   * the contract, must not stop a capable device from converting the source:
+   * the requester's advertisement becomes the contract, while the owner keeps
+   * its row and its data. Only a device's own request delegates — a portal
+   * session or an operator token speaks for no device — and only a paired
+   * device that can host the type under the contract.
+   */
+  private dormantOwnerContractAuthority(
+    source: SourceRecord,
+    owner: DeviceRecord,
+    mode: "partitioned" | "replicated",
+    requestingDeviceId: DeviceId | undefined,
+  ): DeviceRecord | null {
+    if (!requestingDeviceId || requestingDeviceId === owner.id) return null;
+    const requester = getDevice(this.deps.db, requestingDeviceId);
+    if (
+      !requester ||
+      requester.revokedAt !== null ||
+      !deviceCanHostType(requester, source.type) ||
+      !this.deviceSupportsSourceContract(requester, source.type, mode)
+    ) {
+      return null;
+    }
+    const pinned = getSourceMemberConfigContract(this.deps.db, source.id);
+    if (pinned && !deviceMatchesMemberConfigContract(requester, source.type, pinned)) return null;
+    const contract = {
+      mode,
+      memberScopedParams: pinned,
+      replicaVersionPolicy:
+        mode === "replicated"
+          ? requester.capabilities.replicaVersionPolicies?.[source.type]
+          : undefined,
+    };
+    return deviceIsDormantUnderContract(owner, source.type, contract) ? requester : null;
   }
 
   private assertMemberConfigContract(
@@ -692,12 +782,37 @@ export class SourceService {
     }
   }
 
-  /** Every existing member must remain safe before membership can expand. */
+  /**
+   * Whether `device` is a dormant host of a partitioned or replicated source
+   * (see `deviceIsDormantUnderContract`): its writes are refused at
+   * execution, so it neither blocks membership changes nor reads as broken.
+   * Exclusive and handoff sources stay strict.
+   */
+  private isDormantMember(
+    source: SourceRecord,
+    device: DeviceRecord,
+    pinned: readonly string[] | null = getSourceMemberConfigContract(this.deps.db, source.id),
+  ): boolean {
+    const mode = source.multiDeviceMode;
+    return (
+      (mode === "partitioned" || mode === "replicated") &&
+      deviceIsDormantUnderContract(device, source.type, {
+        mode,
+        memberScopedParams: pinned,
+        replicaVersionPolicy: source.replicaVersionPolicy ?? undefined,
+      })
+    );
+  }
+
+  /**
+   * Every existing member that can act must remain safe before membership
+   * can expand; a dormant member is skipped.
+   */
   private assertMemberModesSupport(source: SourceRecord): void {
     const expectedReplicaPolicy = source.replicaVersionPolicy ?? undefined;
     for (const deviceId of this.membersOf(source)) {
       const device = getDevice(this.deps.db, deviceId);
-      if (device) {
+      if (device && !this.isDormantMember(source, device)) {
         this.assertModeSupport(device, source.type, source.multiDeviceMode);
         if (
           source.multiDeviceMode === "replicated" &&
@@ -717,7 +832,7 @@ export class SourceService {
   private assertMembersSupport(source: SourceRecord, memberScopedParams: readonly string[]): void {
     for (const deviceId of this.membersOf(source)) {
       const device = getDevice(this.deps.db, deviceId);
-      if (device) {
+      if (device && !this.isDormantMember(source, device)) {
         this.assertModeSupport(device, source.type, source.multiDeviceMode);
         this.assertMemberConfigContract(device, source.type, memberScopedParams);
       }
@@ -726,7 +841,7 @@ export class SourceService {
 
   /** The owner first, then every other member — the devices a source's events reach. */
   membersOf(source: SourceRecord): DeviceId[] {
-    const members = [source.deviceId];
+    const members = isDeviceForgotten(this.deps.db, source.deviceId) ? [] : [source.deviceId];
     for (const m of listSourceMembers(this.deps.db, source.id)) {
       if (!members.includes(m.deviceId)) members.push(m.deviceId);
     }
@@ -1053,8 +1168,7 @@ export class SourceService {
     this.assertModeSupport(device, source.type, mode);
     this.assertMemberModesSupport(source);
     if (mode === "replicated") {
-      const owner = getDevice(db, source.deviceId);
-      const expected = owner?.capabilities.replicaVersionPolicies?.[source.type];
+      const expected = source.replicaVersionPolicy ?? undefined;
       if (device.capabilities.replicaVersionPolicies?.[source.type] !== expected) {
         throw new HttpError(
           409,
@@ -1064,7 +1178,13 @@ export class SourceService {
         );
       }
     }
-    const memberScopedParams = this.memberConfigContractFor(source);
+    // A source without a pinned member-local contract takes it from its
+    // owner; a dormant owner cannot vouch for one, so the joiner does.
+    const owner = getDevice(db, source.deviceId);
+    const memberScopedParams = this.memberConfigContractFor(
+      source,
+      !owner || this.isDormantMember(source, owner) ? device : owner,
+    );
     this.assertMemberConfigContract(device, source.type, memberScopedParams);
     this.assertMemberConfigPlacement(
       device,
@@ -1510,7 +1630,7 @@ export class SourceService {
       ]),
     );
     const membersOf = (s: SourceRecord): DeviceId[] => [
-      s.deviceId,
+      ...(isDeviceForgotten(this.deps.db, s.deviceId) ? [] : [s.deviceId]),
       ...(membersById.get(s.id) ?? []).filter((d) => d !== s.deviceId),
     ];
     const member = opts.deviceId;
@@ -1546,7 +1666,8 @@ export class SourceService {
       const allMembersSupport = members.every((id) => {
         const device = devices.find((candidate) => candidate.id === id);
         return device
-          ? this.deviceSupportsPersistedSourceContract(device, s, expectedMemberConfig)
+          ? this.deviceSupportsPersistedSourceContract(device, s, expectedMemberConfig) ||
+              this.isDormantMember(s, device, expectedMemberConfig)
           : false;
       });
       if (!allMembersSupport) return [];
@@ -1559,21 +1680,54 @@ export class SourceService {
         )
         .map((d) => d.id);
     };
+    const dormantHostsOf = (s: SourceRecord, members: DeviceId[]): DeviceId[] => {
+      const hosts = members.flatMap((id) => {
+        const device = devices.find((candidate) => candidate.id === id);
+        return device ? [device] : [];
+      });
+      if (s.multiDeviceMode !== "exclusive") {
+        const pinned = getSourceMemberConfigContract(this.deps.db, s.id);
+        return hosts.filter((d) => this.isDormantMember(s, d, pinned)).map((d) => d.id);
+      }
+      for (const announcer of paired) {
+        if (members.includes(announcer.id)) continue;
+        const mode = resolveDeviceMultiDeviceMode(announcer, s.type);
+        if (mode !== "partitioned" && mode !== "replicated") continue;
+        const contract = {
+          mode,
+          memberScopedParams: getSourceMemberConfigContract(this.deps.db, s.id),
+          replicaVersionPolicy:
+            mode === "replicated"
+              ? announcer.capabilities.replicaVersionPolicies?.[s.type]
+              : undefined,
+        };
+        return hosts
+          .filter((d) => deviceIsDormantUnderContract(d, s.type, contract))
+          .map((d) => d.id);
+      }
+      return [];
+    };
     const disputedById = countDisputedBySource(this.deps.db);
     return sources.map((s) => {
       const members = membersOf(s);
       const transition = transitionsById.get(s.id);
+      const host = devices.find((d) => d.id === s.deviceId);
+      const archivedDevices = sourceArchivedDevices(this.deps.db, s.id);
       return {
         ...s,
+        ...(members.length === 0 && archivedDevices.length > 0 ? { archived: true } : {}),
+        ...(archivedDevices.length > 0 ? { archivedDevices } : {}),
         lastSyncedAt: lastSyncByKey.get(s.id) ?? null,
         members,
         multiDeviceMode: this.modeFor(s),
         leaseHolder: liveHolder(this.deps.syncLease?.holderOf(s.id)),
         disputedDeletions: disputedById.get(s.id) ?? 0,
         joinCandidates: joinCandidatesOf(s, members),
+        dormantHosts: dormantHostsOf(s, members),
         pushBased:
           (pushHostById.get(s.deviceId) ?? false) ||
           (pushTypesByDeviceId.get(s.deviceId)?.has(s.type) ?? false),
+        resyncModes: host && isPushOnly(host, s.type) ? [] : [...RESYNC_MODES],
         modeTransition: transition
           ? {
               fromMode: transition.fromMode,
@@ -2055,6 +2209,11 @@ export class SourceService {
   /**
    * Update a source (PATCH /admin/sources/:id). Returns null when the
    * source isn't found so the caller can map to 404.
+   *
+   * `requestingDeviceId` is the device whose token sent the request. It
+   * matters only to an exclusive→partitioned or →replicated transition whose
+   * owner is dormant under the target contract (see
+   * `dormantOwnerContractAuthority`).
    */
   async updateSource(
     id: SourceId,
@@ -2064,6 +2223,7 @@ export class SourceService {
       deviceId?: DeviceId;
       multiDeviceMode?: MultiDeviceMode;
       pairingFence?: PairingGenerationFence;
+      requestingDeviceId?: DeviceId;
     },
   ): Promise<SourceRecord | null> {
     const {
@@ -2100,16 +2260,24 @@ export class SourceService {
         );
       }
       const owner = getDevice(db, current.deviceId);
-      if (owner && owner.revokedAt !== null) {
+      const toMode = patch.multiDeviceMode;
+      const delegate =
+        (toMode === "partitioned" || toMode === "replicated") && owner
+          ? this.dormantOwnerContractAuthority(current, owner, toMode, patch.requestingDeviceId)
+          : null;
+      const authority = delegate ?? owner;
+      if (authority && authority.revokedAt !== null) {
         throw new HttpError(
           409,
           "DEVICE_REVOKED",
-          `device "${owner.name}" is revoked — pair it again to reclaim it, or forget it`,
+          `device "${authority.name}" is revoked — pair it again to reclaim it, or forget it`,
         );
       }
-      if (owner) this.assertModeSupport(owner, current.type, patch.multiDeviceMode);
-      const memberScopedParams = this.memberConfigContractFor(current);
-      if (owner) this.assertMemberConfigContract(owner, current.type, memberScopedParams);
+      if (authority) this.assertModeSupport(authority, current.type, patch.multiDeviceMode);
+      const memberScopedParams = this.memberConfigContractFor(current, authority);
+      if (authority) {
+        this.assertMemberConfigContract(authority, current.type, memberScopedParams);
+      }
       if (!this.modeTransition) {
         throw new ServiceUnavailableError("source mode transition adoption is unavailable");
       }
@@ -2121,10 +2289,11 @@ export class SourceService {
           memberScopedParams,
           this.initialReplicaVersionPolicyFor(
             current.type,
-            current.deviceId,
+            authority?.id ?? current.deviceId,
             patch.multiDeviceMode,
           ),
           patch.pairingFence,
+          delegate?.id,
         );
       } catch (error) {
         if (error instanceof SourceModeTransitionPrepareError) {
@@ -2135,6 +2304,18 @@ export class SourceService {
       return getSource(db, id)!;
     }
     this.assertNoModeTransition(id);
+    if (
+      current &&
+      patch.enabled === true &&
+      patch.deviceId === undefined &&
+      isDeviceForgotten(db, current.deviceId)
+    ) {
+      throw new HttpError(
+        409,
+        "SOURCE_IS_HISTORICAL",
+        "This source contains historical data. Attach a paired device before resuming sync.",
+      );
+    }
     let validatedMemberScopedParams: readonly string[] | undefined;
     if (patch.config !== undefined && current) {
       const owner = getDevice(db, current.deviceId);
@@ -2270,40 +2451,60 @@ export class SourceService {
   }
 
   /**
-   * Start a source over (POST /admin/sources/:id/resync). Without a device
-   * the whole source is wiped — every document, row and cursor — and a sync
-   * is triggered wherever "Sync now" would reach. With a device, which must
-   * be a member of a source whose members sync on their own cursors, only
-   * that device starts over: on a partitioned source its stream is wiped
-   * with its cursor (the siblings' documents are untouched); on a
-   * replicated source only its cursor is reset — its re-bootstrap re-upserts
-   * the shared documents and the reconcile authority handles the rest. The
-   * device's cursor row is left in place with no cursor, so it bootstraps
-   * instead of adopting the shared cursor. The sync is then triggered on
-   * that device alone, if it is online. Returns what was wiped and what each
+   * Resync a source (POST /admin/sources/:id/resync) in one of two modes.
+   *
+   * `in-place` deletes nothing. The cursor is reset — every row of the
+   * source without a device, one member's row with one — and the next sync
+   * reads the source from the start: each item lands on the record it
+   * already has through the ordinary upsert, so record ids are unchanged, an
+   * item the owner deleted individually stays deleted, and the source stays
+   * searchable throughout. What an ordinary sync deletes — an item the source
+   * reports deleted, an item a completed snapshot keeps omitting — is still
+   * deleted, by the same paths and on the same terms.
+   *
+   * `from-scratch` wipes first. Without a device that is the whole source:
+   * every document, row and cursor, and the record of the owner's individual
+   * deletions. With a device, which must be a member of a source whose
+   * members sync on their own cursors, it is that member's stream on a
+   * partitioned source (the siblings' documents are untouched). A replicated
+   * member shares its documents with its siblings and has nothing of its own
+   * to wipe, so a resync of one is always in place.
+   *
+   * A reset member's cursor row is left in place with no cursor, so it
+   * bootstraps instead of adopting the shared cursor. The sync is then
+   * triggered wherever "Sync now" would reach, or on the named device alone.
+   * Returns the mode that was applied, the slice it applied to and what each
    * member the sync command reached did with it.
    *
-   * A source whose data only ever arrives by push is refused before anything
-   * is wiped: there is nothing to fetch it again from. The device that
-   * answers for that is the one whose slice is reset — the owner for the
-   * whole source, the named member for its own stream or cursor.
+   * A source whose data only ever arrives by push is refused in either mode
+   * before anything is touched: there is nothing to read it again from. The
+   * device that answers for that is the one whose slice is reset — the owner
+   * for the whole source, the named member for its own stream or cursor.
    */
   async resync(
     id: SourceId,
-    rawDeviceId?: string,
-  ): Promise<{ scope: "source" | "stream" | "cursor" } & ResyncDispatch> {
+    rawDeviceId: string | undefined,
+    requested: ResyncMode,
+  ): Promise<{ mode: ResyncMode; scope: "source" | "stream" | "cursor" } & ResyncDispatch> {
     const { db, writeGate: w, statusCache, sourceDataRemoval, wsServer } = this.deps;
     if (!wsServer) throw new ServiceUnavailableError("no WS server");
     const source = getSource(db, id);
     if (!source) throw new HttpError(404, "SOURCE_NOT_FOUND", `source ${id} not found`);
     this.assertNoModeTransition(id);
+    const sourceMode = this.modeFor(source);
     if (rawDeviceId === undefined) {
       const host = getDevice(db, source.deviceId);
       if (host && isPushOnly(host, source.type)) throw pushOnlyResyncError(id, host);
-      await sourceDataRemoval.deleteSource(id);
+      if (requested === "from-scratch") {
+        await sourceDataRemoval.deleteSource(id);
+        log.info(`Resync of ${id} from scratch: the source was wiped`);
+      } else {
+        await w.resetSourceCursors(id, hasPerDeviceCursor(sourceMode));
+        log.info(`Resync of ${id} in place: its cursors were reset, nothing was deleted`);
+      }
       statusCache.bump();
-      log.info(`Resync of ${id}: the source was wiped`);
       return {
+        mode: requested,
         scope: "source",
         ...(await this.dispatchResync(wsServer, id, this.syncTargets(id))),
       };
@@ -2317,23 +2518,26 @@ export class SourceService {
       throw new HttpError(409, "DEVICE_NOT_MEMBER", `device ${deviceId} does not host ${id}`);
     }
     if (isPushOnly(member, source.type)) throw pushOnlyResyncError(id, member);
-    const mode = this.modeFor(source);
-    if (!hasPerDeviceCursor(mode)) {
+    const offered = memberResyncModes(sourceMode);
+    if (offered.length === 0) {
       throw new HttpError(
         400,
         "RESYNC_NOT_PER_DEVICE",
-        `${id} syncs as ${mode}: its members share one cursor, so there is no per-device resync`,
+        `${id} syncs as ${sourceMode}: its members share one cursor, so there is no per-device resync`,
       );
     }
-    const scope = mode === "partitioned" ? "stream" : "cursor";
-    if (scope === "stream") {
+    const mode: ResyncMode = offered.includes(requested) ? requested : "in-place";
+    const scope = sourceMode === "partitioned" ? "stream" : "cursor";
+    if (mode === "from-scratch") {
       await sourceDataRemoval.deleteStream(id, deviceId, { resetCursor: true });
     } else {
       await w.resetMemberCursor(id, deviceId);
     }
     statusCache.bump();
-    log.info(`Resync of ${id} for device ${deviceId}: its ${scope} was reset`);
-    return { scope, ...(await this.dispatchResync(wsServer, id, [deviceId])) };
+    log.info(
+      `Resync of ${id} for device ${deviceId} ${mode === "from-scratch" ? "from scratch: its stream was wiped" : "in place: its cursor was reset, nothing was deleted"}`,
+    );
+    return { mode, scope, ...(await this.dispatchResync(wsServer, id, [deviceId])) };
   }
 
   /**
@@ -2414,6 +2618,54 @@ export class SourceService {
         log.warn(`Failed to push sources.snapshot to device ${deviceId}: ${msg}`);
       }
     });
+  }
+
+  /** Permanently forget a device while explicitly retaining or removing its contribution. */
+  async forgetDevice(id: DeviceId, options?: DeviceForgetOptions): Promise<DeleteDeviceResult> {
+    const { db, writeGate: w, statusCache, syncStatus, wsServer } = this.deps;
+    const impact = deviceForgetImpact(db, id);
+    if (!impact) return { deleted: false, reason: "not-found" };
+    for (const source of impact.sources) this.assertNoModeTransition(source.id);
+    const commit = async (): Promise<DeleteDeviceResult> => {
+      if (options?.data === "delete") {
+        for (const source of impact.sources) {
+          if (source.deleteScope === "source")
+            await this.deps.sourceDataRemoval.prepareSourceRemoval(source.id);
+          else if (source.deleteScope === "partition")
+            await this.deps.sourceDataRemoval.prepareSourceRemoval(source.id, id);
+        }
+      }
+      return w.deleteDevice(id, options);
+    };
+    const locked = (index: number): Promise<DeleteDeviceResult> => {
+      const source = impact.sources[index];
+      return source ? this.withLeaseMutation(source.id, () => locked(index + 1)) : commit();
+    };
+    const result = await locked(0);
+    if (!result.deleted) return result;
+    wsServer?.disconnectDevice(id);
+    await this.releaseDeviceLeases(id);
+    for (const sourceId of result.affectedSourceIds ?? []) {
+      syncStatus?.removeMember(sourceId, id);
+      const current = getSource(db, sourceId);
+      if (!current || this.membersOf(current).length === 0) syncStatus?.remove(sourceId);
+      await this.forgetAnalyticsObserver(sourceId, id);
+      if (current) this.notifyMembers(current);
+    }
+    for (const sourceId of result.removedSourceIds ?? []) {
+      this.deps.syncLease?.forgetSource(sourceId);
+      try {
+        await this.deps.syncSourceSettingsToConfig(sourceId, null);
+      } catch (error) {
+        log.warn(
+          `Could not remove source settings for ${sourceId}: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+      void this.sweepRemovedSource(sourceId);
+    }
+    for (const job of result.streamCleanups ?? []) void this.streamCleanup.cleanup(job);
+    statusCache.bump();
+    return result;
   }
 
   /**
@@ -2699,6 +2951,15 @@ export class SourceService {
     return getSourceMeta(this.deps.db);
   }
 
+  /**
+   * Only the families' own declarations, keyed by source type: no account's
+   * id, label or icon. What an unauthenticated caller on the open internet
+   * is shown.
+   */
+  getFamilyMeta() {
+    return getSourceFamilyMeta(this.deps.db);
+  }
+
   /** Current write epoch of one cursor row (`""` = shared, else a member device's own). */
   getWriteEpoch(id: string, cursorRow = ""): number {
     return getWipeEpoch(this.deps.db, id, cursorRow);
@@ -2767,6 +3028,45 @@ export class SourceService {
   }
 
   /**
+   * Mark a dormant host of a multi-device source on its own status entry:
+   * what it holds stays, nothing it sends is accepted, and the step that
+   * resumes it is pairing it again or updating its app. The source's
+   * aggregate status is left alone — the other members keep syncing.
+   */
+  private applyDormancy(
+    row: DisplaySyncStatus,
+    source: SourceRecord,
+    pinned: readonly string[] | null,
+  ): void {
+    if (!row.deviceId || row.state === "paused") return;
+    if (
+      row.deviceId !== source.deviceId &&
+      !isSourceMember(this.deps.db, source.id, row.deviceId)
+    ) {
+      return;
+    }
+    const device = getDevice(this.deps.db, row.deviceId);
+    if (!device || !this.isDormantMember(source, device, pinned)) return;
+    const revoked = device.revokedAt !== null;
+    row.state = "error";
+    row.errorMessage = revoked
+      ? `"${device.name}" is no longer paired. What it synced is kept; it sends nothing until it is paired again.`
+      : `"${device.name}" runs a version that cannot sync this source beside other devices. What it synced is kept; it sends nothing until it is updated.`;
+    row.remediation = revoked
+      ? {
+          summary: "This device needs to be paired again",
+          steps: ["Pair the device with the gateway again to resume its part of this source."],
+          restartRequired: false,
+        }
+      : {
+          summary: "This device needs an update",
+          steps: ["Update Omnesis on this device to the gateway's release."],
+          restartRequired: false,
+        };
+    delete row.progress;
+  }
+
+  /**
    * Display sync status for one source, from its live rows; `null` when the
    * gateway knows nothing about it.
    */
@@ -2802,6 +3102,11 @@ export class SourceService {
     permissions: readonly MobilePermissionReportRow[],
     now: number,
   ): DisplaySyncStatus {
+    const active = (deviceId: string | null | undefined) =>
+      !deviceId || !isDeviceForgotten(this.deps.db, deviceId);
+    if (!active(inMem?.deviceId)) inMem = undefined;
+    rows = rows.filter((row) => active(row.device_id));
+    permissions = permissions.filter((row) => active(row.deviceId));
     // A row's stamp is its latest sync or error, so a member whose first
     // sync failed still stands for the source over a metadata-only shared row.
     const stampOf = (p: SyncStateSummary | undefined): string =>
@@ -2823,8 +3128,11 @@ export class SourceService {
       now,
       registered?.enabled === true ? permission?.health : undefined,
     );
-    const memberReports = this.deps.syncStatus?.listMembers(sourceId) ?? [];
+    const memberReports = (this.deps.syncStatus?.listMembers(sourceId) ?? []).filter(
+      (row) => !row.deviceId || !isDeviceForgotten(this.deps.db, row.deviceId),
+    );
     const issuesBy = listSourceSyncIssues(this.deps.db, sourceId);
+    for (const id of issuesBy.keys()) if (!active(id)) issuesBy.delete(id);
     const issues = [...issuesBy.values()].flat();
     if (issues.length > 0) {
       status.issues = issues;
@@ -2844,6 +3152,7 @@ export class SourceService {
       for (const member of listSourceMembers(this.deps.db, sourceId))
         memberIds.add(member.deviceId);
     }
+    for (const id of memberIds) if (isDeviceForgotten(this.deps.db, id)) memberIds.delete(id);
     const applyWireRefusal = (row: DisplaySyncStatus, deviceId: string): boolean => {
       if (row.state === "paused") return false;
       try {
@@ -2893,6 +3202,13 @@ export class SourceService {
       });
       for (const member of status.members) {
         if (applyWireRefusal(member, member.deviceId!)) applyWireRefusal(status, member.deviceId!);
+      }
+      if (
+        registered?.multiDeviceMode === "partitioned" ||
+        registered?.multiDeviceMode === "replicated"
+      ) {
+        const pinned = getSourceMemberConfigContract(this.deps.db, sourceId);
+        for (const member of status.members) this.applyDormancy(member, registered, pinned);
       }
       const deletersBy =
         restoredBy.size > 0

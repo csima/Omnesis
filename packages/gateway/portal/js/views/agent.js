@@ -10,13 +10,13 @@
  * can be unit-tested without Preact / DOM.
  *
  * URL contract:
- *   /portal/agent            landing — mints a fresh hero session. The URL
+ *   /portal/agent            landing — prepares a fresh hero composer. The URL
  *                            is silently replaced with `/portal/agent/<id>`
  *                            the first time the user sends a message in it
  *                            (that's the point the gateway persists the
  *                            transcript and the link becomes resumable).
- *                            "+ New" transitions back here mint a fresh
- *                            session.
+ *                            "+ New" transitions back here prepare a fresh
+ *                            composer; the first send creates its session.
  *   /portal/agent/<convoId>  load that specific transcript; 404 surfaces a
  *                            "conversation not found" inline banner instead
  *                            of redirecting.
@@ -69,8 +69,8 @@ export function activatePendingSession(client, pending) {
   });
 }
 
-export function agentComposerDisabled(sessionId, agentConfig) {
-  return !sessionId && agentConfig?.enabled !== false;
+export function agentComposerDisabled(sessionId, agentConfig, pending = false) {
+  return !sessionId && !pending && agentConfig?.enabled !== false;
 }
 
 /** Require the gateway to acknowledge a stop request before treating it as accepted. */
@@ -165,6 +165,9 @@ export function scheduleReplayGapReconcile(
 import { DevAnnotateButton } from "../components/dev-annotate-button.js";
 import { LoadMore } from "../components/load-more.js";
 import { anchorScrollTop, readingAnchor, replyEnded } from "../lib/reading-anchor.js";
+import { useVisiblePoll } from "../lib/use-visible-poll.js";
+
+const CONTROLS_POLL_MS = 2000;
 
 // Pushpin glyph marking a pinned conversation in the rail. The pin/unpin
 // action itself lives in the global sidebar's "…" menu (app.js); the rail
@@ -255,7 +258,7 @@ export function AgentView({ convoId, experimental = false, developer = false }) 
   // Guards the "first mount auto-resumes the most recent" branch from
   // re-firing later when the URL bounces back to `/portal/agent` via "+ New".
   // Without this, clicking "+ New" would always re-resume the last
-  // conversation instead of minting a fresh session.
+  // conversation instead of preparing a fresh composer.
   const didInitialAutoResumeRef = useRef(false);
   // Latest convoId seen by the URL-driven effect — used to short-circuit
   // re-fires (e.g. when the rail dispatches `pushState` for the already
@@ -270,9 +273,9 @@ export function AgentView({ convoId, experimental = false, developer = false }) 
   // attach listeners or replace reducer state.
   const sessionLoadSeqRef = useRef(0);
   const activeSessionIdRef = useRef(null);
-  // When inference is unavailable, the composer and persisted transcript can
-  // still render without minting a live session. The first send retries that
-  // mint (resuming the stored id when present) before posting the message.
+  // Fresh composers defer session creation until send, so an idle landing
+  // cannot outlive its server session. Unavailable inference also defers
+  // activation, resuming the stored id when present before posting a message.
   const pendingSessionRef = useRef(null);
   const pendingActivationRef = useRef(null);
   // If we had to resume a still-busy session, its in-flight history snapshot
@@ -334,10 +337,10 @@ export function AgentView({ convoId, experimental = false, developer = false }) 
   useEffect(() => {
     const savedEdit = readConversationDraft(`${composerDraftKey}:edit`);
     setEditPrompt(savedEdit.text ? { text: savedEdit.text } : null);
-    refreshControls(state.sessionId);
-    const timer = setInterval(() => refreshControls(state.sessionId), 2000);
-    return () => clearInterval(timer);
+    if (state.sessionId) refreshControls(state.sessionId);
   }, [state.sessionId]);
+  const controlsUnsupported = Boolean(state.sessionId && controls?.sessionId === state.sessionId && controls.unsupported);
+  useVisiblePoll(() => refreshControls(state.sessionId), CONTROLS_POLL_MS, { enabled: Boolean(state.sessionId) && !controlsUnsupported });
 
   // The model that would answer right now — the current agent assignment,
   // independent of any one conversation's history. Shown in a small header
@@ -441,35 +444,17 @@ export function AgentView({ convoId, experimental = false, developer = false }) 
     setHistoryLoading(false);
     setHistoryError(null);
     const cfg = await ensureAgentConfig();
-    if (cfg && !cfg.enabled) {
-      pendingSessionRef.current = {};
-      activeSessionIdRef.current = null;
-      unsubscribeRef.current?.();
-      dispatch({ kind: "agent-unconfigured", config: cfg });
-      dispatch({ kind: "reset-conversation", sessionId: null, model: "", backend: cfg.backend });
-      return;
-    }
-    try {
-      const session = await clientRef.current.createSession();
-      if (loadSeq !== sessionLoadSeqRef.current) return;
-      pendingSessionRef.current = null;
-      activeSessionIdRef.current = session.sessionId;
-      attachToSession(session.sessionId, session.eventCursor);
-      dispatch({
-        kind: "reset-conversation",
-        sessionId: session.sessionId,
-        model: session.model,
-        backend: session.backend,
-      });
-      setHistoryLoading(false);
-      setHistoryError(null);
-      lastLoadedConvoIdRef.current = null;
-      // Fresh session — no conversation is highlighted in the sidebar
-      // yet. (Once the user sends a turn, the new convo appears.)
-      window.dispatchEvent(new CustomEvent("omnesis:agent-active-convo", { detail: { id: null } }));
-    } catch (err) {
-      dispatch({ kind: "session-failed", error: err.message ?? String(err) });
-    }
+    if (loadSeq !== sessionLoadSeqRef.current) return;
+    // An empty landing has no durable conversation to resume after eviction.
+    // Allocate its live session only when the owner actually sends a message.
+    pendingSessionRef.current = {};
+    activeSessionIdRef.current = null;
+    unsubscribeRef.current?.();
+    unsubscribeRef.current = null;
+    if (cfg) dispatch({ kind: "agent-unconfigured", config: cfg });
+    dispatch({ kind: "reset-conversation", sessionId: null, model: "", backend: cfg?.backend });
+    lastLoadedConvoIdRef.current = null;
+    window.dispatchEvent(new CustomEvent("omnesis:agent-active-convo", { detail: { id: null } }));
   }
 
   // "+ New" — push back to the bare landing URL.
@@ -480,9 +465,9 @@ export function AgentView({ convoId, experimental = false, developer = false }) 
   // resumed conversation. In that case `navigate("/portal/agent")`
   // doesn't change the prop, so the `[convoId]` effect doesn't re-fire
   // — and the view stays stuck on the resumed conversation. Detect
-  // that case (prop already null) and mint the fresh session directly.
+  // that case (prop already null) and prepare the fresh composer directly.
   // When the prop IS non-null, the navigate WILL change the prop, the
-  // effect re-fires, falls through to createFreshSession — so one mint.
+  // effect re-fires and falls through to createFreshSession.
   function newConversation() {
     sendGenerationRef.current += 1;
     cancelGenerationRef.current += 1;
@@ -682,7 +667,7 @@ export function AgentView({ convoId, experimental = false, developer = false }) 
       await clientRef.current.deleteConversation(id);
       // If the user deleted the active conversation, navigate back to
       // the landing URL — that will either auto-resume the new most
-      // recent or mint a fresh session.
+      // recent or prepare a fresh composer.
       if (id === state.sessionId) navigate("/portal/agent");
       await refreshConversations();
     } catch (err) {
@@ -705,6 +690,9 @@ export function AgentView({ convoId, experimental = false, developer = false }) 
     const client = createAgentClient();
     clientRef.current = client;
     return () => {
+      sessionLoadSeqRef.current += 1;
+      pendingSessionRef.current = null;
+      clientRef.current = null;
       unsubscribeRef.current?.();
       client.close();
     };
@@ -863,7 +851,7 @@ export function AgentView({ convoId, experimental = false, developer = false }) 
 
   // Sidebar "+ New" — when the user is already at /portal/agent (no
   // convoId in the URL), navigate doesn't re-fire the URL effect, so
-  // we explicitly mint a fresh session here.
+  // we explicitly prepare a fresh composer here.
   useEffect(() => {
     const onNew = () => {
       if (convoId == null) {
@@ -968,7 +956,7 @@ export function AgentView({ convoId, experimental = false, developer = false }) 
   // Research pill contributes `{ deepResearch: true }`); the Composer clears
   // its pill after handing them off so the next send is an ordinary turn.
   async function send(text, options = {}) {
-    if (!clientRef.current || state.terminalFailure) return false;
+    if (!clientRef.current || state.terminalFailure || pendingActivationRef.current) return false;
     // Sending follows the transcript to the bottom, wherever the reader was.
     anchorOnLoadRef.current = false;
     pinnedToBottomRef.current = true;
@@ -978,7 +966,6 @@ export function AgentView({ convoId, experimental = false, developer = false }) 
     let sessionId = state.sessionId;
     const pending = pendingSessionRef.current;
     if (pending) {
-      if (pendingActivationRef.current) return false;
       const loadSeq = sessionLoadSeqRef.current;
       const activation = activatePendingSession(clientRef.current, pending);
       pendingActivationRef.current = activation;
@@ -1246,7 +1233,7 @@ export function AgentView({ convoId, experimental = false, developer = false }) 
                 onSendNow=${sendQueuedNow}
               />
                   <${Composer}
-                    disabled=${agentComposerDisabled(state.sessionId, state.agentConfig)}
+                    disabled=${agentComposerDisabled(state.sessionId, state.agentConfig, pendingSessionRef.current !== null)}
                     busy=${state.busy || (controls?.sessionId === state.sessionId && controls.busy)}
                     controlsSupported=${!(controls?.sessionId === state.sessionId && controls.unsupported)}
                     key=${editPrompt ? "editing" : "draft"}
@@ -1318,7 +1305,7 @@ export function AgentView({ convoId, experimental = false, developer = false }) 
                     onNewConversation=${newConversation}
                   />`
                 : html`<${Composer}
-                    disabled=${agentComposerDisabled(state.sessionId, state.agentConfig)}
+                    disabled=${agentComposerDisabled(state.sessionId, state.agentConfig, pendingSessionRef.current !== null)}
                     busy=${state.busy || (controls?.sessionId === state.sessionId && controls.busy)}
                     controlsSupported=${!(controls?.sessionId === state.sessionId && controls.unsupported)}
                     key=${editPrompt ? "editing" : "draft"}

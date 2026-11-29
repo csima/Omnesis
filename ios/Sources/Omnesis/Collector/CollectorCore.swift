@@ -11,22 +11,21 @@ import Foundation
 /// Per-source sync flow:
 ///
 ///   1. Load the persisted cursor from the gateway via `CursorStore`.
-///   2. Call `source.sync(cursor:)` repeatedly until `hasMore == false`.
-///      Each page is converted into a `Batch` and appended to the
-///      `OfflineBuffer`. The cursor advances per-page — so even if the
-///      phone dies mid-cycle, the next resume starts where we left off.
-///      Reading never runs ahead of delivery: a pass drains what earlier
-///      ones left before it reads, reads a page only with time left to
-///      upload it, and stops reading while the source has more than a few
-///      batches undelivered or the buffer is full, leaving the cursor
-///      where it is.
+///   2. Call `source.sync(cursor:)` repeatedly until `hasMore == false`,
+///      the pass's `SyncBudget` has no time for another page, or the
+///      source's share of the buffer is full. Each page is converted into
+///      a `Batch` and appended to the `OfflineBuffer`, then delivered
+///      before the next page is read. The cursor advances per page, and
+///      only once its page is safely queued — so even if the phone dies
+///      mid-cycle, the next resume starts where we left off, and a page
+///      the buffer had no room for is read again rather than lost.
 ///   3. Drain the `OfflineBuffer` into the gateway. Batches that fail
 ///      a transient error stay on disk and are retried by the next
 ///      drain invocation.
 ///
-/// Concurrency: `CollectorCore` is an actor. One sync per source at a
-/// time. Multiple sources are currently driven serially — Phase 3 can
-/// introduce parallelism once HealthKit sources are added.
+/// Concurrency: `CollectorCore` is an actor. One pass per source at a
+/// time; concurrent requests for a source share its pass (see
+/// `sync(sourceId:budget:)`). Multiple sources are driven serially.
 public actor CollectorCore {
     public struct SyncSummary: Equatable, Sendable {
         public let sourceId: String
@@ -67,6 +66,10 @@ public actor CollectorCore {
 
     /// What a sync cycle can say about the history the phone still holds for
     /// a source, published beside that cycle's status.
+    ///
+    /// No cycle makes one today: the offline buffer refuses a page rather
+    /// than drop a queued one, so a cycle never loses what it captured. The
+    /// claim stays on the wire for a source that one day bounds its history.
     ///
     /// A cycle that kept everything it captured makes no claim at all: most
     /// sources bound no history, so a coverage line on a healthy source warns
@@ -120,26 +123,37 @@ public actor CollectorCore {
     private let onLifecycle: LifecycleHandler?
     private let log = AppLog.make(category: "collector.core")
     private let prepareSource: (@Sendable (String, SourceMultiDeviceMode) async throws -> Void)?
-    private let budget: (any ExecutionBudget)?
     private var preparedSourceIds: Set<String> = []
 
-    private var inFlight: Set<String> = []
-    /// One coalesced follow-up per source when an observer wakes while that
-    /// source is already running. Dropping that wake can strand data that
-    /// arrived after the active pass took its input snapshot.
-    private var pendingReruns: Set<String> = []
-    /// Callers of `sync(sourceId:awaitingFollowUp: true)` that found the
-    /// source already syncing, waiting for the pass that covers their request.
-    private var followUpWaiters: [String: [CheckedContinuation<SyncSummary?, Never>]] = [:]
+    /// The pass running for each source, and the callers sharing it.
+    private struct SourceRun {
+        var budget: SyncBudget
+        /// Set once the pass reads its first page. Until then a new caller
+        /// can simply share it.
+        var readingStarted = false
+        var joiners: [CheckedContinuation<SyncSummary?, Never>] = []
+    }
+
+    /// One coalesced follow-up per source, asked for while that source's pass
+    /// was already reading. Dropping that wake can strand data that arrived
+    /// after the active pass took its input snapshot.
+    private struct FollowUp {
+        var budget: SyncBudget
+        var waiters: [CheckedContinuation<SyncSummary?, Never>] = []
+    }
+
+    private var runs: [String: SourceRun] = [:]
+    private var followUps: [String: FollowUp] = [:]
+    /// How long a page read takes, per source, so a bounded pass declines a
+    /// read it could not also deliver in time.
+    private var readEstimates: [String: WorkEstimate] = [:]
+    /// A page read is a local query; one slower than the ceiling still never
+    /// stops a background wake (~30 s) from trying the next.
+    static let initialReadEstimate = WorkEstimate(initial: 2, ceiling: 5)
     private var directDrains = 0
     private var lastSyncAt: [String: Date] = [:]
     private var acceptingSyncs = true
     private var quiescenceWaiters: [CheckedContinuation<Void, Never>] = []
-
-    /// A source reads no further page while more of its batches than this
-    /// are waiting for delivery. Each one is a page whose cursor has moved
-    /// on, so the samples in it exist only on the phone until it lands.
-    static let maxUndeliveredBatches = 4
 
     public init(
         gateway: GatewayClient,
@@ -148,7 +162,6 @@ public actor CollectorCore {
         uploader: Uploader,
         sources: [any OmnesisSource],
         prepareSource: (@Sendable (String, SourceMultiDeviceMode) async throws -> Void)? = nil,
-        budget: (any ExecutionBudget)? = nil,
         onProgress: ProgressHandler? = nil,
         onLifecycle: LifecycleHandler? = nil
     ) {
@@ -158,18 +171,18 @@ public actor CollectorCore {
         self.uploader = uploader
         self.sources = sources
         self.prepareSource = prepareSource
-        self.budget = budget
         self.onProgress = onProgress
         self.onLifecycle = onLifecycle
     }
 
     /// Sync every registered source in sequence, then drain the buffer.
-    public func syncAll() async -> [SyncSummary] {
+    public func syncAll(budget: SyncBudget = .unbounded) async -> [SyncSummary] {
         guard acceptingSyncs else { return [] }
         var results: [SyncSummary] = []
         for source in sources {
             guard acceptingSyncs else { break }
-            await results.append(syncOne(source: source))
+            guard let summary = await sync(source: source, budget: budget) else { continue }
+            results.append(summary)
         }
         await emitProgress(nil)
         return results
@@ -185,76 +198,27 @@ public actor CollectorCore {
     /// Sync a single source by id — used by HealthKit observer callbacks
     /// to target a specific sample type efficiently.
     ///
-    /// A call that finds the source already syncing queues one follow-up pass,
-    /// which the running sync performs before it returns. By default the call
-    /// returns at once; with `awaitingFollowUp` it returns when that pass is
-    /// done, which is what a background wake needs before it reports itself
-    /// handled — the data that woke it may have arrived after the running
-    /// pass read its page.
-    public func sync(sourceId: String, awaitingFollowUp: Bool = false) async -> SyncSummary? {
+    /// Calls for a source that is already syncing share that work instead
+    /// of starting their own: one that arrives before the running pass has
+    /// read anything joins it; one that arrives later queues a single
+    /// follow-up pass (data may have landed after the running pass read
+    /// it) and returns once that follow-up has finished. Every caller gets
+    /// the summary of the pass that covered it, or nil when the core was
+    /// retired or the running pass cancelled before a follow-up could run.
+    public func sync(sourceId: String, budget: SyncBudget = .unbounded) async -> SyncSummary? {
         guard acceptingSyncs else { return nil }
         guard let source = sources.first(where: { $0.id == sourceId }) else {
             log.warning("No registered source with id \(sourceId, privacy: .private)")
             return nil
         }
-        if awaitingFollowUp, inFlight.contains(source.id) {
-            pendingReruns.insert(source.id)
-            return await withCheckedContinuation { continuation in
-                followUpWaiters[source.id, default: []].append(continuation)
-            }
-        }
-        let summary = await syncOne(source: source)
+        let summary = await sync(source: source, budget: budget)
         await emitProgress(nil)
         return summary
     }
 
-    /// Whether a source still has history to read.
-    public enum HistoryStatus: Sendable, Equatable {
-        case pending
-        /// Nothing left, or nothing this core reads.
-        case finished
-        /// The saved cursor couldn't be read (the gateway out of reach, a
-        /// server error). Never taken for `finished`.
-        case unknown
-
-        /// Whether a scheduled history run is still wanted: unless the
-        /// history is known to be finished, it is.
-        public var wantsHistoryRun: Bool {
-            self != .finished
-        }
-    }
-
-    /// Whether `sourceId` still has history to read, by its last saved
-    /// cursor. `finished` for a source this core doesn't drive; `unknown`
-    /// when the cursor can't be read.
-    public func historyStatus(sourceId: String) async -> HistoryStatus {
-        guard let source = sources.first(where: { $0.id == sourceId }) else { return .finished }
-        do {
-            let cursor = try await cursorStore.load(for: sourceId)
-            return source.hasHistoryPending(cursor: cursor) ? .pending : .finished
-        } catch {
-            return .unknown
-        }
-    }
-
-    /// Reads `sourceId`'s pending history for as long as the calling task
-    /// runs: passes back to back until none is left, a pass fails or reads
-    /// nothing (the phone locked, the gateway out of reach — a pass only
-    /// ends empty-handed with history pending when it can't read it), or
-    /// the task is cancelled, which stops the pass at a page boundary.
-    /// Returns where the history stands then.
-    public func readPendingHistory(sourceId: String, maxPasses: Int = 50) async -> HistoryStatus {
-        for _ in 0 ..< maxPasses {
-            guard acceptingSyncs, !Task.isCancelled, await historyStatus(sourceId: sourceId) == .pending else { break }
-            let summary = await sync(sourceId: sourceId, awaitingFollowUp: true)
-            guard let summary, summary.error == nil, summary.batches > 0 else { break }
-        }
-        return await historyStatus(sourceId: sourceId)
-    }
-
     /// Drain the offline buffer without pulling new data. Useful after
     /// network reconnects or at app launch before anything else runs.
-    public func drainPending() async -> Uploader.Stats? {
+    public func drainPending(budget: SyncBudget = .unbounded) async -> Uploader.Stats? {
         guard acceptingSyncs else { return nil }
         directDrains += 1
         defer {
@@ -262,13 +226,25 @@ public actor CollectorCore {
             resumeQuiescenceWaitersIfReady()
         }
         do {
-            let stats = try await uploader.drain()
+            let stats = try await uploader.drain(budget: budget)
             await emitRejections(stats)
             return stats
         } catch {
             log.error("Drain failed: \(String(describing: error), privacy: .private)")
             return nil
         }
+    }
+
+    /// Callers waiting on `sourceId`'s queued follow-up pass. For tests that
+    /// need to know an overlapping call has registered before they proceed.
+    func followUpWaiterCount(sourceId: String) -> Int {
+        followUps[sourceId]?.waiters.count ?? 0
+    }
+
+    /// Callers sharing `sourceId`'s running or follow-up pass, beyond the
+    /// one that started it.
+    func sharedCallerCount(sourceId: String) -> Int {
+        (runs[sourceId]?.joiners.count ?? 0) + followUpWaiterCount(sourceId: sourceId)
     }
 
     public func lastSync(sourceId: String) -> Date? {
@@ -285,7 +261,7 @@ public actor CollectorCore {
     /// authorization generation can never write after its successor.
     public func retireAndWait() async {
         acceptingSyncs = false
-        guard !inFlight.isEmpty || directDrains > 0 else { return }
+        guard !runs.isEmpty || directDrains > 0 else { return }
         await withCheckedContinuation { continuation in
             quiescenceWaiters.append(continuation)
         }
@@ -312,66 +288,76 @@ public actor CollectorCore {
 
     // MARK: - Internals
 
-    private func syncOne(source: any OmnesisSource) async -> SyncSummary {
-        guard acceptingSyncs else {
-            return await SyncSummary(
-                sourceId: source.id,
-                batches: 0,
-                records: 0,
-                uploaded: 0,
-                remaining: bufferCount(),
-                error: nil,
-                blocked: nil
-            )
+    /// Run a pass for `source`, or share the one already running.
+    private func sync(source: any OmnesisSource, budget: SyncBudget) async -> SyncSummary? {
+        guard acceptingSyncs else { return nil }
+        guard var run = runs[source.id] else {
+            runs[source.id] = SourceRun(budget: budget)
+            return await executePass(source: source)
         }
-        if inFlight.contains(source.id) {
-            pendingReruns.insert(source.id)
-            log.debug("Queue one rerun for \(source.id, privacy: .private) — already syncing")
-            return await SyncSummary(
-                sourceId: source.id,
-                batches: 0,
-                records: 0,
-                uploaded: 0,
-                remaining: bufferCount(),
-                error: nil,
-                blocked: nil
-            )
+        if !run.readingStarted {
+            // Nothing read yet: the running pass will see whatever this
+            // caller was woken for.
+            run.budget = run.budget.extended(to: budget)
+            runs[source.id] = run
+            log.debug("Join the pass about to start for \(source.id, privacy: .private)")
+            return await withCheckedContinuation { continuation in
+                runs[source.id]?.joiners.append(continuation)
+            }
         }
-        inFlight.insert(source.id)
-        var summary = await runPass(source: source)
-        // Wakes that arrived while the pass ran coalesce into one more pass,
-        // run here rather than in a task of its own so it stays inside
-        // whatever is keeping this one alive (a background-task assertion, an
-        // unanswered HealthKit wake). Expiration cancels the caller, and a
-        // wake with too little time left leaves the samples for the next one.
-        while pendingReruns.remove(source.id) != nil,
-              acceptingSyncs,
-              !Task.isCancelled,
-              await budget?.allows(ExecutionMargin.pageAndUpload) ?? true {
-            summary = await runPass(source: source)
+        var followUp = followUps[source.id] ?? FollowUp(budget: budget)
+        followUp.budget = followUp.budget.extended(to: budget)
+        followUps[source.id] = followUp
+        log.debug("Queue one follow-up pass for \(source.id, privacy: .private) — already syncing")
+        return await withCheckedContinuation { continuation in
+            followUps[source.id]?.waiters.append(continuation)
         }
-        pendingReruns.remove(source.id)
-        inFlight.remove(source.id)
-        let waiters = followUpWaiters.removeValue(forKey: source.id) ?? []
-        waiters.forEach { $0.resume(returning: summary) }
-        resumeQuiescenceWaitersIfReady()
-        return summary
     }
 
-    // One pass over a source: pages until it has nothing more, the page cap,
-    // or the time left runs short, then a drain. Sync state, cursor, buffer,
-    // and lifecycle publication must remain one ordered operation.
+    /// Settle a finished pass: answer every caller that joined it, and start
+    /// the follow-up pass someone asked for while it was reading.
+    private func finishPass(source: any OmnesisSource, summary: SyncSummary?) {
+        let joiners = runs.removeValue(forKey: source.id)?.joiners ?? []
+        joiners.forEach { $0.resume(returning: summary) }
+        if let followUp = followUps.removeValue(forKey: source.id) {
+            if acceptingSyncs, !Task.isCancelled {
+                // Claimed now, so a caller arriving before the task starts
+                // joins this follow-up instead of starting another pass.
+                var run = SourceRun(budget: followUp.budget)
+                run.joiners = followUp.waiters
+                runs[source.id] = run
+                Task { [weak self] in
+                    _ = await self?.executePass(source: source)
+                }
+            } else {
+                followUp.waiters.forEach { $0.resume(returning: nil) }
+            }
+        }
+        resumeQuiescenceWaitersIfReady()
+    }
+
+    // One pass over `source`, under the budget recorded in `runs`.
+    //
+    // Reads and uploads alternate: after each page is buffered it is
+    // delivered before the next is read, so a pass that runs out of time
+    // ends with what it read already at the gateway, and reading can never
+    // get ahead of delivery by more than one page. A page that the
+    // buffer has no room for is not kept: its cursor does not advance and
+    // the next pass reads it again. When delivery fails (no network) the
+    // pass keeps capturing into the buffer, up to the source's share.
+    //
+    // Sync state, cursor, buffer, and lifecycle publication must remain one ordered operation.
     // swiftlint:disable:next function_body_length
-    private func runPass(source: any OmnesisSource) async -> SyncSummary {
-        var batchesWritten = 0
-        var uploadedBeforeEnd = 0
-        var backlogged = false
-        var recordsProduced = 0
-        var itemsProcessed = 0
+    private func executePass(source: any OmnesisSource) async -> SyncSummary {
+        var summary: SyncSummary?
+        defer { finishPass(source: source, summary: summary) }
+
+        var pass = PassTally()
         var errorMessage: String?
         var wasCancelled = false
-        var pages = 0
-        var outOfTime = false
+        // A bounded pass that had no time to read even one page did no sync;
+        // reporting it complete would show "synced just now" for nothing.
+        var outOfTimeUnread = false
         let startedAt = Date()
 
         await emitProgress(Progress(
@@ -392,72 +378,43 @@ public actor CollectorCore {
                 try await prepareSource?(source.id, source.multiDeviceMode)
                 preparedSourceIds.insert(source.id)
             }
-            var cursor = try await source.cursorForNewPass(cursorStore.load(for: source.id, refresh: true))
-            // What earlier wakes left goes first, while there's time for it.
-            if try await buffer.count() > 0 {
-                _ = await drainWithinPass(uploaded: &uploadedBeforeEnd)
-            }
+            var cursor = try await source.beginPass(cursor: cursorStore.load(for: source.id, refresh: true))
+            var pages = 0
             // Cap to avoid runaway loops while a malformed source keeps
             // claiming hasMore=true.
             let maxPages = 200
-            reading: while pages < maxPages {
-                // The task running the pass was expired (a background task's
-                // time is up): stop before the next page. Every page before
-                // it is buffered and its cursor saved.
+            while pages < maxPages {
                 if Task.isCancelled {
                     wasCancelled = true
                     break
                 }
-                // A page is read only with time left to upload it too, so
-                // the drain below always gets its turn. A page cut off by
-                // suspension is redone from the same cursor on the next wake.
-                guard await budget?.allows(ExecutionMargin.pageAndUpload) ?? true else {
-                    outOfTime = true
-                    log.notice(
-                        "Pausing \(source.id, privacy: .private) after \(pages, privacy: .public) pages: too little background time left"
-                    )
+                // Read afresh each page: a caller that joins with a later
+                // deadline (a foreground Sync now) extends the pass.
+                let budget = passBudget(for: source.id)
+                guard await budget.allows(readEstimate(source.id).expected + uploader.expectedBatchDuration()) else {
+                    log.notice("Pass for \(source.id, privacy: .private) stopped for time after \(pages, privacy: .public) pages")
+                    outOfTimeUnread = pages == 0
                     break
                 }
-                guard try await deliveryKeepsUp(with: source, uploaded: &uploadedBeforeEnd) else {
-                    backlogged = true
-                    log.notice(
-                        "Pausing \(source.id, privacy: .private) after \(pages, privacy: .public) pages: its batches aren't being delivered"
-                    )
+                guard await makeRoom(for: source, budget: budget, pass: &pass) else {
+                    log.notice("Pass for \(source.id, privacy: .private) paused: its share of the offline buffer is full")
                     break
                 }
-                let result = try await source.sync(cursor: cursor)
 
-                if !result.records.isEmpty || !result.deletedIds.isEmpty || !result.documents.isEmpty {
-                    let batch = Batch(
-                        id: Batch.makeId(),
-                        sourceId: source.id,
-                        multiDeviceMode: source.multiDeviceMode,
-                        tableName: result.tableName,
-                        records: result.records,
-                        schema: result.schema,
-                        deletedIds: result.deletedIds,
-                        documents: result.documents,
-                        createdAt: Date()
-                    )
-                    do {
-                        try await buffer.enqueue(batch)
-                    } catch is OfflineBuffer.Full {
-                        // The page is read again from the same cursor once
-                        // the buffer has room; nothing queued is dropped.
-                        backlogged = true
-                        log.notice("Pausing \(source.id, privacy: .private): the buffer is full")
-                        break reading
-                    }
-                    try await source.didBuffer(result)
-                    batchesWritten += 1
-                    recordsProduced += result.records.count
-                    // A page may represent the same item as both an analytics
-                    // row and a searchable document. Count the larger plane so
-                    // documents-only sources such as Photos report real work
-                    // without double-counting mixed pages such as workouts.
-                    itemsProcessed += max(result.records.count, result.documents.count)
-                }
+                runs[source.id]?.readingStarted = true
+                let readStarted = budget.clock.now()
+                let result = try await source.sync(cursor: cursor)
+                readEstimates[source.id, default: Self.initialReadEstimate]
+                    .record(budget.clock.now().timeIntervalSince(readStarted))
                 pages += 1
+
+                let hasContent = !result.records.isEmpty || !result.deletedIds.isEmpty || !result.documents.isEmpty
+                if hasContent {
+                    guard try await buffer(result, from: source, budget: budget, pass: &pass) else {
+                        log.notice("Pass for \(source.id, privacy: .private) paused: no room to keep its next page")
+                        break
+                    }
+                }
 
                 cursor = result.cursor
                 try await cursorStore.save(
@@ -469,23 +426,24 @@ public actor CollectorCore {
                 await emitProgress(Progress(
                     sourceId: source.id,
                     displayName: source.displayName,
-                    records: itemsProcessed,
+                    records: pass.items,
                     pages: pages,
                     batchesBuffered: bufferCount()
                 ))
                 await emitLifecycle(.progress(
                     sourceId: source.id,
                     displayName: source.displayName,
-                    records: itemsProcessed
+                    records: pass.items
                 ))
 
                 if !result.hasMore {
                     break
                 }
+                if hasContent, !pass.deliveryStalled {
+                    await deliver(for: source.id, budget: budget, pass: &pass)
+                }
             }
-            if !wasCancelled {
-                lastSyncAt[source.id] = Date()
-            }
+            lastSyncAt[source.id] = Date()
         } catch {
             // NSURLErrorCancelled (-999) means iOS suspended the process
             // mid-request (typical when an HKObserver background wake
@@ -496,12 +454,11 @@ public actor CollectorCore {
             // gateway via primary keys. Treat as transient: don't
             // surface as a sync error (which would flip the source to
             // ERROR in the portal + CLI). Next observer wake or
-            // foreground sync resumes cleanly. A `CancellationError` is the
-            // same story told by the task: a background task iOS expired.
+            // foreground sync resumes cleanly.
             let nsError = error as NSError
-            let isCancelled = error is CancellationError
-                || (nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled)
-            if isCancelled {
+            let isCancelled = nsError.domain == NSURLErrorDomain
+                && nsError.code == NSURLErrorCancelled
+            if isCancelled || error is CancellationError {
                 wasCancelled = true
                 log
                     .notice(
@@ -514,11 +471,9 @@ public actor CollectorCore {
             }
         }
 
-        // Drain regardless — batches from prior cycles might be waiting —
-        // unless the task was expired, when every request would be cut off.
-        let stats: Uploader.Stats? = Task.isCancelled ? nil : try? await uploader.drain()
-        await emitRejections(stats)
-        let uploaded = uploadedBeforeEnd + (stats?.uploaded ?? 0)
+        // Drain regardless — batches from prior cycles might be waiting.
+        await deliver(for: source.id, budget: passBudget(for: source.id), pass: &pass)
+        let stats = pass.lastDrain
         let remaining: Int = if let stats {
             stats.remaining
         } else {
@@ -531,51 +486,133 @@ public actor CollectorCore {
                 displayName: source.displayName,
                 message: errorMessage
             ))
-        } else if wasCancelled || ((outOfTime || backlogged) && pages == 0) {
-            // Nothing happened this pass that a status should claim.
+        } else if wasCancelled || outOfTimeUnread {
             await emitLifecycle(.idle(sourceId: source.id, displayName: source.displayName))
         } else {
             await emitLifecycle(.completed(
                 sourceId: source.id,
                 displayName: source.displayName,
-                records: itemsProcessed,
+                records: pass.items,
                 completedAt: Date(),
                 coverage: nil
             ))
         }
 
-        return SyncSummary(
+        let result = SyncSummary(
             sourceId: source.id,
-            batches: batchesWritten,
-            records: recordsProduced,
-            uploaded: uploaded,
+            batches: pass.batches,
+            records: pass.records,
+            uploaded: pass.uploaded,
             remaining: remaining,
             error: errorMessage,
             blocked: stats?.blocked
         )
-    }
-
-    /// Whether `source` may read another page: few enough of its batches
-    /// are waiting for delivery, after a drain if there were too many.
-    private func deliveryKeepsUp(with source: any OmnesisSource, uploaded: inout Int) async throws -> Bool {
-        if try await buffer.pendingCount(sourceId: source.id) < Self.maxUndeliveredBatches { return true }
-        _ = await drainWithinPass(uploaded: &uploaded)
-        return try await buffer.pendingCount(sourceId: source.id) < Self.maxUndeliveredBatches
-    }
-
-    /// A drain before the pass's last one, when there's time for an upload.
-    private func drainWithinPass(uploaded: inout Int) async -> Uploader.Stats? {
-        guard !Task.isCancelled, await budget?.allows(ExecutionMargin.upload) ?? true,
-              let stats = try? await uploader.drain() else { return nil }
-        await emitRejections(stats)
-        uploaded += stats.uploaded
-        return stats
+        summary = result
+        return result
     }
 
     private func resumeQuiescenceWaitersIfReady() {
-        guard inFlight.isEmpty, directDrains == 0, !acceptingSyncs else { return }
+        guard runs.isEmpty, directDrains == 0, !acceptingSyncs else { return }
         let waiters = quiescenceWaiters
         quiescenceWaiters.removeAll()
         waiters.forEach { $0.resume() }
+    }
+}
+
+// MARK: - One pass's reading, buffering and delivery
+
+extension CollectorCore {
+    /// What one pass has done so far.
+    private struct PassTally {
+        var batches = 0
+        var records = 0
+        var items = 0
+        var uploaded = 0
+        /// A drain this pass could not deliver this source's batches (no
+        /// network, a busy gateway) or was refused the token. Later pages
+        /// are captured into the buffer, not delivered.
+        var deliveryStalled = false
+        var lastDrain: Uploader.Stats?
+    }
+
+    private func passBudget(for sourceId: String) -> SyncBudget {
+        runs[sourceId]?.budget ?? .unbounded
+    }
+
+    private func readEstimate(_ sourceId: String) -> WorkEstimate {
+        readEstimates[sourceId] ?? Self.initialReadEstimate
+    }
+
+    /// Deliver what is queued, within the budget, and fold the result into
+    /// the pass.
+    private func deliver(for sourceId: String, budget: SyncBudget, pass: inout PassTally) async {
+        do {
+            let stats = try await uploader.drain(budget: budget)
+            await emitRejections(stats)
+            pass.uploaded += stats.uploaded
+            // Only this source's own failures stall its pass: another source
+            // the gateway cannot take right now is no reason to stop
+            // delivering this one.
+            if stats.failedSources.contains(sourceId) { pass.deliveryStalled = true }
+            pass.lastDrain = stats
+        } catch {
+            log.error("Drain failed: \(String(describing: error), privacy: .private)")
+            pass.deliveryStalled = true
+            pass.lastDrain = nil
+        }
+    }
+
+    /// Make sure `source` may queue another page before reading one, by
+    /// delivering what is queued if its share is full. False when there is
+    /// still no room: the pass stops reading, and nothing is lost because
+    /// nothing more was read.
+    private func makeRoom(for source: any OmnesisSource, budget: SyncBudget, pass: inout PassTally) async -> Bool {
+        if await (try? buffer.hasRoom(forSourceId: source.id)) ?? false { return true }
+        guard !pass.deliveryStalled else { return false }
+        await deliver(for: source.id, budget: budget, pass: &pass)
+        return await (try? buffer.hasRoom(forSourceId: source.id)) ?? false
+    }
+
+    /// Queue one page. Returns false, without acknowledging the page, when
+    /// the buffer has no room for it even after a delivery attempt; the
+    /// caller then leaves the cursor where it was.
+    private func buffer(
+        _ result: SyncResult,
+        from source: any OmnesisSource,
+        budget: SyncBudget,
+        pass: inout PassTally
+    ) async throws
+        -> Bool {
+        let batch = Batch(
+            id: Batch.makeId(sourceId: source.id),
+            sourceId: source.id,
+            multiDeviceMode: source.multiDeviceMode,
+            tableName: result.tableName,
+            records: result.records,
+            schema: result.schema,
+            deletedIds: result.deletedIds,
+            documents: result.documents,
+            createdAt: Date()
+        )
+        do {
+            try await buffer.enqueue(batch)
+        } catch is OfflineBuffer.BufferFull {
+            guard !pass.deliveryStalled else { return false }
+            await deliver(for: source.id, budget: budget, pass: &pass)
+            do {
+                try await buffer.enqueue(batch)
+            } catch is OfflineBuffer.BufferFull {
+                return false
+            }
+        }
+        try await source.didBuffer(result)
+        pass.batches += 1
+        pass.records += result.records.count
+        // A page may represent the same item as both an analytics
+        // row and a searchable document. Count the larger plane so
+        // documents-only sources such as Photos report real work
+        // without double-counting mixed pages such as workouts.
+        pass.items += max(result.records.count, result.documents.count)
+        return true
     }
 }

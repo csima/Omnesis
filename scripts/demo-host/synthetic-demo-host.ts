@@ -3,10 +3,10 @@
 
 /** A roster-aware, real-ingestion host for materialised demonstration universes. */
 import { readFileSync, existsSync, realpathSync } from "node:fs";
-import { join, resolve, dirname, basename } from "node:path";
+import { join, resolve, dirname, basename, relative, isAbsolute, sep } from "node:path";
 import { homedir } from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import { createLogger, type SourceConfig } from "@omnesis/core";
 import { HttpGatewayClient, GatewayWsClient } from "@omnesis/gateway-client";
 import { loadUniverse } from "@omnesis/providers-synth-common";
@@ -34,16 +34,17 @@ function canonicalLocation(path: string): string {
     if (parent === candidate) break;
     candidate = parent;
   }
-  return join(realpathSync(candidate), ...suffix);
+  return join(realpathSync.native(candidate), ...suffix);
 }
 
 export function assertDemoIsolation(configDir: string, gatewayUrl: string): void {
   const location = canonicalLocation(configDir),
     live = canonicalLocation(join(homedir(), ".config", "omnesis"));
   const url = new URL(gatewayUrl);
+  const fromLive = relative(live, location);
+  const insideLive = fromLive !== ".." && !fromLive.startsWith(`..${sep}`) && !isAbsolute(fromLive);
   if (
-    location === live ||
-    location.startsWith(live + "/") ||
+    insideLive ||
     url.protocol !== "https:" ||
     url.port === "7600" ||
     !url.port ||
@@ -309,7 +310,10 @@ export async function seedDemoUniverse(options: {
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+if (
+  process.argv[1] &&
+  realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))
+) {
   const configDir = process.env.OMNESIS_CONFIG_DIR,
     gatewayUrl = process.env.OMNESIS_GATEWAY_URL,
     universe = process.env.OMNESIS_SYNTH_UNIVERSE;

@@ -3,6 +3,7 @@
 
 import { describe, test, expect } from "vitest";
 import {
+  timedSegments,
   encodeFrame,
   FrameDecoder,
   type WhisperRequestHeader,
@@ -65,5 +66,49 @@ describe("whisper-worker-protocol framing", () => {
     const decoder = new FrameDecoder((h) => ids.push((h as { id: number }).id));
     decoder.push(Buffer.concat([a, b]));
     expect(ids).toEqual([1, 2]);
+  });
+});
+
+test("rejects oversized headers immediately from their prefix without buffering their advertised payload", () => {
+  const decoder = new FrameDecoder(() => {
+    throw new Error("unexpected frame");
+  });
+  const length = Buffer.alloc(4);
+  length.writeUInt32BE(0xffffffff);
+  expect(() => decoder.push(length)).toThrow(/header length/);
+});
+
+test.each([-4, 0.5, 3, 40 * 1024 * 1024 + 4, Number.MAX_SAFE_INTEGER])(
+  "rejects invalid PCM length %s before waiting for its payload",
+  (pcmBytes) => {
+    const decoder = new FrameDecoder(() => {
+      throw new Error("unexpected frame");
+    });
+    expect(() => decoder.push(encodeFrame({ type: "request", pcmBytes }))).toThrow(/length/);
+  },
+);
+
+test("the response channel refuses a request tail and invalid JSON does not reach the consumer", () => {
+  const seen: unknown[] = [];
+  const response = new FrameDecoder((header) => seen.push(header), { maxTailBytes: 0 });
+  expect(() => response.push(encodeFrame({ type: "request", pcmBytes: 4 }))).toThrow(/tail length/);
+  const malformed = Buffer.from([0, 0, 0, 1, 0x7b]);
+  expect(() => response.push(malformed)).toThrow(/JSON/);
+  expect(seen).toEqual([]);
+});
+
+describe("timedSegments", () => {
+  test("keeps whisper.cpp's timings, trimmed, without empty or untimed segments", () => {
+    expect(
+      timedSegments([
+        { text: " Hello there.", from: 0, to: 1_520 },
+        { text: "  ", from: 1_520, to: 1_600 },
+        { text: "No timing." },
+        { text: " Goodbye.", from: 1_600.4, to: 2_999.6 },
+      ]),
+    ).toEqual([
+      { startMs: 0, endMs: 1_520, text: "Hello there." },
+      { startMs: 1_600, endMs: 3_000, text: "Goodbye." },
+    ]);
   });
 });

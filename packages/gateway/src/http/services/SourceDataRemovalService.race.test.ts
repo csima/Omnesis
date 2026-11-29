@@ -2,6 +2,8 @@
 // Copyright (c) 2026 Omnesis contributors
 
 import { existsSync, unlinkSync } from "node:fs";
+import { join as fixtureJoin } from "node:path";
+import { tmpdir as fixtureTmpdir } from "node:os";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import {
   AccountId,
@@ -13,7 +15,8 @@ import {
   type DocumentInput,
 } from "@omnesis/types";
 import { AnalyticsDb } from "../../analytics-db.js";
-import { createDatabase, getDocumentCount, getSyncState, getWipeEpoch } from "../../db.js";
+import { getDocumentCount, getSyncState, getWipeEpoch } from "../../db.js";
+import { createFreshTestDatabase } from "../../testing/fresh-database.js";
 import { createDevice } from "../../data/repositories/DeviceRepository.js";
 import { addSourceMember, createSource } from "../../data/repositories/SourceRepository.js";
 import { directWriteGate, type WriteGate } from "../../write-gate.js";
@@ -99,9 +102,9 @@ describe("SourceDataRemovalService wipe barriers", () => {
   let analyticsPath: string;
 
   beforeEach(async () => {
-    sqlitePath = `/tmp/omnesis-wipe-race-${crypto.randomUUID()}.db`;
-    analyticsPath = `/tmp/omnesis-wipe-race-${crypto.randomUUID()}.duckdb`;
-    sqlite = createDatabase(sqlitePath);
+    sqlitePath = fixtureJoin(fixtureTmpdir(), `omnesis-wipe-race-${crypto.randomUUID()}.db`);
+    analyticsPath = fixtureJoin(fixtureTmpdir(), `omnesis-wipe-race-${crypto.randomUUID()}.duckdb`);
+    sqlite = createFreshTestDatabase(sqlitePath);
     analytics = new AnalyticsDb(analyticsPath);
     await analytics.open();
     gate = directWriteGate(sqlite);

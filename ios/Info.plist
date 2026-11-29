@@ -2,13 +2,19 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>OmnesisGoogleClientID</key>
+	<string>$(OMNESIS_GOOGLE_CLIENT_ID)</string>
+	<key>OmnesisCloudRelaySkipPublicCertificateCheck</key>
+	<string>$(OMNESIS_CLOUD_RELAY_SKIP_PUBLIC_CERTIFICATE_CHECK)</string>
+	<key>OmnesisCloudRelayURL</key>
+	<string>$(OMNESIS_CLOUD_RELAY_URL)</string>
 	<key>OmnesisTaskWidgetAccessGroup</key>
 	<string>$(AppIdentifierPrefix)$(OMNESIS_BUNDLE_ID).task-widgets</string>
 	<key>BGTaskSchedulerPermittedIdentifiers</key>
 	<array>
 		<string>$(PRODUCT_BUNDLE_IDENTIFIER).refresh</string>
 		<string>$(PRODUCT_BUNDLE_IDENTIFIER).photosBackfill</string>
-		<string>$(PRODUCT_BUNDLE_IDENTIFIER).healthHistory</string>
+		<string>$(PRODUCT_BUNDLE_IDENTIFIER).backfill</string>
 	</array>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>en</string>
@@ -23,7 +29,7 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.7.8</string>
+	<string>0.8.1</string>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>
@@ -32,11 +38,12 @@
 			<key>CFBundleURLSchemes</key>
 			<array>
 				<string>omnesis</string>
+				<string>$(OMNESIS_GOOGLE_CALLBACK_SCHEME)</string>
 			</array>
 		</dict>
 	</array>
 	<key>CFBundleVersion</key>
-	<string>346</string>
+	<string>349</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
 	<key>LSRequiresIPhoneOS</key>
@@ -45,6 +52,10 @@
 	<string>17.0</string>
 	<key>OmnesisKeychainAccessGroup</key>
 	<string>$(AppIdentifierPrefix)$(OMNESIS_BUNDLE_ID).notifications</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Omnesis connects directly to your paired gateway on your local network when available.</string>
+	<key>OmnesisSafariAccessGroup</key>
+	<string>$(AppIdentifierPrefix)$(OMNESIS_BUNDLE_ID).safari</string>
 	<key>NSCameraUsageDescription</key>
 	<string>Omnesis uses the camera only to scan the gateway pairing QR code during setup.</string>
 	<key>NSHealthShareUsageDescription</key>

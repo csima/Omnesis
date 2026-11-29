@@ -32,23 +32,68 @@ struct PairingView: View {
     @State private var isPairing = false
     @State private var showingPasteJSON = false
     @State private var manualJSON = ""
+    @State private var showingScanner = false
     /// Decoded payload waiting for user confirmation. We show a sheet
     /// with host + fingerprint and require an explicit "Pair" tap
     /// before persisting any token — protects against a malicious QR
     /// silently steering the app at a hostile gateway.
     @State private var pendingPayload: PairingPayload?
+    /// A Tailscale-address payload whose gateway this phone could not reach,
+    /// kept so "Try again" pairs with exactly the same code.
+    @State private var tailnetRetry: TailnetPairingRetry?
+    @Environment(\.openURL) private var openURL
+    private let accountConfiguration: AccountCloudPairingConfiguration?
+    /// The sign-in coordinator a scripted UI-test scene supplies; nil builds the real one.
+    private let accountModel: AccountCloudPairingCoordinator?
 
-    init(initialGatewayURL: URL? = nil) {
+    init(
+        initialGatewayURL: URL? = nil,
+        accountConfiguration: AccountCloudPairingConfiguration? = .configured(),
+        accountModel: AccountCloudPairingCoordinator? = nil
+    ) {
         _manualGatewayUrl = State(initialValue: initialGatewayURL?.absoluteString ?? "")
+        self.accountConfiguration = accountConfiguration
+        self.accountModel = accountModel
     }
 
     var body: some View {
         NavigationStack {
-            scannerStep
+            if let accountConfiguration {
+                accountEntry(accountConfiguration)
+            } else {
+                presentations(scanner(pushed: false))
+            }
         }
     }
 
-    private var scannerStep: some View {
+    /// With an Omnesis account available, pairing opens on the three ways to pair. The camera
+    /// starts only once the person picks the QR code.
+    private func accountEntry(_ configuration: AccountCloudPairingConfiguration) -> some View {
+        presentations(
+            AccountCloudPairingView(
+                configuration: configuration,
+                model: accountModel,
+                onScan: { showingScanner = true },
+                onManual: { showingManualEntry = true }
+            )
+            .overlay { pairingProgress }
+            .navigationDestination(isPresented: $showingScanner) { scanner(pushed: true) }
+        )
+    }
+
+    @ViewBuilder
+    private var pairingProgress: some View {
+        if isPairing {
+            Color.black.opacity(0.4).ignoresSafeArea()
+            VStack(spacing: 12) {
+                ProgressView().controlSize(.large)
+                Text("Pairing…").foregroundStyle(.white).font(.headline)
+            }
+        }
+    }
+
+    /// `pushed` is the scanner opened from the account entry. Cancel and the sign-in choices stay on that entry.
+    private func scanner(pushed: Bool) -> some View {
         ZStack {
             QRScannerRepresentable(onRead: handleRead, onError: { scanError = $0 })
                 .ignoresSafeArea()
@@ -59,19 +104,15 @@ struct PairingView: View {
                     .padding()
             }
 
-            if isPairing {
-                Color.black.opacity(0.4).ignoresSafeArea()
-                VStack(spacing: 12) {
-                    ProgressView().controlSize(.large)
-                    Text("Pairing…").foregroundStyle(.white).font(.headline)
-                }
-            }
+            pairingProgress
         }
-        .navigationTitle("Pair with your gateway")
+        .navigationTitle(pushed ? "Scan the QR code" : "Pair with your gateway")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .cancellationAction) {
-                Button("Cancel") { dismiss() }
+            if !pushed {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
             }
             ToolbarItem(placement: .primaryAction) {
                 Menu {
@@ -83,37 +124,52 @@ struct PairingView: View {
                 .accessibilityIdentifier("pairing.moreOptions")
             }
         }
-        .sheet(isPresented: $showingManualEntry) {
-            manualEntrySheet
-        }
-        .sheet(isPresented: $showingPasteJSON) {
-            pasteJSONSheet
-        }
-        .sheet(isPresented: Binding(
-            get: { pendingPayload != nil },
-            set: { if !$0 { pendingPayload = nil } }
-        )) {
-            if let payload = pendingPayload {
-                PairingConfirmationSheet(
-                    payload: payload,
+    }
+
+    /// The sheets and the alert every pairing step shares, attached once to the root step.
+    private func presentations(_ content: some View) -> some View {
+        content
+            .sheet(isPresented: $showingManualEntry) {
+                manualEntrySheet
+            }
+            .sheet(isPresented: $showingPasteJSON) {
+                pasteJSONSheet
+            }
+            .sheet(isPresented: Binding(
+                get: { pendingPayload != nil },
+                set: { if !$0 { pendingPayload = nil } }
+            )) {
+                if let payload = pendingPayload {
+                    PairingConfirmationSheet(
+                        payload: payload,
+                        isPairing: isPairing,
+                        onCancel: { pendingPayload = nil },
+                        onConfirm: {
+                            let pending = payload
+                            pendingPayload = nil
+                            Task { await pair(payload: pending) }
+                        }
+                    )
+                }
+            }
+            .sheet(item: $tailnetRetry) { retry in
+                TailnetPairingUnreachableView(
+                    host: retry.host,
                     isPairing: isPairing,
-                    onCancel: { pendingPayload = nil },
-                    onConfirm: {
-                        let pending = payload
-                        pendingPayload = nil
-                        Task { await pair(payload: pending) }
-                    }
+                    retryError: retry.retryError,
+                    onOpenTailscale: { openURL(TailnetPairingPresentation.appStoreURL) },
+                    onTryAgain: { Task { await pair(payload: retry.payload) } },
+                    onCancel: { tailnetRetry = nil }
                 )
             }
-        }
-        .alert("Scan error", isPresented: Binding(
-            get: { scanError != nil },
-            set: { if !$0 { scanError = nil } }
-        )) {
-            Button("OK", role: .cancel) { scanError = nil }
-        } message: {
-            Text(scanError ?? "")
-        }
+            .alert("Scan error", isPresented: Binding(
+                get: { scanError != nil },
+                set: { if !$0 { scanError = nil } }
+            )) {
+                Button("OK", role: .cancel) { scanError = nil }
+            } message: {
+                Text(scanError ?? "")
+            }
     }
 
     private var overlay: some View {
@@ -234,9 +290,25 @@ struct PairingView: View {
         }
         await store.pairAsync(raw: raw)
         if store.pairing != nil {
+            tailnetRetry = nil
             dismiss()
+        } else if store.pairingFailure == .tailnetUnreachable {
+            if tailnetRetry == nil {
+                // A Tailscale name fails to resolve at once, while the confirmation
+                // sheet may still be leaving; a sheet asked for mid-transition is dropped.
+                try? await Task.sleep(for: .milliseconds(450))
+                tailnetRetry = TailnetPairingRetry(payload: payload)
+            } else {
+                tailnetRetry?.retryError = nil
+            }
         } else if let err = store.lastError {
-            scanError = err
+            // A retry from the Tailscale state reports what else went wrong in
+            // that state, instead of an alert racing the sheet's dismissal.
+            if tailnetRetry != nil {
+                tailnetRetry?.retryError = err
+            } else {
+                scanError = err
+            }
         }
     }
 
@@ -312,7 +384,8 @@ struct PairingManualEntryView: View {
 
 /// Confirmation sheet shown between "decoded a payload" and "exchange
 /// the code". Displays the host and explicit TLS trust policy before any
-/// network call. Legacy V1/V2 payloads get a warning row.
+/// network call. Legacy V1/V2 payloads get a warning row. It scrolls, so the
+/// full public key fingerprint fits at any text size.
 @available(iOS 17.0, *)
 struct PairingConfirmationSheet: View {
     let payload: PairingPayload
@@ -322,49 +395,57 @@ struct PairingConfirmationSheet: View {
 
     var body: some View {
         NavigationStack {
-            VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
-                Text("Confirm pairing")
-                    .font(.title2.bold())
-                    .foregroundStyle(Theme.textPrimary)
-
-                Text("About to pair with:")
-                    .font(.subheadline)
-                    .foregroundStyle(Theme.textSecondary)
-
-                hostCard
-                fingerprintCard
-
-                Spacer()
-
-                HStack(spacing: Theme.Spacing.md) {
-                    Button(action: onCancel) {
-                        Text("Cancel")
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, Theme.Spacing.md)
-                            .background(Theme.bgTertiary)
-                            .foregroundStyle(Theme.textPrimary)
-                            .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.large))
-                    }
-                    .disabled(isPairing)
-
-                    Button(action: onConfirm) {
-                        Text(isPairing ? "Pairing…" : "Pair")
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, Theme.Spacing.md)
-                            .background(Theme.accent)
-                            .foregroundStyle(.white)
-                            .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.large))
-                    }
-                    .disabled(isPairing)
-                    .accessibilityIdentifier("pairing.confirm")
+            ScrollView {
+                VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
+                    summary
+                    actions
                 }
+                .padding(Theme.Spacing.lg)
+                .frame(maxWidth: .infinity, alignment: .topLeading)
             }
-            .padding(Theme.Spacing.lg)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .background(Theme.bgPrimary.ignoresSafeArea())
             .navigationBarTitleDisplayMode(.inline)
         }
         .omnesisColorScheme()
+    }
+
+    @ViewBuilder
+    private var summary: some View {
+        Text("Confirm pairing")
+            .font(.title2.bold())
+            .foregroundStyle(Theme.textPrimary)
+
+        Text("About to pair with:")
+            .font(.subheadline)
+            .foregroundStyle(Theme.textSecondary)
+
+        hostCard
+        fingerprintCard
+    }
+
+    private var actions: some View {
+        HStack(spacing: Theme.Spacing.md) {
+            Button(action: onCancel) {
+                Text("Cancel")
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, Theme.Spacing.md)
+                    .background(Theme.bgTertiary)
+                    .foregroundStyle(Theme.textPrimary)
+                    .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.large))
+            }
+            .disabled(isPairing)
+
+            Button(action: onConfirm) {
+                Text(isPairing ? "Pairing…" : "Pair")
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, Theme.Spacing.md)
+                    .background(Theme.accent)
+                    .foregroundStyle(.white)
+                    .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.large))
+            }
+            .disabled(isPairing)
+            .accessibilityIdentifier("pairing.confirm")
+        }
     }
 
     private var hostCard: some View {
@@ -417,11 +498,16 @@ struct PairingConfirmationSheet: View {
                     .font(.caption)
                     .foregroundStyle(Theme.textSecondary)
                 } else if let formatted = fingerprintFormatted {
+                    if trustPresentation == .pinnedKey {
+                        Text("Gateway public key fingerprint").font(.subheadline.bold()).foregroundStyle(Theme.textPrimary)
+                        Text("The gateway keeps this key when its HTTPS certificate renews.").font(.caption)
+                            .foregroundStyle(Theme.textSecondary)
+                    }
                     Text(formatted)
-                        .scaledFont(size: 12, design: .monospaced)
+                        .font(.system(.footnote, design: .monospaced))
                         .foregroundStyle(Theme.textPrimary)
                         .textSelection(.enabled)
-                        .lineLimit(4)
+                        .fixedSize(horizontal: false, vertical: true)
                 } else {
                     Text(legacyUsesHTTPS ? "System-trusted HTTPS (legacy)" : "Unencrypted (legacy payload)")
                         .font(.subheadline.bold())
@@ -453,17 +539,17 @@ struct PairingConfirmationSheet: View {
     private var fingerprintHex: String? {
         switch payload {
         case .v4(let v4):
-            if case .pinnedLeaf(let fingerprint) = v4.tls {
-                fingerprint.lowercased()
-            } else {
-                nil
+            switch v4.tls {
+            case .pinnedLeaf(let fingerprint), .pinnedLeafStrict(let fingerprint): fingerprint.lowercased()
+            case .pinnedKeyStrict(let spki): spki.lowercased()
+            case .system: nil
             }
         case .v3(let v3): v3.fingerprint.lowercased()
         case .v2, .v1: nil
         }
     }
 
-    private enum TrustPresentation { case system, pinnedLeaf, legacy }
+    private enum TrustPresentation { case system, pinnedLeaf, pinnedKey, legacy }
 
     private var legacyUsesHTTPS: Bool {
         guard case .legacy = trustPresentation else { return false }
@@ -482,7 +568,8 @@ struct PairingConfirmationSheet: View {
         case .v4(let v4):
             switch v4.tls {
             case .system: .system
-            case .pinnedLeaf: .pinnedLeaf
+            case .pinnedLeaf, .pinnedLeafStrict: .pinnedLeaf
+            case .pinnedKeyStrict: .pinnedKey
             }
         case .v3: .pinnedLeaf
         case .v2, .v1: .legacy
@@ -514,6 +601,8 @@ struct PairingConfirmationSheet: View {
             switch v4.tls {
             case .system: "System-trusted HTTPS (V4)"
             case .pinnedLeaf: "TLS-pinned (V4)"
+            case .pinnedLeafStrict: "Verified gateway (V4)"
+            case .pinnedKeyStrict: "Verified gateway key (V4)"
             }
         case .v3: "TLS-pinned (V3)"
         case .v2: "Unpinned exchange (V2)"
@@ -522,121 +611,16 @@ struct PairingConfirmationSheet: View {
     }
 }
 
-/// Thin UIViewController wrapper around `AVCaptureSession`.
-@available(iOS 17.0, *)
-struct QRScannerRepresentable: UIViewControllerRepresentable {
-    let onRead: (String) -> Void
-    let onError: (String) -> Void
-
-    func makeUIViewController(context: Context) -> QRScannerViewController {
-        QRScannerViewController(onRead: onRead, onError: onError)
-    }
-
-    func updateUIViewController(_ uiViewController: QRScannerViewController, context: Context) {}
-}
-
-@available(iOS 17.0, *)
-final class QRScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
-    private let onRead: (String) -> Void
-    private let onError: (String) -> Void
-    private let session = AVCaptureSession()
-    private var previewLayer: AVCaptureVideoPreviewLayer?
-    private var didDeliver = false
-
-    init(onRead: @escaping (String) -> Void, onError: @escaping (String) -> Void) {
-        self.onRead = onRead
-        self.onError = onError
-        super.init(nibName: nil, bundle: nil)
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) not used")
-    }
-
-    override func viewDidLoad() {
-        super.viewDidLoad()
-        view.backgroundColor = .black
-        configureSession()
-    }
-
-    override func viewDidAppear(_ animated: Bool) {
-        super.viewDidAppear(animated)
-        guard !session.isRunning else { return }
-        // AVCaptureSession.startRunning() blocks until the session is
-        // configured — must not run on the main thread. Capture the
-        // session reference explicitly so the detached task doesn't
-        // touch main-actor-isolated `self` (Swift 6 strict concurrency).
-        let captureSession = session
-        Task.detached {
-            captureSession.startRunning()
-        }
-    }
-
-    override func viewWillDisappear(_ animated: Bool) {
-        super.viewWillDisappear(animated)
-        guard session.isRunning else { return }
-        let captureSession = session
-        Task.detached {
-            captureSession.stopRunning()
-        }
-    }
-
-    override func viewDidLayoutSubviews() {
-        super.viewDidLayoutSubviews()
-        previewLayer?.frame = view.bounds
-    }
-
-    private func configureSession() {
-        guard let device = AVCaptureDevice.default(for: .video) else {
-            onError("Camera not available. Tap the ⋯ menu to enter the pairing code manually.")
-            return
-        }
-        do {
-            let input = try AVCaptureDeviceInput(device: device)
-            guard session.canAddInput(input) else {
-                onError("Camera input unavailable.")
-                return
-            }
-            session.addInput(input)
-
-            let output = AVCaptureMetadataOutput()
-            guard session.canAddOutput(output) else {
-                onError("Metadata output unavailable.")
-                return
-            }
-            session.addOutput(output)
-            output.setMetadataObjectsDelegate(self, queue: .main)
-            output.metadataObjectTypes = [.qr]
-
-            let preview = AVCaptureVideoPreviewLayer(session: session)
-            preview.videoGravity = .resizeAspectFill
-            preview.frame = view.bounds
-            view.layer.addSublayer(preview)
-            previewLayer = preview
-        } catch {
-            onError("Camera error: \(error.localizedDescription)")
-        }
-    }
-
-    func metadataOutput(
-        _ output: AVCaptureMetadataOutput,
-        didOutput metadataObjects: [AVMetadataObject],
-        from connection: AVCaptureConnection
-    ) {
-        guard !didDeliver,
-              let object = metadataObjects.first as? AVMetadataMachineReadableCodeObject,
-              let raw = object.stringValue
-        else { return }
-        didDeliver = true
-        onRead(raw)
-    }
-}
-
 #if DEBUG
 @available(iOS 17.0, *)
 #Preview("Pairing") {
-    PairingView()
+    PairingView(accountConfiguration: nil)
+        .environment(AppStore.preview())
+}
+
+@available(iOS 17.0, *)
+#Preview("Pairing — Omnesis account") {
+    PairingView(accountConfiguration: PreviewMocks.accountCloudPairingConfiguration)
         .environment(AppStore.preview())
 }
 

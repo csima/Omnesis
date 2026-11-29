@@ -6,7 +6,8 @@ import {
   recordSourceInventoryDocument,
 } from "./SourceInventoryRepository.js";
 import { isKnowledgeDocumentReadable } from "../../brain/knowledge/retrieval-fence.js";
-import type Database from "better-sqlite3";
+import { readActiveStorageTrimCutoff } from "../../storage/trim-job-authority.js";
+import { isBeforeRetentionCutoff } from "../../storage/retention-policy.js";
 type Db = Database.Database;
 import { randomUUID } from "node:crypto";
 import { createLogger, normalizeUrl } from "@omnesis/core";
@@ -51,6 +52,7 @@ import {
 import { findRemovedSourceIds } from "./SourceRepository.js";
 import { retractAliasAssertions } from "./PersonAliasRepository.js";
 import { deleteSourceWatermark, upsertSourceWatermark } from "./WatermarkRepository.js";
+import type Database from "better-sqlite3";
 import type { UrlCanonicalizerSpec, EdgeDeclaration } from "@omnesis/core";
 
 const log = createLogger("gateway:documents");
@@ -325,6 +327,16 @@ export function upsertDocuments(
   const tombstoned = filterTombstonedDocuments(db, documents, options.streams);
   const suppressedDocuments = tombstoned.suppressed;
   documents = filterRemovedSourceDocuments(db, tombstoned.kept);
+  // Resolve active deletion authority at commit time: an ingest request may
+  // have passed its reader-side cutoff before the user started a trim.
+  const trimCutoffs = new Map<string, string | null>();
+  documents = documents.filter((document) => {
+    if (document.metadata?.documentType === "contact") return true;
+    if (!trimCutoffs.has(document.sourceId))
+      trimCutoffs.set(document.sourceId, readActiveStorageTrimCutoff(db, document.sourceId));
+    const cutoff = trimCutoffs.get(document.sourceId);
+    return !cutoff || !isBeforeRetentionCutoff(document.sourceCreatedAt, cutoff);
+  });
 
   const stmt = db.prepare(`
     INSERT INTO documents (id, provider_id, source_id, external_id, stream_id, partition_key, title, content, content_hash, extracted_content_hash, metadata, source_created_at, source_updated_at, ingested_at, updated_at, source_url)
@@ -1332,11 +1344,12 @@ export function getRecentDocuments(
   return db
     .prepare<(string | number)[], RecentDocument>(
       `SELECT document.id, document.source_id, document.external_id,
-              document.stream_id AS device_id, origin_device.name AS device_name,
+              document.stream_id AS device_id, COALESCE(archived_origin.name, origin_device.name) AS device_name,
               document.title, SUBSTR(document.content, 1, 150) AS content_preview,
               document.metadata, document.source_created_at, document.source_updated_at
        FROM documents AS document
        LEFT JOIN devices AS origin_device ON origin_device.id = document.stream_id
+       LEFT JOIN forgotten_devices AS archived_origin ON archived_origin.device_id = document.stream_id
        WHERE document.source_id = ?
          ${cursorPredicate}
        ORDER BY document.source_created_at DESC, document.id DESC
@@ -1787,6 +1800,20 @@ export function lookupDocumentIdsByExternal(
  * resolves the row→document inverse without the account on hand; with several
  * streams the first stream's row is returned. A `sourceId` that already
  * names an account matches only itself, per the addressing rule.
+ *
+ * The lookup seeks on the external id. A bare type's `type:%` half is a `LIKE`,
+ * which folds ASCII case and so cannot use a BINARY index on `source_id`; left
+ * to the planner, the query walks an index entry for every document in the
+ * store, seconds of synchronous work on a large encrypted one, run from the
+ * agent's `cite_record` and `trace_connections` tools. `LOWER(external_id) =
+ * LOWER(?)` is implied by the equality beside it, and lets the query seek
+ * `idx_documents_external_id_source` to the few documents carrying the id; the
+ * source and stream filters then run on those rows only.
+ *
+ * Rows that tie on the account preference and the stream hold the same
+ * external id under different accounts or providers. They keep a fixed order:
+ * for a bare type, provider then account, the unique key's order; for a named
+ * account, where only the provider can differ, rowid order.
  */
 export function findDocumentIdBySourceExternalId(
   db: Db,
@@ -1796,13 +1823,15 @@ export function findDocumentIdBySourceExternalId(
   streamId?: string,
 ): string | null {
   const predicate = sourcePrefixPredicate("source_id", [sourceId]);
+  const tieOrder = sourceId.includes(":") ? "rowid" : "provider_id, source_id";
   const row = db
     .prepare<unknown[], { id: string }>(
-      `SELECT id FROM documents
-        WHERE external_id = ? AND (${predicate.sql}) AND (? = '' OR stream_id = ?)
-        ORDER BY source_id = ? DESC, stream_id LIMIT 1`,
+      `SELECT id FROM documents INDEXED BY idx_documents_external_id_source
+        WHERE LOWER(external_id) = LOWER(?) AND external_id = ?
+          AND (${predicate.sql}) AND (? = '' OR stream_id = ?)
+        ORDER BY source_id = ? DESC, stream_id, ${tieOrder} LIMIT 1`,
     )
-    .get(externalId, ...predicate.params, streamId ?? "", streamId ?? "", sourceId);
+    .get(externalId, externalId, ...predicate.params, streamId ?? "", streamId ?? "", sourceId);
   return row?.id ?? null;
 }
 

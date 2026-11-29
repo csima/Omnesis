@@ -3,12 +3,15 @@
 
 import { existsSync, unlinkSync } from "node:fs";
 import { randomUUID } from "node:crypto";
+import { join as fixtureJoin } from "node:path";
+import { tmpdir as fixtureTmpdir } from "node:os";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import { createLogger, type DecisionCapability } from "@omnesis/core";
-import { createDatabase } from "../../db.js";
+import { createFreshTestDatabase } from "../../testing/fresh-database.js";
 import { directWriteGate } from "../../write-gate.js";
 import { createOpenLoop, getOpenLoop, listOpenLoopLedger } from "../storage/open-loops.js";
 import { applyTaskCommand, proposeTaskChange } from "../storage/tasks.js";
+import { BRAIN_DEFAULTS } from "../config.js";
 import { settleTaskProposals } from "./settle-proposals.js";
 import { TaskChecks } from "./task-checks.js";
 import type { ProposedTaskChange } from "../storage/types.js";
@@ -25,6 +28,7 @@ describe("settleTaskProposals", () => {
   let failRecord: boolean;
 
   const checks = new TaskChecks({
+    getThresholds: () => BRAIN_DEFAULTS.thresholds,
     getDecision: (): DecisionCapability => ({
       modelId: "scripted-decision",
       decide: () =>
@@ -82,8 +86,8 @@ describe("settleTaskProposals", () => {
   }
 
   beforeEach(() => {
-    path = `/tmp/omnesis-test-${randomUUID()}.db`;
-    db = createDatabase(path);
+    path = fixtureJoin(fixtureTmpdir(), `omnesis-test-${randomUUID()}.db`);
+    db = createFreshTestDatabase(path);
     sameTaskScore = 3;
     recorded = [];
     failRecord = false;

@@ -10,9 +10,11 @@
 
 import { randomUUID } from "node:crypto";
 import { existsSync, unlinkSync } from "node:fs";
+import { join as fixtureJoin } from "node:path";
+import { tmpdir as fixtureTmpdir } from "node:os";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { AccountId, ProviderId, SourceId, SourceType } from "@omnesis/types";
-import { createDatabase } from "../../db.js";
+import { createFreshTestDatabase } from "../../testing/fresh-database.js";
 import { Scheduler } from "../../scheduler/scheduler.js";
 import { IoTaskRunner } from "../../scheduler/runners/io.js";
 import { ioGateFromScheduler, type IoGate } from "../../scheduler/io-ops.js";
@@ -39,8 +41,8 @@ let worker: IoGate;
 let direct: StatusCacheReads & AnalyticsReplicaReads;
 
 beforeEach(async () => {
-  dbPath = `/tmp/omnesis-test-${randomUUID()}.db`;
-  db = createDatabase(dbPath) as unknown as Database.Database;
+  dbPath = fixtureJoin(fixtureTmpdir(), `omnesis-test-${randomUUID()}.db`);
+  db = createFreshTestDatabase(dbPath) as unknown as Database.Database;
   direct = {
     ...directReadPort(STATUS_CACHE_READS, db),
     ...directReadPort(ANALYTICS_REPLICA_READS, db),

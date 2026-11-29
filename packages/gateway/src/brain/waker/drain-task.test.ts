@@ -12,9 +12,11 @@
 
 import { unlinkSync } from "node:fs";
 import { randomUUID } from "node:crypto";
+import { join as fixtureJoin } from "node:path";
+import { tmpdir as fixtureTmpdir } from "node:os";
 import { describe, test, expect, beforeEach, afterEach } from "vitest";
 import { createLogger } from "@omnesis/core";
-import { createDatabase } from "../../db.js";
+import { createFreshTestDatabase } from "../../testing/fresh-database.js";
 import { directWriteGate, type WriteGate } from "../../write-gate.js";
 import { EventBus, type DocumentProjection, type DocumentUpsertedEvent } from "../../events.js";
 import {
@@ -50,7 +52,7 @@ const CFG = {
 };
 
 function testDbPath(): string {
-  return `/tmp/omnesis-test-${randomUUID()}.db`;
+  return fixtureJoin(fixtureTmpdir(), `omnesis-test-${randomUUID()}.db`);
 }
 
 function projection(overrides: Partial<DocumentProjection> = {}): DocumentProjection {
@@ -112,7 +114,7 @@ describe("briefs waker drain", () => {
 
   beforeEach(() => {
     dbPath = testDbPath();
-    db = createDatabase(dbPath);
+    db = createFreshTestDatabase(dbPath);
     const direct = directWriteGate(db);
     enqueueCalls = 0;
     writeGate = {

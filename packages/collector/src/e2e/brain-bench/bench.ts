@@ -12,7 +12,7 @@
  * same code path an operator's gateway does.
  *
  * Four things are scriptable:
- *  - the steward's mind: the puppet model (`puppet.ts`) decides each turn
+ *  - the Brain's mind: the puppet model (`puppet.ts`) decides each turn
  *    from the run prompt and a behavior table, emitting real tool calls —
  *    cognition runs and note-agent turns alike;
  *  - the interactive agent: the conversation puppet
@@ -30,6 +30,7 @@
  * surface) and `snapshot.ts` (normalized whole-state snapshots).
  */
 
+import { readFileSync } from "node:fs";
 import Database from "better-sqlite3";
 import {
   SyntheticE2EHarness,
@@ -109,14 +110,14 @@ export interface BrainBenchOptions {
   extraInference?: SyntheticHarnessOptions["extraInference"];
   /**
    * Synthetic universe supplying the ambient corpus. Defaults to
-   * `loops-test-life` — the Cognition Steward's fictional ambient corpus.
+   * `loops-test-life` — the Brain's fictional ambient corpus.
    * Its source arrivals also pass through maintenance discovery. Scenarios
    * match their own evidence explicitly; use initialInventory for a corpus
    * that was already present before cognition started.
    */
   universe?: string;
   /**
-   * The steward's scripted mind. Behaviors are matched per run kind; see
+   * The Brain's scripted mind. Behaviors are matched per run kind; see
    * `puppet-plan.ts` for the DSL. Omit for a bench that only asserts on
    * enqueue-side behavior (the puppet then finishes every run with a
    * no-op final turn).
@@ -162,6 +163,8 @@ export interface BrainBenchOptions {
   clock?: "real" | "virtual";
   /** Experimental gate. Must be explicit because without it the whole engine is inert. */
   experimental: boolean;
+  /** Lab selection; experimental benches otherwise enable all three features. */
+  labFeatures?: SyntheticHarnessOptions["labFeatures"];
   /**
    * Merged into the spawned gateway's `brain` config block, over the bench's
    * quiet baseline — so a suite naming a producer here is the only way that
@@ -231,6 +234,7 @@ export class BrainBench {
   private readonly entailmentServer: VerdictServer | null;
   private readonly decisionServer: DecisionServer | null;
   private readonly virtualClock: boolean;
+  private readonly gatewayEnvironment: Record<string, string>;
   readonly initialInventory: InitialInventoryReport | null;
   private db: Database.Database | null = null;
 
@@ -241,6 +245,7 @@ export class BrainBench {
     entailment: VerdictServer | null;
     decision: DecisionServer | null;
     virtualClock: boolean;
+    gatewayEnvironment: Record<string, string>;
     initialInventory: InitialInventoryReport | null;
   }) {
     this.harness = init.harness;
@@ -249,6 +254,10 @@ export class BrainBench {
     this.entailmentServer = init.entailment;
     this.decisionServer = init.decision;
     this.virtualClock = init.virtualClock;
+    this.gatewayEnvironment = init.gatewayEnvironment;
+    this.lastClockSet = init.virtualClock
+      ? Number(init.gatewayEnvironment.OMNESIS_BRIEFS_VIRTUAL_CLOCK_INITIAL_MS)
+      : null;
     this.initialInventory = init.initialInventory;
     this.obs = new BrainObs(init.harness);
   }
@@ -266,8 +275,6 @@ export class BrainBench {
       throw new Error('BrainBench: `agent: "replay"` serves the cassettes of `cassetteDir`');
     }
     const virtualClock = opts.clock === "virtual";
-    if (virtualClock) process.env.OMNESIS_BRIEFS_VIRTUAL_CLOCK = "1";
-    else delete process.env.OMNESIS_BRIEFS_VIRTUAL_CLOCK;
 
     const backends: Record<string, { type: "http"; url: string }> = {};
     const assignments: Record<string, string> = {};
@@ -308,8 +315,19 @@ export class BrainBench {
       assignments.decision = `typesafe/${decision.modelId}`;
     }
 
+    const gatewayEnvironment: Record<string, string> = {
+      OMNESIS_BRIEFS_VIRTUAL_CLOCK: virtualClock ? "1" : "0",
+      ...(virtualClock ? { OMNESIS_BRIEFS_VIRTUAL_CLOCK_INITIAL_MS: String(Date.now()) } : {}),
+      ...(decision ? { OMNESIS_TYPESAFE_API_KEY: BENCH_TYPESAFE_KEY } : {}),
+      // Replayed conversation turns are paced for demos by default.
+      ...(opts.agent === "replay" ? { OMNESIS_AGENT_REPLAY_IMMEDIATE: "1" } : {}),
+      ...(opts.gatewayLogLevel ? { OMNESIS_LOG_LEVEL: opts.gatewayLogLevel } : {}),
+    };
     const harness = new SyntheticE2EHarness({
       gatewayMode: opts.experimental && !opts.initialInventory ? "experimental" : "stable",
+      ...(opts.experimental && !opts.initialInventory
+        ? { labFeatures: opts.labFeatures ?? { brain: true, tasks: true, watches: true } }
+        : {}),
       universe: opts.universe ?? "loops-test-life",
       ...(opts.embedder ? { embedderBackend: "fake" as const } : {}),
       ...(opts.apns ? { apnsBackend: "fake" as const } : {}),
@@ -317,12 +335,7 @@ export class BrainBench {
       // TypeSafe is an off-host provider, so its assignment resolves only with
       // remote inference allowed; the URL policy still admits the loopback
       // stand-in either way.
-      extraGatewayEnv: {
-        ...(decision ? { OMNESIS_TYPESAFE_API_KEY: BENCH_TYPESAFE_KEY } : {}),
-        // Replayed conversation turns are paced for demos by default.
-        ...(opts.agent === "replay" ? { OMNESIS_AGENT_REPLAY_IMMEDIATE: "1" } : {}),
-        ...(opts.gatewayLogLevel ? { OMNESIS_LOG_LEVEL: opts.gatewayLogLevel } : {}),
-      },
+      extraGatewayEnv: gatewayEnvironment,
       extraInference: {
         ...opts.extraInference,
         ...(decision ? { allowRemoteInference: true, typesafeUrl: decision.endpoint } : {}),
@@ -360,6 +373,7 @@ export class BrainBench {
       if (opts.initialInventory) {
         await harness.restartGateway({
           gatewayMode: "experimental",
+          labFeatures: opts.labFeatures ?? { brain: true, tasks: true, watches: true },
           whileStopped: () => {
             const db = new Database(harness.getDbPath(), { fileMustExist: true });
             try {
@@ -377,6 +391,7 @@ export class BrainBench {
         entailment,
         decision,
         virtualClock,
+        gatewayEnvironment,
         initialInventory,
       });
     } catch (error) {
@@ -388,6 +403,7 @@ export class BrainBench {
         entailment,
         decision,
         virtualClock,
+        gatewayEnvironment,
         initialInventory: null,
       })
         .destroy()
@@ -430,12 +446,31 @@ export class BrainBench {
   /** Delete a document through the production route (cascades run for real). */
   async deleteDoc(docId: string): Promise<void> {
     const res = await this.harness.gatewayFetch(`/documents/${docId}`, { method: "DELETE" });
-    if (!res.ok) throw new Error(`delete /documents/${docId} failed: ${res.status}`);
+    if (!res.ok) {
+      // The gateway answers a 500 with only a request id; its log holds the stack.
+      const body = await res.text();
+      let logged = "";
+      try {
+        const lines = readFileSync(this.harness.getGatewayLogPath(), "utf8").split("\n");
+        const mentions = (line: string) => line.includes(`/documents/${docId}`);
+        const unhandled = lines.findLastIndex(
+          (line) => mentions(line) && line.includes("unhandled"),
+        );
+        const at = unhandled >= 0 ? unhandled : lines.findLastIndex(mentions);
+        // The error line carries the stack on the lines after it.
+        if (at >= 0) logged = lines.slice(at, at + 25).join("\n");
+      } catch {
+        logged = "(gateway log unreadable)";
+      }
+      throw new Error(
+        `delete /documents/${docId} failed: ${res.status} ${body}${logged ? `\n${logged}` : ""}`,
+      );
+    }
   }
 
   // ── time ──────────────────────────────────────────────────────────────────
 
-  /** The last instant `clock.set` was asked for, so a restart can restore it. */
+  /** The bench-owned initial or explicitly set instant restored before each restart. */
   private lastClockSet: number | null = null;
 
   readonly clock = {
@@ -491,17 +526,15 @@ export class BrainBench {
   };
 
   /**
-   * Restart the gateway, restoring the virtual clock afterwards — a restart
-   * otherwise silently drops back to wall time, which reads as the engine
-   * skipping days.
+   * Restart with the saved virtual instant in place before maintenance starts.
+   * Rewinding after boot could strand admissions due at the newer boot clock.
    */
   async restartGateway(): Promise<void> {
+    if (this.virtualClock && this.lastClockSet !== null)
+      this.gatewayEnvironment.OMNESIS_BRIEFS_VIRTUAL_CLOCK_INITIAL_MS = String(this.lastClockSet);
     await this.harness.restartGateway();
     this.db?.close();
     this.db = null;
-    if (this.virtualClock && this.lastClockSet !== null) {
-      await this.clock.set(this.lastClockSet);
-    }
   }
 
   private requireVirtualClock(): void {

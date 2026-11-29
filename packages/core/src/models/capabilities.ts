@@ -70,6 +70,18 @@ export interface TranscriptionResult {
   language?: string;
   /** Duration of the source audio in seconds, when known. */
   durationSec?: number;
+  /**
+   * The transcript as timed segments, in order, when the backend reports
+   * them. Their texts joined make `text`.
+   */
+  segments?: TranscriptSegment[];
+}
+
+/** One timed stretch of a transcript; times are ms from the start of the audio. */
+export interface TranscriptSegment {
+  startMs: number;
+  endMs: number;
+  text: string;
 }
 
 /**
@@ -107,8 +119,15 @@ export interface TranscribeCapability {
       maxPromptTokens?: number;
       /** Aborted when nobody is waiting for the transcript any more. */
       signal?: AbortSignal;
+      /**
+       * Ask for timed `segments`. A backend that has them for free may return
+       * them regardless; one that needs a different request asks only when set.
+       */
+      segments?: boolean;
     },
   ): Promise<TranscriptionResult>;
+  /** Native owners report pending or terminal process cleanup without exposing model input. */
+  cleanupFailure?(): unknown;
   dispose(): Promise<void>;
 }
 
@@ -201,6 +220,12 @@ export interface EntailCapability {
     assessment?: "annotation_atomic" | "answer_segments";
     /** Prevent release and further attempts after cancellation; transport may finish in flight. */
     signal?: AbortSignal;
+    /**
+     * Work that can wait its turn: it yields to every other caller, may wait
+     * this long for capacity, and gets the whole call limit once it starts. A
+     * verifier with no queue ignores it, so `signal` must still bound the total.
+     */
+    background?: { queueWaitMs: number; callMs: number };
   }): Promise<EntailVerdict>;
   dispose(): Promise<void> | void;
 }
@@ -292,9 +317,10 @@ export interface CapabilityMetadata {
   readonly section: "core" | "cognition";
   /**
    * Set when only a special family of backend can serve the role, so a
-   * client's ordinary model picker (local models, chat backends) offers
-   * nothing that works for it. `typed-decision` roles take only
-   * typed-decision backends such as TypeSafe. Absent for every role an
+   * client's ordinary model picker (local models, chat backends) does not
+   * describe what works for it. `typed-decision` roles take typed-decision
+   * backends such as TypeSafe, or in experimental mode a local or HTTP chat
+   * model read through its token probabilities — never a cloud chat runtime. Absent for every role an
    * ordinary model serves.
    */
   readonly backendFamily?: "typed-decision" | "speech-to-speech";
@@ -395,14 +421,16 @@ export const CAPABILITY_METADATA: Readonly<Record<CapabilityRole, CapabilityMeta
     backendFamily: "speech-to-speech",
   },
   // Typed decisions select a route or score significance; the selected agent
-  // handles any subsequent work. Only typed-decision backends serve this role.
+  // handles any subsequent work. TypeSafe serves this role; in experimental
+  // mode a local or HTTP chat model whose token probabilities give the typed
+  // answer can serve it too.
   decision: {
     role: "decision",
     title: "Decision model",
     description:
-      "Makes small routing and scoring decisions. For Apple Watch complication captures, chooses Ask for a response or Tell to save a note; explicit Ask and Tell bypass this choice. Also filters low-value email dates from time queries when the mention worth gate is on. Uses TypeSafe Jev: the transcript or email excerpt is sent to TypeSafe. The Agent answers Ask requests and processes saved Tell Omnesis notes.",
+      "Makes small routing and scoring decisions: whether an Apple Watch capture asks for a response or is a note to save, and, when the mention worth gate is on, which email dates time queries leave out. Runs on a decision model — Ollaya or Ollama on this machine, TypeSafe Jev, or a hosted decision API — which receives the transcript or email excerpt.",
     experimentalDescription:
-      "In experimental mode, also routes browser Find between index search and agent research, and helps the Brain prioritize evidence and reviews, check memory and task changes, learn from your reactions, and select observations for briefs. These decisions send the relevant query, source, memory or task context to TypeSafe.",
+      "In experimental mode, also routes browser Find and helps the Brain prioritize, check memory and task changes, and select observations for briefs, sending that context to the decision model. A local or HTTP chat model that returns token log-probabilities can serve it too, though it may need the decision thresholds moved to match its scores.",
     icon: "scale",
     section: "cognition",
     backendFamily: "typed-decision",

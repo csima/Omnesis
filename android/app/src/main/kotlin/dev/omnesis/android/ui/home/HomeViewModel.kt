@@ -14,6 +14,12 @@ import dev.omnesis.android.notes.NotesRepository
 import dev.omnesis.android.access.AccessAuthorizationPairingIdentity
 import dev.omnesis.android.access.AccessPendingRequests
 import dev.omnesis.android.access.AccessPendingRequestsState
+import dev.omnesis.android.access.PairingPendingRequests
+import dev.omnesis.android.access.PairingPendingRequestsState
+import dev.omnesis.android.transport.dto.GatewayPairingApprovalRequest
+import dev.omnesis.android.transport.dto.TailscaleJoinRequest
+import dev.omnesis.android.ui.devices.tailscaleJoinClient
+import dev.omnesis.android.transport.dto.GatewayPairingApproving
 import dev.omnesis.android.access.accessAuthorizationIdentity
 import dev.omnesis.android.access.accessAuthorizationPairingMatches
 import dev.omnesis.android.notes.PendingNote
@@ -66,6 +72,7 @@ class HomeViewModel @Inject constructor(
     private val permissionHealth: PermissionHealthCoordinator,
     private val sourceCatalog: SourceCatalog,
     private val accessPendingRequests: AccessPendingRequests,
+    private val pairingPendingRequests: PairingPendingRequests,
     private val taskCounts: TaskCountsStore,
     private val taskFocus: TaskFocusBus,
     phoneSetupGate: PhoneSetupGate,
@@ -87,6 +94,13 @@ class HomeViewModel @Inject constructor(
      */
     val modelHealth = session.modelHealth
     val experimentalEnabled: StateFlow<Boolean> = session.experimentalEnabled
+    val lab = session.lab
+    val labAvailable = session.labAvailable
+
+    /** The experimental Recordings entry: shown whenever the gateway speaks the recordings capability. */
+    val recordingsVisible: StateFlow<Boolean> = session.recordingAvailability
+        .map { it != dev.omnesis.android.feature.recording.ui.RecordingAvailability.Availability.UNAVAILABLE }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, false)
 
     /**
      * Whether the gateway runs in developer mode — reveals the
@@ -205,6 +219,70 @@ class HomeViewModel @Inject constructor(
 
     fun dismissAccessPending() = accessPendingRequests.dismiss()
 
+    /**
+     * The devices that wait for approval, by signing in or through Tailscale, for the banner at
+     * the top of the main screen. Read while the app is in front; a failed read shows nothing
+     * rather than a request that may be gone.
+     */
+    val pairingPending: StateFlow<PairingPendingRequestsState> = pairingPendingRequests.state
+
+    /** Bumped when a pairing or Tailscale join notification arrives, to read again at once. */
+    val pairingPendingNudge: StateFlow<Int> = PairingPendingRequests.refreshRequests
+
+    private var pairingPendingGeneration = 0L
+
+    /** The gateway's pairing requests, for an administrator's phone. */
+    fun pairingApprovalClient(): GatewayPairingApproving? =
+        session.session?.takeIf { PairingPendingRequests.eligible(it.pairing.scopes) }?.admin
+
+    /** Reads can overlap, and only the latest one started lands. Any other phone never asks. */
+    fun refreshPairingPending() {
+        refreshSignInPending()
+        val tailscale = tailscaleJoinClient(session)
+        viewModelScope.launch { pairingPendingRequests.refreshTailscale(tailscale) }
+    }
+
+    private fun refreshSignInPending() {
+        val generation = ++pairingPendingGeneration
+        val client = pairingApprovalClient()
+        if (client == null) {
+            pairingPendingRequests.replace(emptyList())
+            return
+        }
+        viewModelScope.launch {
+            val requests = attempt { client.pairingApprovalRequests() }
+            if (generation != pairingPendingGeneration) return@launch
+            pairingPendingRequests.replace(requests.orEmpty())
+        }
+    }
+
+    /** The gateway advertises Tailscale joins: the banner polls for them, and a review sheet lists them. */
+    val tailscaleEmbed: StateFlow<Boolean> = session.tailscaleEmbed
+
+    /** A `tailscale-join` notification was opened: the gateway has the feature even if its status is not read yet. */
+    fun noteTailscaleJoinNotification() = session.noteTailscaleJoinNotification()
+
+    /** What the Pairing requests sheet last listed is what the banner counts. */
+    fun pairingPendingListed(requests: List<GatewayPairingApprovalRequest>) {
+        pairingPendingGeneration++
+        pairingPendingRequests.replace(requests)
+    }
+
+    /** What the approvals sheet last listed of the Tailscale joins is what the banner counts. */
+    fun tailscalePendingListed(requests: List<TailscaleJoinRequest>) = pairingPendingRequests.tailscaleListed(requests)
+
+    fun dismissPairingPending() = pairingPendingRequests.dismiss()
+
+    val pairingRequestsRequest: StateFlow<NotificationLaunchBus.PairingRequests?> = notificationLaunchBus.pairingRequests
+    fun consumePairingRequestsRequest() = notificationLaunchBus.consumePairingRequests()
+
+    val tailscaleJoinRequestsRequest: StateFlow<NotificationLaunchBus.TailscaleJoinRequests?> =
+        notificationLaunchBus.tailscaleJoinRequests
+    fun consumeTailscaleJoinRequestsRequest() = notificationLaunchBus.consumeTailscaleJoinRequests()
+
+    /** Only an administrator's phone, on a gateway that advertises them, reads and decides Tailscale joins. */
+    fun canReviewTailscaleJoins(): Boolean = tailscaleJoinClient(session) != null
+
     /** The pairing a banner tap opens the wizard for, so a re-pair in between is refused. */
     fun accessAuthorizationPairing(): AccessAuthorizationPairingIdentity? =
         session.session?.pairing?.accessAuthorizationIdentity()
@@ -226,7 +304,7 @@ class HomeViewModel @Inject constructor(
             val approvals = admin?.let { attempt { it.privacyApprovals(limit = 1) } }
             // Watch requests are resolved on an experimental surface, so they are counted
             // only where that surface is itself reachable.
-            val watchRequests = if (experimentalEnabled.value) {
+            val watchRequests = if (lab.value.watches) {
                 admin?.let { attempt { it.privacySubscriptionApprovals(limit = 1) } }
             } else {
                 null
@@ -247,7 +325,7 @@ class HomeViewModel @Inject constructor(
             _privacyPendingCount.value = privacyDecisionsWaiting(
                 heldAnswers = approvals?.totalCount,
                 watchRequests = watchRequests?.totalCount,
-                experimental = experimentalEnabled.value,
+                experimental = lab.value.watches,
             )
             if (approvalId != null) _pendingApprovalToPresent.value = approvalId
         }
@@ -290,6 +368,8 @@ class HomeViewModel @Inject constructor(
     val sourcePermissionRequest: StateFlow<NotificationLaunchBus.SourcePermission?> = notificationLaunchBus.sourcePermission
     val remoteSourcePermissionRequest: StateFlow<NotificationLaunchBus.RemoteSourcePermission?> =
         notificationLaunchBus.remoteSourcePermission
+
+    val devicesRequest: StateFlow<NotificationLaunchBus.Devices?> = notificationLaunchBus.devices
 
     val pushConfigured: Boolean get() = pushManager.configured
     val pushPlan = session.pushPlan
@@ -343,6 +423,7 @@ class HomeViewModel @Inject constructor(
     fun consumeWatchFiringRequest() = notificationLaunchBus.consumeWatchFiring()
     fun consumeSourcePermissionRequest() = notificationLaunchBus.consumeSourcePermission()
     fun consumeRemoteSourcePermissionRequest() = notificationLaunchBus.consumeRemoteSourcePermission()
+    fun consumeDevicesRequest() = notificationLaunchBus.consumeDevices()
 
     fun newConversation() = coordinator.newConversation()
 
@@ -375,6 +456,7 @@ class HomeViewModel @Inject constructor(
     }
 
     fun recordAppBackgrounded(agentRouteActive: Boolean) {
+        session.appDidEnterBackground()
         coordinator.appVisibilityChanged(false)
         val surface = if (!agentRouteActive) {
             AppForegroundSurface.OutsideAgent
@@ -388,6 +470,7 @@ class HomeViewModel @Inject constructor(
     }
 
     fun onForeground() {
+        session.appDidBecomeActive()
         coordinator.appVisibilityChanged(true)
         coordinator.onForeground()
         permissionHealth.refresh()

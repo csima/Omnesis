@@ -53,6 +53,13 @@ data class DeviceCapabilities(
      * composition root knows the pairing.
      */
     val tls: TlsCapability? = null,
+    /** This app routes the pairing notifications of devices that sign in with the Omnesis account. */
+    val pairingNotifications: Boolean = false,
+    /**
+     * This app routes the Tailscale notifications, `tailscale-join` and `tailscale-joined`.
+     * Every build can; a gateway that never produces them ignores it.
+     */
+    val tailscaleJoinNotifications: Boolean = false,
 ) {
     @Serializable
     data class TlsCapability(val mode: String)
@@ -91,6 +98,8 @@ data class DeviceCapabilities(
             val ordered = contracts.sortedBy(HostedSourceContract::sourceType)
             return DeviceCapabilities(
                 platform = "android",
+                pairingNotifications = true,
+                tailscaleJoinNotifications = true,
                 version = version,
                 pushAppId = pushAppId,
                 hostableSourceTypes = ordered.map(HostedSourceContract::sourceType),

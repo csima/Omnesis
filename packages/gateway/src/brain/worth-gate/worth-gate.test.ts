@@ -13,7 +13,7 @@ import {
   type DecisionRequest,
   type DecisionResult,
 } from "@omnesis/core";
-import { createDatabase } from "../../db.js";
+import { createFreshTestDatabase } from "../../testing/fresh-database.js";
 import { directWriteGate } from "../../write-gate.js";
 import { upsertDocuments } from "../../data/repositories/DocumentRepository.js";
 import { applyExtractedDates } from "../../enrichment/dates/storage.js";
@@ -78,16 +78,18 @@ describe("worth gate", () => {
   let dbPath: string;
   let db: Db;
   let dir: string;
+  const transcriptStores: FsCognitionTranscriptStore[] = [];
   let now: number;
   let seq = 0;
 
   beforeEach(() => {
-    dbPath = `/tmp/omnesis-test-${randomUUID()}.db`;
-    db = createDatabase(dbPath);
+    dbPath = join(tmpdir(), `omnesis-test-${randomUUID()}.db`);
+    db = createFreshTestDatabase(dbPath);
     dir = mkdtempSync(join(tmpdir(), "omnesis-worth-gate-"));
     now = Date.parse("2026-09-01T09:00:00.000Z");
   });
-  afterEach(() => {
+  afterEach(async () => {
+    await Promise.all(transcriptStores.splice(0).map((store) => store.close()));
     db.close();
     for (const suffix of ["", "-wal", "-shm", "-journal"]) {
       if (existsSync(dbPath + suffix)) unlinkSync(dbPath + suffix);
@@ -144,11 +146,15 @@ describe("worth gate", () => {
     ]);
   }
 
-  function gate(decision: DecisionCapability | null): WorthGate {
+  function gate(
+    decision: DecisionCapability | null,
+    getThreshold: () => number = () => EMAIL_WORTH_THRESHOLD,
+  ): WorthGate {
     const writeGate = directWriteGate(db);
     return new WorthGate({
       db,
       getDecision: () => decision,
+      getThreshold,
       recordDecision: (record) => writeGate.recordCognitionDecision(record),
       recordSpend: async () => {},
       clock: () => now,
@@ -278,6 +284,25 @@ describe("worth gate", () => {
     expect(listDecisionsForRun(db, "run_att")[0]).toMatchObject({
       documentId: attachment,
       subjectDocumentId: parent,
+    });
+  });
+
+  test("cuts at the configured threshold, records it, and applies a change to a reused answer", async () => {
+    const docId = seed({ externalId: "flight-th", title: "Your flight is confirmed" });
+    const decision = scripted();
+    let threshold = 2.5;
+    const g = gate(decision, () => threshold);
+    const first = await g.evaluate(bootstrapRun(docId, "run_th1"));
+    expect(first).toMatchObject({ verdict: "pass", score: 2.7, threshold: 2.5 });
+    threshold = 2.8;
+    const second = await g.evaluate(bootstrapRun(docId, "run_th2"));
+    // The stored answer is reused, with no second call, and judged at the new cut.
+    expect(decision.calls).toHaveLength(1);
+    expect(second).toMatchObject({ verdict: "skip", score: 2.7, threshold: 2.8 });
+    expect(listDecisionsForRun(db, "run_th2")[0]).toMatchObject({
+      reusedFrom: first!.decisionId,
+      threshold: 2.8,
+      verdict: "skip",
     });
   });
 
@@ -511,6 +536,7 @@ describe("worth gate", () => {
         },
       };
       const transcripts = new FsCognitionTranscriptStore(join(dir, "t"));
+      transcriptStores.push(transcripts);
       const driver = new CognitionRunDriver({
         resolveBackend: () => backend,
         transcripts,
@@ -532,6 +558,7 @@ describe("worth gate", () => {
           worthGate: new WorthGate({
             db,
             getDecision: () => decision,
+            getThreshold: () => EMAIL_WORTH_THRESHOLD,
             recordDecision: (record) => writeGate.recordCognitionDecision(record),
             recordSpend: async () => {},
             clock: () => now,

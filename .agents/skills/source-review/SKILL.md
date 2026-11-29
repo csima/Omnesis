@@ -350,8 +350,11 @@ local`). `link-widget` also needs `widgetOrigins` and `widgetRenderer`, or
   connection implements `suspend()` / `resume()`; without them a disabled
   push source keeps reconnecting and a re-enable stacks a second socket.
 - **Resync.** `onResync()` re-marks the source's whole local store for
-  emission, so a resync rebuilds the corpus in full rather than from recent
-  changes, and fences a late page from a run that timed out.
+  emission, so a resync reads the corpus in full rather than from recent
+  changes, and fences a late page from a run that timed out. It runs for both
+  resync modes: after a from-scratch resync the gateway holds nothing, after
+  an in-place one it holds every record, so the source re-emits each item
+  under the external id it had and must not assume anything was wiped.
 - **Change-triggered sync.** `watchPaths` names the database and its `-wal`
   sibling; `watchDirectoryPaths` for directories that may be absent at boot.
 - **Freshness.** `freshness` is declared only when `sync()` is how data
@@ -436,6 +439,16 @@ This section owns the deletion contract; § 13 and § 15 refer back to it.
 - Attachments go through `resolveAttachmentConfig(sourceConfig, {
 includeAudioTypes })` and the injected `extractAttachment`; no bespoke
   allow-list.
+- **Preview images.** A source that makes them declares `documentPreviews`
+  and offers each through `host.previews`; it never uploads one itself. It
+  does not await an offer inside `sync()` (the offer waits for that sync's
+  page), records each outcome when it arrives, and keeps its own record of
+  what it offered so an unchanged file is not rendered every sync: `refused`
+  waits for the file to change, `deferred` is retried on a schedule,
+  `not-found` forgets the record, and a resync starts over. Rendering is lazy,
+  bounded in time and size, writes only to private temporary paths, and never
+  modifies the user's original file. A JPEG at most 512 KB. Tests use
+  `fakePreviewSink`.
 - **Analytics reads.** The `analytics.query` handle reaches only the tables
   this source declares — its own, plus any shared with a sibling of the same
   type — and only as a single SELECT. A source that reads a table it does not

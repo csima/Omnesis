@@ -3,13 +3,16 @@
 
 import { existsSync, unlinkSync } from "node:fs";
 import { randomUUID } from "node:crypto";
+import { join as fixtureJoin } from "node:path";
+import { tmpdir as fixtureTmpdir } from "node:os";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { createDatabase } from "../../db.js";
+import { createFreshTestDatabase } from "../../testing/fresh-database.js";
 import { AnalyticsDb } from "../../analytics-db.js";
 import { upsertDocuments } from "../../data/repositories/DocumentRepository.js";
 import { insertTemporalAnnotation } from "../temporal-annotations/storage.js";
 import { replaceDocumentTemporalProjections } from "../temporal-projections/document-storage.js";
 import { TemporalQueryInputError, TemporalQueryService } from "./temporal-query-service.js";
+import type { createDatabase } from "../../db.js";
 import type { AnalyticsTableSchema } from "@omnesis/source-sdk";
 import type { DocumentInput } from "@omnesis/types";
 
@@ -60,9 +63,9 @@ describe("TemporalQueryService", () => {
   let emailProjectionId: string;
 
   beforeEach(async () => {
-    sqlitePath = `/tmp/omnesis-test-${randomUUID()}.db`;
-    duckPath = `/tmp/omnesis-test-${randomUUID()}.duckdb`;
-    db = createDatabase(sqlitePath);
+    sqlitePath = fixtureJoin(fixtureTmpdir(), `omnesis-test-${randomUUID()}.db`);
+    duckPath = fixtureJoin(fixtureTmpdir(), `omnesis-test-${randomUUID()}.duckdb`);
+    db = createFreshTestDatabase(sqlitePath);
     analytics = new AnalyticsDb(duckPath);
     await analytics.open();
     service = new TemporalQueryService(db, analytics);

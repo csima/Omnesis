@@ -12,15 +12,29 @@ import type { RouteApp } from "./types.js";
 const emptyBody = z.object({}).strict();
 const confirmBody = z.object({ id: z.string().uuid() }).strict();
 
+/** What this claim says the client can route, beyond the kinds every client knows. */
+export interface ClaimSupport {
+  pairingNotifications?: boolean;
+  tailscaleJoinNotifications?: boolean;
+}
+
 export interface NotificationRoutesDeps {
-  claim(deviceId: DeviceId): Promise<ClaimedNotificationDelivery | null>;
+  claim(deviceId: DeviceId, support?: ClaimSupport): Promise<ClaimedNotificationDelivery | null>;
   confirm(deviceId: DeviceId, deliveryId: string): Promise<boolean>;
 }
 
 export function mountNotificationRoutes(app: RouteApp, deps: NotificationRoutesDeps): void {
   app.post("/notifications/claim", scope.pushClaim(), validateJson(emptyBody), async (c) => {
     const deviceId = c.get("auth").deviceId!;
-    const claimed = await deps.claim(deviceId);
+    const support: ClaimSupport = {};
+    if (c.req.header("X-Omnesis-Pairing-Notifications") === "1")
+      support.pairingNotifications = true;
+    if (c.req.header("X-Omnesis-Tailscale-Join-Notifications") === "1")
+      support.tailscaleJoinNotifications = true;
+    const claimed =
+      Object.keys(support).length > 0
+        ? await deps.claim(deviceId, support)
+        : await deps.claim(deviceId);
     return claimed ? c.json(claimed) : c.body(null, 204);
   });
 

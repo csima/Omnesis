@@ -3,9 +3,11 @@
 
 import { randomUUID } from "node:crypto";
 import { existsSync, unlinkSync } from "node:fs";
+import { join as fixtureJoin } from "node:path";
+import { tmpdir as fixtureTmpdir } from "node:os";
 import Database from "better-sqlite3";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
-import { createDatabase } from "../db.js";
+import { createFreshTestDatabase } from "../testing/fresh-database.js";
 import { createDevice } from "../data/repositories/DeviceRepository.js";
 import {
   beginAnswerTask,
@@ -26,6 +28,7 @@ import {
   pendingNotificationCount,
   supersedeNotificationsByCollapseIdPrefix,
 } from "./queue.js";
+import type { createDatabase } from "../db.js";
 import type { Db } from "../data/types.js";
 import type { NotificationMessage } from "@omnesis/core/push";
 import type { DeviceId } from "@omnesis/types";
@@ -36,8 +39,8 @@ let dbPath: string;
 let db: ReturnType<typeof createDatabase>;
 
 beforeEach(() => {
-  dbPath = `/tmp/omnesis-notification-queue-${randomUUID()}.db`;
-  db = createDatabase(dbPath);
+  dbPath = fixtureJoin(fixtureTmpdir(), `omnesis-notification-queue-${randomUUID()}.db`);
+  db = createFreshTestDatabase(dbPath);
 });
 
 afterEach(() => {

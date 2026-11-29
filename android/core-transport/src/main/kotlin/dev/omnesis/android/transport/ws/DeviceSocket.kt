@@ -3,12 +3,19 @@
 
 package dev.omnesis.android.transport.ws
 
+import android.util.Log
 import dev.omnesis.android.transport.dto.OmnesisJson
 import dev.omnesis.android.transport.DeviceCapabilities
+import dev.omnesis.android.transport.routing.DirectGatewayRoute
+import dev.omnesis.android.transport.routing.DirectGatewayProbe
+import dev.omnesis.android.transport.routing.DirectGatewayProbing
+import dev.omnesis.android.transport.routing.GatewayConnectionPath
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -16,9 +23,12 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -29,28 +39,76 @@ import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
 import okhttp3.HttpUrl.Companion.toHttpUrl
-import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.OkHttpClient
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import java.util.UUID
+import kotlin.math.max
 import kotlin.random.Random
 
 /**
  * Device WebSocket (`/device/ws`). Faithful port of the iOS `DeviceSocket`:
  * `hello` handshake (protocolVersion 1), `kind`-discriminated envelopes, ping-drop,
- * mandatory acks to inbound commands, and exponential-backoff reconnect with jitter.
- * The agent transcript streams over SSE, not this socket — the socket carries
- * presence + live status events.
+ * mandatory acks to inbound commands. The agent transcript streams over SSE, not this
+ * socket — the socket carries presence + live status events.
+ *
+ * It reconnects by itself for as long as it is started. The lifecycle contract:
+ *
+ * - A failed attempt waits out [DeviceSocketReconnectPolicy]'s backoff, and every attempt
+ *   spends from its budget, whatever triggered it.
+ * - Network-path changes and [appDidBecomeActive] are advisory wake signals: they shorten a
+ *   pending wait or replace a stale attempt, but only the hello response counts as being
+ *   connected. An open socket is asked to answer within
+ *   [DeviceSocketReconnectLimits.probeTimeoutMs] and replaced if it does not, so a connection left
+ *   on a network that is gone is noticed in seconds rather than by the client's ping interval.
+ * - [ConnectionState.Reconnecting] is the temporary state; [ConnectionState.Failed] means
+ *   retries continue but are unlikely to help until something else changes.
+ * - Each attempt goes through the one [client], so a retry can never use a different
+ *   transport, token or TLS trust than the pairing's.
+ * - [stop] is terminal for the running loop: no later signal, timer or callback has any effect.
  */
 class DeviceSocket(
-    private val client: OkHttpClient,
+    private val client: WebSocket.Factory,
     private val gatewayUrl: String,
     private val token: String,
     private val scope: CoroutineScope,
     private val capabilities: DeviceCapabilities = DeviceCapabilities.android(emptyList()),
+    private val directRoute: DirectGatewayRoute? = null,
+    private val directProbe: DirectGatewayProbing = DirectGatewayProbe,
+    private val expectedDeviceId: String? = null,
+    private val refreshHints: (suspend () -> Unit)? = null,
+    private val webSockets: WebSocket.Factory = client,
+    private val pathObserver: NetworkPathObserver = NetworkPathObserver.None,
+    /**
+     * Told when the way to the gateway may have changed: the network changed, the home network
+     * answered a check, or this socket connected on another path. The session uses it to let
+     * its other clients find the right path again.
+     */
+    private val onRouteEvent: (RouteEvent) -> Unit = {},
+    limits: DeviceSocketReconnectLimits = DeviceSocketReconnectLimits(),
+    private val nowMs: () -> Long = { System.nanoTime() / 1_000_000 },
+    private val randomUnit: () -> Double = { Random.nextDouble() },
 ) {
+    private val probeClient = client as? OkHttpClient
+    init { require(directRoute == null || probeClient != null) { "direct probing requires the paired TLS client" } }
+
+    enum class NetworkAvailability { UNKNOWN, AVAILABLE, UNAVAILABLE }
+
+    enum class RouteEvent {
+        /** The phone's network changed: every path is worth trying again. */
+        NETWORK_CHANGED,
+
+        /** A check reached the gateway on the home network. */
+        HOME_REACHABLE,
+
+        /** This socket connected on a different path than its last connection. */
+        PATH_CHANGED,
+    }
+
+    enum class FailureKind { AUTHENTICATION, CERTIFICATE, INCOMPATIBLE }
+
     sealed interface ConnectionState {
         data object Disconnected : ConnectionState
         data object Connecting : ConnectionState
@@ -59,10 +117,24 @@ class DeviceSocket(
             val deviceId: String,
             val deviceName: String,
             val scopes: List<String>,
+            val connectionPath: GatewayConnectionPath? = null,
         ) : ConnectionState
 
-        data class Failed(val message: String) : ConnectionState
+        /** No session is up and automatic retries are expected to restore one. */
+        data class Reconnecting(
+            val network: NetworkAvailability,
+            /** The most recent attempt's failure, kept for diagnosis. */
+            val lastError: String?,
+            /** Failures while the network looked usable, since it last changed. */
+            val failedAttemptsOnNetwork: Int,
+        ) : ConnectionState
+
+        /** No session is up and the gateway's answer points at something a retry is unlikely to change. */
+        data class Failed(val kind: FailureKind, val message: String) : ConnectionState
     }
+
+    /** What the run loop is doing, which decides what a wake signal means. */
+    private enum class Phase { IDLE, ATTEMPTING, CONNECTED, WAITING }
 
     data class WsEvent(val type: String, val payload: JsonObject)
 
@@ -100,10 +172,34 @@ class DeviceSocket(
     var dispatchSync: ((String) -> Boolean)? = null
 
     private var loop: Job? = null
-    private var helloId: String? = null
-    private var attempt = 0
+    private var pathJob: Job? = null
+    private var promotion: Job? = null
     private val lifecycleLock = Any()
     private var connectionGeneration = 0L
+    private val policy = DeviceSocketReconnectPolicy(limits)
+    private var phase = Phase.IDLE
+    private var attemptStartedAtMs = 0L
+    private var attemptEnded: CompletableDeferred<Unit>? = null
+
+    /** The current attempt's outcome. Null when it was replaced, which says nothing about the gateway. */
+    private var attemptFailure: DeviceSocketAttemptFailure? = null
+
+    /** The next attempt should not wait out the backoff. */
+    private var retryWithoutBackoff = false
+    private var currentPath: NetworkPathSnapshot? = null
+    private var isForeground = true
+
+    /** A path was restored while backgrounded; the next foreground acts on it. */
+    private var restoredWhileBackgrounded = false
+    private var failedAttemptsOnNetwork = 0
+    private var lastConnectionError: String? = null
+    private val wakes = Channel<Unit>(Channel.CONFLATED)
+
+    /** The liveness question an open socket has not answered yet, and the connection it was asked on. */
+    private var probeId: String? = null
+    private var probeGeneration = 0L
+    private var probeTimer: Job? = null
+    private var lastConnectedPath: GatewayConnectionPath? = null
 
     @Volatile
     private var activeWs: WebSocket? = null
@@ -122,51 +218,92 @@ class DeviceSocket(
                         if (loop?.isActive != true) return@launch
                         connectionGeneration += 1
                         activeWs = null
-                        _state.value = ConnectionState.Connecting
+                        attemptEnded = ended
+                        attemptFailure = null
+                        retryWithoutBackoff = false
+                        phase = Phase.ATTEMPTING
+                        attemptStartedAtMs = nowMs()
+                        policy.recordAttemptStarted(attemptStartedAtMs)
+                        publishAttemptProgress(ConnectionState.Connecting)
                         connectionGeneration
                     }
-                    val ws = client.newWebSocket(request, listener(ended, generation))
+                    val ws = webSockets.newWebSocket(request, listener(ended, generation))
                     val accepted = synchronized(lifecycleLock) {
-                        if (connectionGeneration == generation && loop?.isActive == true) {
+                        if (loop?.isActive == true && connectionGeneration == generation && !ended.isCompleted) {
                             activeWs = ws
                             true
-                        } else {
-                            false
-                        }
+                        } else false
                     }
                     if (!accepted) {
                         ws.cancel()
-                        break
+                        if (!isActive) break
+                        waitForNextAttempt()
+                        continue
                     }
 
                     val handshakeTimeout = launch {
                         delay(HANDSHAKE_TIMEOUT_MS)
-                        if (_state.value !is ConnectionState.Connected) ws.cancel()
+                        val timedOut = synchronized(lifecycleLock) {
+                            val current = connectionGeneration == generation && phase == Phase.ATTEMPTING
+                            if (current) endAttempt(DeviceSocketAttemptFailure.Network(HANDSHAKE_TIMEOUT_MESSAGE))
+                            current
+                        }
+                        if (timedOut) ws.cancel()
                     }
-                    ended.await()
-                    handshakeTimeout.cancel()
+                    try { ended.await() }
+                    finally {
+                        handshakeTimeout.cancel()
+                        val cancel = synchronized(lifecycleLock) {
+                            val current = connectionGeneration == generation
+                            val owns = activeWs === ws
+                            if (!isActive && current) {
+                                activeWs = null
+                                phase = Phase.IDLE
+                                _state.value = ConnectionState.Disconnected
+                            }
+                            current && (owns || loop?.isActive == true)
+                        }
+                        if (cancel) ws.cancel()
+                    }
                     if (!isActive) break
-
-                    val backoff = backoffDelayMs(attempt)
-                    attempt += 1
-                    if (_state.value !is ConnectionState.Failed) {
-                        _state.value = ConnectionState.Disconnected
-                    }
-                    delay(backoff)
+                    waitForNextAttempt()
                 }
-            }.also { loop = it }
+            }.also { loop = it }.also {
+                pathJob = scope.launch {
+                    pathObserver.paths()
+                        // The signal is advisory: without it the backoff still reconnects.
+                        .catch { error -> Log.w(LOG_TAG, "Network path updates stopped: $error") }
+                        .collect { path -> handlePath(path) }
+                }
+            }
         }
         job.start()
+        if (directRoute != null) synchronized(lifecycleLock) {
+            if (loop !== job || !job.isActive) return
+            promotion = scope.launch {
+                while (isActive) {
+                    delay(30_000)
+                    try { refreshDirectPath() }
+                    catch (cancelled: CancellationException) { throw cancelled }
+                    catch (_: Exception) { /* Rejected hints preserve current routes and trust. */ }
+                }
+            }
+        }
     }
 
     fun stop() {
         val (job, ws, wasConnected) = synchronized(lifecycleLock) {
+            promotion?.cancel()
+            promotion = null
             connectionGeneration += 1
             val stoppedJob = loop
             loop = null
+            pathJob?.cancel()
+            pathJob = null
             val stoppedWs = activeWs
             val stoppedWhileConnected = _state.value is ConnectionState.Connected
             activeWs = null
+            phase = Phase.IDLE
             _state.value = ConnectionState.Disconnected
             Triple(stoppedJob, stoppedWs, stoppedWhileConnected)
         }
@@ -176,6 +313,266 @@ class DeviceSocket(
         } else {
             ws?.cancel()
         }
+    }
+
+    /**
+     * Replaces the transport: the open socket stopped answering, so the next attempt starts at
+     * once and finds its own path. An unanswered liveness check ends here.
+     */
+    fun recoverAfterInterruption() {
+        val replaced = synchronized(lifecycleLock) {
+            if (loop?.isActive != true || !policy.accepts(DeviceSocketReconnectPolicy.WakeSignal.FOREGROUND)) return
+            replaceCurrentAttempt()
+        }
+        replaced?.cancel()
+    }
+
+    /** Called under lifecycleLock; the reconnect loop remains the only attempt/budget owner. */
+    private fun replaceCurrentAttempt(): WebSocket? {
+        connectionGeneration += 1
+        attemptFailure = null
+        retryWithoutBackoff = true
+        phase = Phase.IDLE
+        _state.value = ConnectionState.Connecting
+        val previous = activeWs
+        activeWs = null
+        attemptEnded?.complete(Unit)
+        wakes.trySend(Unit)
+        return previous
+    }
+
+    /** A verified LAN path replaces only this socket and spends the normal attempt budget. */
+    suspend fun promoteDirectPath() {
+        val before = synchronized(lifecycleLock) {
+            val connected = _state.value as? ConnectionState.Connected ?: return
+            if (loop?.isActive != true || phase != Phase.CONNECTED) return
+            connected to connectionGeneration
+        }
+        val route = directRoute ?: return
+        val trusted = probeClient ?: return
+        if (before.first.connectionPath != GatewayConnectionPath.RELAY || !directProbe.reachable(route, trusted)) return
+        // The device is home again: new connections try the home network first from now on.
+        route.hintsMayBeReachable()
+        onRouteEvent(RouteEvent.HOME_REACHABLE)
+        val replaced = synchronized(lifecycleLock) {
+            if (connectionGeneration != before.second || _state.value != before.first ||
+                phase != Phase.CONNECTED || loop?.isActive != true) return
+            replaceCurrentAttempt()
+        }
+        replaced?.cancel()
+    }
+
+    suspend fun refreshDirectPath() {
+        synchronized(lifecycleLock) { if (loop?.isActive != true) return }
+        refreshHints?.invoke()
+        promoteDirectPath()
+    }
+
+    /** The user returned to the app, so a retry parked on a long backoff should not make them wait. */
+    fun appDidBecomeActive() {
+        val restored = synchronized(lifecycleLock) {
+            isForeground = true
+            restoredWhileBackgrounded.also { restoredWhileBackgrounded = false }
+        }
+        if (restored) wake(DeviceSocketReconnectPolicy.WakeSignal.CONNECTIVITY_RESTORED)
+        wake(DeviceSocketReconnectPolicy.WakeSignal.FOREGROUND)
+    }
+
+    /**
+     * Path changes wait for the next foreground from here on: nobody is looking at the connection,
+     * and the backoff schedule keeps running regardless.
+     */
+    fun appDidEnterBackground() {
+        synchronized(lifecycleLock) { isForeground = false }
+    }
+
+    /** Waits for the backoff and the budget, whichever is later. A wake can shorten only the backoff. */
+    private suspend fun waitForNextAttempt() {
+        val backoff = synchronized(lifecycleLock) {
+            if (loop?.isActive != true) return
+            attemptEnded = null
+            attemptFailure?.let { failure ->
+                policy.recordFailure(failure)
+                record(failure)
+            }
+            val superseded = attemptFailure == null
+            // A refusal keeps its earned wait even if a wake arrived mid-attempt.
+            val skipsBackoff = superseded ||
+                (retryWithoutBackoff && policy.accepts(DeviceSocketReconnectPolicy.WakeSignal.CONNECTIVITY_RESTORED))
+            val earned = if (skipsBackoff) 0 else policy.retryDelayMs(randomUnit())
+            wakes.tryReceive()
+            phase = Phase.WAITING
+            earned
+        }
+        var deadline = nowMs() + max(backoff, synchronized(lifecycleLock) { policy.budgetDelayMs(nowMs()) })
+        while (true) {
+            val remaining = deadline - nowMs()
+            if (remaining <= 0) return
+            withTimeoutOrNull(remaining) { wakes.receive() } ?: return
+            deadline = minOf(deadline, nowMs() + synchronized(lifecycleLock) { policy.budgetDelayMs(nowMs()) })
+        }
+    }
+
+    private fun handlePath(path: NetworkPathSnapshot) {
+        var changed = false
+        val restored = synchronized(lifecycleLock) {
+            if (loop == null) return
+            val transition = path.transitionFrom(currentPath)
+            currentPath = path
+            // A connected socket stays as it is on LOST: only the socket itself can say the
+            // session ended, and a brief loss may not end it.
+            if (_state.value is ConnectionState.Reconnecting) publishReconnecting()
+            if (transition != NetworkPathSnapshot.Transition.RESTORED) {
+                changed = transition != NetworkPathSnapshot.Transition.UNCHANGED
+                false
+            } else {
+                changed = true
+                if (!isForeground) restoredWhileBackgrounded = true
+                isForeground
+            }
+        }
+        if (changed) {
+            // What was out of reach on the old network says nothing about this one.
+            directRoute?.hintsMayBeReachable()
+            onRouteEvent(RouteEvent.NETWORK_CHANGED)
+        }
+        if (restored) wake(DeviceSocketReconnectPolicy.WakeSignal.CONNECTIVITY_RESTORED)
+    }
+
+    /**
+     * Asks an open socket to answer. The gateway answers every command with a response that
+     * carries its id, whatever the command, so any response to this one proves the connection
+     * still carries traffic both ways. One question at a time per connection.
+     */
+    private fun probeOpenSocket() {
+        val (ws, id, generation) = synchronized(lifecycleLock) {
+            if (loop?.isActive != true || phase != Phase.CONNECTED) return
+            if (probeId != null && probeGeneration == connectionGeneration) return
+            val ws = activeWs ?: return
+            val id = UUID.randomUUID().toString()
+            probeId = id
+            probeGeneration = connectionGeneration
+            Triple(ws, id, connectionGeneration)
+        }
+        val frame = buildJsonObject {
+            put("kind", "command")
+            put("id", id)
+            put("type", "ping")
+            putJsonObject("payload") {}
+        }
+        val sent = ws.send(OmnesisJson.encodeToString(JsonObject.serializer(), frame))
+        val timer = scope.launch {
+            if (sent) delay(policy.limits.probeTimeoutMs)
+            val unanswered = synchronized(lifecycleLock) {
+                val current = probeId == id && connectionGeneration == generation
+                if (current) probeId = null
+                current
+            }
+            if (unanswered) recoverAfterInterruption()
+        }
+        synchronized(lifecycleLock) {
+            if (probeId == id) probeTimer = timer else timer.cancel()
+        }
+    }
+
+    /** Called under lifecycleLock when a response names the pending liveness question. */
+    private fun probeAnswered() {
+        probeId = null
+        probeTimer?.cancel()
+        probeTimer = null
+    }
+
+    private fun wake(signal: DeviceSocketReconnectPolicy.WakeSignal) {
+        if (synchronized(lifecycleLock) { loop != null && phase == Phase.CONNECTED }) {
+            probeOpenSocket()
+            return
+        }
+        val stale = synchronized(lifecycleLock) {
+            if (loop == null || phase == Phase.CONNECTED || !policy.accepts(signal)) return
+            if (signal == DeviceSocketReconnectPolicy.WakeSignal.CONNECTIVITY_RESTORED) {
+                policy.connectivityRestored()
+                failedAttemptsOnNetwork = 0
+                if (_state.value is ConnectionState.Reconnecting) publishReconnecting()
+            }
+            when (phase) {
+                Phase.WAITING -> {
+                    wakes.trySend(Unit)
+                    null
+                }
+
+                Phase.ATTEMPTING -> {
+                    // The attempt may have started on the network that is now gone, or just
+                    // ahead of this signal as a backoff fell due on resume.
+                    retryWithoutBackoff = true
+                    if (nowMs() - attemptStartedAtMs >= policy.limits.supersedeInFlightAfterMs) {
+                        attemptFailure = null
+                        connectionGeneration += 1
+                        val replaced = activeWs
+                        activeWs = null
+                        attemptEnded?.complete(Unit)
+                        replaced
+                    } else {
+                        null
+                    }
+                }
+
+                // The attempt has ended and the run loop is about to read its outcome.
+                else -> {
+                    retryWithoutBackoff = true
+                    null
+                }
+            }
+        }
+        stale?.cancel()
+    }
+
+    /**
+     * Records why the connection is over. The first reason wins: a timeout or a hello refusal
+     * cancels the socket after naming itself, and that cancellation then calls back. Leaving
+     * [Phase.ATTEMPTING] here keeps a wake from replacing an attempt whose outcome is known.
+     */
+    private fun endAttempt(failure: DeviceSocketAttemptFailure) {
+        attemptFailure = attemptFailure ?: failure
+        phase = Phase.IDLE
+    }
+
+    /**
+     * A first connection shows its progress. After a failure the state keeps saying what is wrong
+     * through each retry, so the UI does not flicker back to "connecting" every time one starts.
+     */
+    private fun publishAttemptProgress(state: ConnectionState) {
+        if (policy.lastFailure == null) _state.value = state
+    }
+
+    private fun record(failure: DeviceSocketAttemptFailure) {
+        when (failure) {
+            is DeviceSocketAttemptFailure.Network -> noteTemporaryFailure(failure.detail)
+            is DeviceSocketAttemptFailure.Server ->
+                noteTemporaryFailure("The gateway answered with status ${failure.status}.")
+            DeviceSocketAttemptFailure.RateLimited ->
+                noteTemporaryFailure("The gateway is limiting connection attempts.")
+            is DeviceSocketAttemptFailure.Trust ->
+                _state.value = ConnectionState.Failed(FailureKind.CERTIFICATE, failure.detail)
+            is DeviceSocketAttemptFailure.Authentication ->
+                _state.value = ConnectionState.Failed(FailureKind.AUTHENTICATION, failure.detail)
+            is DeviceSocketAttemptFailure.Incompatible ->
+                _state.value = ConnectionState.Failed(FailureKind.INCOMPATIBLE, failure.detail)
+        }
+    }
+
+    private fun noteTemporaryFailure(detail: String) {
+        lastConnectionError = detail
+        if (currentPath?.isUsable != false) failedAttemptsOnNetwork += 1
+        publishReconnecting()
+    }
+
+    private fun publishReconnecting() {
+        val network = when (currentPath?.isUsable) {
+            true -> NetworkAvailability.AVAILABLE
+            false -> NetworkAvailability.UNAVAILABLE
+            null -> NetworkAvailability.UNKNOWN
+        }
+        _state.value = ConnectionState.Reconnecting(network, lastConnectionError, failedAttemptsOnNetwork)
     }
 
     /**
@@ -199,6 +596,8 @@ class DeviceSocket(
         ended: CompletableDeferred<Unit>,
         generation: Long,
     ) = object : WebSocketListener() {
+        private val helloId = UUID.randomUUID().toString()
+
         override fun onOpen(webSocket: WebSocket, response: Response) {
             // The callback may beat newWebSocket() returning, or arrive after
             // stop() cancelled this generation. The generation guard handles
@@ -206,7 +605,7 @@ class DeviceSocket(
             val accepted = synchronized(lifecycleLock) {
                 if (connectionGeneration == generation && loop?.isActive == true) {
                     activeWs = webSocket
-                    _state.value = ConnectionState.Authenticating
+                    publishAttemptProgress(ConnectionState.Authenticating)
                     true
                 } else {
                     false
@@ -216,11 +615,9 @@ class DeviceSocket(
                 webSocket.cancel()
                 return
             }
-            val id = UUID.randomUUID().toString()
-            helloId = id
             val hello = buildJsonObject {
                 put("kind", "command")
-                put("id", id)
+                put("id", helloId)
                 put("type", "hello")
                 putJsonObject("payload") {
                     put("capabilities", OmnesisJson.encodeToJsonElement(DeviceCapabilities.serializer(), capabilities))
@@ -231,10 +628,12 @@ class DeviceSocket(
         }
 
         override fun onMessage(webSocket: WebSocket, text: String) {
-            val current = synchronized(lifecycleLock) {
-                connectionGeneration == generation && activeWs === webSocket
+            synchronized(lifecycleLock) {
+                if (connectionGeneration == generation && activeWs === webSocket && loop?.isActive == true &&
+                    !ended.isCompleted && (phase == Phase.ATTEMPTING || phase == Phase.CONNECTED)) {
+                    handleFrame(webSocket, text, helloId)
+                }
             }
-            if (current) handleFrame(webSocket, text)
         }
 
         override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
@@ -243,46 +642,81 @@ class DeviceSocket(
 
         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
             synchronized(lifecycleLock) {
-                if (connectionGeneration == generation && activeWs === webSocket) activeWs = null
+                if (connectionGeneration == generation) {
+                    if (activeWs === webSocket) activeWs = null
+                    endAttempt(DeviceSocketAttemptFailure.Network("The gateway closed the connection (code $code)."))
+                }
             }
             if (!ended.isCompleted) ended.complete(Unit)
         }
 
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
             synchronized(lifecycleLock) {
-                if (connectionGeneration == generation && activeWs === webSocket) {
-                    activeWs = null
-                    _state.value = ConnectionState.Failed(t.message ?: "websocket failure")
+                if (connectionGeneration == generation) {
+                    if (activeWs === webSocket) activeWs = null
+                    endAttempt(
+                        DeviceSocketAttemptFailure.fromTransport(
+                            t,
+                            response?.code,
+                            helloCompleted = phase == Phase.CONNECTED,
+                        ),
+                    )
                 }
             }
             if (!ended.isCompleted) ended.complete(Unit)
         }
     }
 
-    private fun handleFrame(webSocket: WebSocket, text: String) {
+    private fun handleFrame(webSocket: WebSocket, text: String, helloId: String) {
         val obj = runCatching { OmnesisJson.parseToJsonElement(text).jsonObject }.getOrNull() ?: return
-        when (obj["kind"]?.jsonPrimitive?.contentOrNull) {
+        val kind = obj["kind"]?.jsonPrimitive?.contentOrNull
+        if (kind != "response" && phase != Phase.CONNECTED) return
+        when (kind) {
             "response" -> {
+                val answered = obj["correlationId"]?.jsonPrimitive?.contentOrNull
+                if (answered != null && answered == probeId) {
+                    // Any answer will do, an error included: the connection carried it.
+                    probeAnswered()
+                    return
+                }
+                if (phase != Phase.ATTEMPTING) return
                 if (obj["correlationId"]?.jsonPrimitive?.contentOrNull != helloId) return
                 val ok = obj["ok"]?.jsonPrimitive?.booleanOrNull ?: false
                 if (ok) {
-                    val result = obj["result"]?.jsonObject
+                    val result = obj["result"] as? JsonObject
                     synchronized(lifecycleLock) {
                         if (activeWs !== webSocket) return
-                        attempt = 0
+                        if (expectedDeviceId != null && (result?.get("deviceId") as? JsonPrimitive)?.contentOrNull != expectedDeviceId) {
+                            endAttempt(DeviceSocketAttemptFailure.Authentication("Gateway returned a different device identity"))
+                            attemptEnded?.complete(Unit)
+                            webSocket.cancel()
+                            return
+                        }
+                        policy.recordConnected()
+                        failedAttemptsOnNetwork = 0
+                        lastConnectionError = null
+                        retryWithoutBackoff = false
+                        phase = Phase.CONNECTED
                         _state.value = ConnectionState.Connected(
                             deviceId = result?.get("deviceId")?.jsonPrimitive?.contentOrNull.orEmpty(),
                             deviceName = result?.get("deviceName")?.jsonPrimitive?.contentOrNull.orEmpty(),
+                            connectionPath = directRoute?.connectionPath?.value,
                             scopes = result?.get("scopes")?.jsonArray
                                 ?.mapNotNull { it.jsonPrimitive.contentOrNull } ?: emptyList(),
                         )
                     }
+                    directRoute?.connectionPath?.value?.takeIf { it != GatewayConnectionPath.RECONNECTING }?.let { path ->
+                        val moved = synchronized(lifecycleLock) { (lastConnectedPath != null && lastConnectedPath != path).also { lastConnectedPath = path } }
+                        if (moved) onRouteEvent(RouteEvent.PATH_CHANGED)
+                        sendEvent("connection.path", buildJsonObject { put("path", if (path == GatewayConnectionPath.LOCAL) "local" else "relay") })
+                    }
                 } else {
                     val msg = obj["error"]?.jsonObject?.get("message")
                         ?.jsonPrimitive?.contentOrNull ?: "authentication failed"
+                    val code = obj["error"]?.jsonObject?.get("code")?.jsonPrimitive?.contentOrNull
                     synchronized(lifecycleLock) {
                         if (activeWs !== webSocket) return
-                        _state.value = ConnectionState.Failed(msg)
+                        endAttempt(DeviceSocketAttemptFailure.fromHello(code, msg))
                     }
                     webSocket.cancel()
                 }
@@ -368,12 +802,6 @@ class DeviceSocket(
         return base.newBuilder().addPathSegment("device").addPathSegment("ws").build().toString()
     }
 
-    private fun backoffDelayMs(attempt: Int): Long {
-        val base = minOf(1000L * (1L shl minOf(attempt, 5)), 30_000L)
-        val jitter = Random.nextLong(0, (base / 4) + 1)
-        return base + jitter
-    }
-
     companion object {
         /**
          * Wire protocol version this client speaks. Must match the gateway's
@@ -385,6 +813,8 @@ class DeviceSocket(
          */
         const val PROTOCOL_VERSION = 1 // PARITY:device-ws-protocol-version
 
+        private const val LOG_TAG = "Omnesis"
         private const val HANDSHAKE_TIMEOUT_MS = 30_000L
+        private const val HANDSHAKE_TIMEOUT_MESSAGE = "The gateway didn't answer in time."
     }
 }

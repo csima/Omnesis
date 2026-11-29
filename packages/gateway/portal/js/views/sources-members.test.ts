@@ -11,12 +11,15 @@ import {
   buildMemberLines,
   memberDetachBody,
   wholeSourceRemovalBody,
-  resyncChoices,
   resyncNote,
   syncNotesReducer,
   syncTargetNote,
   // @ts-expect-error — sibling .js module, no .d.ts in the portal tree.
 } from "./sources.js";
+import {
+  resyncChoices,
+  // @ts-expect-error — sibling .js module, no .d.ts in the portal tree.
+} from "../lib/resync-options.js";
 import {
   joinCandidates,
   // @ts-expect-error — sibling .js module, no .d.ts in the portal tree.
@@ -401,6 +404,20 @@ describe("resyncNote", () => {
     );
   });
 
+  test("says an in-place resync deleted nothing, whatever it was scoped to", () => {
+    for (const scope of ["source", "stream", "cursor"]) {
+      expect(
+        resyncNote({ ok: true, mode: "in-place", scope, deviceIds: [mini.id] }, deviceById),
+      ).toBe("Resync sent to Studio-Mini; nothing was deleted");
+    }
+    expect(
+      resyncNote(
+        { ok: true, mode: "from-scratch", scope: "source", deviceIds: [mini.id] },
+        deviceById,
+      ),
+    ).toBe("Resync sent to Studio-Mini");
+  });
+
   test("a resync nobody was online to take is queued, not sent", () => {
     expect(resyncNote({ ok: true, scope: "source", deviceIds: [] }, deviceById)).toBe(
       "Resync queued; no member is online",
@@ -535,4 +552,13 @@ describe("source removal consequences", () => {
     const body = wholeSourceRemovalBody({ id: "notes:local", pushBased: true });
     for (const text of ["every device", "offline members", "background", "Re-add is blocked", "retained backups", "exported copies", "not physical secure erasure"]) expect(body).toContain(text);
   });
+});
+
+test("retained history never becomes an active device line or inherits its old error", () => {
+  const source = { deviceId: "retired", members: ["retired", laptop.id], archivedDevices: [{ deviceId: "retired", name: "Old notebook" }] };
+  const status = { members: [{ deviceId: "retired", state: "error" }, { deviceId: laptop.id, state: "synced" }] };
+  const lines = buildMemberLines(source, deviceById, status, NOW);
+  expect(lines).toHaveLength(1);
+  expect(lines[0].deviceId).toBe(laptop.id);
+  expect(buildMemberLines({ ...source, archived: true }, deviceById, status, NOW)).toEqual([]);
 });

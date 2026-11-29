@@ -27,7 +27,8 @@
 
 import { existsSync, renameSync, statSync, unlinkSync } from "node:fs";
 import { availableParallelism } from "node:os";
-import { createLogger } from "@omnesis/core";
+import { dirname } from "node:path";
+import { createLogger, fsyncDirSync, fsyncFileSync } from "@omnesis/core";
 import usearch from "usearch";
 
 import { shrinkPageCacheForScan } from "./scan-page-cache.js";
@@ -88,11 +89,15 @@ type BackfillOptions = {
   checkpointIntervalMs?: number;
   /** Fired after each checkpoint save, including the final one. */
   onCheckpoint?: () => void;
+  /** Capacity admission may prohibit rewriting a graph even when a build must stop. */
+  canCheckpoint?: () => boolean;
   /**
    * Checked after every page. True stops the build after a checkpoint, so
    * the caller can release the graph's memory and resume on a later start.
    */
   shouldStop?: () => boolean;
+  /** Awaited between pages by the cooperative build, after it has yielded. */
+  betweenPages?: () => Promise<void>;
 };
 
 /** `skipped`: the graph already matched; `stopped`: `shouldStop` ended it early. */
@@ -132,8 +137,8 @@ function createIndex(dimensions: number, encoding: VectorEncoding): InstanceType
  * structurally corrupt file makes the native `load()` *abort the whole
  * process* (`free(): corrupted unsorted chunks`, SIGABRT) rather than throw a
  * catchable error, so no in-process try/catch can recover. Isolating the load
- * in a subprocess lets the parent observe the abort as a signal / non-zero
- * exit and quarantine the file (see `quarantineCorruptUsearch`).
+ * in a subprocess lets the parent observe the abort as a signal and quarantine
+ * the file (see `quarantineCorruptUsearch`).
  *
  * Uses the same HNSW parameters as every other handle so the load path is
  * identical to what the worker's write handle does at boot. Throws on a
@@ -144,30 +149,39 @@ export function validateUsearchFile(
   path: string,
   dimensions: number,
   encoding: VectorEncoding = VECTOR_ENCODING,
+  beforeNativeOpen?: () => void,
 ): void {
-  // Map before loading: view() bounds the declared vector matrix against the
-  // file length, whereas load() allocates from its untrusted row/column counts
-  // first. Even a tiny garbage file can exhaust memory on the allocating path.
-  // The reader's search probe also catches graph corruption that only trips
-  // lazy traversal (such as "Linking to missing level"). Native failures still
-  // require subprocess isolation; a mapped view is not a complete validator.
+  // Mapping bounds the untrusted vector matrix before the allocating loader
+  // runs. The constructor is independent of the file and precedes the trusted
+  // native-open boundary the validation subprocess reports to its parent.
   const viewer = createIndex(dimensions, encoding);
-  viewer.view(path);
-  const viewed = viewer.dimensions();
-  if (viewed !== dimensions) {
-    throw new Error(`usearch file dimension ${viewed} != expected ${dimensions}`);
-  }
-  if (viewer.size() > 0) {
-    viewer.search(new Float32Array(dimensions), 1, 0);
-  }
+  let loader: InstanceType<typeof Index> | undefined;
+  try {
+    beforeNativeOpen?.();
+    viewer.view(path);
+    const viewed = viewer.dimensions();
+    if (viewed !== dimensions) {
+      throw new Error(`usearch file dimension ${viewed} != expected ${dimensions}`);
+    }
+    if (viewer.size() > 0) viewer.search(new Float32Array(dimensions), 1, 0);
 
-  // Also exercise the write handle's full deserialize path: a successful
-  // reader probe alone does not prove that a writable index can be loaded.
-  const loader = createIndex(dimensions, encoding);
-  loader.load(path);
-  const loaded = loader.dimensions();
-  if (loaded !== dimensions) {
-    throw new Error(`usearch file dimension ${loaded} != expected ${dimensions}`);
+    // Exercise the write handle's deserialize path as well as mapped reads.
+    loader = createIndex(dimensions, encoding);
+    loader.load(path);
+    const loaded = loader.dimensions();
+    if (loaded !== dimensions) {
+      throw new Error(`usearch file dimension ${loaded} != expected ${dimensions}`);
+    }
+  } finally {
+    // The rebuilt Windows binding releases native allocations and mappings
+    // before the subprocess may report that validation completed safely.
+    if (process.platform === "win32") {
+      try {
+        loader?.reset();
+      } finally {
+        viewer.reset();
+      }
+    }
   }
 }
 
@@ -246,7 +260,8 @@ export class UsearchWriteHandle {
    */
   release(): void {
     if (this.detached) return;
-    if (existsSync(this.path)) this.index.view(this.path);
+    if (process.platform === "win32") this.index.reset();
+    else if (existsSync(this.path)) this.index.view(this.path);
     this.index = createIndex(this.dimensions, this.encoding);
     this.detached = true;
     this.dirty = false;
@@ -291,7 +306,11 @@ export class UsearchWriteHandle {
     this.onSaved = cb;
   }
 
-  save(): void {
+  /**
+   * Persist the graph. `durable: false` skips the syncs, for a checkpoint whose
+   * loss costs nothing because the caller can rebuild the file.
+   */
+  save({ durable = true }: { durable?: boolean } = {}): void {
     if (this.detached || !this.dirty) return;
     // Atomic save: write to a temp file then rename. The reader thread
     // mmap-views the file — a non-atomic save would expose a partially-
@@ -299,10 +318,19 @@ export class UsearchWriteHandle {
     // HNSW graph traversal. This writes only the plaintext working copy; on
     // an encrypted install the gateway's shutdown re-materialises the durable
     // `index.usearch.enc` from it (see the boot/shutdown flow in `index.ts`).
+    // The syncs extend that atomicity to a power loss: without them the rename
+    // can reach the disk before the file's contents, leaving a torn graph that
+    // `usearch_saved_seq` would still vouch for.
     const tmp = `${this.path}.tmp`;
     this.index.save(tmp);
     try {
-      renameSync(tmp, this.path);
+      if (durable) fsyncFileSync(tmp);
+      if (process.platform === "win32") {
+        // POSIX replacement keeps the reader's old mmap alive until it refreshes.
+        usearch.atomicReplaceFile(tmp, this.path);
+      } else {
+        renameSync(tmp, this.path);
+      }
     } catch (err) {
       try {
         unlinkSync(tmp);
@@ -311,6 +339,7 @@ export class UsearchWriteHandle {
       }
       throw err;
     }
+    if (durable) fsyncDirSync(dirname(this.path));
     this.dirty = false;
     // The on-disk graph is now committed; let the worker record the seq it
     // reflects. Runs AFTER the atomic rename so the stamp can never claim more
@@ -327,6 +356,7 @@ export class UsearchWriteHandle {
   }
 
   clear(): void {
+    if (process.platform === "win32") this.index.reset();
     try {
       unlinkSync(this.path);
     } catch {
@@ -365,7 +395,7 @@ export class UsearchWriteHandle {
     db: Database.Database,
     opts?: BackfillOptions,
   ): Promise<GraphBuildOutcome> {
-    return drainCooperatively(this.backfillFromDbBatches(db, opts));
+    return drainCooperatively(this.backfillFromDbBatches(db, opts), opts?.betweenPages);
   }
 
   /**
@@ -444,10 +474,12 @@ export class UsearchWriteHandle {
     return "complete";
   }
 
-  private checkpoint(opts?: BackfillOptions): void {
+  private checkpoint(opts?: BackfillOptions): boolean {
+    if (opts?.canCheckpoint && !opts.canCheckpoint()) return false;
     this.dirty = true;
     this.save();
     opts?.onCheckpoint?.();
+    return true;
   }
 
   private *backfillFromDbBatches(
@@ -573,9 +605,9 @@ export class UsearchWriteHandle {
       opts?.onProgress?.(totalInDb > 0 ? Math.min((resumedWith + added) / totalInDb, 1) : 1);
       if (opts?.shouldStop?.()) {
         restorePageCache();
-        this.checkpoint(opts);
+        const checkpointed = this.checkpoint(opts);
         log.info(
-          `HNSW backfill stopped after rowid ${lastRowid}: ${resumedWith + added}/${totalInDb} vectors saved for the next start`,
+          `HNSW backfill stopped after rowid ${lastRowid}: ${resumedWith + added}/${totalInDb} vectors ${checkpointed ? "saved for the next start" : "kept in memory until storage recovers"}`,
         );
         return "stopped";
       }
@@ -615,11 +647,18 @@ function drain<T>(steps: Generator<void, T, void>): T {
   }
 }
 
-async function drainCooperatively<T>(steps: Generator<void, T, void>): Promise<T> {
+async function drainCooperatively<T>(
+  steps: Generator<void, T, void>,
+  betweenSteps?: () => Promise<void>,
+): Promise<T> {
   for (;;) {
     const step = steps.next();
-    if (step.done) return step.value;
+    // A completed step can still contain a long native count or checkpoint.
+    // Let queued capacity updates run before the caller checks its lease,
+    // including when an already complete graph never yielded a build page.
     await new Promise<void>((resolve) => setImmediate(resolve));
+    if (step.done) return step.value;
+    if (betweenSteps) await betweenSteps();
   }
 }
 
@@ -773,9 +812,12 @@ export class UsearchReadHandle implements VectorReadSource {
   }
 
   close(): void {
-    // The upstream JS binding exposes no explicit disposal method. Re-views
-    // are released deterministically by reusing this.index; final shutdown
-    // still relies on the native wrapper's destructor with the process/isolate.
+    // Windows holds a delete-shared native file handle for the life of the
+    // view. Release it before retiring generations or purging plaintext.
+    if (process.platform === "win32") {
+      this.index.reset();
+      this.viewedSignature = null;
+    }
   }
 
   size(): number {

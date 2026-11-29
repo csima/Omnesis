@@ -3,6 +3,8 @@
 
 import { randomUUID } from "node:crypto";
 import { existsSync, unlinkSync } from "node:fs";
+import { join as fixtureJoin } from "node:path";
+import { tmpdir as fixtureTmpdir } from "node:os";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { makeCommand, PROTOCOL_VERSION, type WsResponse } from "@omnesis/core";
 import {
@@ -15,7 +17,7 @@ import {
   type DeviceCapability,
   type DeviceId,
 } from "@omnesis/types";
-import { createDatabase } from "../../db.js";
+import { createFreshTestDatabase } from "../../testing/fresh-database.js";
 import {
   createDevice,
   createPairing,
@@ -27,6 +29,7 @@ import { directWriteGate, type WriteGate } from "../../write-gate.js";
 import { DeviceWsServer } from "../../ws.js";
 import { createSubscription } from "../../subscriptions/store-mutations.js";
 import { PairingService, type PairingServiceDeps } from "./PairingService.js";
+import type { createDatabase } from "../../db.js";
 import type { CreateSubscriptionMutation } from "../../subscriptions/store-types.js";
 
 const openClawCapabilities: DeviceCapability = {
@@ -44,11 +47,12 @@ let dbPath: string;
 let db: ReturnType<typeof createDatabase>;
 
 beforeEach(() => {
-  dbPath = `/tmp/omnesis-pairing-service-test-${randomUUID()}.db`;
-  db = createDatabase(dbPath);
+  dbPath = fixtureJoin(fixtureTmpdir(), `omnesis-pairing-service-test-${randomUUID()}.db`);
+  db = createFreshTestDatabase(dbPath);
 });
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   db.close();
   for (const suffix of ["", "-wal", "-shm", "-journal"]) {
     if (existsSync(dbPath + suffix)) unlinkSync(dbPath + suffix);
@@ -819,5 +823,63 @@ describe("PairingService", () => {
         }),
       ).toMatchObject({ outcome: "invalid" });
     });
+  });
+});
+
+describe("PairingService join announcements", () => {
+  test.each([
+    ["an approved sign-in", { method: "approved" as const, devicePublicKey: "approved-key" }],
+    ["a code an administrator minted", undefined],
+  ])("%s is not announced", async (_label, enrollment) => {
+    const joined = vi.fn();
+    const pending = createPairing(db, {
+      kind: "cli",
+      scopes: [SCOPE_READ],
+      ...(enrollment ? { enrollment } : {}),
+    });
+    const result = await makeService({ onDeviceJoined: joined }).redeem({
+      pairingCode: pending.pairingCode,
+      capabilities: { suggestedName: `cli-${pending.pairingCode}` },
+    });
+    expect(result.outcome).toBe("paired-device");
+    expect(joined).not.toHaveBeenCalled();
+  });
+
+  test("an automatic join is announced once, and a replay is not announced again", async () => {
+    const joined = vi.fn();
+    const service = makeService({ onDeviceJoined: joined });
+    const pending = createPairing(db, {
+      kind: "cli",
+      scopes: [SCOPE_READ],
+      enrollment: { method: "automatic", signIn: "google", devicePublicKey: "automatic-key" },
+    });
+    const input = {
+      pairingCode: pending.pairingCode,
+      capabilities: { suggestedName: "Fresh laptop" },
+      idempotencyKey: "k".repeat(43),
+    };
+    const first = await service.redeem(input);
+    if (first.outcome !== "paired-device") throw new Error(first.outcome);
+    await service.redeem(input);
+    expect(joined).toHaveBeenCalledExactlyOnceWith({
+      deviceId: first.device.id,
+      name: "Fresh laptop",
+      kind: "cli",
+      signIn: "google",
+    });
+  });
+
+  test("a failing announcement does not lose the credential", async () => {
+    const pending = createPairing(db, {
+      kind: "cli",
+      scopes: [SCOPE_READ],
+      enrollment: { method: "automatic", devicePublicKey: "throwing-key" },
+    });
+    const result = await makeService({
+      onDeviceJoined: () => {
+        throw new Error("Synthetic notifier failure");
+      },
+    }).redeem({ pairingCode: pending.pairingCode, capabilities: {} });
+    expect(result.outcome).toBe("paired-device");
   });
 });

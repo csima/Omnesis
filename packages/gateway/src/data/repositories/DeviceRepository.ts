@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Adrien Conrath
 
 import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from "node:crypto";
-import { createLogger } from "@omnesis/core";
+import { createLogger, isTailscaleNodeIdentity } from "@omnesis/core";
 import {
   DeviceId,
   SourceType,
@@ -16,6 +16,9 @@ import {
   writeScope,
   type ApnsRegistration,
   type DeviceCapability,
+  type DeviceEnrollment,
+  type DeviceEnrollmentMethod,
+  type DeviceEnrollmentSignIn,
   type DeviceKind,
   type DeviceRecord,
   type FcmRegistration,
@@ -27,7 +30,11 @@ import {
   type SourceId,
   type TokenId,
 } from "@omnesis/types";
-import { devicesCapabilitiesCodec, devicePairingsScopesCodec } from "../json-columns.js";
+import {
+  devicesCapabilitiesCodec,
+  devicePairingsScopesCodec,
+  tokensScopesCodec,
+} from "../json-columns.js";
 import { markPeopleGraphDirty } from "../DirtyMarks.js";
 import { putPairedIntegrationOnLevel } from "../../access/store-levels.js";
 import { extendUnanimousMemberConfigContracts } from "./SourceMemberConfigContractRepository.js";
@@ -204,7 +211,9 @@ export function createDevice(
  * and `sources.device_id` are kept as well: the sources go dormant, and a
  * re-pair finds them still attached. Principal credentials whose execution
  * identity is this device are revoked in the same transaction, so an agent
- * unpair also ends that installation's corpus access. Returns false when the
+ * unpair also ends that installation's corpus access. The device key it
+ * signed in with, if any, is remembered as revoked: signing in with it again
+ * waits for the owner, whatever the enrollment policy. Returns false when the
  * device doesn't exist.
  */
 export function revokeDevice(db: Db, id: DeviceId): boolean {
@@ -232,6 +241,7 @@ export function revokeDevice(db: Db, id: DeviceId): boolean {
               update_detail = NULL, update_state_at = NULL
         WHERE id = ?`,
     ).run(revokedAt, id);
+    holdDeviceKey(db, id, revokedAt);
     // An integration-bound principal credential is meaningful only while its
     // operational device is trusted. Revocation and deletion must therefore
     // have the same effect on corpus authority.
@@ -244,6 +254,43 @@ export function revokeDevice(db: Db, id: DeviceId): boolean {
     return true;
   });
   return tx.immediate();
+}
+
+/**
+ * Remember the device key a row signed in with as revoked. Only an approval by
+ * a person releases it (`writeEnrolledDevice`); deleting the row does not.
+ */
+function holdDeviceKey(db: Db, id: DeviceId, revokedAt: number): void {
+  db.prepare(
+    `INSERT INTO revoked_device_keys (public_key, revoked_at)
+       SELECT enrollment_public_key, ? FROM devices
+        WHERE id = ? AND enrollment_public_key IS NOT NULL
+     ON CONFLICT(public_key) DO NOTHING`,
+  ).run(revokedAt, id);
+}
+
+/**
+ * Whether the owner revoked or forgot a device that signed in with this key
+ * and has not approved it since. Such a key never joins automatically.
+ */
+export function isRevokedDeviceKey(db: Db, devicePublicKey: string): boolean {
+  return (
+    db
+      .prepare<[string], { found: number }>(
+        "SELECT 1 AS found FROM revoked_device_keys WHERE public_key = ?",
+      )
+      .get(devicePublicKey) !== undefined
+  );
+}
+
+/** The live devices that joined by signing in with this trusted sign-in. */
+export function devicesJoinedWithSignIn(db: Db, signInId: string): DeviceId[] {
+  return db
+    .prepare<[string], { id: string }>(
+      "SELECT id FROM devices WHERE enrollment_sign_in_id = ? AND revoked_at IS NULL ORDER BY id",
+    )
+    .all(signInId)
+    .map((row) => DeviceId(row.id));
 }
 
 interface DeviceRow {
@@ -278,6 +325,11 @@ interface DeviceRow {
   update_state: string | null;
   update_detail: string | null;
   update_state_at: number | null;
+  enrollment_public_key: string | null;
+  enrollment_method: string | null;
+  enrollment_sign_in: string | null;
+  enrollment_sign_in_id: string | null;
+  enrolled_at: number | null;
 }
 
 const DEVICE_SELECT_COLS =
@@ -287,11 +339,14 @@ const DEVICE_SELECT_COLS =
   "relay_consent_app_id, relay_consented_at, " +
   "notification_delivery_health, notification_delivery_health_updated_at, " +
   "version, version_seen_at, protocol_version, " +
-  "desired_version, update_state, update_detail, update_state_at";
+  "desired_version, update_state, update_detail, update_state_at, " +
+  "enrollment_public_key, enrollment_method, enrollment_sign_in, enrollment_sign_in_id, enrolled_at";
 
 export function getDevice(db: Db, id: DeviceId): DeviceRecord | null {
   const row = db
-    .prepare<[string], DeviceRow>(`SELECT ${DEVICE_SELECT_COLS} FROM devices WHERE id = ?`)
+    .prepare<[string], DeviceRow>(
+      `SELECT ${DEVICE_SELECT_COLS} FROM devices WHERE id = ? AND NOT EXISTS (SELECT 1 FROM forgotten_devices f WHERE f.device_id = devices.id)`,
+    )
     .get(id);
   if (!row) return null;
   return rowToDevice(row);
@@ -299,7 +354,9 @@ export function getDevice(db: Db, id: DeviceId): DeviceRecord | null {
 
 export function findDeviceByName(db: Db, name: string): DeviceRecord | null {
   const row = db
-    .prepare<[string], DeviceRow>(`SELECT ${DEVICE_SELECT_COLS} FROM devices WHERE name = ?`)
+    .prepare<[string], DeviceRow>(
+      `SELECT ${DEVICE_SELECT_COLS} FROM devices WHERE name = ? AND NOT EXISTS (SELECT 1 FROM forgotten_devices f WHERE f.device_id = devices.id)`,
+    )
     .get(name);
   return row ? rowToDevice(row) : null;
 }
@@ -322,7 +379,7 @@ export function findDeviceByInstallId(
 ): DeviceRecord | null {
   const row = db
     .prepare<[string, string], DeviceRow>(
-      `SELECT ${DEVICE_SELECT_COLS} FROM devices WHERE kind = ? AND install_id = ?`,
+      `SELECT ${DEVICE_SELECT_COLS} FROM devices WHERE kind = ? AND install_id = ? AND NOT EXISTS (SELECT 1 FROM forgotten_devices f WHERE f.device_id = devices.id)`,
     )
     .get(kind, installId);
   return row ? rowToDevice(row) : null;
@@ -362,7 +419,8 @@ export function renameDevice(db: Db, id: DeviceId, name: string): RenameDeviceRe
  * collisions must be rejected at the call site before we get here. The
  * client's install identity, when it sends one, moves onto this row: any
  * other row of the kind that carried it (a stale remembered device id, a
- * restored backup) releases it.
+ * restored backup) releases it. The row's enrollment record goes too: its holder
+ * has not proven the old device key, so the key cannot speak for it any more.
  */
 export function replaceDeviceForRepair(
   db: Db,
@@ -389,7 +447,7 @@ export function replaceDeviceForRepair(
         "SELECT install_id, access_level_id FROM devices WHERE id = ?",
       )
       .get(oldId);
-    if (!exists) throw new Error(`Device not found: ${oldId}`);
+    if (!exists || !getDevice(db, oldId)) throw new Error(`Device not found: ${oldId}`);
     // Existing live sockets authenticated with these credentials may finish
     // their current frame, but cannot reconnect; the caller only selects an
     // offline row for repair.
@@ -412,7 +470,9 @@ export function replaceDeviceForRepair(
               notification_delivery_health_updated_at = NULL,
               version = ?, version_seen_at = ?, protocol_version = NULL,
               desired_version = NULL, update_state = NULL,
-              update_detail = NULL, update_state_at = NULL
+              update_detail = NULL, update_state_at = NULL,
+              enrollment_public_key = NULL, enrollment_method = NULL,
+              enrollment_sign_in = NULL, enrollment_sign_in_id = NULL, enrolled_at = NULL
         WHERE id = ?`,
     ).run(
       opts.name,
@@ -462,7 +522,9 @@ export function replaceDeviceForRepair(
 
 export function listDevices(db: Db): DeviceRecord[] {
   return db
-    .prepare<[], DeviceRow>(`SELECT ${DEVICE_SELECT_COLS} FROM devices ORDER BY paired_at ASC`)
+    .prepare<[], DeviceRow>(
+      `SELECT ${DEVICE_SELECT_COLS} FROM devices WHERE NOT EXISTS (SELECT 1 FROM forgotten_devices f WHERE f.device_id = devices.id) ORDER BY paired_at ASC`,
+    )
     .all()
     .map(rowToDevice);
 }
@@ -474,6 +536,8 @@ export function listDevices(db: Db): DeviceRecord[] {
  */
 export function deleteDevice(db: Db, id: DeviceId): boolean {
   return db.transaction(() => {
+    // Forgetting a device is at least as final as revoking it.
+    holdDeviceKey(db, id, now());
     db.prepare("DELETE FROM reauth_reminders WHERE device_id = ?").run(id);
     return db.prepare("DELETE FROM devices WHERE id = ?").run(id).changes > 0;
   })();
@@ -686,8 +750,26 @@ export function touchDevice(db: Db, id: DeviceId): void {
   }
 }
 
-function rowToDevice(row: DeviceRow): DeviceRecord {
+function rowEnrollment(row: DeviceRow): DeviceEnrollment | null {
+  if (row.enrollment_method === null || row.enrolled_at === null) return null;
+  // A collector that joined through the gateway's Tailscale device proved its
+  // machine, not a sign-in: it is no sign-in enrollment.
+  if (row.enrollment_public_key !== null && isTailscaleNodeIdentity(row.enrollment_public_key))
+    return null;
   return {
+    method: row.enrollment_method as DeviceEnrollmentMethod,
+    signIn: row.enrollment_sign_in as DeviceEnrollmentSignIn | null,
+    ...(row.enrollment_sign_in_id ? { signInId: row.enrollment_sign_in_id } : {}),
+    joinedAt: row.enrolled_at,
+  };
+}
+
+function rowToDevice(row: DeviceRow): DeviceRecord {
+  const enrollment = rowEnrollment(row);
+  return {
+    // Omitted rather than null, so a device that never used sign-in enrollment
+    // serializes exactly as it always has.
+    ...(enrollment ? { enrollment } : {}),
     id: DeviceId(row.id),
     name: row.name,
     kind: isDeviceKind(row.kind) ? row.kind : ("cli" as DeviceKind),
@@ -975,8 +1057,11 @@ export function setRelayPushConsent(
   consent: { appId: string; grantedAt: number },
 ): RelayPushConsentOutcome {
   return db.transaction((): RelayPushConsentOutcome => {
-    const row = db.prepare(`SELECT capabilities FROM devices WHERE id = ?`).get(id) as
-      { capabilities: string | null } | undefined;
+    const row = db
+      .prepare(
+        `SELECT capabilities FROM devices WHERE id = ? AND NOT EXISTS (SELECT 1 FROM forgotten_devices f WHERE f.device_id = devices.id)`,
+      )
+      .get(id) as { capabilities: string | null } | undefined;
     if (!row) return "device-not-found";
     const caps = parseCapabilities(row.capabilities, id);
     if (caps.pushAppId !== undefined && caps.pushAppId !== consent.appId) {
@@ -1113,6 +1198,21 @@ export interface PendingPairing {
    * pin the cert on first connect (TOFU).
    */
   tlsFingerprint: string;
+  /** Set for a sign-in pairing; see {@link PairingEnrollment}. */
+  enrollment: PairingEnrollment | null;
+}
+
+/**
+ * How the device behind a pairing joined. Its presence means the holder has
+ * proven `devicePublicKey` and nothing else: install ids, previous device ids
+ * and names are claims anyone can make, so they never select a row.
+ */
+export interface PairingEnrollment {
+  method: DeviceEnrollmentMethod;
+  signIn?: DeviceEnrollmentSignIn | null;
+  /** The id of the sign-in the gateway verified; see `DeviceEnrollment.signInId`. */
+  signInId?: string | null;
+  devicePublicKey: string;
 }
 
 export type CreatePairingOptions = Parameters<typeof createPairing>[1];
@@ -1146,6 +1246,8 @@ export function createPairing(
      * unit tests don't always wire TLS — production always supplies it.
      */
     tlsFingerprintSha256?: string;
+    /** A sign-in pairing; see {@link PairingEnrollment}. */
+    enrollment?: PairingEnrollment;
   },
 ): PendingPairing {
   if (!isDeviceKind(opts.kind)) {
@@ -1169,8 +1271,9 @@ export function createPairing(
   db.prepare(
     `INSERT INTO device_pairings
        (pairing_code, name, kind, scopes, created_at, expires_at, self_emails, self_phones,
-        repair_device_id, access_level_id)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        repair_device_id, access_level_id,
+        enrollment_public_key, enrollment_method, enrollment_sign_in, enrollment_sign_in_id)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     pairingCode,
     storedName,
@@ -1182,6 +1285,10 @@ export function createPairing(
     JSON.stringify(selfPhones),
     opts.repairDeviceId ?? null,
     opts.accessLevelId ?? null,
+    opts.enrollment?.devicePublicKey ?? null,
+    opts.enrollment?.method ?? null,
+    opts.enrollment?.signIn ?? null,
+    opts.enrollment?.signInId ?? null,
   );
 
   return {
@@ -1196,6 +1303,13 @@ export function createPairing(
     repairDeviceId: opts.repairDeviceId ?? null,
     accessLevelId: opts.accessLevelId ?? null,
     tlsFingerprint: opts.tlsFingerprintSha256 ?? "",
+    enrollment: opts.enrollment
+      ? {
+          ...opts.enrollment,
+          signIn: opts.enrollment.signIn ?? null,
+          signInId: opts.enrollment.signInId ?? null,
+        }
+      : null,
   };
 }
 
@@ -1317,6 +1431,166 @@ export function createOrAdoptDevice(
  */
 class DevicePairingConflict extends Error {}
 
+/** A name no row holds: `suggested` when it is free, or a suffixed form of it. */
+function freeDeviceName(db: Db, suggested: string): string {
+  let name = suggested;
+  while (findDeviceByName(db, name)) name = `${suggested}-${randomBytes(2).toString("hex")}`;
+  return name;
+}
+
+/**
+ * When the owner last revoked or forgot a device proving this key, or null when
+ * nothing holds it back. Such a key joins again only through a person's approval.
+ */
+export function deviceKeyRevokedAt(
+  db: Db,
+  kind: DeviceKind,
+  devicePublicKey: string,
+): number | null {
+  const holder = findDeviceByEnrollmentPublicKey(db, kind, devicePublicKey);
+  const held = db
+    .prepare<[string], { revoked_at: number }>(
+      "SELECT revoked_at FROM revoked_device_keys WHERE public_key = ?",
+    )
+    .get(devicePublicKey)?.revoked_at;
+  const times = [holder?.revokedAt ?? null, held ?? null].filter((t): t is number => t !== null);
+  return times.length > 0 ? Math.max(...times) : null;
+}
+
+/** The one row of a kind that stored this device key, if any. */
+function findDeviceByEnrollmentPublicKey(
+  db: Db,
+  kind: DeviceKind,
+  devicePublicKey: string,
+): DeviceRecord | null {
+  const row = db
+    .prepare<[string, string], DeviceRow>(
+      `SELECT ${DEVICE_SELECT_COLS} FROM devices WHERE kind = ? AND enrollment_public_key = ? AND NOT EXISTS (SELECT 1 FROM forgotten_devices f WHERE f.device_id = devices.id)`,
+    )
+    .get(kind, devicePublicKey);
+  return row ? rowToDevice(row) : null;
+}
+
+/** The device key a row stored when it enrolled, or null for a row that never did. */
+export function getDeviceEnrollmentPublicKey(db: Db, id: DeviceId): string | null {
+  return (
+    db
+      .prepare<[string], { enrollment_public_key: string | null }>(
+        "SELECT enrollment_public_key FROM devices WHERE id = ?",
+      )
+      .get(id)?.enrollment_public_key ?? null
+  );
+}
+
+/**
+ * Land a sign-in pairing on its row. The only row it may adopt
+ * is one of the same kind holding the same device key, which the holder has
+ * proven by signature: that is a reinstall. Everything else in the request is an
+ * unproven claim, so a name collision makes a fresh suffixed row, and an install
+ * id another row holds is dropped rather than taken from it.
+ *
+ * Revocation sticks: a key the owner revoked or forgot lands only through a
+ * person's approval, which restores its row and releases the key. Joining
+ * automatically never clears `revoked_at`; the gateway already holds such a
+ * request, and this refuses one that was approved automatically as the owner
+ * revoked the device.
+ */
+function writeEnrolledDevice(
+  db: Db,
+  pending: PendingPairing,
+  enrollment: PairingEnrollment,
+  input: { capabilities: DeviceCapability; onlineDeviceIds?: readonly DeviceId[] },
+): { device: DeviceRecord; replacedDeviceId?: DeviceId } {
+  const candidate = findDeviceByEnrollmentPublicKey(db, pending.kind, enrollment.devicePublicKey);
+  if (
+    enrollment.method !== "approved" &&
+    ((candidate && candidate.revokedAt !== null) ||
+      isRevokedDeviceKey(db, enrollment.devicePublicKey))
+  ) {
+    throw new DevicePairingConflict(
+      "This device was revoked. It can join again once the gateway's owner approves it.",
+    );
+  }
+  if (candidate && input.onlineDeviceIds?.includes(candidate.id)) {
+    throw new DevicePairingConflict(
+      `This ${candidate.kind} device ("${candidate.name}") is currently online. Disconnect or revoke it before pairing it again.`,
+    );
+  }
+  if (!scopesAllowedForDeviceKind(pending.kind, pending.scopes)) {
+    throw new DevicePairingConflict(new DeviceKindScopeError().message);
+  }
+  const claimedInstall = installIdFrom(input.capabilities);
+  const installHolder = claimedInstall
+    ? findDeviceByInstallId(db, pending.kind, claimedInstall)
+    : null;
+  const capabilities =
+    installHolder && installHolder.id !== candidate?.id
+      ? { ...input.capabilities, installId: undefined }
+      : input.capabilities;
+  const device = candidate
+    ? replaceDeviceForRepair(db, candidate.id, {
+        name: candidate.name,
+        kind: pending.kind,
+        capabilities,
+      })
+    : createDevice(db, {
+        name: freeDeviceName(db, resolveDeviceName(pending.name, pending.kind, capabilities)),
+        kind: pending.kind,
+        capabilities,
+      });
+  db.prepare(
+    `UPDATE devices
+        SET enrollment_public_key = ?, enrollment_method = ?, enrollment_sign_in = ?,
+            enrollment_sign_in_id = ?, enrolled_at = ?
+      WHERE id = ?`,
+  ).run(
+    enrollment.devicePublicKey,
+    enrollment.method,
+    enrollment.signIn ?? null,
+    enrollment.signInId ?? null,
+    now(),
+    device.id,
+  );
+  db.prepare("DELETE FROM revoked_device_keys WHERE public_key = ?").run(
+    enrollment.devicePublicKey,
+  );
+  return { device, ...(candidate ? { replacedDeviceId: candidate.id } : {}) };
+}
+
+/** What every redemption does once its row is chosen and written. */
+function finishRedemption(
+  db: Db,
+  input: { pairingCode: string; idempotencyKey?: string },
+  requestFingerprint: string,
+  pending: PendingPairing,
+  landed: { device: DeviceRecord; replacedDeviceId?: DeviceId },
+): PairedDeviceRedemption {
+  const { device, replacedDeviceId } = landed;
+  if (pending.selfEmails.length > 0 || pending.selfPhones.length > 0) {
+    updateDeviceSelfInfo(db, device.id, {
+      ...(pending.selfEmails.length > 0 ? { selfEmails: pending.selfEmails } : {}),
+      ...(pending.selfPhones.length > 0 ? { selfPhones: pending.selfPhones } : {}),
+    });
+  }
+  if (pending.kind === "integration" && pending.accessLevelId) {
+    putPairedIntegrationOnLevel(db, device.id, pending.accessLevelId, now());
+  }
+  const credential = createToken(db, device.id, pending.scopes, "paired");
+  const result: PairedDeviceRedemption = {
+    outcome: "paired",
+    device: getDevice(db, device.id) ?? device,
+    ...(replacedDeviceId ? { replacedDeviceId } : {}),
+    tokenId: credential.id,
+    token: credential.token,
+    scopes: pending.scopes,
+    replayed: false,
+  };
+  if (input.idempotencyKey) {
+    writePairingReceipt(db, input.pairingCode, input.idempotencyKey, requestFingerprint, result);
+  }
+  return result;
+}
+
 /**
  * Redeem a non-agent pairing as one writer transaction. The pairing code,
  * durable device adoption, old-token invalidation, staged self identity, and
@@ -1364,6 +1638,16 @@ export function redeemDevicePairing(
         if (!input.expectedKind) return { outcome: "invalid" };
         const pending = consumePairing(db, input.pairingCode, input.expectedKind);
         if (!pending) return { outcome: "invalid" };
+
+        if (pending.enrollment) {
+          return finishRedemption(
+            db,
+            input,
+            requestFingerprint,
+            pending,
+            writeEnrolledDevice(db, pending, pending.enrollment, input),
+          );
+        }
 
         // A repair code names its device up front. That target is the only
         // row the redemption may adopt: without this pin, a code minted for
@@ -1437,35 +1721,10 @@ export function redeemDevicePairing(
               kind: pending.kind,
               capabilities: input.capabilities,
             });
-        if (pending.selfEmails.length > 0 || pending.selfPhones.length > 0) {
-          updateDeviceSelfInfo(db, device.id, {
-            ...(pending.selfEmails.length > 0 ? { selfEmails: pending.selfEmails } : {}),
-            ...(pending.selfPhones.length > 0 ? { selfPhones: pending.selfPhones } : {}),
-          });
-        }
-        if (pending.kind === "integration" && pending.accessLevelId) {
-          putPairedIntegrationOnLevel(db, device.id, pending.accessLevelId, now());
-        }
-        const credential = createToken(db, device.id, pending.scopes, "paired");
-        const result: PairedDeviceRedemption = {
-          outcome: "paired",
-          device: getDevice(db, device.id) ?? device,
+        return finishRedemption(db, input, requestFingerprint, pending, {
+          device,
           ...(replacedDeviceId ? { replacedDeviceId } : {}),
-          tokenId: credential.id,
-          token: credential.token,
-          scopes: pending.scopes,
-          replayed: false,
-        };
-        if (input.idempotencyKey) {
-          writePairingReceipt(
-            db,
-            input.pairingCode,
-            input.idempotencyKey,
-            requestFingerprint,
-            result,
-          );
-        }
-        return result;
+        });
       })
       .immediate();
   } catch (error) {
@@ -1474,6 +1733,78 @@ export function redeemDevicePairing(
     }
     throw error;
   }
+}
+
+export type DeviceTokenRotation =
+  | { outcome: "rotated"; tokenId: TokenId; token: string; replayed: boolean }
+  /** A token with its own expiry keeps it: rotation never extends a short-lived credential. */
+  | { outcome: "refused" }
+  | { outcome: "invalid" };
+
+/**
+ * Replace a device's token with a new one of the same scopes, leaving the old
+ * one valid for `overlapMs` so requests in flight still land.
+ *
+ * Retrying the exact request after a lost response returns the same token from
+ * a receipt sealed under that request's signature. A device that lost the
+ * response and starts again with a new challenge presents the old token a second
+ * time, so the unused token from its first try is deleted instead of living on.
+ */
+export function rotateDeviceToken(
+  db: Db,
+  input: {
+    deviceId: DeviceId;
+    tokenId: TokenId;
+    challenge: string;
+    signature: string;
+    /** Whether this request consumed the challenge, as only a replay may skip that. */
+    challengeConsumed: boolean;
+    overlapMs: number;
+  },
+): DeviceTokenRotation {
+  return db
+    .transaction((): DeviceTokenRotation => {
+      const receiptCode = `token-rotation:${input.deviceId}:${input.challenge}`;
+      const fingerprint = hashPairingReceiptValue(`token-rotation\0${receiptCode}`);
+      const receipt = readPairingReceipt<{ tokenId: TokenId; token: string }>(
+        db,
+        receiptCode,
+        input.signature,
+        fingerprint,
+      );
+      if (receipt) {
+        return receipt.kind === "replay"
+          ? { outcome: "rotated", ...receipt.result, replayed: true }
+          : { outcome: "invalid" };
+      }
+      if (!input.challengeConsumed) return { outcome: "invalid" };
+      const current = db
+        .prepare<
+          [string, string],
+          { scopes: string; name: string | null; expires_at: number | null }
+        >("SELECT scopes, name, expires_at FROM tokens WHERE id = ? AND device_id = ?")
+        .get(input.tokenId, input.deviceId);
+      if (!current) return { outcome: "invalid" };
+      const inOverlap = db
+        .prepare<[string], { id: string }>("SELECT id FROM tokens WHERE rotated_from = ? LIMIT 1")
+        .get(input.tokenId);
+      if (current.expires_at !== null && !inOverlap) return { outcome: "refused" };
+      db.prepare("DELETE FROM tokens WHERE rotated_from = ? AND last_used_at IS NULL").run(
+        input.tokenId,
+      );
+      const scopes = tokensScopesCodec.parseWithFallback(current.scopes, { rowId: input.tokenId });
+      const minted = createToken(db, input.deviceId, scopes, current.name);
+      const overlapEnd = now() + input.overlapMs;
+      db.prepare("UPDATE tokens SET rotated_from = ? WHERE id = ?").run(input.tokenId, minted.id);
+      db.prepare("UPDATE tokens SET expires_at = ? WHERE id = ?").run(
+        current.expires_at === null ? overlapEnd : Math.min(current.expires_at, overlapEnd),
+        input.tokenId,
+      );
+      const result = { tokenId: minted.id, token: minted.token };
+      writePairingReceipt(db, receiptCode, input.signature, fingerprint, result);
+      return { outcome: "rotated", ...result, replayed: false };
+    })
+    .immediate();
 }
 
 /** Invalidate one unused pairing code. Returns false after redemption or expiry cleanup. */
@@ -1503,9 +1834,13 @@ export function peekPairing(db: Db, pairingCode: string): PendingPairing | null 
         self_phones: string;
         repair_device_id: string | null;
         access_level_id: string | null;
+        enrollment_public_key: string | null;
+        enrollment_method: string | null;
+        enrollment_sign_in: string | null;
+        enrollment_sign_in_id: string | null;
       }
     >(
-      "SELECT pairing_code, name, kind, scopes, created_at, expires_at, self_emails, self_phones, repair_device_id, access_level_id FROM device_pairings WHERE pairing_code = ?",
+      "SELECT pairing_code, name, kind, scopes, created_at, expires_at, self_emails, self_phones, repair_device_id, access_level_id, enrollment_public_key, enrollment_method, enrollment_sign_in, enrollment_sign_in_id FROM device_pairings WHERE pairing_code = ?",
     )
     .get(pairingCode);
 
@@ -1525,6 +1860,15 @@ export function peekPairing(db: Db, pairingCode: string): PendingPairing | null 
     // Not persisted — the fingerprint only matters at issue time (echoed in
     // the /admin/devices/pair response so the CLI can stamp it into the QR).
     tlsFingerprint: "",
+    enrollment:
+      row.enrollment_method && row.enrollment_public_key
+        ? {
+            method: row.enrollment_method as DeviceEnrollmentMethod,
+            signIn: row.enrollment_sign_in as DeviceEnrollmentSignIn | null,
+            signInId: row.enrollment_sign_in_id,
+            devicePublicKey: row.enrollment_public_key,
+          }
+        : null,
   };
 }
 

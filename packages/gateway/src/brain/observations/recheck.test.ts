@@ -11,6 +11,8 @@
 
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, unlinkSync } from "node:fs";
+import { join as fixtureJoin } from "node:path";
+import { tmpdir as fixtureTmpdir } from "node:os";
 import { afterEach, beforeEach, describe, expect, test, vi, type Mock } from "vitest";
 import {
   createLogger,
@@ -21,7 +23,8 @@ import {
   type EntailVerdict,
 } from "@omnesis/core";
 import { ProviderId, SourceId, type DocumentInput } from "@omnesis/types";
-import { createDatabase, upsertDocuments } from "../../db.js";
+import { upsertDocuments } from "../../db.js";
+import { createFreshTestDatabase } from "../../testing/fresh-database.js";
 import { directWriteGate } from "../../write-gate.js";
 import { listDecisionsForRun } from "../storage/decisions.js";
 import {
@@ -162,8 +165,8 @@ describe("recheckObservations", () => {
     recheckObservations(d, { runId: RUN, day: DAY, ...(signal ? { signal } : {}) });
 
   beforeEach(() => {
-    path = `/tmp/omnesis-test-${randomUUID()}.db`;
-    db = createDatabase(path);
+    path = fixtureJoin(fixtureTmpdir(), `omnesis-test-${randomUUID()}.db`);
+    db = createFreshTestDatabase(path);
     recordSpend = vi.fn(async () => {});
     upsertDocuments(db, [
       doc("a", "The studio rent invoice is due on Friday the 3rd.", "Rent invoice"),
@@ -691,8 +694,8 @@ describe("recheck helpers", () => {
   let db: Db;
 
   beforeEach(() => {
-    path = `/tmp/omnesis-test-${randomUUID()}.db`;
-    db = createDatabase(path);
+    path = fixtureJoin(fixtureTmpdir(), `omnesis-test-${randomUUID()}.db`);
+    db = createFreshTestDatabase(path);
   });
   afterEach(() => {
     db.close();

@@ -136,3 +136,57 @@ describe("notification claim routes", () => {
     expect(confirm).toHaveBeenCalledWith(DEVICE_ID, LEASE_ID);
   });
 });
+
+test("new reminder kinds require explicit negotiation on this authenticated claim", async () => {
+  for (const value of [undefined, "true", "0", "1"]) {
+    const claim = vi.fn(async () => null);
+    const { app } = appWith(bearer([SCOPE_PUSH_CLAIM]), {
+      claim,
+      confirm: vi.fn(async () => false),
+    });
+    const response = await app.request("/notifications/claim", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        ...(value ? { "X-Omnesis-Pairing-Notifications": value } : {}),
+      },
+      body: "{}",
+    });
+    expect(response.status).toBe(204);
+    if (value === "1")
+      expect(claim).toHaveBeenCalledWith(DEVICE_ID, { pairingNotifications: true });
+    else expect(claim).toHaveBeenCalledWith(DEVICE_ID);
+  }
+});
+
+test("the Tailscale join header counts on its own, alongside the pairing one", async () => {
+  const claimWith = async (headers: Record<string, string>) => {
+    const claim = vi.fn(async () => null);
+    const { app } = appWith(bearer([SCOPE_PUSH_CLAIM]), {
+      claim,
+      confirm: vi.fn(async () => false),
+    });
+    const response = await app.request("/notifications/claim", {
+      method: "POST",
+      headers: { "content-type": "application/json", ...headers },
+      body: "{}",
+    });
+    expect(response.status).toBe(204);
+    return claim;
+  };
+  const both = {
+    "X-Omnesis-Pairing-Notifications": "1",
+    "X-Omnesis-Tailscale-Join-Notifications": "1",
+  };
+  expect(await claimWith({ "X-Omnesis-Tailscale-Join-Notifications": "1" })).toHaveBeenCalledWith(
+    DEVICE_ID,
+    { tailscaleJoinNotifications: true },
+  );
+  expect(
+    await claimWith({ "X-Omnesis-Tailscale-Join-Notifications": "true" }),
+  ).toHaveBeenCalledWith(DEVICE_ID);
+  expect(await claimWith(both)).toHaveBeenCalledWith(DEVICE_ID, {
+    pairingNotifications: true,
+    tailscaleJoinNotifications: true,
+  });
+});

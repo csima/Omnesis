@@ -14,6 +14,45 @@ import org.junit.Test
 
 class NotificationDispatchTest {
     @Test
+    fun pairing_reminders_open_pairing_requests_without_an_enrollment_code_or_authorization() {
+        assertTrue(knownNotificationKind("device-pairing"))
+        assertEquals(ClaimedPushAction("device-pairing", NotificationTarget.PairingRequests()), notificationAction(notification("device-pairing", "pairing", """{"kind":"device-pairing"}""")))
+        // A notification for one request opens the list with that request first.
+        val id = "00000000-0000-4000-8000-000000000951"
+        assertEquals(
+            ClaimedPushAction("device-pairing", NotificationTarget.PairingRequests(id)),
+            notificationAction(notification("device-pairing", "pairing", """{"kind":"device-pairing","requestId":"$id"}""")),
+        )
+        assertEquals(
+            ClaimedPushAction("device-pairing", NotificationTarget.PairingRequests(null)),
+            notificationAction(notification("device-pairing", "pairing", """{"kind":"device-pairing","requestId":"../devices"}""")),
+        )
+        assertNull(notificationAction(notification("device-pairing", "untrusted-request")))
+        assertTrue(knownNotificationKind("device-joined"))
+        assertEquals(ClaimedPushAction("device-joined", NotificationTarget.Devices(null)), notificationAction(notification("device-joined", "any")))
+        assertEquals(ClaimedPushAction("device-joined", NotificationTarget.Devices("device-a")), notificationAction(notification("device-joined", "any", """{"kind":"device-joined","deviceId":"device-a"}""")))
+    }
+
+    @Test
+    fun tailscale_join_opens_the_waiting_requests() {
+        assertTrue(knownNotificationKind("tailscale-join"))
+        val expected = ClaimedPushAction("tailscale-join", NotificationTarget.TailscaleJoinRequests)
+        assertEquals(expected, notificationAction(notification("tailscale-join", "tailscale-join", """{"kind":"tailscale-join"}""")))
+        assertEquals(expected, notificationAction(notification("tailscale-join", "tailscale-join")))
+        // A route that names another kind is not this notification's.
+        assertNull(notificationAction(notification("tailscale-join", "tailscale-join", """{"kind":"device-joined"}""")))
+    }
+
+    @Test
+    fun a_device_that_joined_through_tailscale_opens_devices() {
+        assertTrue(knownNotificationKind("tailscale-joined"))
+        assertEquals(
+            ClaimedPushAction("tailscale-joined", NotificationTarget.Devices(null)),
+            notificationAction(notification("tailscale-joined", "devices", """{"kind":"tailscale-joined"}""")),
+        )
+    }
+
+    @Test
     fun content_free_wake_is_exact_and_contains_no_routing_data() {
         assertTrue(isContentFreeWake(mapOf("wake" to "1")))
         assertFalse(isContentFreeWake(mapOf("wake" to "1", "kind" to "conversation")))

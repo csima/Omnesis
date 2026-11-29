@@ -8,7 +8,7 @@
  * unit-testable.
  */
 
-import { dirname, join } from "node:path";
+import { posix } from "node:path";
 import {
   PASSPHRASE_CREDENTIAL_NAME,
   PASSPHRASE_FILE_ENV,
@@ -18,7 +18,12 @@ import {
   systemdEscapeArg,
   type SecretStoreBackend,
 } from "@omnesis/core";
-import type { ServiceComponent, ServiceSpec, SystemdCredential } from "./types.js";
+import {
+  LAUNCHD_PROCESS_TYPE,
+  type ServiceComponent,
+  type ServiceSpec,
+  type SystemdCredential,
+} from "./types.js";
 
 // ── Unit naming ────────────────────────────────────────────────────────
 
@@ -35,7 +40,7 @@ export {
 
 /** Directory launchd units write their stdout/stderr log files into. */
 export function darwinLogsDir(home: string): string {
-  return join(home, "Library", "Logs", "Omnesis");
+  return posix.join(home, "Library", "Logs", "Omnesis");
 }
 
 /** Stdout/stderr log file paths for a launchd unit. */
@@ -45,7 +50,7 @@ export function launchdLogPaths(
   instance?: string,
 ): { out: string; err: string } {
   const label = launchdLabel(component, instance);
-  return { out: join(logsDir, `${label}.log`), err: join(logsDir, `${label}.err.log`) };
+  return { out: posix.join(logsDir, `${label}.log`), err: posix.join(logsDir, `${label}.err.log`) };
 }
 
 // ── Spec construction ──────────────────────────────────────────────────
@@ -178,7 +183,7 @@ export function buildServiceSpec(input: BuildServiceSpecInput): ServiceSpec {
   const logsDir =
     input.platform === "darwin"
       ? darwinLogsDir(input.homeDir)
-      : join(input.homeDir, ".local", "state", "omnesis", "logs");
+      : posix.join(input.homeDir, ".local", "state", "omnesis", "logs");
   const spec: ServiceSpec = {
     component: input.component,
     configDir,
@@ -220,6 +225,7 @@ export function escapeXml(value: string): string {
  * drain before SIGKILL; it exceeds the gateway's own shutdown budget
  * (`GATEWAY_SHUTDOWN_BUDGET_MS`) so a large index flush or analytics close
  * completes instead of being cut off with the stores half-written.
+ * ProcessType is the component's resource class (`LAUNCHD_PROCESS_TYPE`).
  */
 export function generateLaunchdPlist(spec: ServiceSpec): string {
   const label = launchdLabel(spec.component, spec.instance);
@@ -250,7 +256,7 @@ ${args}
     <key>ExitTimeOut</key>
     <integer>${GATEWAY_EXIT_TIMEOUT_SECONDS}</integer>
     <key>ProcessType</key>
-    <string>Background</string>
+    <string>${LAUNCHD_PROCESS_TYPE[spec.component]}</string>
     <key>Umask</key>
     <integer>63</integer>
     <key>EnvironmentVariables</key>
@@ -295,7 +301,7 @@ export function systemdWritablePaths(spec: ServiceSpec): string[] {
   const paths = new Set<string>([spec.configDir, spec.logsDir]);
   for (const key of SYSTEMD_WRITABLE_FILE_ENV_KEYS) {
     const value = spec.env[key];
-    if (value?.startsWith("/")) paths.add(dirname(value));
+    if (value?.startsWith("/")) paths.add(posix.dirname(value));
   }
   return [...paths];
 }

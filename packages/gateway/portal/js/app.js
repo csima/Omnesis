@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 Adrien Conrath
 
+// First, so a sign-in handed over in the URL fragment leaves the address bar before anything reads it.
+import {
+  redeemPortalHandoff,
+  takeAccountSignIn,
+  takePortalHandoff,
+} from "./lib/cloud-pairing-handoff.js";
 import { html, render } from "htm/preact";
 import { Component } from "preact";
 import { useState, useEffect, useLayoutEffect, useRef } from "preact/hooks";
@@ -21,8 +27,6 @@ import {
   apiFetch,
   getStatus,
   getTaskCounts,
-  listPrivacyApprovals,
-  listSubscriptionApprovals,
 } from "./api.js";
 import { clearOmnesisStorage } from "./lib/storage.js";
 import { getTheme, toggleTheme } from "./lib/theme.js";
@@ -30,6 +34,13 @@ import { DevAnnotationButton } from "./components/dev-annotation-button.js";
 import { DevAnnotationComposer } from "./components/dev-annotation-composer.js";
 import { LoadMore } from "./components/load-more.js";
 import { useCursorPage } from "./lib/use-cursor-page.js";
+import {
+  CONVERSATION_SEARCH_DEBOUNCE_MS,
+  MAX_CONVERSATION_QUERY_LENGTH,
+  conversationListPath,
+  normalizeConversationQuery,
+  orderSidebarConversations,
+} from "./lib/conversation-search.js";
 import { useVisiblePoll } from "./lib/use-visible-poll.js";
 import { canDeleteConversation, deleteSidebarConversation } from "./lib/sidebar-conversations.js";
 import { releaseUpdateFromStatus } from "./lib/release-update.js";
@@ -38,6 +49,12 @@ import { WarningTriangle } from "./components/model-health.js";
 import { TestInstanceCard } from "./components/test-instance-card.js";
 import { countLabel, localDay, supportsTaskConversations } from "./lib/tasks-model.js";
 import { onTaskCounts } from "./lib/task-counts.js";
+import { CloudPairingLogin } from "./components/cloud-pairing-login.js";
+import { WaitingDevicesBanner } from "./components/waiting-devices-banner.js";
+import { TelemetryNotice } from "./components/telemetry.js";
+import { AttentionIcon } from "./components/attention-icon.js";
+import { navAttention } from "./lib/attention.js";
+import { useAttention } from "./lib/use-attention.js";
 
 const DocumentView = lazy(() => import("./views/document.js").then((m) => m.DocumentView));
 const PeopleView = lazy(() => import("./views/people.js").then((m) => m.PeopleView));
@@ -50,6 +67,7 @@ const AccessView = lazy(() => import("./views/access.js").then((m) => m.AccessVi
 const DebugView = lazy(() => import("./views/debug.js").then((m) => m.DebugView));
 const PrivacyView = lazy(() => import("./views/privacy.js").then((m) => m.PrivacyView));
 const WatchesView = lazy(() => import("./views/watches.js").then((m) => m.WatchesView));
+const RecordingsView = lazy(() => import("./views/recordings.js").then((m) => m.RecordingsView));
 const AgentView = lazy(() => import("./views/agent.js").then((m) => m.AgentView));
 const BrowserNotesApprovalView = lazy(() => import("./views/browser-notes.js").then((m) => m.BrowserNotesApprovalView));
 const CaptureView = lazy(() => import("./views/capture.js").then((m) => m.CaptureView));
@@ -62,9 +80,6 @@ const CONVERSATION_POLL_MS = 60_000;
 // Fallback pace for re-marking a conversation on screen, used until /status
 // reports the window the gateway actually enforces.
 const DEFAULT_SEEN_REFRESH_MS = 45_000;
-// How often a visible tab re-counts the decisions waiting on the operator. An
-// approval expires, so the count has to move without the operator navigating.
-const PRIVACY_PENDING_POLL_MS = 60_000;
 // `/status` is cache-backed and this keeps a release found by the gateway
 // visible without requiring the operator to reload the portal.
 const RELEASE_STATUS_POLL_MS = 60_000;
@@ -113,10 +128,15 @@ if (typeof window !== "undefined") {
   });
 }
 
+// Omnesis account sign-in appears once the gateway offers it, which takes a linked account. Then it
+// comes first and the token or pairing-code form waits behind a quiet link.
 function LoginView({ reason } = {}) {
   const [token, setToken] = useState("");
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
+  const [accountSignIn, setAccountSignIn] = useState(false);
+  const [showForm, setShowForm] = useState(false);
+  const collapsed = accountSignIn && !showForm;
 
   const handleSubmit = async (e) => {
     e.preventDefault();
@@ -143,8 +163,8 @@ function LoginView({ reason } = {}) {
         <h1 class="login-title">Omnesis</h1>
         ${reason
           ? html`<p class="login-subtitle login-reason">${reason}</p>`
-          : html`<p class="login-subtitle">Enter an API token or a pairing code to continue</p>`}
-        <form onSubmit=${handleSubmit}>
+          : !collapsed && html`<p class="login-subtitle">Enter an API token or a pairing code to continue</p>`}
+        ${!collapsed && html`<form onSubmit=${handleSubmit}>
           <input
             type="password"
             class="login-input"
@@ -159,18 +179,24 @@ function LoginView({ reason } = {}) {
           <button type="submit" class="login-button" disabled=${loading || !token.trim()}>
             ${loading ? "Authenticating..." : "Log in"}
           </button>
-        </form>
-        <p class="login-hint">
-          Your default token is in <code>~/.config/omnesis/token</code>, or run
-          ${" "}<code>omnesis devices pair</code> with <code>kind=portal</code> for a one-shot code.
-        </p>
+        </form>`}
+        <${CloudPairingLogin} onReady=${() => setAccountSignIn(true)} />
+        ${collapsed
+          ? html`<button type="button" class="cloud-pairing-quiet" onClick=${() => setShowForm(true)}>
+              Have a pairing code? Enter it
+            </button>`
+          : html`<p class="login-hint">
+              Your default token is in <code>~/.config/omnesis/token</code>, or run
+              ${" "}<code>omnesis devices pair</code> with <code>kind=portal</code> for a one-shot code.
+            </p>`}
       </div>
     </div>
   `;
 }
 
-// Experimental destinations still appear only when the gateway runs in
-// experimental mode. Privacy is a standard control surface because an Answer
+// A destination that belongs to an Omnesis Lab feature (`lab`) appears only
+// while /status reports that feature on, which also needs experimental mode;
+// an operator who has not opted in sees nothing of it. Privacy is a standard control surface because an Answer
 // integration can require an operator decision in normal operation. Tasks
 // appear once /status says the gateway serves them (`tasks.available`).
 const NAV_ITEMS = [
@@ -179,8 +205,9 @@ const NAV_ITEMS = [
   { view: "sources", href: "/portal/sources", label: "Sources", icon: "sources" },
   { view: "people", href: "/portal/people", label: "People", icon: "people" },
   { view: "capture", href: "/portal/capture", label: "Tell Omnesis", icon: "capture" },
+  { view: "recordings", href: "/portal/recordings", label: "Recordings", icon: "recordings", lab: "recordings" },
   { view: "tasks", href: "/portal/tasks", label: "Tasks", icon: "tasks", requiresTasks: true },
-  { view: "watches", href: "/portal/watches", label: "Watches", icon: "watches", experimental: true },
+  { view: "watches", href: "/portal/watches", label: "Watches", icon: "watches", lab: "watches" },
   { view: "privacy", href: "/portal/audit", label: "Audit", icon: "privacy" },
   { view: "debug", href: "/portal/debug", label: "Debug", icon: "debug" },
   { view: "settings", href: "/portal/settings", label: "Settings", icon: "settings" },
@@ -204,6 +231,9 @@ const ICONS = {
   // "Tell Omnesis" — a microphone (Lucide `mic`), the glyph the iOS
   // (`mic.fill`) and Android capture rows wear. The portal captures typed
   // text only, but the row is the same destination on every client.
+  // Recorded conversations: Lucide `audio-lines`, a waveform, apart from the
+  // microphone that Tell Omnesis already uses.
+  recordings: html`<svg aria-hidden="true" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round"><path d="M2 10v3"/><path d="M6 6v11"/><path d="M10 3v18"/><path d="M14 8v7"/><path d="M18 5v13"/><path d="M22 10v3"/></svg>`,
   capture: html`<svg aria-hidden="true" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" x2="12" y1="19" y2="22"/></svg>`,
   watches: html`<svg aria-hidden="true" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round"><path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"/><circle cx="12" cy="12" r="3"/></svg>`,
   // "New conversation" — a compose glyph (Lucide `square-pen`), matching the
@@ -219,16 +249,18 @@ const ICONS = {
 // Pin/Unpin menu item.
 const PIN_ICON = html`<svg aria-hidden="true" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></svg>`;
 
-// Stable pinned-first ordering. The gateway already returns conversations
-// pinned-first, but re-partitioning client-side keeps an optimistic pin
-// toggle at the top until the canonical refetch lands. A stable sort
-// preserves the server's newest-first order within each pin group.
-function orderConversations(conversations) {
-  return [...conversations].sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0));
-}
-
 function App() {
   const [route, setRoute] = useState(parseRoute());
+  const [, setSourceMetaReady] = useState(false);
+  useEffect(() => {
+    let mounted = true;
+    // The shell renders with generic labels/icons while metadata loads. A
+    // parent update refreshes the current view without remounting its state.
+    loadSourceMeta().catch(() => {}).finally(() => {
+      if (mounted) setSourceMetaReady(true);
+    });
+    return () => { mounted = false; };
+  }, []);
   const [mobileNavigationOpen, setMobileNavigationOpen] = useState(false);
   const mobileNavigationButton = useRef(null);
   useLayoutEffect(() => {
@@ -242,13 +274,27 @@ function App() {
     return () => window.removeEventListener("keydown", closeOnEscape);
   }, [mobileNavigationOpen]);
   const [sessionExpired, setSessionExpired] = useState(false);
+  // What the operator typed in the sidebar's search field, and the query the
+  // list shows, which follows the input once typing pauses.
+  const [conversationSearchInput, setConversationSearchInput] = useState("");
+  const [conversationQuery, setConversationQuery] = useState("");
+  useEffect(() => {
+    const next = normalizeConversationQuery(conversationSearchInput);
+    if (next === conversationQuery) return undefined;
+    // Clearing the field returns to the plain list at once.
+    if (!next) {
+      setConversationQuery("");
+      return undefined;
+    }
+    const timer = setTimeout(() => setConversationQuery(next), CONVERSATION_SEARCH_DEBOUNCE_MS);
+    return () => clearTimeout(timer);
+  }, [conversationSearchInput, conversationQuery]);
   const conversationPage = useCursorPage({
-    resetKey: "sidebar-conversations",
+    resetKey: `sidebar-conversations:${conversationQuery}`,
     pageSize: CONVERSATION_PAGE_SIZE,
     loadPage: async ({ limit, cursor }) => {
-      const params = new URLSearchParams({ limit: String(limit) });
-      if (cursor) params.set("cursor", cursor);
-      const res = await apiFetch(`/agent/conversations?${params}`, { cache: "no-store" });
+      const path = conversationListPath({ limit, cursor, query: conversationQuery });
+      const res = await apiFetch(path, { cache: "no-store" });
       if (!res.ok) throw new Error("Conversations are unavailable.");
       const body = await res.json();
       return {
@@ -279,6 +325,10 @@ function App() {
   // flash in by default. The same lightweight poll also carries the passive
   // release result.
   const [experimental, setExperimental] = useState(false);
+  const [labAvailable, setLabAvailable] = useState(false);
+  const [lab, setLab] = useState({ brain: false, tasks: false, watches: false, recordings: false });
+  // Whether the gateway has its own Tailscale device: its installation includes the helper program.
+  const [tailscaleEmbed, setTailscaleEmbed] = useState(false);
 
   // Whether the gateway runs in developer mode (OMNESIS_DEV_MODE=1). Separate
   // from experimental; reveals the floating developer-annotation button. Stays
@@ -295,6 +345,7 @@ function App() {
   const [releaseUpdate, setReleaseUpdate] = useState(null);
   const statusRequestGeneration = useRef(0);
   const [modelHealth, setModelHealth] = useState({ warnings: [] });
+  const [storagePressure, setStoragePressure] = useState(null);
 
   // Half the window the gateway believes a viewing mark for, so a refresh
   // always lands well inside it. Derived rather than hardcoded: the two
@@ -302,33 +353,10 @@ function App() {
   // its own.
   const [seenRefreshMs, setSeenRefreshMs] = useState(DEFAULT_SEEN_REFRESH_MS);
 
-  // Decisions waiting on the operator, badged on the nav item where each is
-  // decided: a held answer on Privacy, and — only where watches exist at all —
-  // a request for a standing watch on Watches. Each count stands on its own,
-  // so one endpoint failing cannot hide the other's waiting decisions.
-  const [pendingDecisions, setPendingDecisions] = useState({ privacy: 0, watches: 0 });
-
-  async function refreshPendingDecisions() {
-    const [answers, watches] = await Promise.allSettled([
-      listPrivacyApprovals({ status: "pending", limit: 1 }),
-      experimental
-        ? listSubscriptionApprovals({ status: "pending", limit: 1 })
-        : Promise.resolve(null),
-    ]);
-    // A gateway without the privacy boundary answers 503. A badge is not
-    // worth surfacing an error over; a failed count keeps its last value and
-    // the next tick retries.
-    setPendingDecisions((current) => ({
-      privacy: answers.status === "fulfilled" ? answers.value?.totalCount ?? 0 : current.privacy,
-      watches: watches.status === "fulfilled" ? watches.value?.totalCount ?? 0 : current.watches,
-    }));
-  }
-
-  // Count once on arrival — polling alone would leave a waiting decision
-  // unbadged for a whole interval — and again when /status resolves, since
-  // whether watch requests count at all depends on what it reports.
-  useEffect(() => { refreshPendingDecisions(); }, [experimental]);
-  useVisiblePoll(refreshPendingDecisions, PRIVACY_PENDING_POLL_MS);
+  // What waits for the owner's decision — devices, agent access, held
+  // answers, watch requests — kept current by the gateway's signals: the strip
+  // on every page and every attention mark show this one answer.
+  const attention = useAttention({ tailscaleEmbed, watches: lab.watches });
 
   // Today's open tasks, shown on the Tasks nav item as "Tasks (n)". Read
   // from `/tasks/counts` on arrival, on every navigation and on an interval;
@@ -367,11 +395,20 @@ function App() {
       const status = await getStatus();
       if (generation !== statusRequestGeneration.current) return;
       setModelHealth(status?.modelHealth ?? { warnings: [] });
+      setStoragePressure(status?.storagePressure ?? null);
       setExperimental(status?.experimental === true);
+      setLabAvailable(status?.labAvailable === true);
+      setLab({
+        brain: status?.lab?.brain === true,
+        tasks: status?.lab?.tasks === true,
+        watches: status?.lab?.watches === true,
+        recordings: status?.lab?.recordings === true,
+      });
+      setTailscaleEmbed(status?.tailscaleEmbed === true);
       setDeveloper(status?.developer === true);
       setDemo(status?.demo === true);
       setTestInstance(status?.testInstance ?? null);
-      setTasksAvailable(status?.tasks?.available === true);
+      setTasksAvailable(status?.lab?.tasks === true && status?.tasks?.available === true);
       setTaskConversations(supportsTaskConversations(status?.capabilities));
       const nextReleaseUpdate = releaseUpdateFromStatus(status);
       setReleaseUpdate((current) =>
@@ -635,7 +672,7 @@ function App() {
 
         <nav class="sidebar-nav" aria-label="Main navigation">
           ${NAV_ITEMS.filter(
-            (item) => (!item.experimental || experimental) && (!item.requiresTasks || tasksAvailable),
+            (item) => (!item.lab || lab[item.lab]) && (!item.requiresTasks || tasksAvailable),
           ).map((item) => {
             // "Ask" (the agent landing) is special: it navigates AND
             // dispatches the fresh-session event, so clicking it from
@@ -643,9 +680,11 @@ function App() {
             // composer (and clicking it while already on the hero resets
             // to a brand-new empty session).
             const isActive = route.view === item.view && !(item.isNewConvo && activeConvoId);
-            const pending = pendingDecisions[item.view] ?? 0;
             const modelWarning = item.view === "settings" && modelHealth.warnings.length > 0;
-            const href = modelWarning ? "/portal/settings/models" : item.href;
+            const storageWarning = item.view === "settings" && storagePressure && storagePressure.state !== "normal";
+            // Expiring approval requests lead first; persistent health warnings stay marked.
+            const waiting = navAttention(item.view, attention);
+            const href = waiting?.href ?? (storageWarning ? "/portal/settings/storage" : modelWarning ? "/portal/settings/models" : item.href);
             return html`
               <a
                 key=${item.view}
@@ -663,11 +702,8 @@ function App() {
                 <span class="sidebar-label"
                   >${item.view === "tasks" ? countLabel(item.label, openTasksToday) : item.label}</span
                 >
-                ${modelWarning && html`<${WarningTriangle} label="Models need attention" />`}
-                ${pending > 0
-                  ? html`<span class="sidebar-badge" aria-hidden="true">${pending > 99 ? "99+" : pending}</span
-                      ><span class="sr-only">${pending} ${pending === 1 ? "decision" : "decisions"} waiting for you. </span>`
-                  : null}
+                ${storageWarning ? html`<${WarningTriangle} label="Storage needs attention" />` : modelWarning && html`<${WarningTriangle} label="Models need attention" />`}
+                ${waiting && html`<${AttentionIcon} label=${waiting.label} />`}
               </a>
             `;
           })}
@@ -676,12 +712,29 @@ function App() {
         ${demo === false && html`<${FleetHostUpdate} releaseUpdate=${releaseUpdate} />`}
 
         <div class="sidebar-convos" ref=${menuRootRef}>
+          <input
+            class="sidebar-convos-search"
+            type="search"
+            placeholder="Search conversations"
+            aria-label="Search conversations"
+            maxlength=${MAX_CONVERSATION_QUERY_LENGTH}
+            value=${conversationSearchInput}
+            onInput=${(e) => setConversationSearchInput(e.currentTarget.value)}
+            onKeyDown=${(e) => {
+              if (e.key === "Escape" && conversationSearchInput) {
+                e.stopPropagation();
+                setConversationSearchInput("");
+              }
+            }}
+          />
           <div class="sidebar-convos-list">
             ${conversations.length === 0 && !conversationPage.error
               ? html`<div class="sidebar-convos-empty">
-                  ${conversationPage.loading ? "Loading conversations…" : "No conversations yet."}
+                  ${conversationPage.loading
+                    ? conversationQuery ? "Searching…" : "Loading conversations…"
+                    : conversationQuery ? "No conversations match." : "No conversations yet."}
                 </div>`
-              : orderConversations(conversations).map((c) => {
+              : orderSidebarConversations(conversations, conversationQuery).map((c) => {
                 const isActive = activeConvoId === c.id;
                 const isMenuOpen = menuOpenId === c.id;
                 // The conversation on screen has been read by definition, so
@@ -691,7 +744,7 @@ function App() {
                 return html`
                   <div
                     key=${c.id}
-                    class=${`sidebar-convo-row${isActive ? " active" : ""}${isMenuOpen ? " menu-open" : ""}${c.pinned ? " pinned" : ""}`}
+                    class=${`sidebar-convo-row${isActive ? " active" : ""}${isMenuOpen ? " menu-open" : ""}${c.pinned ? " pinned" : ""}${c.match?.snippet ? " has-snippet" : ""}`}
                   >
                     <a
                       class="sidebar-convo-item"
@@ -707,6 +760,9 @@ function App() {
                         ? html`<span class="sidebar-convo-pin" aria-label="Pinned" title="Pinned">${PIN_ICON}</span>`
                         : null}
                       <span class=${`sidebar-convo-title${isUnread ? " unread" : ""}`}>${c.title || "(untitled)"}</span>
+                      ${c.match?.snippet
+                        ? html`<span class="sidebar-convo-snippet">${c.match.snippet}</span>`
+                        : null}
                     </a>
                     <button
                       class="sidebar-convo-actions"
@@ -778,6 +834,10 @@ function App() {
       </aside>
 
       <main class="app-main">
+        <${WaitingDevicesBanner}
+          devices=${attention.devices}
+          paused=${route.view === "settings" && route.tab === "devices"}
+        />
         ${route.view === "document"
           ? html`<${DocumentView} id=${route.id} />`
           : route.view === "people"
@@ -791,16 +851,24 @@ function App() {
               tab=${route.tab}
               modelsSection=${route.modelsSection}
               modelHealth=${modelHealth}
+              storagePressure=${storagePressure}
+              onStorageRefresh=${refreshGatewayStatus}
               onModelsRefresh=${refreshGatewayStatus}
+              onLabChange=${refreshGatewayStatus}
               accessAuthorizationId=${route.accessAuthorizationId}
               accessLevelId=${route.accessLevelId}
               accessNewLevel=${route.accessNewLevel}
               accessConnect=${route.accessConnect}
               pair=${route.pair ?? null}
               device=${route.device ?? null}
+              deviceAction=${route.deviceAction ?? null}
               policyId=${route.policyId}
               completeAccessInPortal=${route.completeAccessInPortal}
+              tailscaleEmbed=${tailscaleEmbed}
+              attention=${attention}
               experimental=${experimental}
+              lab=${lab}
+              labAvailable=${labAvailable}
               theme=${theme}
               onThemeToggle=${handleThemeToggle}
               onLogout=${handleLogout}
@@ -809,8 +877,8 @@ function App() {
           ? html`<${BrowserNotesApprovalView} requestId=${route.requestId} feature="find" />`
           : route.view === "browser-notes"
           ? html`<${BrowserNotesApprovalView} requestId=${route.requestId} />`
-          : route.view === "tasks"
-          ? html`<${TasksView} taskView=${route.taskView} focusTaskId=${route.focusTaskId ?? null} experimental=${experimental} chatAvailable=${taskConversations} />`
+          : route.view === "tasks" && tasksAvailable
+          ? html`<${TasksView} taskView=${route.taskView} focusTaskId=${route.focusTaskId ?? null} experimental=${lab.brain} chatAvailable=${taskConversations} />`
           : route.view === "capture"
           ? html`<${CaptureView} day=${route.day ?? null} experimental=${experimental} />`
           : route.view === "privacy"
@@ -820,21 +888,25 @@ function App() {
               taskId=${route.taskId}
               directTab=${route.directTab ?? false}
               directSessionId=${route.directSessionId ?? null}
+              waitingAnswers=${attention.answers.count}
             />`
-          : route.view === "watches" && experimental
+          : route.view === "recordings" && lab.recordings
+          ? html`<${RecordingsView} recordingId=${route.recordingId ?? null} />`
+          : route.view === "watches" && lab.watches
           ? html`<${WatchesView}
               watchApprovalId=${route.watchApprovalId}
               watchId=${route.watchId}
               watchFiringId=${route.watchFiringId}
             />`
           : route.view === "debug"
-          ? html`<${DebugView} tab=${route.tab} graphParams=${route.graph} dataParams=${route.data} sqlParams=${route.sql} experimental=${experimental} developer=${developer} cognitionTab=${route.cognitionTab} cognitionId=${route.cognitionId} calendarId=${route.calendarId} watchDebugId=${route.watchDebugId} watchDebugSeq=${route.watchDebugSeq} />`
+          ? html`<${DebugView} tab=${route.tab} graphParams=${route.graph} dataParams=${route.data} sqlParams=${route.sql} experimental=${experimental} lab=${lab} developer=${developer} cognitionTab=${route.cognitionTab} cognitionId=${route.cognitionId} calendarId=${route.calendarId} watchDebugId=${route.watchDebugId} watchDebugSeq=${route.watchDebugSeq} />`
           : route.view === "agent"
           ? html`<${AgentView} convoId=${route.convoId} experimental=${experimental} developer=${developer} />`
           : html`<${SearchView} initialQuery=${route.query || ""} />`
         }
       </main>
       <${DevAnnotationButton} route=${route} developer=${developer} activeConvoId=${activeConvoId} />
+      <${TelemetryNotice} />
       ${developer ? html`<${DevAnnotationComposer} />` : null}
     </div>
   `;
@@ -859,16 +931,33 @@ async function consumeUrlToken() {
   }
 }
 
-// Check session, prefetch icons, then render
+// Authenticate before rendering. Source metadata loads after the shell mounts.
 async function init() {
   await consumeUrlToken();
-  const session = await checkSession();
-  await loadSourceMeta();
+  let session = await checkSession();
+  // A signed-in portal on another address opened this one: sign in with what it handed over.
+  // A browser already signed in here doesn't need it.
+  const handoff = takePortalHandoff();
+  let handoffReason;
+  if (handoff && !session.authenticated) {
+    if (await redeemPortalHandoff(handoff)) session = await checkSession();
+    else
+      handoffReason =
+        "That link expired or was already used. Go back to the page you came from and open it again, or sign in below.";
+  }
 
+  // Only the sign-in view can use a handed-over sign-in; a signed-in portal drops it.
+  if (session.authenticated) takeAccountSignIn();
+  // Approving a device with a passkey needs no portal login: the passkey is the credential.
+  if (window.location.pathname === "/portal/approve") {
+    const { ApproveView } = await import("./views/approve.js");
+    render(html`<${ErrorBoundary}><${ApproveView} /></${ErrorBoundary}>`, document.getElementById("app"));
+    return;
+  }
   if (session.authenticated) {
     render(html`<${ErrorBoundary}><${App} /></${ErrorBoundary}>`, document.getElementById("app"));
   } else {
-    render(html`<${ErrorBoundary}><${LoginView} /></${ErrorBoundary}>`, document.getElementById("app"));
+    render(html`<${ErrorBoundary}><${LoginView} reason=${handoffReason} /></${ErrorBoundary}>`, document.getElementById("app"));
   }
 }
 

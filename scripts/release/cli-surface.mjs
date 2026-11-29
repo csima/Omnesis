@@ -172,7 +172,7 @@ function parseFlags(argv) {
   return flags;
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (import.meta.main) {
   const flags = parseFlags(process.argv.slice(2));
   const surface = await cliSurface(flags.tree ?? repoRoot);
   if (flags.check) {
@@ -192,7 +192,10 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       `Wrote the CLI surface of v${surface.version} (${Object.keys(surface.commands).length} commands) to ${flags.write}\n`,
     );
   } else {
-    process.stdout.write(await formatSurface(surface));
+    const text = await formatSurface(surface);
+    // A reader on a pipe takes the surface in pieces once it outgrows the
+    // pipe's buffer, so the exit waits for the last of it to be handed over.
+    await new Promise((written) => process.stdout.write(text, written));
   }
   // Command modules may open handles (timers, sockets) at import; the surface
   // is complete, so nothing else is waited for.

@@ -30,6 +30,7 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import Database from "better-sqlite3";
 import { describe, test, expect, beforeAll, afterAll } from "vitest";
+import { e2eTsxCommand } from "./gateway-env.js";
 import { SyntheticE2EHarness } from "./synth-harness.js";
 
 const execFileAsync = promisify(execFile);
@@ -82,6 +83,7 @@ describe("`omnesis brain` operator CLI (spawned gateway, feature active)", () =>
 
     harness = new SyntheticE2EHarness({
       gatewayMode: "experimental",
+      labFeatures: { brain: true, tasks: true, watches: true },
       universe: "e2e-minimal",
       // The queue may soft-fail runs the rhythm enqueues on boot — irrelevant
       // here, the suite asserts on seeded rows only.
@@ -169,7 +171,7 @@ describe("`omnesis brain` operator CLI (spawned gateway, feature active)", () =>
   test("`brain transcript <runId>` prints the prompt and final text; --json emits the raw artifact", async () => {
     const pretty = await runCli(harness, ["brain", "transcript", RUN_WITH_TRANSCRIPT]);
     expect(pretty.exitCode, pretty.stderr).toBe(0);
-    expect(pretty.stdout).toContain("Background Cognition Steward run."); // prompt
+    expect(pretty.stdout).toContain("Background Brain run."); // prompt
     expect(pretty.stdout).toContain("open_loop_create"); // tool timeline
     expect(pretty.stdout).toContain("Tracked the invoice as an open loop."); // final text
 
@@ -346,7 +348,7 @@ function seedSubstrate(h: SyntheticE2EHarness): void {
       payload: { docId: DOC_ID, event: "created", datumAt: now - 50_000 },
       startedAt: now - 40_000,
       finishedAt,
-      prompt: "Background Cognition Steward run.",
+      prompt: "Background Brain run.",
       events: [
         {
           type: "agent.tool.start",
@@ -392,7 +394,8 @@ async function runCli(harness: SyntheticE2EHarness, args: string[]): Promise<Cli
     delete cliEnv.NODE_TLS_REJECT_UNAUTHORIZED;
     delete cliEnv.NODE_EXTRA_CA_CERTS;
     delete cliEnv.OMNESIS_INSECURE_TLS;
-    const { stdout, stderr } = await execFileAsync("npx", ["tsx", CLI_ENTRY, ...args], {
+    const cli = e2eTsxCommand(CLI_ENTRY);
+    const { stdout, stderr } = await execFileAsync(cli.command, [...cli.args, ...args], {
       cwd: REPO_ROOT,
       env: cliEnv,
       timeout: CLI_TIMEOUT_MS,

@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Adrien Conrath
 
 /**
- * The experimental Telegram source: the operator's own account, archived over
+ * The Telegram source: the operator's own account, archived over
  * MTProto through their own Telegram API app (`docs/telegram-source.md`).
  *
  * `buildTelegramProvider` takes the client factory, so the tests and the
@@ -103,7 +103,6 @@ export function buildTelegramProvider(
   return defineProvider<TelegramProvider>({
     provider: { id: TELEGRAM_PROVIDER_ID, name: "Telegram" },
     authType: "qr",
-    experimental: true,
     // Exclusive, because the other modes cannot work: the archive is local to
     // its host and the cursor is bound to that archive's storeId, so a
     // handoff would hand a cursor no other host can resume; and Telegram's
@@ -175,6 +174,11 @@ export function buildTelegramProvider(
             default: [],
             help: "Chat IDs or @usernames to skip. Already-archived content from them is removed. Leave empty to include every chat.",
           }),
+          keepSelfDestructing: config.boolean({
+            label: "Keep self-destructing messages",
+            default: false,
+            help: "Off by default. When on, messages under an auto-delete timer and view-once media are archived and kept after Telegram removes them; a message deleted by hand is still removed. You are responsible for following Telegram's API terms: https://core.telegram.org/api/terms",
+          }),
           historyRequestsPerPage: config.number({
             label: "History requests per sync page",
             default: WALK_REQUESTS_PER_PAGE,
@@ -210,6 +214,7 @@ export function buildTelegramProvider(
               excludedChats: Array.isArray(options?.excludedChats)
                 ? options.excludedChats.filter((c): c is string => typeof c === "string")
                 : [],
+              keepSelfDestructing: options?.keepSelfDestructing === true,
             },
             ...(dataCutoff ? { dataCutoff } : {}),
             ...(host?.ingestion?.phoneRegion ? { phoneRegion: host.ingestion.phoneRegion } : {}),
@@ -233,9 +238,9 @@ export function buildTelegramProvider(
             onSourceError: (callback) => provider.onSourceError(callback),
             suspend: () => provider.suspend(),
             resume: () => provider.resume(),
-            probeLocalStores: () =>
+            probeLocalStores: ({ signal }: { signal: AbortSignal }) =>
               Promise.resolve(
-                stateDir && configDir ? inspectTelegramStores(stateDir, configDir) : [],
+                stateDir && configDir ? inspectTelegramStores(stateDir, configDir, signal) : [],
               ),
             async dispose() {
               source.dispose();

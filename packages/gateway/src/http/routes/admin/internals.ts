@@ -9,6 +9,7 @@ import { WsCommandError, type DeviceWsServer } from "../../../ws.js";
 import type { TlsLifecycleService } from "../../../tls-lifecycle/service.js";
 import type { OmnesisConfig } from "@omnesis/config";
 import type { Context } from "hono";
+import type { AppEnv } from "../types.js";
 import type Database from "better-sqlite3";
 import type { SyncStatusRegistry } from "../../../sync-status.js";
 import type { AuthFlowRegistry } from "../../../auth-flows.js";
@@ -41,6 +42,7 @@ export const log = createLogger("gateway:http").child("routes:admin");
 export type TlsLifecyclePort = Pick<TlsLifecycleService, "snapshot" | "activateFromDisk" | "renew">;
 
 export interface AdminRoutesDeps {
+  cloudRelayManagement?: import("@omnesis/cloud-relay").CloudRelayManagement;
   db: Db;
   writeGate: WriteGate;
   sourceUrlRecanonicalization: SourceUrlRecanonicalizationService;
@@ -105,13 +107,14 @@ export interface AdminRoutesDeps {
   pairingTtlMs?: number;
   /**
    * Externally-reachable HTTPS base URL of this gateway (no trailing
-   * slash), sourced from `gateway.publicBaseUrl` via `runtime-settings.ts`.
-   * Forwarded in the `auth.begin` command so a source's `authFlow` builds
-   * its OAuth redirect URI as `${publicBaseUrl}/oauth/callback` instead of
-   * relying on a same-machine localhost callback. Unset → providers keep
-   * the local-only `localhost:3003` fallback.
+   * slash) as it stands now, from `gateway.publicBaseUrl` (see
+   * `public-address.ts`). Forwarded in the `auth.begin` command so a
+   * source's `authFlow` builds its OAuth redirect URI as
+   * `${publicBaseUrl}/oauth/callback` instead of relying on a same-machine
+   * localhost callback. Unset → providers keep the local-only
+   * `localhost:3003` fallback.
    */
-  publicBaseUrl?: string;
+  publicBaseUrl?: () => string | undefined;
   /**
    * SHA-256 fingerprint (lowercase hex, no colons) of the TLS leaf cert
    * the gateway is currently serving. Echoed in `/admin/devices/pair` so
@@ -122,11 +125,18 @@ export interface AdminRoutesDeps {
    * always populated by `index.ts` at runtime.
    */
   tlsFingerprintSha256?: string | (() => string);
+  tlsSpkiFingerprintSha256?: string | (() => string);
+  cloudTlsSpkiFingerprintSha256?: () => string | undefined;
   /** The served certificate's lifecycle; absent in compositions without TLS wiring. */
   tlsLifecycle?: TlsLifecyclePort;
   systemTrustPairingOrigins?: readonly string[] | (() => readonly string[]);
   /** Hosts the served certificate covers with a publicly trusted chain, at any port. */
   publiclyTrustedPairingHosts?: () => readonly string[];
+  /** The gateway's own tailnet address; absent without the embedded Tailscale opt-in. */
+  tailnetPairingAddress?: () =>
+    import("../../services/PairingQrService.js").TailnetPairingAddress | null;
+  /** The owner put the Omnesis relay ahead of Tailscale; read on every pairing request. */
+  pairingPrefersRelay?: () => boolean;
   /** The port the gateway listens on: where a phone reaches a discovered host address. */
   gatewayPort?: number;
   /** The `.local` name the gateway advertises with only real LAN addresses, or null. */
@@ -207,6 +217,20 @@ export { isLoopbackIp };
 /** Best-effort client address for rate limiting and audit lines; see `client-ip.ts`. */
 export function clientIp(c: Context): string {
   return clientAddress((name) => c.req.header(name), c.env);
+}
+
+/**
+ * Budget key for a rate limiter on an authenticated route: the credential that
+ * made the request, so each of the owner's devices keeps its own budget even
+ * when several reach the gateway from one address (a household NAT, a
+ * container port proxy, a reverse proxy). A request with no credential id
+ * falls back to its client address.
+ */
+export function credentialRateLimitKey(c: Context<AppEnv>): string {
+  const auth = c.get("auth");
+  if (auth.authMethod === "principal-oauth") return `credential:${auth.credentialId}`;
+  if (auth.tokenId) return `token:${auth.tokenId}`;
+  return `address:${clientIp(c)}`;
 }
 
 /**

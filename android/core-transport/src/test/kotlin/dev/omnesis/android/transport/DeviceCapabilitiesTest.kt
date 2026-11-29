@@ -15,6 +15,33 @@ import org.junit.Test
 
 class DeviceCapabilitiesTest {
     @Test
+    fun pairingRemindersAreAdvertisedWhileOlderCapabilityPayloadsRemainSupported() {
+        val current = DeviceCapabilities.android(emptyList())
+        assertTrue(current.pairingNotifications)
+        val wire = OmnesisJson.encodeToJsonElement(DeviceCapabilities.serializer(), current).jsonObject
+        assertEquals("true", wire["pairingNotifications"]!!.jsonPrimitive.content)
+        val legacy = kotlinx.serialization.json.JsonObject(wire.filterKeys { it != "pairingNotifications" })
+        assertFalse(OmnesisJson.decodeFromJsonElement(DeviceCapabilities.serializer(), legacy).pairingNotifications)
+    }
+
+    @Test
+    fun everyBuildAnnouncesThatItRoutesTailscaleJoinNotifications() {
+        val capabilities = DeviceCapabilities.android(emptyList())
+        assertTrue(capabilities.tailscaleJoinNotifications)
+        val announced = OmnesisJson.encodeToJsonElement(DeviceCapabilities.serializer(), capabilities).jsonObject
+        assertEquals("true", announced["tailscaleJoinNotifications"]!!.jsonPrimitive.content)
+        // An older payload without the key reads as a device that cannot route them.
+        val wire = OmnesisJson.encodeToJsonElement(DeviceCapabilities.serializer(), DeviceCapabilities.android(emptyList())).jsonObject
+        val legacy = kotlinx.serialization.json.JsonObject(wire.filterKeys { it != "tailscaleJoinNotifications" })
+        assertFalse(OmnesisJson.decodeFromJsonElement(DeviceCapabilities.serializer(), legacy).tailscaleJoinNotifications)
+        // The capability survives the per-pairing identity and TLS mode the composition root adds.
+        val paired = DeviceCapabilities.android(emptyList())
+            .withPairingIdentity("Android", "Android-abc123", "install-1", null)
+            .withTlsMode("system")
+        assertTrue(paired.tailscaleJoinNotifications)
+    }
+
+    @Test
     fun sourceContractsProduceClosedWireValuesAndLeaseCapability() {
         val capabilities = DeviceCapabilities.android(
             listOf(

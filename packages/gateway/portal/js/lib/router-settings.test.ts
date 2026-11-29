@@ -217,6 +217,19 @@ describe("Settings page tabs", () => {
     // to render — so the only thing that must differ is what the bar offers.
     const shown = (experimental: boolean) =>
       (settingsTabs({ experimental }) as Array<{ key: string }>).map((t) => t.key);
+    // Every gateway has the Connectivity tab; the pages behind it keep their own paths.
+    expect(shown(true)).toContain("connectivity");
+    expect(shown(false)).toContain("connectivity");
+    for (const key of ["connectivity", "account", "relay", "tailscale", "host-tailscale", "own-address", "mcp"]) {
+      expect(SETTINGS_TAB_KEYS).toContain(key);
+      expect(route(`/portal/settings/${key}`)).toMatchObject({ view: "settings", tab: key });
+    }
+    // The tab's earlier name resolves to it and redirects, keeping the query string.
+    expect(route("/portal/settings/remote-access")).toMatchObject({
+      view: "settings",
+      tab: "connectivity",
+      redirectTo: "/portal/settings/connectivity",
+    });
     expect(shown(true)).toContain("sweeps");
     expect(shown(false)).not.toContain("sweeps");
     expect(SETTINGS_TAB_KEYS).toContain("sweeps");
@@ -284,4 +297,22 @@ describe("Settings page tabs", () => {
       pair: "browser",
     });
   });
+});
+
+test("Lab follows Config and Sweeps requires the Brain", () => {
+  const tabs = settingsTabs({ experimental: true, brain: false, labAvailable: true });
+  expect(tabs.slice(0, 2).map((tab: {key: string}) => tab.key)).toEqual(["config", "lab"]);
+  expect(tabs.map((tab: {key: string}) => tab.key)).not.toContain("sweeps");
+  expect(settingsTabs({ experimental: false }).map((tab: {key: string}) => tab.key)).not.toContain("lab");
+});
+
+test("device actions travel with the device, only on the Devices tab", () => {
+  for (const action of ["repair", "forget"]) {
+    expect(route("/portal/settings/devices", `?device=device%26one&deviceAction=${action}`)).toMatchObject({
+      device: "device&one", deviceAction: action,
+    });
+  }
+  expect(route("/portal/settings/devices", "?deviceAction=repair")).not.toHaveProperty("deviceAction");
+  expect(route("/portal/settings/devices", "?device=one&deviceAction=delete")).not.toHaveProperty("deviceAction");
+  expect(route("/portal/settings/config", "?device=one&deviceAction=forget")).not.toHaveProperty("deviceAction");
 });

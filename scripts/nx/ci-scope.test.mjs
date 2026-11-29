@@ -137,6 +137,7 @@ describe("CI lane scope", { timeout: 30_000 }, () => {
     ["a workflow", ".github/workflows/ci.yml"],
     ["a root toolchain config", "tsconfig.base.json"],
     ["the core package", "packages/core/src/index.ts"],
+    ["the platform package", "packages/platform/src/windows-job.ts"],
     ["the planner", "scripts/nx/bundles.mjs"],
     ["the check runner", "scripts/run-e2e.mjs"],
     ["an unsupported path", "unknown-root-file.txt"],
@@ -298,5 +299,11 @@ describe("CI lane scope", { timeout: 30_000 }, () => {
       format: ["scripts/nx/ci-scope.mjs", "docs/conventions.md"],
       lint: ["scripts/nx/ci-scope.mjs"],
     });
+  });
+
+  test("leaves symbolic links out, because Prettier refuses one named explicitly", () => {
+    expect(
+      staticTargets([".claude/skills/latency-watch", "CLAUDE.md", "docs/conventions.md"]),
+    ).toEqual({ format: ["docs/conventions.md"], lint: [] });
   });
 });

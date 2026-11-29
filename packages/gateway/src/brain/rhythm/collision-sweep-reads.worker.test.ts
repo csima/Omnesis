@@ -11,8 +11,10 @@
 
 import { randomUUID } from "node:crypto";
 import { existsSync, unlinkSync } from "node:fs";
+import { join as fixtureJoin } from "node:path";
+import { tmpdir as fixtureTmpdir } from "node:os";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { createDatabase } from "../../db.js";
+import { createFreshTestDatabase } from "../../testing/fresh-database.js";
 import { Scheduler } from "../../scheduler/scheduler.js";
 import { IoTaskRunner } from "../../scheduler/runners/io.js";
 import { ioGateFromScheduler } from "../../scheduler/io-ops.js";
@@ -45,10 +47,11 @@ describe.each(Object.keys(FIXTURES))("the %s fixture on the io worker", (name) =
   let worker: CollisionSweepReads;
   let direct: CollisionSweepReads;
 
+  // A cold TypeScript worker load can exceed Vitest's default hook budget.
   beforeAll(async () => {
-    dbPath = `/tmp/omnesis-test-${randomUUID()}.db`;
-    db = createDatabase(dbPath) as unknown as Database.Database;
-    FIXTURES[name]!(db);
+    dbPath = fixtureJoin(fixtureTmpdir(), `omnesis-test-${randomUUID()}.db`);
+    db = createFreshTestDatabase(dbPath) as unknown as Database.Database;
+    db.transaction(FIXTURES[name]!)(db);
     direct = directReadPort(COLLISION_SWEEP_READS, db);
     scheduler = new Scheduler({ enablePreemption: false });
     scheduler.registerRunner(
@@ -62,7 +65,7 @@ describe.each(Object.keys(FIXTURES))("the %s fixture on the io worker", (name) =
     );
     await scheduler.start();
     worker = ioGateFromScheduler(scheduler);
-  });
+  }, 30_000);
 
   afterAll(async () => {
     await scheduler.dispose();

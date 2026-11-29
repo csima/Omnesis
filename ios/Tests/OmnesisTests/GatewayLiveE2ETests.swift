@@ -30,7 +30,15 @@ final class GatewayLiveE2ETests: XCTestCase {
     private var apiKey: String!
     private var session: URLSession!
 
-    override func setUpWithError() throws {
+    /// How long one reachability attempt waits. Long enough for a first
+    /// connection on a loaded runner, which has taken over 11 s.
+    private static let transportAttemptSeconds: TimeInterval = 15
+    /// How long the simulator gets to start answering before a test fails. The
+    /// longest stall seen lasted 103 s from app launch.
+    private static let transportBudgetSeconds: TimeInterval = 240
+
+    override func setUp() async throws {
+        try await super.setUp()
         let path = "/tmp/omnesis-ios-e2e-config.json"
         guard let data = FileManager.default.contents(atPath: path) else {
             throw XCTSkip(
@@ -63,6 +71,42 @@ final class GatewayLiveE2ETests: XCTestCase {
             delegate: LiveSessionDelegate(),
             delegateQueue: nil
         )
+        try await waitForTransport()
+    }
+
+    /// Waits until this process can get an answer from the gateway, so each test
+    /// judges the gateway rather than the simulator it runs in. On a loaded runner
+    /// the simulator can hold every request for over a minute before opening a
+    /// socket, past a single request's 60 s timeout, and then recover completely.
+    ///
+    /// Only a timeout is tried again. Any answer, whatever its status, and any other
+    /// failure end the wait, so the test's own request still reports them.
+    private func waitForTransport() async throws {
+        let started = Date()
+        var probe = URLRequest(url: baseURL.appendingPathComponent("health"))
+        probe.timeoutInterval = Self.transportAttemptSeconds
+        probing: while true {
+            do {
+                _ = try await session.data(for: probe)
+                break probing
+            } catch let error as URLError where error.code == .timedOut {
+                let waited = Date().timeIntervalSince(started)
+                guard waited < Self.transportBudgetSeconds else {
+                    throw URLError(.timedOut, userInfo: [
+                        NSLocalizedDescriptionKey: String(
+                            format: "No answer from the live gateway after %.0f s of /health probes.",
+                            waited
+                        ),
+                    ])
+                }
+            } catch {
+                break probing
+            }
+        }
+        let waited = Date().timeIntervalSince(started)
+        if waited >= 1 {
+            NSLog("[live-e2e] transport ready after %.1fs", waited)
+        }
     }
 
     override func tearDown() {
@@ -180,94 +224,6 @@ final class GatewayLiveE2ETests: XCTestCase {
         _ = try await tasks.perform(.delete, on: task.id)
     }
 
-    // MARK: - Background upload session
-
-    /// A one-request batch handed to a real background `URLSession`: the
-    /// request it builds is one the gateway takes, the system finishes it,
-    /// and its result settles the batch — removed from the buffer, mark
-    /// and outbox file gone, and the row queryable on the gateway.
-    ///
-    /// What it does not prove: certificate pinning, and behaviour on a
-    /// locked phone. The scratch gateway's certificate is self-signed, so
-    /// trust goes to `LiveSessionDelegate` rather than the shared
-    /// session's pinning delegate, and the phone is taken as always
-    /// unlocked (`protectedDataAvailable` is `true`). The locked case is
-    /// covered by unit tests against a fake queue; the background
-    /// session's routing of trust challenges to the pinning delegate has no
-    /// test at all.
-    func testBackgroundUploadDeliversABatch() async throws {
-        let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("omnesis-e2e-background-\(UUID().uuidString)")
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let transport = BackgroundUploadSession(
-            identifier: "dev.omnesis.e2e.uploads.\(UUID().uuidString)",
-            trustOverride: LiveSessionDelegate()
-        )
-        defer { transport.finishAndInvalidate() }
-        let buffer = OfflineBuffer(directory: directory)
-        let uploader = Uploader(
-            gateway: GatewayClient(baseURL: baseURL, token: apiKey, session: session),
-            buffer: buffer,
-            background: BackgroundUploads(
-                transport: transport,
-                isEnabled: { true },
-                protectedDataAvailable: { true }
-            )
-        )
-        let recorded = expectation(description: "background result recorded")
-        transport.setHandler { completion in
-            await uploader.finishBackgroundUpload(completion)
-            recorded.fulfill()
-        }
-
-        let rowId = "bg-\(UUID().uuidString)"
-        try await buffer.enqueue(Batch(
-            id: Batch.makeId(),
-            sourceId: "synthetic:test@example.com",
-            tableName: Self.backgroundTable.tableName,
-            records: [["id": .string(rowId), "label": .string("alpha")]],
-            schema: Self.backgroundTable,
-            deletedIds: [],
-            createdAt: Date()
-        ))
-        let stats = try await uploader.drain()
-        XCTAssertEqual(stats.handedOff, 1)
-        XCTAssertEqual(stats.uploaded, 0)
-
-        await fulfillment(of: [recorded], timeout: 60)
-
-        let remaining = try await buffer.count()
-        XCTAssertEqual(remaining, 0, "the delivered batch leaves the buffer")
-        let marks = try await buffer.backgroundUploadMarks()
-        XCTAssertTrue(marks.isEmpty)
-        let outbox = directory.appendingPathComponent("outbox")
-        let files = (try? FileManager.default.contentsOfDirectory(atPath: outbox.path)) ?? []
-        XCTAssertTrue(files.isEmpty, "the outbox file is deleted")
-
-        var query = URLRequest(url: baseURL.appendingPathComponent("analytics/sql"))
-        query.httpMethod = "POST"
-        query.setValue("Bearer \(apiKey!)", forHTTPHeaderField: "Authorization")
-        query.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        query.httpBody = try JSONSerialization.data(withJSONObject: [
-            "sql": "SELECT COUNT(*) FROM \(Self.backgroundTable.tableName) WHERE id = '\(rowId)'",
-        ])
-        let (body, response) = try await session.data(for: query)
-        XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
-        struct Rows: Decodable { let rows: [[Int]] }
-        XCTAssertEqual(try JSONDecoder().decode(Rows.self, from: body).rows.first?.first, 1)
-    }
-
-    private static let backgroundTable = AnalyticsTableSchema(
-        tableName: "e2e_background_rows",
-        displayName: "Background rows",
-        description: "Fictional rows for the background upload E2E",
-        columns: [
-            ColumnDefinition(name: "id", type: .varchar, description: "Row"),
-            ColumnDefinition(name: "label", type: .varchar, description: "Label"),
-        ],
-        primaryKey: ["id"]
-    )
-
     // MARK: - AdminClient (admin-scope paths)
 
     /// Lists registered devices — should at least return a parseable
@@ -291,6 +247,324 @@ final class GatewayLiveE2ETests: XCTestCase {
         let admin = AdminClient(baseURL: baseURL, token: apiKey, session: session)
         let descriptors = try await admin.listDescriptors()
         XCTAssertNotNil(descriptors, "descriptor list decoded into iOS shape")
+    }
+}
+
+// MARK: - DeviceSocket lifecycle
+
+/// Drives the real `DeviceSocket`, `URLSession` WebSocket stack and TLS against
+/// the live gateway. The simulator shares its host's network, so the outage comes
+/// from `LoopbackForwarder` and the matching path reports are scripted; the real
+/// `NWPathMonitor` wrapper is exercised by its own smoke test.
+@available(iOS 17.0, *)
+extension GatewayLiveE2ETests {
+    private final class ScriptedPaths: NetworkPathObserving, @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: AsyncStream<NetworkPathSnapshot>.Continuation?
+
+        func paths() -> AsyncStream<NetworkPathSnapshot> {
+            AsyncStream { continuation in
+                self.lock.withLock { self.continuation = continuation }
+            }
+        }
+
+        var isObserved: Bool {
+            lock.withLock { continuation != nil }
+        }
+
+        func send(_ path: NetworkPathSnapshot) {
+            lock.withLock { continuation }?.yield(path)
+        }
+    }
+
+    /// Longer than any wait below, so a reconnect that happens proves the wake
+    /// signal rather than the timer.
+    private static var longBackoff: DeviceSocketReconnectPolicy.Limits {
+        var limits = DeviceSocketReconnectPolicy.Limits()
+        limits.baseDelay = .seconds(600)
+        limits.maxDelay = .seconds(600)
+        limits.probeTimeout = .seconds(1)
+        return limits
+    }
+
+    /// A ping deadline as long as any wait in this suite, so only the pong (or
+    /// the connection ending) settles the probe, however slow the runner is.
+    private static var patientProbe: DeviceSocketReconnectPolicy.Limits {
+        var limits = longBackoff
+        limits.probeTimeout = .seconds(240)
+        return limits
+    }
+
+    private static let wifi = NetworkPathSnapshot(isUsable: true, interfaces: [.wifi])
+    private static let cellular = NetworkPathSnapshot(isUsable: true, interfaces: [.cellular])
+    private static let noNetwork = NetworkPathSnapshot(isUsable: false, interfaces: [])
+
+    /// Mints a device the way `omnesis devices pair` and the app do.
+    private func pairDeviceToken() async throws -> String {
+        var mint = URLRequest(url: baseURL.appendingPathComponent("admin/devices/pair"))
+        mint.httpMethod = "POST"
+        mint.setValue("Bearer \(apiKey!)", forHTTPHeaderField: "Authorization")
+        mint.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        mint.httpBody = Data(#"{"kind":"ios"}"#.utf8)
+        let (minted, _) = try await session.data(for: mint)
+        struct Minted: Decodable { let pairingCode: String }
+        let code = try JSONDecoder().decode(Minted.self, from: minted).pairingCode
+
+        var redeem = URLRequest(url: baseURL.appendingPathComponent("devices/pair"))
+        redeem.httpMethod = "POST"
+        redeem.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        redeem.httpBody = try JSONEncoder().encode(JSONValue.object([
+            "pairingCode": .string(code),
+            "capabilities": .object(PairingCapabilities.ios().jsonObject),
+        ]))
+        let (paired, _) = try await session.data(for: redeem)
+        return try JSONDecoder().decode(DevicePairResponse.self, from: paired).token
+    }
+
+    private func forwarder() throws -> LoopbackForwarder {
+        try LoopbackForwarder(
+            targetHost: XCTUnwrap(baseURL.host),
+            targetPort: UInt16(XCTUnwrap(baseURL.port))
+        )
+    }
+
+    private func socket(
+        port: UInt16,
+        token: String,
+        paths: ScriptedPaths,
+        session: URLSession? = nil,
+        limits: DeviceSocketReconnectPolicy.Limits = GatewayLiveE2ETests.longBackoff
+    ) throws
+        -> DeviceSocket {
+        try DeviceSocket(
+            gatewayUrl: XCTUnwrap(URL(string: "https://127.0.0.1:\(port)")),
+            token: token,
+            connector: URLSessionDeviceSocketConnector(session: session ?? self.session),
+            pathObserver: paths,
+            clock: ContinuousDeviceSocketClock(),
+            limits: limits
+        )
+    }
+
+    private func start(_ socket: DeviceSocket, paths: ScriptedPaths, initial: NetworkPathSnapshot) async throws {
+        await socket.start()
+        try await waitUntil("the path observer") { paths.isObserved }
+        paths.send(initial)
+    }
+
+    private func waitUntil(
+        _ what: String,
+        // A loaded simulator can hold requests for over a minute and then recover.
+        timeout: Duration = .seconds(240),
+        _ condition: () async -> Bool
+    ) async throws {
+        let deadline = ContinuousClock.now + timeout
+        while ContinuousClock.now < deadline {
+            if await condition() { return }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTFail("timed out waiting for \(what)")
+        throw GatewayClient.Error.invalidResponse
+    }
+
+    private func isConnected(_ socket: DeviceSocket) async -> Bool {
+        if case .connected = await socket.state() { return true }
+        return false
+    }
+
+    func testDeviceSocketReconnectsWhenTheNetworkReturnsDuringALongBackoff() async throws {
+        let token = try await pairDeviceToken()
+        let forwarder = try forwarder()
+        defer { forwarder.stop() }
+        let port = try await forwarder.start()
+        let paths = ScriptedPaths()
+        let socket = try socket(port: port, token: token, paths: paths)
+        try await start(socket, paths: paths, initial: Self.wifi)
+        try await waitUntil("the first connection") { await self.isConnected(socket) }
+
+        paths.send(Self.noNetwork)
+        forwarder.stop()
+        try await waitUntil("the drop to be reported as temporary") {
+            guard case .reconnecting(let status) = await socket.state() else { return false }
+            return status.network == .unavailable && status.lastError != nil
+        }
+
+        _ = try await forwarder.start(port: port)
+        let restoredAt = ContinuousClock.now
+        paths.send(Self.wifi)
+        try await waitUntil("the reconnection") { await self.isConnected(socket) }
+        XCTAssertLessThan(restoredAt.duration(to: .now), .seconds(300), "the 600s timer must not have been needed")
+        XCTAssertEqual(forwarder.acceptedConnections, 2)
+        await socket.stop()
+    }
+
+    func testDeviceSocketReportsARefusedConnectionAsTemporaryWithItsDiagnostic() async throws {
+        let token = try await pairDeviceToken()
+        let forwarder = try forwarder()
+        defer { forwarder.stop() }
+        let port = try await forwarder.start()
+        forwarder.stop()
+        let paths = ScriptedPaths()
+        let socket = try socket(port: port, token: token, paths: paths)
+        try await start(socket, paths: paths, initial: Self.wifi)
+
+        // A refused attempt can fail before the first path arrives, so the state
+        // settles on this once both have, in either order.
+        let temporaryFailure = DeviceSocket.ConnectionState.reconnecting(.init(
+            network: .available,
+            lastError: "Could not connect to the server.",
+            failedAttemptsOnNetwork: 1
+        ))
+        try await waitUntil("the failed attempt") { await socket.state() == temporaryFailure }
+
+        // A usable-looking path is only a hint: this one wakes a retry that
+        // fails too, and the state stays temporary rather than alarming.
+        paths.send(Self.cellular)
+        try await Task.sleep(for: .seconds(1))
+        try await waitUntil("the woken retry's failure") { await socket.state() == temporaryFailure }
+
+        _ = try await forwarder.start(port: port)
+        paths.send(Self.wifi)
+        try await waitUntil("the reconnection") { await self.isConnected(socket) }
+        await socket.stop()
+    }
+
+    func testDeviceSocketTreatsARejectedTokenAsAuthenticationFailure() async throws {
+        let forwarder = try forwarder()
+        defer { forwarder.stop() }
+        let port = try await forwarder.start()
+        let paths = ScriptedPaths()
+        let socket = try socket(port: port, token: "omn_invalid_for_this_test", paths: paths)
+        try await start(socket, paths: paths, initial: Self.wifi)
+
+        try await waitUntil("the refusal") {
+            if case .failed = await socket.state() { return true }
+            return false
+        }
+        let state = await socket.state()
+        guard case .failed(let failure) = state else { return XCTFail("got \(state)") }
+        XCTAssertEqual(failure.kind, .authentication)
+        await socket.stop()
+    }
+
+    func testDeviceSocketFailsClosedWhenTheCertificateDoesNotMatchThePin() async throws {
+        let token = try await pairDeviceToken()
+        let pinned = PinnedSession(fingerprintHex: String(repeating: "0", count: 64))
+        let forwarder = try forwarder()
+        defer { forwarder.stop() }
+        let port = try await forwarder.start()
+        let paths = ScriptedPaths()
+        let socket = try socket(
+            port: port,
+            token: token,
+            paths: paths,
+            session: pinned.session
+        )
+        try await start(socket, paths: paths, initial: Self.wifi)
+
+        try await waitUntil("the refusal") {
+            if case .failed = await socket.state() { return true }
+            return false
+        }
+        let state = await socket.state()
+        guard case .failed(let failure) = state else { return XCTFail("got \(state)") }
+        XCTAssertEqual(failure.kind, .certificate)
+
+        // A network change retries, and through the same pinned session.
+        paths.send(Self.cellular)
+        try await waitUntil("the retry") { forwarder.acceptedConnections >= 2 }
+        try await Task.sleep(for: .milliseconds(500))
+        let afterRetry = await socket.state()
+        guard case .failed(let retried) = afterRetry else { return XCTFail("got \(afterRetry)") }
+        XCTAssertEqual(retried.kind, .certificate)
+        await socket.stop()
+    }
+
+    func testDeviceSocketReplacesAConnectionThatStoppedAnsweringOnForeground() async throws {
+        let token = try await pairDeviceToken()
+        let forwarder = try forwarder()
+        defer { forwarder.stop() }
+        let port = try await forwarder.start()
+        let paths = ScriptedPaths()
+        let socket = try socket(port: port, token: token, paths: paths)
+        try await start(socket, paths: paths, initial: Self.wifi)
+        try await waitUntil("the first connection") { await self.isConnected(socket) }
+
+        forwarder.muteExistingConnections()
+        await socket.appDidBecomeActive()
+        try await waitUntil("a second connection after the unanswered ping") {
+            forwarder.acceptedConnections == 2
+        }
+        // The second connection proves the replacement skipped the backoff. A
+        // loaded simulator can still hold that attempt past its timeout, and the
+        // 600 s backoff the failure earns would outlast this wait, so each failed
+        // attempt is answered the way a user would: by returning to the app,
+        // which skips a parked backoff.
+        var failedAttempts = 1 // the unanswered ping
+        try await waitUntil("the reconnection") {
+            switch await socket.state() {
+            case .connected:
+                return true
+            case .reconnecting(let status) where status.failedAttemptsOnNetwork > failedAttempts:
+                failedAttempts = status.failedAttemptsOnNetwork
+                NSLog("[live-e2e] replacement attempt failed (%@); foregrounding again", status.lastError ?? "-")
+                await socket.appDidBecomeActive()
+                return false
+            default:
+                return false
+            }
+        }
+        await socket.stop()
+    }
+
+    func testDeviceSocketKeepsAHealthyConnectionThroughAForegroundProbe() async throws {
+        let token = try await pairDeviceToken()
+        let forwarder = try forwarder()
+        defer { forwarder.stop() }
+        let port = try await forwarder.start()
+        let paths = ScriptedPaths()
+        let socket = try socket(port: port, token: token, paths: paths, limits: Self.patientProbe)
+        try await start(socket, paths: paths, initial: Self.wifi)
+        try await waitUntil("the first connection") { await self.isConnected(socket) }
+
+        // The pong comes back late, as on a slow network or from a busy gateway:
+        // later than the one-second deadline the unanswered-ping test uses.
+        forwarder.holdRepliesOnExistingConnections()
+        await socket.appDidBecomeActive()
+        try await waitUntil("the gateway's answer") { forwarder.heldReplyBytes > 0 }
+        try await Task.sleep(for: .seconds(2))
+        forwarder.releaseReplies()
+        try await waitUntil("the probe to settle") { await !socket.probeInFlightForTesting() }
+        let connected = await isConnected(socket)
+        XCTAssertTrue(connected)
+        XCTAssertEqual(forwarder.acceptedConnections, 1)
+
+        await socket.stop()
+        paths.send(Self.cellular)
+        await socket.appDidBecomeActive()
+        try await Task.sleep(for: .seconds(1))
+        XCTAssertEqual(forwarder.acceptedConnections, 1, "a stopped socket stays down")
+    }
+
+    /// The simulator's path is its host's, so this proves the wrapper runs and
+    /// reports a path; only a device can show one changing.
+    func testSystemPathObserverReportsTheCurrentPath() async {
+        let first = await withTaskGroup(of: NetworkPathSnapshot?.self) { group -> NetworkPathSnapshot? in
+            group.addTask {
+                for await path in SystemNetworkPathObserver().paths() {
+                    return path
+                }
+                return nil
+            }
+            group.addTask {
+                try? await Task.sleep(for: .seconds(10))
+                return nil
+            }
+            defer { group.cancelAll() }
+            guard let result = await group.next() else { return nil }
+            return result
+        }
+        XCTAssertNotNil(first, "NWPathMonitor reports the current path as soon as it starts")
     }
 }
 

@@ -176,7 +176,7 @@
     <div class="wrap">
       <main id="main">
         <h1>Privacy Policy</h1>
-        <p class="updated">Last updated: October 2026</p>
+        <p class="updated">Last updated: November 2026</p>
         <p class="lede">
           Omnesis is built so your data stays under your control. This policy explains, in plain
           language, what we collect today (very little) and how the Omnesis app handles your data
@@ -197,9 +197,44 @@
             <a href="#source-icons">Source icons</a>).
           </li>
           <li>
-            No account is required to use Omnesis, and it sends no usage telemetry by default.
+            No account is required to use Omnesis. Production gateways send minimal installation
+            telemetry by default, with an easy opt-out; see
+            <a href="#installation-telemetry">Installation telemetry</a>. An optional Omnesis
+            account provides access through the relay; see
+            <a href="#omnesis-account">Optional Omnesis account</a>.
           </li>
         </ul>
+
+        <h2 id="installation-telemetry">Installation telemetry</h2>
+        <p>
+          Once a day, a participating production gateway sends its version, verified public Git
+          commit (or <code>custom</code>), operating-system family, CPU architecture, schema version
+          and UTC rotation month, together with an identifier that changes every month, derived from
+          a persistent random local secret. The secret itself is never sent. This census is
+          independent of accounts, gateway registration and the relays. It never includes personal
+          content, connected accounts, indexed data, conversations or feature usage.
+        </p>
+        <p>
+          The ingestion service and its ingress do not retain IP addresses, user agents or other
+          identifying HTTP metadata for analytics or access logs. Network providers necessarily
+          process transport information to deliver a request. Individual daily records expire at the
+          first hourly cleanup after their UTC rotation month ends; identifier-free statistics
+          remain for historical adoption analysis. We do not link identifiers across months. The
+          figures describe active participating gateways, not total users or lifetime installations.
+        </p>
+        <p>
+          The installer discloses reporting before first startup, and a small first-visit portal
+          notice offers an opt-out. Change it in Settings → Config or run
+          <code>omnesis config set /telemetry/enabled false</code>. The gateway cancels pending
+          reporting immediately. <code>OMNESIS_TELEMETRY=off</code> in the gateway environment
+          overrides the saved preference. Re-enable with
+          <code>omnesis config set /telemetry/enabled true</code> after removing that override. Read
+          the complete
+          <a href="https://github.com/omnesis-dev/Omnesis/blob/main/TELEMETRY.md"
+            >telemetry specification</a
+          >. A rotating identifier is pseudonymous; default-enabled reporting still requires
+          assessment of applicable privacy and consent rules.
+        </p>
 
         <h2>Email updates</h2>
         <p>
@@ -247,6 +282,39 @@
           device permissions the apps use, and the
           <a href="/browser-extension-privacy-policy">Omnesis browser extension privacy policy</a>
           for the browser data the extension reads.
+        </p>
+
+        <h2 id="omnesis-account">Optional Omnesis account</h2>
+        <p>
+          Some builds of the gateway and apps offer an optional Omnesis account. It lets you reach
+          your gateway from outside your own network through the Omnesis relay at
+          <code>relay.omnesis.app</code>, and add a device to your gateway by signing in. You sign
+          in with Google or with a passkey. The relay stores a random account identifier, your
+          passkeys' public keys and labels, a one-way digest of your Google account's identifier,
+          and the names of the gateways you connect. It does not store your email address; when
+          sign-up is by invitation only, it uses the Google account's email address once, to ask
+          Google whether it belongs to the invitation group. Traffic to your gateway stays encrypted
+          end to end, so the relay never receives your indexed data. Like any relay, it sees
+          connection metadata such as IP addresses, timing, and sizes.
+          <code>relay.omnesis.app</code> is served through Cloudflare. You can delete the account
+          yourself from its account page. The
+          <a href="/mobile-privacy-policy#omnesis-account">mobile app privacy policy</a> describes
+          all of this in full.
+        </p>
+
+        <p>
+          When you give a gateway a public Omnesis address, a separate DNS broker at
+          <code>dns.omnesis.app</code> checks the gateway's public identifier and public owner key.
+          Its browser security check uses Cloudflare Turnstile. Cloudflare receives browser and
+          connection information, including the IP address, to assess automated abuse; it may ask
+          you to confirm you are human. The broker stores the gateway's public key and name binding,
+          temporary verification state, and limited creation counters for abuse prevention. This
+          check does not receive your indexed documents, searches or gateway credentials. Existing
+          gateways do not repeat the browser check for ordinary certificate renewal. See
+          <a href="https://www.cloudflare.com/privacypolicy/" target="_blank" rel="noreferrer"
+            >Cloudflare's privacy policy</a
+          >
+          for its processing.
         </p>
 
         <h2>This website</h2>

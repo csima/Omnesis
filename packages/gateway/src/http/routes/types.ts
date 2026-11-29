@@ -6,6 +6,7 @@ import type { DeviceId, Scope, TokenId } from "@omnesis/types";
 import type { RequestContext } from "../request-context.js";
 import type { WsUpgradeAuth } from "../../ws.js";
 import type { AccessGrantCapability } from "../../access/types.js";
+import type { StepUps } from "../step-up.js";
 
 interface AuthContextBase {
   deviceId: DeviceId | null;
@@ -56,6 +57,13 @@ export type AppEnv = {
     ctx: RequestContext;
     wsAuth: WsUpgradeAuth;
     wsClientIp: string;
+    /** Set wherever step-up is mounted; see `step-up.ts`. */
+    stepUps: StepUps | undefined;
+    /**
+     * The request may sign in through the home-network address it used; set by
+     * `homeSignInMiddleware` (see `remote-access/mcp-addresses.ts`).
+     */
+    homeSignIn: boolean | undefined;
   };
 };
 

@@ -347,6 +347,12 @@
           it with <code>omnesis keyring decrypt-artifact &lt;export-dir&gt;</code> on a machine with
           the same root key before using it outside Omnesis.
         </p>
+        <p>
+          Decryption refuses to replace an output file unless <code>--force</code> is given,
+          including a file created while decryption is running. On Linux and macOS this safeguard
+          requires a destination filesystem that supports hard links. If it does not, choose a
+          supported destination or explicitly allow replacement with <code>--force</code>.
+        </p>
 
         <h2 id="updating">Updating</h2>
         <p>
@@ -354,6 +360,12 @@
           or stopping services. If the installed Node version is unsupported, upgrade Node, ensure
           <code>node</code> and <code>npm</code> select it on <code>PATH</code>, then rerun
           <code>omnesis update</code>. Package installations need only Node 24 or newer.
+        </p>
+        <p>
+          A source update also refuses, before it changes anything, when <code>npm</code> does not
+          run. An update that a collector or gateway service runs uses that service's
+          <code>PATH</code>, so <code>npm</code> must be there too, for example beside the
+          <code>node</code> the service runs.
         </p>
         <p>
           <code>omnesis update</code> moves a machine to the newest stable release and restarts what
@@ -467,6 +479,15 @@
           <a href="#restore">Restore</a>.
         </p>
         <p>
+          A release that predates the search index's current keyword rules cannot write to an index
+          a newer release built: on it, deleting a document fails and new documents are not indexed,
+          while reads and search keep working. Update to the newer release again, or stop the
+          gateway and remove <code>index.db</code> (with its <code>-wal</code> and
+          <code>-shm</code> files) and <code>index.usearch</code> from the configuration directory;
+          the older release then rebuilds the search index from the documents at its next start,
+          embedding them again.
+        </p>
+        <p>
           An older release does not know the settings a newer one added, and drops them from
           <code>omnesis.json</code> the next time it changes the configuration, for example when you
           add a source or assign a model. So before a rollback or a move to an older release, the
@@ -499,6 +520,16 @@
           still fails after its retry, rollback removes the incomplete dependency tree before
           reinstalling the previous release. If removing that tree fails, recovery stops and reports
           the failed step.
+        </p>
+        <p>
+          If the rollback itself fails, or the update is killed part-way, the source install is left
+          unfinished and <code>omnesis update</code> on that machine repairs it. Until then every
+          other command is refused. A gateway or collector that its service manager starts does not
+          wait for that: when no update is running, it restores the last completed release itself
+          (its commit, its dependencies and its build) and then starts on the release it ran before
+          the update. The update is not applied again; run <code>omnesis update</code>, or a fleet
+          update, for that. If the restore fails, the service log says so and the service tries
+          again no sooner than 15 minutes later.
         </p>
         <p>
           On Intel macOS, dependency installation also verifies the native vector engine and builds
@@ -681,8 +712,16 @@
             the health wait, the harness refresh and any rollback) is run by the newly installed
             release, so a fix to those steps applies to the update that delivers it. Only one update
             runs on a machine at a time; a second is refused with the running process and its
-            current step, or waits with <code>--wait-for-lock</code>. The lock of a killed update is
+            current step, or waits with <code>--wait-for-lock</code>. Ordinary stale locks are
             recovered automatically after a short interval.
+          </p>
+          <p>
+            On Windows, an interrupted update confirms that its owned child processes have stopped
+            before continuing or restarting daemons. If that cleanup cannot be confirmed, it keeps
+            the host update lock and any continuation receipt, reports the uncertainty, and stops
+            without a fallback, rollback, or daemon restart. Review the update process state before
+            retrying. A lock-file write with unconfirmed native cleanup also retains its ownership
+            guard and refuses further ownership changes.
           </p>
           <p>
             With <code>--backup</code>, a gateway that runs from the installation being updated is

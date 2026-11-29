@@ -20,6 +20,15 @@ internal sealed interface NotificationTarget {
         val sourceName: String?,
         val deviceName: String?,
     ) : NotificationTarget
+    /** The Devices screen, on the device a notification names when that device is listed. */
+    data class Devices(val deviceId: String?) : NotificationTarget
+    /**
+     * The devices waiting for the owner's OK. A notification for one request names it, so the
+     * list opens with that request first; the list itself still comes from the gateway.
+     */
+    data class PairingRequests(val requestId: String? = null) : NotificationTarget
+    /** The devices on the owner's Tailscale network that wait to join the gateway. */
+    data object TailscaleJoinRequests : NotificationTarget
     data object App : NotificationTarget
 }
 
@@ -39,10 +48,19 @@ internal enum class NotificationRenderOutcome(val shouldConfirm: Boolean) {
     DeferredUnknownKind(false),
 }
 
+/**
+ * The kinds this app routes. Only a gateway with its own Tailscale device sends the Tailscale
+ * kinds, and the pairing kinds come from devices that sign in with the Omnesis account; each
+ * reaches only an app that said it can route them.
+ */
 internal fun knownNotificationKind(kind: String): Boolean = kind in setOf(
     "diagnostic", "agent-answer", "conversation", "watch", "needs-auth", "privacy-approval",
     "source-permission",
     "access-authorization",
+    "device-pairing",
+    "device-joined",
+    "tailscale-join",
+    "tailscale-joined",
 )
 
 /** Strict local routing for shared notification kinds. Unknown/malformed content is ignored. */
@@ -55,6 +73,20 @@ internal fun notificationAction(
     }
     return when (notification.kind) {
         "diagnostic" -> ClaimedPushAction(notification.kind, NotificationTarget.App)
+        "device-pairing" -> if (notification.targetId == "pairing") {
+            ClaimedPushAction(
+                notification.kind,
+                NotificationTarget.PairingRequests(route?.string("requestId")?.takeIf(::validNotificationId)),
+            )
+        } else null
+        "device-joined", "tailscale-joined" -> ClaimedPushAction(
+            notification.kind,
+            NotificationTarget.Devices(route?.string("deviceId")?.takeIf(::validOpaqueTarget)),
+        )
+        // Content-free: the waiting requests are read from the gateway by an administrator.
+        "tailscale-join" -> if (notification.route == null || route != null) {
+            ClaimedPushAction(notification.kind, NotificationTarget.TailscaleJoinRequests)
+        } else null
         "agent-answer", "conversation" ->
             (route?.string("conversationId") ?: notification.targetId)
                 .takeIf(::validNotificationId)?.let {

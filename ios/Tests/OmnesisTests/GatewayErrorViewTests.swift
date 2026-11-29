@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 Adrien Conrath
 
+import AuthenticationServices
 import Foundation
 @testable import Omnesis
 import XCTest
@@ -21,6 +22,59 @@ final class GatewayErrorViewTests: XCTestCase {
         XCTAssertTrue(kind.detail(for: "start a call").contains("billing"))
     }
 
+    func testCloudPairingErrorsUseSharedPrivateRecoveryCopy() {
+        XCTAssertEqual(GatewayErrorView.classify(CloudPairingError.httpStatus(401)), .unauthorized)
+        XCTAssertEqual(GatewayErrorView.classify(CloudPairingError.httpStatus(403)), .forbidden)
+        XCTAssertEqual(GatewayErrorView.classify(CloudPairingError.httpStatus(503)), .server(status: 503, body: ""))
+        XCTAssertEqual(GatewayErrorView.classify(CloudPairingError.refused), .forbidden)
+        XCTAssertEqual(GatewayErrorView.classify(CloudPairingError.codeMismatch), .certificate)
+        let recoverable: [CloudPairingError] = [.cancelled, .expired, .confirmationRequired, .configuration, .response]
+        for error in recoverable {
+            guard case .unknown(let copy) = GatewayErrorView.classify(error) else { return XCTFail("Missing safe pairing recovery") }
+            XCTAssertFalse(copy.isEmpty)
+        }
+        let signIn = GatewayErrorView.signInError(CancellationError())
+        XCTAssertEqual(GatewayErrorView.classify(signIn), .unknown("Sign-in was cancelled. Try again or scan a QR code."))
+        let cancelled = NSError(
+            domain: ASWebAuthenticationSessionErrorDomain,
+            code: ASWebAuthenticationSessionError.canceledLogin.rawValue,
+            userInfo: [NSLocalizedDescriptionKey: "Private callback detail"]
+        )
+        XCTAssertEqual(GatewayErrorView.classify(cancelled), .unknown("Sign-in was cancelled. Try again or scan a QR code."))
+        let unavailable = NSError(
+            domain: ASWebAuthenticationSessionErrorDomain,
+            code: ASWebAuthenticationSessionError.presentationContextInvalid.rawValue,
+            userInfo: [NSLocalizedDescriptionKey: "Private callback detail"]
+        )
+        XCTAssertEqual(GatewayErrorView.classify(unavailable), .unknown("Couldn’t open Google sign-in. Try again or scan a QR code."))
+        XCTAssertEqual(GatewayErrorView.classify(CloudIdentityError.gateway), .certificate)
+        let identityErrors: [CloudIdentityError] = [
+            .invalidToken,
+            .invalidKey,
+            .signature,
+            .claims,
+            .expired,
+            .nonce,
+            .account,
+            .configuration,
+        ]
+        for error in identityErrors {
+            XCTAssertEqual(GatewayErrorView.classify(error), .unauthorized)
+        }
+    }
+
+    /// Outside the sign-in screens a cancelled task reads as it did before sign-in existed.
+    func testACancelledTaskIsASignInCancellationOnlyOnTheSignInScreens() {
+        let cancelled = CancellationError()
+        XCTAssertEqual(GatewayErrorView.classify(cancelled), .unknown(cancelled.localizedDescription))
+        XCTAssertNotEqual(GatewayErrorView.classify(cancelled), .unknown("Sign-in was cancelled. Try again or scan a QR code."))
+        XCTAssertEqual(GatewayErrorView.signInError(cancelled) as? CloudPairingError, .cancelled)
+        XCTAssertNil(GatewayErrorView.signInError(nil))
+        let offline = URLError(.notConnectedToInternet)
+        XCTAssertEqual(GatewayErrorView.signInError(offline) as? URLError, offline)
+        XCTAssertEqual(GatewayErrorView.classify(GatewayErrorView.signInError(offline)), GatewayErrorView.classify(offline))
+    }
+
     // MARK: - classify(_:)
 
     func testNilErrorClassifiesAsUnreachable() {
@@ -30,7 +84,6 @@ final class GatewayErrorViewTests: XCTestCase {
     func testNetworkErrorsClassifyAsUnreachable() {
         let codes: [URLError.Code] = [
             .cannotConnectToHost,
-            .notConnectedToInternet,
             .timedOut,
             .dnsLookupFailed,
             .networkConnectionLost,
@@ -43,6 +96,22 @@ final class GatewayErrorViewTests: XCTestCase {
                 "URLError(\(code.rawValue)) should fold to .gatewayUnreachable"
             )
         }
+    }
+
+    func testOfflineErrorsNeverSuggestPairingAgain() {
+        for code: URLError.Code in [.notConnectedToInternet, .dataNotAllowed, .internationalRoamingOff] {
+            XCTAssertEqual(GatewayErrorView.classify(URLError(code)), .offline)
+        }
+        XCTAssertFalse(GatewayErrorView.Kind.offline.detail(for: "load people").lowercased().contains("re-pair"))
+        XCTAssertFalse(GatewayErrorView.Kind.offline.detail(for: "load people").contains("pair using"))
+    }
+
+    func testConnectionRowSharesVocabularyWithThePageClassifier() {
+        func title(_ kind: DeviceSocket.Failure.Kind) -> String {
+            GatewayConnectionStatus(.failed(.init(kind: kind, detail: "x"))).title
+        }
+        XCTAssertEqual(title(.authentication), GatewayErrorView.Kind.unauthorized.title)
+        XCTAssertEqual(title(.certificate), GatewayErrorView.Kind.certificate.title)
     }
 
     func testCertificateErrorsHaveSeparateRecoveryGuidance() {

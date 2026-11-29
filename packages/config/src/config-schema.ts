@@ -3,6 +3,7 @@
 
 import { z } from "zod";
 import { sourceTypeOf, trySourceId } from "@omnesis/types";
+import { storageRetentionPolicySchema } from "./storage-retention-config.js";
 
 /**
  * Generation number of the persisted config shape (`omnesis.json`).
@@ -697,6 +698,29 @@ const indexer = z
       .strict()
       .optional(),
     /**
+     * Pace of a keyword-index rebuild, which runs in the background when a
+     * release changes how text is cut into words. The indexer copies chunks
+     * into the new index in batches, pausing between them and pausing longer
+     * while a user request is in flight; search keeps using the old index
+     * until the new one is complete.
+     */
+    lexicalRebuild: z
+      .object({
+        batchSize: z
+          .number()
+          .int()
+          .positive()
+          .describe("Chunks copied into the new keyword index per batch. Default 1000.")
+          .optional(),
+        pause: duration
+          .describe(
+            "Pause between batches of a keyword-index rebuild. Default 50ms; at least 1s while a user request is in flight.",
+          )
+          .optional(),
+      })
+      .strict()
+      .optional(),
+    /**
      * Document chunker tunables. The chunker splits long content into
      * embedding-sized windows; these knobs balance recall vs. embedding
      * cost. Defaults match `DocumentChunker`'s built-in fallbacks
@@ -737,15 +761,19 @@ const indexer = z
     embedder: z
       .object({
         /**
-         * Per-slot context size in tokens. The embedding model's max
-         * context is 8192; default 2048 keeps KV-cache memory low.
-         * Raise to fit longer chunks; KV cache scales linearly.
+         * Per-slot context size in tokens, for a local GGUF embedder.
+         * Default 2048 keeps KV-cache memory low; raise it to fit longer
+         * chunks (KV cache scales linearly). It is capped at the window the
+         * model was trained on (512 tokens for the BGE, mxbai and E5
+         * models), and an input longer than the context is cut to it.
          */
         contextSize: z
           .number()
           .int()
           .positive()
-          .describe("Per-slot embedder context size in tokens. Default 2048 (model max 8192).")
+          .describe(
+            "Per-slot local embedder context size in tokens. Default 2048, capped at the model's trained window.",
+          )
           .optional(),
         /**
          * Hard ceiling per `getEmbeddingFor` call in milliseconds.
@@ -1744,6 +1772,26 @@ const gatewayMdns = z
   })
   .strict();
 
+const gatewayLocalMcp = z
+  .object({
+    enabled: z
+      .boolean()
+      .describe(
+        "Serve the MCP server over plain HTTP to programs on this computer only, at http://localhost:<port>/mcp, so a local agent needs no certificate step. It listens on 127.0.0.1 and ::1 and nowhere else, and never inside a container. Default true.",
+      )
+      .optional(),
+    port: z
+      .number()
+      .int()
+      .min(0)
+      .max(65_535)
+      .describe(
+        "The port of the address for agents on this computer. Defaults to the gateway's port plus one (7601 with the default 7600); OMNESIS_LOCAL_MCP_PORT, when set, wins over it. Takes effect on the next start.",
+      )
+      .optional(),
+  })
+  .strict();
+
 const gatewayTls = z
   .object({
     autoRenew: z
@@ -1763,6 +1811,61 @@ const gatewayTls = z
       .optional(),
   })
   .strict();
+
+/** Capacity limits pause growth; they never authorize deleting indexed data. */
+export const gatewayStoragePolicySchema = z
+  .object({
+    maxBytes: z
+      .number()
+      .int()
+      .positive()
+      .max(Number.MAX_SAFE_INTEGER)
+      .nullable()
+      .optional()
+      .describe("Maximum gateway footprint in bytes; null means no size limit."),
+    maxDiskUsedPercent: z
+      .number()
+      .min(50)
+      .max(99)
+      .optional()
+      .describe("Pause growth when any gateway volume reaches this used percentage. Default 95."),
+    resumeMarginPercent: z
+      .number()
+      .min(0.1)
+      .max(10)
+      .optional()
+      .describe("Recovery margin in percentage points below disk and quota limits. Default 2."),
+    measurementIntervalMs: z
+      .number()
+      .int()
+      .min(1000)
+      .max(300000)
+      .optional()
+      .describe("Capacity inventory cadence in milliseconds. Default 30000."),
+    retention: z
+      .array(storageRetentionPolicySchema)
+      .max(1000)
+      .refine(
+        (policies) => new Set(policies.map((policy) => policy.sourceId)).size === policies.length,
+        "Each source may have only one retention policy",
+      )
+      .optional()
+      .describe(
+        "Explicit rolling document retention policies. Omitted means no automatic trimming.",
+      ),
+    measurementMaxAgeMs: z
+      .number()
+      .int()
+      .min(1000)
+      .max(3600000)
+      .optional()
+      .describe(
+        "Maximum age of a successful capacity measurement before growth pauses. Default 120000.",
+      ),
+  })
+  .strict();
+
+export type GatewayStoragePolicySettings = z.infer<typeof gatewayStoragePolicySchema>;
 
 const gateway = z
   .object({
@@ -1957,6 +2060,7 @@ const gateway = z
         "Worker threads for the analytics DuckDB instance. Applied at gateway start. Default: half the cores, 2–8.",
       )
       .optional(),
+    storage: gatewayStoragePolicySchema.optional(),
     /**
      * Minimum free disk space (megabytes) on the gateway DB volume below
      * which the gateway pauses writes: document ingestion is rejected with
@@ -2066,6 +2170,13 @@ const gateway = z
      */
     mdns: gatewayMdns.describe("LAN auto-discovery (mDNS / Bonjour).").optional(),
     /**
+     * The MCP address for agents on the gateway's own machine: plain HTTP on
+     * loopback only, which the MCP authorization spec allows for loopback.
+     */
+    localMcp: gatewayLocalMcp
+      .describe("The MCP address for agents on this computer (loopback-only plain HTTP).")
+      .optional(),
+    /**
      * The served certificate's lifecycle: whether the gateway renews the
      * material it minted itself, and how early.
      */
@@ -2095,7 +2206,7 @@ const gateway = z
         message: "publicBaseUrl must not have a trailing slash",
       })
       .describe(
-        "Externally-reachable HTTPS base URL for MCP OAuth and provider callbacks. Required for remote MCP access; no trailing slash.",
+        "Externally-reachable HTTPS base URL for MCP OAuth and provider callbacks. Required for remote MCP access; no trailing slash. Takes effect without a restart; OMNESIS_PUBLIC_BASE_URL, when set, wins over it.",
       )
       .optional(),
     /**
@@ -2131,7 +2242,9 @@ const gateway = z
           .url(),
       )
       .max(16)
-      .describe("Additional trusted external URLs for the gateway's MCP protected resource.")
+      .describe(
+        "Additional trusted external URLs for the gateway's MCP protected resource. Takes effect without a restart.",
+      )
       .optional(),
   })
   .strict()
@@ -2507,7 +2620,7 @@ const agent = z
   .strict();
 
 // ── brain ─────────────────────────────────────────────────────────────────
-// Omnesis Brain / Cognition Steward tunables (experimental — the feature is active
+// Omnesis Brain tunables (experimental — the feature is active
 // only when experimental mode is on AND a background-agent model is assigned
 // via `inference.assignments["background-agent"]`). Every duration knob is
 // deliberately floor-less so tests can compress hour/month-scale behaviour
@@ -3174,6 +3287,105 @@ const brainKnowledge = z
       });
   });
 
+/**
+ * The decision model's cut-offs at each Brain decision point. Each is
+ * compared with the model's score on that question's own scale: levels
+ * 0–3 for a four-level question, 0–2 for a three-level one, or 0–1 where the
+ * score is normalized. The defaults are the values tuned on TypeSafe Jev; a
+ * model that scores higher or lower than Jev may want them moved. A change
+ * applies to judgements made after it; decisions already taken stand, and the
+ * decision ledger records the threshold each judgement used.
+ */
+const levelThreshold = (max: number, description: string) =>
+  z.number().min(0).max(max).describe(description).optional();
+
+const brainThresholds = z
+  .object({
+    worthGate: levelThreshold(
+      3,
+      "Email worth (levels 0–3) at or above which an email gets a background-agent run.",
+    ),
+    discovery: levelThreshold(
+      1,
+      "Normalized discovery score (0–1) below which a source is settled without being interpreted or organized.",
+    ),
+    impact: levelThreshold(
+      1,
+      "Normalized impact score (0–1) below which a change to a knowledge page's inputs is settled without inspecting the page.",
+    ),
+    reviewNow: levelThreshold(
+      1,
+      "Normalized review score (0–1) at or above which a knowledge page is reviewed at once.",
+    ),
+    reviewDormant: levelThreshold(
+      1,
+      "Normalized review score (0–1) below which a knowledge page waits for new evidence or its backstop.",
+    ),
+    recordBelongs: levelThreshold(
+      3,
+      "Score (levels 0–3) at or above which a new timeline annotation, tracked outcome or wiki page belongs in life memory.",
+    ),
+    documentRecordValue: levelThreshold(
+      3,
+      "Score (levels 0–3) at or above which a note on a document adds enough value to keep.",
+    ),
+    personRecordValue: levelThreshold(
+      3,
+      "Score (levels 0–3) at or above which a fact earns a place in a person's profile.",
+    ),
+    personWithdrawal: levelThreshold(
+      3,
+      "Score (levels 0–3) a withdrawal from a person's profile must reach to show nothing useful is lost.",
+    ),
+    profileDistillation: levelThreshold(
+      3,
+      "Score (levels 0–3) a rewritten person profile must reach to show it keeps what the old one said.",
+    ),
+    wikiRepair: levelThreshold(
+      3,
+      "Score (levels 0–3) a factual repair of a wiki page must reach to be saved.",
+    ),
+    outcomeIntegrity: levelThreshold(
+      3,
+      "Score (levels 0–3) a changed outcome must reach to show it keeps the previous outcome's supported meaning.",
+    ),
+    outcomeDeadline: levelThreshold(
+      3,
+      "Score (levels 0–3) an outcome's deadline must reach to count as supported by its sources.",
+    ),
+    sameTask: levelThreshold(
+      3,
+      "Score (levels 0–3) at or above which a new title for one of your tasks still names the same task and applies directly.",
+    ),
+    taskNoteNew: levelThreshold(
+      1,
+      "Score (0–1) at or above which a note on one of your tasks adds something new and is recorded.",
+    ),
+    taskAdopt: levelThreshold(
+      2,
+      "Score (levels 0–2) at or above which a new Brain suggestion becomes your task at once (proposal gate on enforce).",
+    ),
+    taskWithhold: levelThreshold(
+      2,
+      "Score (levels 0–2) below which a new Brain suggestion is withheld (proposal gate on enforce).",
+    ),
+  })
+  .strict()
+  .superRefine((value, ctx) => {
+    if ((value.reviewDormant ?? 0.25) > (value.reviewNow ?? 0.75))
+      ctx.addIssue({
+        code: "custom",
+        path: ["reviewDormant"],
+        message: "The dormant review threshold must not exceed the review-now threshold.",
+      });
+    if ((value.taskWithhold ?? 0.5) > (value.taskAdopt ?? 1.5))
+      ctx.addIssue({
+        code: "custom",
+        path: ["taskWithhold"],
+        message: "The withhold threshold must not exceed the adopt threshold.",
+      });
+  });
+
 // One `brain.excludedSources` entry: a bare source type covers every source of
 // that type, a `type:account` id exactly one source. The type need not be
 // installed yet, so only the syntax is checked.
@@ -3292,6 +3504,11 @@ const brain = z
       )
       .optional(),
     tasks: brainTasks.describe("How the Brain changes the tasks you own.").optional(),
+    thresholds: brainThresholds
+      .describe(
+        "The decision model's cut-off at each Brain decision point, on each question's own scale. Defaults are tuned on TypeSafe Jev.",
+      )
+      .optional(),
     interest: brainInterest
       .describe("What the Brain learns from your reactions, and where it uses it.")
       .optional(),
@@ -3334,10 +3551,37 @@ const brain = z
 //   "claude-code/<model>", "typesafe/<modelId>" (decision only), "<httpKey>/<model>", "replay"
 //   (roles with a replay backend), or null (disabled).
 
+// A backend's decision API: the endpoint that answers typed decisions for the
+// `decision` role ("<key>/<model>"), reached with the backend's own API key.
+const backendDecisionConfig = z
+  .object({
+    // The full endpoint URL, e.g. "http://127.0.0.1:11435/v1/systemone".
+    url: z.string().url(),
+    protocol: z.enum(["systemone", "workers-ai", "openai-decisions", "gemini"]).optional(),
+    // The header that carries the backend's API key.
+    auth: z.enum(["bearer", "api-key", "x-api-key", "x-goog-api-key"]).optional(),
+    // Fastino puts the most likely level in `score` and the weighted one in
+    // `expected_level`.
+    scoreField: z.enum(["score", "expected_level"]).optional(),
+    // Whether the provider refuses requests without a key, so a missing key
+    // shows as unavailable instead of as failed requests.
+    keyRequired: z.boolean().optional(),
+    maxConcurrency: z.number().int().min(1).max(16).optional(),
+    timeoutMs: z.number().int().min(1000).max(300_000).optional(),
+  })
+  .strict();
+
+// A provider account: an OpenAI-compatible API (`url`), a decision API
+// (`decision`), or both, reached with one API key.
 const httpBackendConfig = z
   .object({
     type: z.literal("http"),
-    url: z.string().url(),
+    // The preset the backend was made from (e.g. "fireworks", "ollaya"): its
+    // brand and model suggestions. Never changes how requests are sent.
+    preset: z.string().min(1).max(64).optional(),
+    // OpenAI-compatible base URL; absent on a backend that serves only
+    // decision models.
+    url: z.string().url().optional(),
     apiKey: z.string().min(1).optional(),
     apiKeySecret: z
       .string()
@@ -3384,8 +3628,13 @@ const httpBackendConfig = z
       })
       .strict()
       .optional(),
+    decision: backendDecisionConfig.optional(),
   })
-  .strict();
+  .strict()
+  .refine((backend) => backend.url !== undefined || backend.decision !== undefined, {
+    message: "A backend needs a url, a decision endpoint, or both",
+    path: ["url"],
+  });
 
 const assignmentValue = z.union([z.string(), z.null()]);
 
@@ -3448,7 +3697,7 @@ const inferenceAssignmentsObject = z
     // "apple-vision", "tesseract", and "gguf" — see `ocr` below for the GGUF
     // model paths.
     ocr: assignmentValue.optional(),
-    // The note agent and the Brain's Cognition Steward. Keyed by the capability
+    // The note agent and the Brain. Keyed by the capability
     // role id — assignment keys always equal their `CapabilityRole`, which
     // is what lets the registry, the portal picker, and `/admin/models`
     // treat every role generically. Never assigned by default: unset means
@@ -3463,10 +3712,12 @@ const inferenceAssignmentsObject = z
     // Never assigned by default: unset means the gate is absent and
     // annotation writes behave exactly as without it.
     "entailment-verifier": assignmentValue.optional(),
-    // Typed decisions: "typesafe/<model>" (TypeSafe Jev) or "replay". Only
-    // typed-decision backends serve it — never a chat model. Never assigned by
-    // default: unset means the mention worth gate and the Brain's worth gate
-    // are both absent.
+    // Typed decisions: "typesafe/<model>" (TypeSafe Jev) or "replay"; in
+    // experimental mode also a local GGUF chat model or an OpenAI-compatible
+    // "<httpKey>/<model>" that returns token log-probabilities — never a cloud
+    // chat runtime (Anthropic, Codex, Claude Code), which returns none. Never
+    // assigned by default: unset means the mention worth gate and the Brain's
+    // worth gate are both absent.
     decision: assignmentValue.optional(),
     "speech-to-speech": assignmentValue.optional(),
   })
@@ -3549,6 +3800,52 @@ const dictationSettings = z
       .boolean()
       .describe(
         "The mobile apps send the audio of Tell Omnesis voice notes with the note, and the gateway's transcriber replaces the phone's own transcript. On by default whenever a transcriber is assigned; set false to keep the phone's transcript only.",
+      )
+      .optional(),
+  })
+  .strict();
+
+// Recorded conversations (experimental). `speakers` tells the voices of one
+// recording apart so the owner can say who each speaker is: `local` runs
+// sherpa-onnx on the gateway (its two models, about 46 MB, are downloaded
+// into the models directory on first use), `replay` is the test double.
+// `keepAudioDays` keeps each chunk's audio that long after it is transcribed,
+// for the portal to play; 0, the default, deletes it at once.
+// `selfVoice: "match"` recognises the owner's enrolled voice among each
+// recording's speakers and maps that speaker as the owner; `off`, the
+// default, also deletes the enrolled voice.
+// `conversationGapSeconds` splits an all-day session into conversations at
+// silences that long, each written as soon as it ends; 0 never splits.
+const recordingsSettings = z
+  .object({
+    speakers: z
+      .enum(["off", "local", "replay"])
+      .describe(
+        "Tell the speakers of a recorded conversation apart (experimental). `local` downloads two small voice models on first use and separates voices on this machine; voice vectors are deleted once each recording's transcript is written. Default `off`.",
+      )
+      .optional(),
+    selfVoice: z
+      .enum(["off", "match"])
+      .describe(
+        "Recognise your own voice in recorded conversations (experimental). With `match` and speakers told apart, you record a short clip of yourself reading aloud in the portal; the gateway keeps one voice summary of it and names the speaker who sounds like you as you in each recording. Nobody else's voice is kept. Default `off`, which also deletes the kept summary.",
+      )
+      .optional(),
+    keepAudioDays: z
+      .number()
+      .int()
+      .min(0)
+      .max(365)
+      .describe(
+        "Days the gateway keeps a recorded conversation's audio after each piece is transcribed (experimental), so the owner can listen to it in the portal. Default 0: the audio is deleted as soon as its transcript is written. Lowering it deletes what is now older at once; deleting a recording deletes its audio.",
+      )
+      .optional(),
+    conversationGapSeconds: z
+      .number()
+      .int()
+      .min(0)
+      .max(3600)
+      .describe(
+        "Seconds without speech after which the gateway closes a conversation of an all-day recording (experimental) and writes it, with its speakers, while the recording goes on. Recordings the owner starts by hand are never split. Default 90; 0 keeps each all-day recording as one document.",
       )
       .optional(),
   })
@@ -3728,16 +4025,32 @@ const inference = z
           .string()
           .url()
           .describe(
-            "The TypeSafe endpoint the Decision model uses. Defaults to https://api.typesafe.ai/v1/systemone; set it to reach a private deployment or a local test server.",
+            "The TypeSafe endpoint the Decision model uses. Defaults to https://api.typesafe.ai/v1/systemone; set it to reach a deployment of your own, which may run without an API key. An endpoint on this host (a loopback address or localhost) needs no allowRemoteInference.",
           )
           .optional(),
       })
       .strict()
       .optional(),
     dictation: dictationSettings.optional(),
+    recordings: recordingsSettings.optional(),
     transcriptionVocabulary: transcriptionVocabularySettings.optional(),
   })
-  .strict();
+  .strict()
+  .superRefine((value, ctx) => {
+    // These prefixes name built-in runtimes in an assignment, so a backend of
+    // one of those names cannot serve decisions ("typesafe/<model>" is always
+    // the built-in TypeSafe slot). The other built-in names are not backend
+    // names at all.
+    for (const name of ["typesafe", "claude-code"]) {
+      if (value.backends?.[name]?.decision) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["backends", name, "decision"],
+          message: `A backend named "${name}" cannot serve decision models: "${name}/<model>" names a built-in runtime`,
+        });
+      }
+    }
+  });
 
 // Who the operator is — the single, install-level home for the human whose
 // corpus this is. The gateway reads it at boot to bootstrap (and enrich) the
@@ -3824,7 +4137,15 @@ const enrichmentDates = z
     worthGate: z
       .boolean()
       .describe(
-        "Hide the date mentions of email the decision model judges not worth recording — marketing, newsletters, notifications — from time queries. Takes effect only while the decision model is assigned (TypeSafe Jev); every email with a date mention, including those already stored, then has its subject, sender and first 2,000 characters sent to TypeSafe, again only when its content changes.",
+        "Hide the date mentions of email the decision model judges not worth recording — marketing, newsletters, notifications — from time queries. Takes effect only while the decision model is assigned; every email with a date mention, including those already stored, then has its subject, sender and first 2,000 characters sent to the decision model (TypeSafe, or your own TypeSafe-compatible endpoint), again only when its content changes.",
+      )
+      .optional(),
+    worthThreshold: z
+      .number()
+      .min(0)
+      .max(3)
+      .describe(
+        "Email worth (levels 0–3) at or above which an email's date mentions are kept for time queries. Tuned on TypeSafe Jev. A change re-sorts the emails already judged from their stored scores, with no new model calls.",
       )
       .optional(),
   })
@@ -3916,6 +4237,32 @@ export const omnesisConfigSchema = z
         "Retention for backups created automatically before updates. Operator-created and unclassified backups are never pruned.",
       )
       .optional(),
+    telemetry: z
+      .object({
+        enabled: z
+          .boolean()
+          .describe(
+            "Share minimal daily installation statistics. Default true; OMNESIS_TELEMETRY=off always disables reporting.",
+          )
+          .optional(),
+        acknowledged: z
+          .boolean()
+          .describe(
+            "The installation telemetry notice has been acknowledged on this gateway. Default false.",
+          )
+          .optional(),
+        noticeShown: z
+          .boolean()
+          .describe(
+            "The installation telemetry disclosure has been displayed in the portal. Default false.",
+          )
+          .optional(),
+      })
+      .strict()
+      .describe(
+        "Privacy-preserving installation census; identifiers rotate every UTC calendar month.",
+      )
+      .optional(),
     releaseCheck: z
       .boolean()
       .describe(
@@ -3945,7 +4292,7 @@ export const omnesisConfigSchema = z
       .describe("Browser capture: sites the browser extension never captures.")
       .optional(),
     agent: agent.describe("Agent tunables.").optional(),
-    brain: brain.describe("Omnesis Brain / Cognition Steward tunables (experimental).").optional(),
+    brain: brain.describe("Omnesis Brain tunables (experimental).").optional(),
     enrichment: enrichment.describe("Omnesis-derived enrichment signals.").optional(),
   })
   .strict();

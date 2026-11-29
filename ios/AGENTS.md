@@ -234,7 +234,7 @@ When the user is away from the macOS build host, `devicectl install` doesn't wor
 | Keychain access group | `dev.omnesis.ios` plus shared `dev.omnesis.ios.notifications` | `dev.omnesis.ios.demo`                         |
 | APS environment       | Debug `development`, Release `production`                     | Debug `development`, Release `production`      |
 | Apple Watch app       | `OmnesisWatch` + `OmnesisWatchWidgets`                        | `OmnesisDemoWatch` + `OmnesisDemoWatchWidgets` |
-| Extensions            | Control Center control, notification service                  | none                                           |
+| Extensions            | Control Center control, notification service, Safari capture  | none                                           |
 | Realtime voice        | not included (no WebRTC)                                      | included (`OMNESIS_REALTIME_VOICE`, WebRTC)    |
 
 Both apps install side-by-side on the same device. Because the keychain access groups differ, each app keeps its own paired gateway URL + token — pair the production app to your live gateway, pair the demo app to whatever the synth/replay demo gateway is serving (`scripts/start-demo-gateway.sh`), and flip between them by tapping the home-screen icon. **No more re-pairing your live setup just to demo.** Each app embeds its own watch app, built from the `WatchApp` / `WatchWidgets` templates in `project.yml`, so the demo app's complications reach the demo app's gateway.
@@ -262,6 +262,18 @@ OMNESIS_CONFIG_DIR=/tmp/omnesis-agent-demo cli devices pair --kind ios
 ```
 
 Scan the printed QR from the Omnesis Demo app. Production app stays paired to your live gateway, untouched.
+
+## Safari capture extension
+
+`OmnesisSafariExtension` ships the browser extension's capture code to Safari. Its
+`Resources/` directory is build output: change `extension/src/safari` (or anything
+it imports), run `npm --prefix extension run build:safari`, and commit the result;
+`extension/src/safari/bundle.test.ts` compares the two byte for byte. The script
+reaches the gateway only through `SafariWebExtensionHandler`; the requests it may
+ask for are listed twice, in `SafariBridgeRequest.swift` and
+`extension/src/safari/native-contract.ts`, and both are tested against
+`Tests/OmnesisTests/Fixtures/safari-bridge-requests.json`. Change all three
+together. See [README.md](README.md) § "Safari capture".
 
 ## SwiftUI previews + visual feedback loop — mandatory
 
@@ -341,6 +353,27 @@ scripts/ios-logic.sh AgentTurnBuilderTests    # one XCTest class (swift test --f
 
 The scratch checkout is kept **warm**: `ios-logic.sh` rsyncs into a persistent dir (default `~/omnesis-ios-logic` on the host, override with `OMNESIS_EPIC_MACOS_IOS_LOGIC_WORKTREE`) and **preserves the SwiftPM `.build` cache** across runs (it excludes `.build` from the up-sync, so the host's compiled cache survives), so a repeat run skips most recompilation. The full suite — snapshot + UI + live tests included — still runs via `xcodebuild test` on the simulator through `ios-snapshot.sh`; use the logic lane while iterating, the snapshot lane to self-critique a UI change.
 
+## Apple Health against the simulator's HealthKit
+
+The logic lane stands `FakeHealthStore` in for HealthKit. What only HealthKit
+can answer — how anchored queries restricted to a start-date window page,
+resume and report deletions, and that a wake delivers recent samples first
+through the real collector — is checked on the simulator by
+`OmnesisHealthKitUITests`: it launches the app with `DEMO_HEALTHKIT_PROBE=1`
+(`HealthKitSimulatorProbe`, DEBUG only), grants Health access through the real
+system sheet, and fails with the probe's report unless every check passed. The
+probe saves invented, tagged samples and judges only those. It needs an
+ad-hoc-signed build so the HealthKit entitlement applies:
+
+```bash
+OMNESIS_IOS_SNAPSHOT_SIGNING=adhoc OMNESIS_IOS_SNAPSHOT_SCHEME=OmnesisHealthKitUITests \
+  scripts/ios-snapshot.sh --logic --only OmnesisHealthKitUITests
+```
+
+Run it after changing `AppleHealthSource`, `AppleHealthCursor` or
+`HealthSampleReading`. iOS waking a suspended app for new Health data does not
+happen on the simulator; that remains a device check.
+
 ## SwiftLint, SwiftFormat, and the baseline's line-count coupling
 
 CI pins both tools (`.github/workflows/swiftlint.yml` — an upstream release asset with a
@@ -390,7 +423,7 @@ Run it via the wrapper:
 scripts/run-ios-e2e.sh
 ```
 
-The wrapper boots a synth gateway on port 17601 with the `e2e-minimal` universe, with hosted icon fetches and release checks off so third-party hosts do not decide how long a request takes, seeds sources, waits for `Jane Doe` to resolve in the people graph, writes `/tmp/omnesis-ios-e2e-config.json` (gateway URL + token), then runs `xcodebuild test -only-testing:OmnesisTests/GatewayLiveE2ETests`. The test class reads that file in `setUpWithError`; if the file is missing it throws `XCTSkip` so plain `xcodebuild test` doesn't fail on the missing gateway.
+The wrapper boots a synth gateway on port 17601 with the `e2e-minimal` universe, with hosted icon fetches and release checks off so third-party hosts do not decide how long a request takes, seeds sources, waits for `Jane Doe` to resolve in the people graph, writes `/tmp/omnesis-ios-e2e-config.json` (gateway URL + token), then runs `xcodebuild test -only-testing:OmnesisTests/GatewayLiveE2ETests`. The test class reads that file in `setUp`; if the file is missing it throws `XCTSkip` so plain `xcodebuild test` doesn't fail on the missing gateway.
 
 The simulator inherits the macOS user's filesystem access, so reading host `/tmp` from inside the test works. Env vars passed via `xcodebuild test FOO=bar` don't propagate into the simulator-side test runner — that's why the file-handoff exists instead.
 
@@ -398,7 +431,11 @@ TLS: the test uses a `URLSession` with an "accept any cert" delegate (`LiveSessi
 
 Timings: the same delegate logs a `[live-e2e]` line per request with its DNS, connect, TLS, first-byte and body phases. When a request is slow or times out, read those lines first: `unfinished` names the phase it was stuck in.
 
-Not covered by this suite (intentional follow-ups): pairing-flow E2E (the test uses the bootstrap admin token directly) and DeviceSocket SSE subscription.
+Stalls: a loaded simulator can hold every request for over a minute and then recover, so `setUp` probes `/health` before each test and retries only timeouts, for up to 240 s. A wait of a second or more logs `[live-e2e] transport ready after …`. Past the budget the test fails; it never skips.
+
+The suite also runs the real `DeviceSocket` over the real WebSocket and TLS stack: a `LoopbackForwarder` takes the gateway away and brings it back, and path reports are scripted, because a simulator shares its host's network and `NWPathMonitor` never sees a change there. Radio transitions and iOS suspension can only be checked on a device.
+
+Not covered by this suite (intentional follow-up): pairing-flow E2E (the transport tests use the bootstrap admin token directly).
 
 ## Remote deploy via TestFlight
 

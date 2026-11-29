@@ -25,6 +25,7 @@ import {
   readConfigSecretRefSync,
   fetchWithInferenceUrlPolicy,
   InferenceUrlPolicyError,
+  isLoopbackInferenceUrl,
   CAPABILITY_ROLES,
   type Manifest,
   type CapabilityRole,
@@ -41,6 +42,12 @@ import {
   type ResolvedClaudeCode,
   type ResolvedCodex,
   type ResolvedTypeSafe,
+  type ResolvedDecisionBackend,
+  type BackendDecisionStatus,
+  type HttpBackendDecisionConfig,
+  findPreset,
+  getPreset,
+  isWorkersAiModelId,
   type InferenceOverview,
   type BackendStatus,
   type CapabilityVerdict,
@@ -161,9 +168,24 @@ export interface ProbeOutcome {
   inconclusive?: boolean;
 }
 
+/**
+ * A backend's decision API (`inference.backends.<key>.decision`) with what
+ * its clients need of the backend: the preset it was made from, and the
+ * backend's API key read from the secret store, or why it could not be.
+ */
+export type DecisionEndpointConfig = HttpBackendDecisionConfig & {
+  /** The backend's preset: its recorded id, or the one whose URL it uses. */
+  preset?: string;
+  apiKey?: string;
+  apiKeySecretError?: string;
+};
+
 type ResolvedHttpBackendConfig = HttpBackendConfig & {
   apiKeySecretError?: string;
 };
+
+/** A backend with an OpenAI-compatible API, the only kind that is probed. */
+type ChatBackendConfig = ResolvedHttpBackendConfig & { url: string };
 
 /**
  * Map capability roles to catalog roles for default resolution. Only the
@@ -188,8 +210,50 @@ const ROLE_TO_CATALOG_ROLE = {
 /** TypeSafe's public System One endpoint, used unless `inference.typesafe.url` overrides it. */
 export const TYPESAFE_DEFAULT_URL = "https://api.typesafe.ai/v1/systemone";
 
-const DECISION_ONLY_REASON =
-  'The Decision model is served only by typed-decision backends: assign "typesafe/<model>" (e.g. typesafe/jev-1.13.0) or "replay".';
+/**
+ * True when a TypeSafe URL points at the operator's own deployment rather than
+ * TypeSafe's cloud: any host outside `typesafe.ai`. Compared by host, not by
+ * string, so the default URL with a trailing slash or another path, or a
+ * regional TypeSafe host, still counts as TypeSafe's and still needs its key.
+ * An unparseable URL is treated as TypeSafe's, the stricter reading.
+ */
+export function isSelfHostedTypeSafeUrl(url: string): boolean {
+  let host: string;
+  try {
+    host = new URL(url).hostname.toLowerCase().replace(/\.$/, "");
+  } catch {
+    return false;
+  }
+  return host !== "typesafe.ai" && !host.endsWith(".typesafe.ai");
+}
+
+/** A URL's origin, or undefined when it does not parse (a preset URL with a `{param}` host). */
+function originOf(url: string): string | undefined {
+  try {
+    return new URL(url).origin;
+  } catch {
+    return undefined;
+  }
+}
+
+const DECISION_MODEL_HINT =
+  'Assign a decision model: "typesafe/<model>", or "<backend>/<model>" for a backend with decision models, set up in Settings → Models.';
+
+const DECISION_CHAT_MODEL_EXPERIMENTAL_REASON = `A local or HTTP chat model serves the Decision model only in experimental mode (OMNESIS_EXPERIMENTAL=1): its scores do not match the thresholds the decisions were tuned on. ${DECISION_MODEL_HINT}`;
+
+/** Why a cloud chat runtime cannot serve the Decision model; names only what this mode accepts. */
+function decisionRoleRefusedReason(): string {
+  return experimentalEnabled()
+    ? `The Decision model needs token probabilities, which this backend does not return. ${DECISION_MODEL_HINT} In experimental mode a local GGUF chat model or an OpenAI-compatible HTTP backend ("<backend>/<model>") also works.`
+    : `This backend cannot serve the Decision model. ${DECISION_MODEL_HINT}`;
+}
+
+/** Cloud chat runtimes that return no token probabilities, so cannot serve the decision role. */
+const DECISION_REFUSED_PREFIXES: ReadonlySet<string> = new Set([
+  "anthropic",
+  "codex",
+  "claude-code",
+]);
 
 /**
  * Heal backend URLs that carry the OpenAI-compatible version path inline. Many
@@ -198,7 +262,7 @@ const DECISION_ONLY_REASON =
  * so the request builders don't append a second `/v1`. Idempotent and
  * self-healing — runs on every config load, no persisted migration needed.
  */
-function normalizeBackendConfig(cfg: HttpBackendConfig): HttpBackendConfig {
+function normalizeBackendConfig(cfg: ChatBackendConfig): ChatBackendConfig {
   if (cfg.apiPathPrefix) return cfg;
   let parsed: URL;
   try {
@@ -292,10 +356,12 @@ export class InferenceRegistry {
   private lookupCatalogEntry: (id: string) => CatalogEntry | undefined;
   private getAnthropicStatus: () => BackendStatus | undefined;
 
-  private httpBackends = new Map<
-    string,
-    { config: ResolvedHttpBackendConfig; status: BackendStatus }
-  >();
+  /** Every configured backend, in config order, its API key read from the secret store. */
+  private backendConfigs = new Map<string, ResolvedHttpBackendConfig>();
+  /** The backends with an OpenAI-compatible API, each with its probe status. */
+  private httpBackends = new Map<string, { config: ChatBackendConfig; status: BackendStatus }>();
+  /** The backends with a decision API. */
+  private decisionEndpoints = new Map<string, DecisionEndpointConfig>();
   private assignmentValues: Partial<Record<CapabilityRole, AssignmentValue>> = {};
   private modelSettings: import("@omnesis/core").ModelSettingsByRole = {};
   private getModelControls?: (
@@ -365,13 +431,28 @@ export class InferenceRegistry {
     this.typesafeUrl = config.inference?.typesafe?.url ?? TYPESAFE_DEFAULT_URL;
     const previous = new Map(this.httpBackends);
     this.httpBackends.clear();
+    this.backendConfigs.clear();
+    this.decisionEndpoints.clear();
 
     if (config.inference?.backends) {
       for (const [key, cfg] of Object.entries(config.inference.backends)) {
-        const typedCfg = this.resolveBackendSecrets(
-          key,
-          normalizeBackendConfig(cfg as HttpBackendConfig),
-        );
+        const backend = this.resolveBackendSecrets(key, cfg as HttpBackendConfig);
+        this.backendConfigs.set(key, backend);
+        if (backend.decision) {
+          const preset = findPreset(backend.preset, {
+            url: backend.url,
+            decisionUrl: backend.decision.url,
+          });
+          this.decisionEndpoints.set(key, {
+            ...backend.decision,
+            ...(preset ? { preset: preset.id } : {}),
+            ...(backend.apiKey ? { apiKey: backend.apiKey } : {}),
+            ...(backend.apiKeySecretError ? { apiKeySecretError: backend.apiKeySecretError } : {}),
+          });
+        }
+        // A backend that serves only decision models has nothing to probe.
+        if (backend.url === undefined) continue;
+        const typedCfg = normalizeBackendConfig({ ...backend, url: backend.url });
         const prev = previous.get(key);
         const hasApiKey = !!typedCfg.apiKey;
         const secretError = typedCfg.apiKeySecretError;
@@ -396,10 +477,12 @@ export class InferenceRegistry {
           });
           if (!unchanged) this.clearVerifyCache(key);
         } else if (unchanged) {
-          this.httpBackends.set(key, {
-            config: typedCfg,
-            status: { ...prev.status, hasApiKey },
-          });
+          // Keep the entry itself, not a copy: a probe still in flight writes
+          // its verdict onto the entry it started with, and a copy would hold
+          // that probe's starting status (`probing`) for the process's life.
+          prev.config = typedCfg;
+          prev.status = { ...prev.status, hasApiKey };
+          this.httpBackends.set(key, prev);
         } else {
           this.httpBackends.set(key, {
             config: typedCfg,
@@ -432,11 +515,16 @@ export class InferenceRegistry {
               ? "local/default"
               : "disabled";
       const backendKey = assignment.split("/")[0] ?? assignment;
+      const backendConfig = this.backendConfigs.get(backendKey);
       const signature = createHash("sha256")
         .update(
           JSON.stringify({
             assignment,
-            backend: this.httpBackends.get(backendKey)?.config,
+            // Only the Decision model reads a backend's decision API.
+            backend:
+              role === "decision" || !backendConfig
+                ? backendConfig
+                : { ...backendConfig, decision: undefined },
             typesafe: backendKey === "typesafe" ? config.inference?.typesafe : undefined,
             local:
               backendKey === "local" || !assignment.includes("/")
@@ -529,11 +617,44 @@ export class InferenceRegistry {
     const slashIndex = value.indexOf("/");
     const prefixOf = slashIndex === -1 ? value : value.slice(0, slashIndex);
 
-    // The decision role takes only typed-decision backends, and TypeSafe
-    // serves no other role: neither is a chat model. A configured HTTP backend
-    // that happens to be named `typesafe` keeps serving the other roles.
-    if (role === "decision" && prefixOf !== "typesafe" && prefixOf !== "replay") {
-      return { role, kind: "unresolved", reason: DECISION_ONLY_REASON };
+    // A backend's decision API serves the Decision model, on the stable path.
+    if (role === "decision" && this.decisionEndpoints.has(prefixOf)) {
+      return this.resolveDecisionBackend(
+        role,
+        prefixOf,
+        slashIndex === -1 ? "" : value.slice(slashIndex + 1),
+      );
+    }
+    if (this.backendConfigs.has(prefixOf) && !this.httpBackends.has(prefixOf)) {
+      return {
+        role,
+        kind: "unresolved",
+        reason: `Backend "${prefixOf}" serves only decision models`,
+      };
+    }
+    // The decision role reads answers from token probabilities, which the
+    // cloud chat runtimes do not return; TypeSafe serves no other role. An
+    // HTTP backend that happens to share one of these names keeps its role.
+    if (
+      role === "decision" &&
+      DECISION_REFUSED_PREFIXES.has(prefixOf) &&
+      !this.httpBackends.has(prefixOf)
+    ) {
+      return { role, kind: "unresolved", reason: decisionRoleRefusedReason() };
+    }
+    // Every decision threshold was chosen on TypeSafe Jev's scores, and a chat
+    // model read through its token probabilities scores on another scale
+    // (small local models keep 69–85% of the mail Jev keeps at the worth
+    // gate's threshold), so they stay experimental.
+    if (
+      role === "decision" &&
+      (prefixOf === "local" ||
+        slashIndex === -1 ||
+        (this.httpBackends.has(prefixOf) && prefixOf !== "typesafe")) &&
+      value !== "replay" &&
+      !experimentalEnabled()
+    ) {
+      return { role, kind: "unresolved", reason: DECISION_CHAT_MODEL_EXPERIMENTAL_REASON };
     }
     if (role !== "decision" && prefixOf === "typesafe" && !this.httpBackends.has("typesafe")) {
       return {
@@ -681,7 +802,7 @@ export class InferenceRegistry {
   async probeBackend(key: string): Promise<ProbeOutcome> {
     const entry = this.httpBackends.get(key);
     if (!entry) {
-      return { status: "unreachable", models: [], reason: `unknown backend "${key}"` };
+      return { status: "unreachable", models: [], reason: this.notChatBackendReason(key) };
     }
     if (entry.config.apiKeySecretError) {
       const reason = entry.config.apiKeySecretError;
@@ -779,6 +900,13 @@ export class InferenceRegistry {
     }
   }
 
+  /** Why a backend cannot be probed or verified on an OpenAI-compatible API. */
+  private notChatBackendReason(key: string): string {
+    return this.backendConfigs.has(key)
+      ? `Backend "${key}" serves only decision models; it has no OpenAI-compatible API`
+      : `unknown backend "${key}"`;
+  }
+
   /** Forget every cached capability verdict for a backend. */
   private clearVerifyCache(key: string): void {
     const prefix = `${key}::`;
@@ -787,12 +915,15 @@ export class InferenceRegistry {
     }
   }
 
-  private resolveBackendSecrets(key: string, cfg: HttpBackendConfig): ResolvedHttpBackendConfig {
+  private resolveBackendSecrets<T extends HttpBackendConfig>(
+    key: string,
+    cfg: T,
+  ): T & { apiKeySecretError?: string } {
     if (!cfg.apiKeySecret) return cfg;
     if (!parseConfigSecretRef(cfg.apiKeySecret)) {
       const reason = `HTTP backend "${key}" API key secret reference is invalid`;
       log.warn(reason);
-      const next: ResolvedHttpBackendConfig = { ...cfg, apiKeySecretError: reason };
+      const next: T & { apiKeySecretError?: string } = { ...cfg, apiKeySecretError: reason };
       delete next.apiKey;
       return next;
     }
@@ -800,7 +931,7 @@ export class InferenceRegistry {
     if (!value) {
       const reason = `HTTP backend "${key}" API key secret is missing or unreadable`;
       log.warn(reason);
-      const next: ResolvedHttpBackendConfig = { ...cfg, apiKeySecretError: reason };
+      const next: T & { apiKeySecretError?: string } = { ...cfg, apiKeySecretError: reason };
       delete next.apiKey;
       return next;
     }
@@ -834,7 +965,7 @@ export class InferenceRegistry {
 
     const entry = this.httpBackends.get(key);
     if (!entry) {
-      return { role, model, supported: false, detail: `unknown backend "${key}"` };
+      return { role, model, supported: false, detail: this.notChatBackendReason(key) };
     }
     if (entry.config.apiKeySecretError) {
       return { role, model, supported: false, detail: entry.config.apiKeySecretError };
@@ -1182,7 +1313,28 @@ export class InferenceRegistry {
   getOverview(): InferenceOverview {
     const backends: Record<string, BackendStatus> = {};
     backends["local"] = { type: "local", status: "ok" };
-    for (const [key, entry] of this.httpBackends) {
+    for (const [key, config] of this.backendConfigs) {
+      const preset = findPreset(config.preset, {
+        url: config.url,
+        decisionUrl: config.decision?.url,
+      });
+      const decision = this.decisionEndpoints.get(key);
+      const shared = {
+        ...(preset ? { preset: preset.id } : {}),
+        ...(decision ? { decision: this.decisionStatus(decision) } : {}),
+      };
+      const entry = this.httpBackends.get(key);
+      if (!entry) {
+        // Nothing to probe: the row reports only whether the key can be read.
+        backends[key] = {
+          type: "http",
+          status: config.apiKeySecretError ? "unreachable" : "ok",
+          hasApiKey: !!config.apiKey,
+          ...(config.apiKeySecretError ? { reason: config.apiKeySecretError } : {}),
+          ...shared,
+        };
+        continue;
+      }
       const verdicts = [...this.verifyCache.entries()]
         .filter(([cacheKey]) => cacheKey.startsWith(`${key}::`))
         .map(([, verdict]) => verdict);
@@ -1192,6 +1344,7 @@ export class InferenceRegistry {
         ...(verdicts.length > 0 ? { verdicts } : {}),
         apiPathPrefix: entry.config.apiPathPrefix,
         protocol: entry.config.protocol,
+        ...shared,
       };
     }
     if (this.checkAnthropicKey()) {
@@ -1210,6 +1363,12 @@ export class InferenceRegistry {
       allowRemoteInference: this.allowRemoteInference,
       backends,
       assignments,
+      typesafe: {
+        url: this.typesafeUrl,
+        selfHosted: isSelfHostedTypeSafeUrl(this.typesafeUrl),
+        onHost: isLoopbackInferenceUrl(this.typesafeUrl),
+      },
+      decisionChatModels: experimentalEnabled(),
       health: this.modelHealth(),
     };
   }
@@ -1223,7 +1382,7 @@ export class InferenceRegistry {
    */
   private classifyBackendModels(
     backendKey: string,
-    entry: { config: ResolvedHttpBackendConfig; status: BackendStatus },
+    entry: { config: ChatBackendConfig; status: BackendStatus },
   ): Record<string, CapabilityRole[]> {
     const roles = classifyModels([...(entry.status.models ?? [])]);
     if (
@@ -1257,9 +1416,40 @@ export class InferenceRegistry {
     return roles;
   }
 
+  private decisionStatus(cfg: DecisionEndpointConfig): BackendDecisionStatus {
+    return {
+      url: cfg.url,
+      protocol: cfg.protocol ?? "systemone",
+      auth: cfg.auth ?? "bearer",
+      onHost: isLoopbackInferenceUrl(cfg.url),
+      hasApiKey: !!cfg.apiKey,
+      ...(cfg.apiKeySecretError ? { apiKeySecretError: cfg.apiKeySecretError } : {}),
+    };
+  }
+
   /** Return the API key for a named HTTP backend, if configured. */
   getBackendApiKey(key: string): string | undefined {
-    return this.httpBackends.get(key)?.config.apiKey;
+    return this.backendConfigs.get(key)?.apiKey;
+  }
+
+  /**
+   * A backend's API key for a request to `url`, or undefined when the backend
+   * has no key or `url` is on a host the key does not already go to: the
+   * backend's own APIs and its provider's decision API.
+   */
+  getBackendApiKeyForUrl(key: string, url: string): string | undefined {
+    const cfg = this.backendConfigs.get(key);
+    if (!cfg?.apiKey) return undefined;
+    const target = originOf(url);
+    if (!target) return undefined;
+    const preset = findPreset(cfg.preset, cfg.url ? { url: cfg.url } : {});
+    const own = [cfg.url, cfg.decision?.url, preset?.decision?.url].map((u) => u && originOf(u));
+    return own.includes(target) ? cfg.apiKey : undefined;
+  }
+
+  /** Whether `inference.backends` declares a backend of that name. */
+  hasBackend(key: string): boolean {
+    return this.backendConfigs.has(key);
   }
 
   async dispose(): Promise<void> {}
@@ -1297,6 +1487,10 @@ export class InferenceRegistry {
 
     const embedDim =
       ggufEntry && typeof ggufEntry.embedDim === "number" ? ggufEntry.embedDim : undefined;
+    // A decision is read from a chat model's next token; an embedding or
+    // speech model in the catalog has none to give.
+    const notAChatModel =
+      role === "decision" && ggufEntry !== undefined && !ggufEntry.roles.includes("agent");
 
     return {
       role,
@@ -1305,8 +1499,12 @@ export class InferenceRegistry {
       catalogEntry: ggufEntry,
       modelPath: manifestEntry ? join(this.modelsDir, manifestEntry.filename) : modelPath,
       embedDim,
-      available: fileExists,
-      reason: fileExists ? undefined : `Model file not found at ${modelPath}`,
+      available: fileExists && !notAChatModel,
+      reason: notAChatModel
+        ? `${catalogId} is not a chat model; the Decision model needs one`
+        : fileExists
+          ? undefined
+          : `Model file not found at ${modelPath}`,
     };
   }
 
@@ -1349,6 +1547,15 @@ export class InferenceRegistry {
         role,
         kind: "unresolved",
         reason: `HTTP backend "${backendKey}" not declared in inference.backends`,
+      };
+    }
+
+    if (role === "decision" && entry.config.protocol === "responses") {
+      return {
+        role,
+        kind: "unresolved",
+        reason:
+          "The Decision model requires an HTTP backend using Chat Completions; Responses-only backends cannot serve it",
       };
     }
 
@@ -1446,11 +1653,15 @@ export class InferenceRegistry {
   private resolveTypeSafe(role: CapabilityRole, model: string): ResolvedTypeSafe {
     const allowRemoteInference = this.allowRemoteInference;
     const hasApiKey = this.checkTypeSafeKey();
+    const selfHosted = isSelfHostedTypeSafeUrl(this.typesafeUrl);
+    const onHost = isLoopbackInferenceUrl(this.typesafeUrl);
     const base = {
       role,
       kind: "typesafe" as const,
       model,
       url: this.typesafeUrl,
+      selfHosted,
+      onHost,
       allowRemoteInference,
       hasApiKey,
     };
@@ -1461,12 +1672,15 @@ export class InferenceRegistry {
         reason: 'TypeSafe assignment must include a model id, e.g. "typesafe/jev-1.13.0"',
       };
     }
-    // Remote-inference-off is the more fundamental block — TypeSafe is
-    // always off-host — so it is reported before a missing key.
-    if (!allowRemoteInference) {
+    // Remote-inference-off is the more fundamental block, so it is reported
+    // before a missing key. An endpoint on this host needs neither: nothing
+    // leaves the machine, and a deployment of the operator's own may run
+    // without a key (one off this host still needs remote inference, as any
+    // HTTP backend does).
+    if (!allowRemoteInference && !onHost) {
       return { ...base, available: false, reason: CLOUD_EGRESS_DISABLED_REASON };
     }
-    if (!hasApiKey) {
+    if (!hasApiKey && !selfHosted) {
       return {
         ...base,
         available: false,
@@ -1474,6 +1688,64 @@ export class InferenceRegistry {
       };
     }
     return { ...base, available: true };
+  }
+
+  private resolveDecisionBackend(
+    role: CapabilityRole,
+    backendKey: string,
+    model: string,
+  ): ResolvedDecisionBackend {
+    const cfg = this.decisionEndpoints.get(backendKey)!;
+    const onHost = isLoopbackInferenceUrl(cfg.url);
+    const preset = cfg.preset ? getPreset(cfg.preset) : undefined;
+    const base = {
+      role,
+      kind: "decision" as const,
+      backendKey,
+      ...(cfg.preset ? { preset: cfg.preset } : {}),
+      model,
+      url: cfg.url,
+      protocol: cfg.protocol ?? "systemone",
+      onHost,
+      allowRemoteInference: this.allowRemoteInference,
+      hasApiKey: !!cfg.apiKey,
+    };
+    if (!model.trim()) {
+      return {
+        ...base,
+        available: false,
+        reason: `Decision assignment must include a model id, e.g. "${backendKey}/${preset?.decision?.suggestedModels[0] ?? "<model>"}"`,
+      };
+    }
+    if (cfg.apiKeySecretError) return { ...base, available: false, reason: cfg.apiKeySecretError };
+    if (base.protocol === "workers-ai" && !isWorkersAiModelId(model)) {
+      return {
+        ...base,
+        available: false,
+        reason: `"${model}" is not a Workers AI model id, such as "@cf/cloudflare/clef-flash"`,
+      };
+    }
+    if (!this.allowRemoteInference && !onHost) {
+      return { ...base, available: false, reason: CLOUD_EGRESS_DISABLED_REASON };
+    }
+    if ((cfg.keyRequired ?? preset?.decision?.keyRequired ?? false) && !cfg.apiKey) {
+      return {
+        ...base,
+        available: false,
+        reason: `${preset?.name ?? backendKey} needs an API key. Add it to the "${backendKey}" backend in Settings → Models.`,
+      };
+    }
+    return { ...base, available: true };
+  }
+
+  /** The assignment value the config holds for a role, as written. */
+  assignmentValue(role: CapabilityRole): AssignmentValue | undefined {
+    return this.assignmentValues[role];
+  }
+
+  /** A backend's decision API with the backend's API key, when it has one. */
+  getDecisionEndpoint(key: string): DecisionEndpointConfig | undefined {
+    return this.decisionEndpoints.get(key);
   }
 
   private resolveCodex(role: CapabilityRole, model: string): ResolvedCodex {

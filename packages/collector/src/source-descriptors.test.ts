@@ -624,33 +624,29 @@ describe("experimentalDescriptorHidden", () => {
     );
   });
 
-  it("the registered Telegram source is hidden without experimental mode and listed with it", async () => {
-    const { allDefinitions } = await import("./source-descriptors.js");
-    const telegram = allDefinitions.find(
-      (def) => def.type === "provider" && def.provider.id === "telegram",
-    );
-    expect(telegram, "the collector registers @omnesis/provider-telegram").toBeDefined();
-    const [descriptor] = extractDescriptors(telegram!);
-    expect(String(descriptor!.id)).toBe("telegram-messages");
-    expect(descriptor!.experimental).toBe(true);
-    expect(experimentalDescriptorHidden(descriptor!, false)).toBe(true);
-    process.env[EXPERIMENTAL_ENV_VAR] = "1";
-    expect(experimentalDescriptorHidden(descriptor!, false)).toBe(false);
-  });
-
-  it("the registered Paperless-ngx source is hidden without experimental mode and listed with it", async () => {
-    const { allDefinitions } = await import("./source-descriptors.js");
-    const paperless = allDefinitions.find(
-      (def) => def.type === "provider" && def.provider.id === "paperless",
-    );
-    expect(paperless, "the collector registers @omnesis/provider-paperless").toBeDefined();
-    const [descriptor] = extractDescriptors(paperless!);
-    expect(String(descriptor!.id)).toBe("paperless-documents");
-    expect(descriptor!.experimental).toBe(true);
-    expect(experimentalDescriptorHidden(descriptor!, false)).toBe(true);
-    process.env[EXPERIMENTAL_ENV_VAR] = "1";
-    expect(experimentalDescriptorHidden(descriptor!, false)).toBe(false);
-  });
+  it.each([
+    ["discord", "discord"],
+    ["immich", "immich"],
+    ["paperless", "paperless-documents"],
+    ["telegram", "telegram-messages"],
+  ])(
+    "the registered %s source is available without experimental mode",
+    async (providerId, sourceId) => {
+      const { allDefinitions } = await import("./source-descriptors.js");
+      const definition = allDefinitions.find(
+        (def) => def.type === "provider" && def.provider.id === providerId,
+      );
+      expect(definition, `the collector registers @omnesis/provider-${providerId}`).toBeDefined();
+      const descriptor = extractDescriptors(definition!).find(
+        (entry) => String(entry.id) === sourceId,
+      );
+      expect(descriptor, `the collector publishes ${sourceId}`).toBeDefined();
+      expect(descriptor!.experimental).toBeFalsy();
+      expect(descriptorExperimentalEnabled(descriptor!)).toBe(true);
+      expect(experimentalDescriptorHidden(descriptor!, false)).toBe(false);
+      expect(serializeDescriptor(descriptor!).experimental).toBe(false);
+    },
+  );
 
   it("does not hide an experimental descriptor when experimental mode is on", () => {
     process.env[EXPERIMENTAL_ENV_VAR] = "1";
@@ -917,6 +913,37 @@ describe("extractDescriptors — conversational flag round-trip", () => {
     expect(descriptors.find((d) => String(d.id) === "conv-child")?.conversational).toBe(true);
     expect(descriptors.find((d) => String(d.id) === "doc-child")?.conversational).toBeUndefined();
     expect(descriptors.map((d) => serializeDescriptor(d).conversational)).toEqual([true, false]);
+  });
+});
+
+describe("extractDescriptors — document previews round-trip", () => {
+  it("is declared per source within a provider and reaches the wire only where declared", () => {
+    const def = defineProvider({
+      provider: { id: "mixed-preview-provider", name: "mixed previews" },
+      authType: "local",
+      sources: [
+        {
+          id: "photo-child",
+          name: "photo child",
+          description: "makes thumbnails",
+          documentPreviews: true,
+          create: async () => ({
+            sync: async () => ({ documents: [], cursor: {}, hasMore: false }),
+          }),
+        },
+        {
+          id: "text-child",
+          name: "text child",
+          description: "makes none",
+          create: async () => ({
+            sync: async () => ({ documents: [], cursor: {}, hasMore: false }),
+          }),
+        },
+      ],
+    });
+    const serialized = extractDescriptors(def).map((d) => serializeDescriptor(d));
+    expect(serialized.find((d) => d.id === "photo-child")?.documentPreviews).toBe(true);
+    expect(serialized.find((d) => d.id === "text-child")).not.toHaveProperty("documentPreviews");
   });
 });
 

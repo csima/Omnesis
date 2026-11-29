@@ -173,7 +173,7 @@
           run on a collector — some on any machine, some only on macOS because they read local Apple
           databases. A few run inside the <a href="apps">phone apps</a> and push straight to the
           gateway. A handful live on the gateway itself: Web Pages (type <code>web</code>), fed by
-          the browser extension, and the Omnesis-native sources listed under
+          the browser extension and by Safari on iPhone, and the Omnesis-native sources listed under
           <a href="#omnesis-itself">Omnesis itself</a>.
         </p>
         <p>
@@ -289,7 +289,10 @@
                   whose audio cannot be decoded is not sent to the transcriber again until the
                   source is resynced. Message sync continues when media processing is disabled or
                   unavailable. Pending media stays in the local archive for later retries, within
-                  the source's date range. The add flow shows a QR code; scan it under WhatsApp
+                  the source's date range. Disappearing messages are archived like any other and
+                  stay after they disappear from the phones, because WhatsApp tells a linked device
+                  nothing when they expire; a message deleted for everyone or for you leaves the
+                  index. The add flow shows a QR code; scan it under WhatsApp
                   <strong>Settings → Linked Devices → Link a Device</strong>, and the collector
                   starts syncing without a restart. WhatsApp may unlink a device after roughly two
                   weeks without activity; run
@@ -300,14 +303,13 @@
               <tr>
                 <td>
                   Telegram Messages<br /><span class="pill">any collector</span>
-                  <span class="pill">QR sign-in</span> <span class="pill">experimental</span>
+                  <span class="pill">QR sign-in</span>
                 </td>
                 <td>
-                  <strong>Experimental</strong> — offered only when the gateway and collector run
-                  with <code>OMNESIS_EXPERIMENTAL=1</code>. Your chats as conversational documents,
-                  one per chat per day, through a Telegram API app you create yourself. Voice notes
-                  are transcribed when a transcriber model is assigned, and photo and document text
-                  is extracted. See <a href="#telegram">Telegram</a>.
+                  Your chats as conversational documents, one per chat per day, through a Telegram
+                  API app you create yourself. Voice notes are transcribed when a transcriber model
+                  is assigned, and photo and document text is extracted. See
+                  <a href="#telegram">Telegram</a>.
                 </td>
               </tr>
               <tr>
@@ -316,15 +318,40 @@
                   <span class="pill">Full Disk Access</span>
                 </td>
                 <td>
-                  Messages as conversational documents, with attachment text inline, and voice-clip
-                  transcripts
-                  <a href="operating#models">when a transcriber model is assigned</a>; participants
-                  feed the people graph. A clip without a transcript says why in its placeholder and
-                  is retried on a schedule; the source's notice on the Sources page counts the clips
-                  still waiting. Transcription failures are retried without reporting a missing
-                  model; an unavailable transcriber notice can also mean the assigned backend is
-                  unreachable. A clip whose audio cannot be decoded is counted apart and not retried
-                  until its file changes or the source is resynced.
+                  Messages as conversational documents, one per chat per day, with voice-clip
+                  transcripts inline
+                  <a href="operating#models">when a transcriber model is assigned</a>. Every photo,
+                  video and PDF becomes an attachment document of its own, as does any other file
+                  whose text can be extracted. It holds the file's extracted text, or, when there is
+                  none (a video, a photo without text, no OCR model assigned), a line saying what
+                  the file is, who sent it and when; a file that yields text later replaces that
+                  line. A file that cannot be read for now, such as one still in iCloud or one the
+                  OCR model fails on, keeps the document an earlier read made and is read again when
+                  the file changes or the source is resynced. Each attachment document links to the
+                  message that carried it and opens Messages there. The files themselves stay on the
+                  Mac; the collector makes a small JPEG thumbnail of each photo, video and PDF on
+                  the Mac, with <code>sips</code> and Quick Look, and the gateway keeps it as that
+                  document's preview. A file still in iCloud gets its thumbnail once it is
+                  downloaded, and a long history's thumbnails arrive a hundred per sync, newest
+                  first. What reading a file found is kept on the Mac, in the same local cache as
+                  the voice-clip transcripts, and reused while the file is unchanged, a resync
+                  included, so a photo is OCR'd once. Conversations synced before an update that
+                  adds attachment documents or thumbnails gain them gradually, newest first: each
+                  sync that brings no new message renders up to 25 earlier days that hold photos,
+                  videos or PDFs again, fewer when they hold many files, so new messages are never
+                  held back. Participants feed the people graph. When the Mac's Contacts can be
+                  read, a handle that exactly one contact card matches shows that contact's name
+                  beside it in the title and on each message line, and a renamed contact updates the
+                  conversations it appears in on the next sync. A clip without a transcript says why
+                  in its placeholder and is retried on a schedule; the source's notice on the
+                  Sources page counts the clips still waiting. Transcription failures are retried
+                  without reporting a missing model; an unavailable transcriber notice can also mean
+                  the assigned backend is unreachable. A clip whose audio cannot be decoded, or that
+                  is larger than the 25 MB the transcriber accepts, is counted apart and not retried
+                  until its file changes or the source is resynced. A clip whose file is empty
+                  because Messages has not downloaded it to this Mac reads
+                  <code>audio not downloaded on this device</code>
+                  and is transcribed once its audio arrives.
                 </td>
               </tr>
               <tr>
@@ -353,13 +380,24 @@
               <tr>
                 <td>
                   Discord<br /><span class="pill">any collector</span>
-                  <span class="pill">Bot token</span> <span class="pill">Experimental</span>
+                  <span class="pill">Bot token</span>
                 </td>
                 <td>
                   Each channel's day as one conversation document, across the servers a bot of yours
-                  belongs to, threads and forum posts included; posters feed the people graph.
-                  Offered only when the Gateway runs with
-                  <code>OMNESIS_EXPERIMENTAL=1</code> — see <a href="#discord">Discord</a>.
+                  belongs to, threads and forum posts included; posters feed the people graph. See
+                  <a href="#discord">Discord</a>.
+                </td>
+              </tr>
+              <tr>
+                <td>
+                  Kondo (LinkedIn messages)<br /><span class="pill">any collector</span>
+                  <span class="pill">OAuth</span> <span class="pill">Experimental</span>
+                </td>
+                <td>
+                  Your LinkedIn direct messages as Kondo holds them, each chat's day as one
+                  conversation document, archived chats included; the people you message feed the
+                  people graph. Offered only when the Gateway runs with
+                  <code>OMNESIS_EXPERIMENTAL=1</code> — see <a href="#kondo">Kondo</a>.
                 </td>
               </tr>
               <tr>
@@ -464,11 +502,6 @@ WHERE contains(m.text, '&lt;@' || m.self_id || '&gt;')
 
         <h3 id="discord">Discord</h3>
         <p>
-          Discord is <strong>experimental</strong>: it appears in the source picker only when the
-          Gateway runs with <code>OMNESIS_EXPERIMENTAL=1</code>, and its behavior may change between
-          releases.
-        </p>
-        <p>
           Discord hands message history to bots only — an ordinary account may not be automated, and
           no OAuth2 scope reads messages. So you create an application in Discord's Developer
           Portal, give it a bot, enable the <strong>Message Content Intent</strong> on its Bot page,
@@ -516,6 +549,61 @@ WHERE contains(m.text, '&lt;@' || m.self_id || '&gt;')
             blanks every message body instead — so a sync that sees a long run of empty messages
             stops and names the intent rather than indexing nothing. The source honors Discord's
             rate limits and pauses for as long as Discord asks.
+          </li>
+        </ul>
+
+        <h3 id="kondo">Kondo (LinkedIn messages)</h3>
+        <p>
+          Kondo is <strong>experimental</strong>: it appears in the source picker only when the
+          Gateway runs with <code>OMNESIS_EXPERIMENTAL=1</code>, and its behavior may change between
+          releases.
+        </p>
+        <p>
+          <a href="https://www.trykondo.com">Kondo</a> is a LinkedIn inbox manager. LinkedIn offers
+          no API for direct messages, so Omnesis reads them from Kondo, through the MCP server Kondo
+          provides for this purpose, with read-only tools only: it never changes a label, an archive
+          or a reminder, never sends anything, and never asks Kondo to fetch from LinkedIn on its
+          behalf. You need a Kondo account with your LinkedIn inbox in it.
+        </p>
+        <div class="term">
+          <div class="term-bar"><span></span><span></span><span></span></div>
+          <div class="term-body">
+            <p>
+              <span class="t-prompt">❯</span>
+              <span class="t-cmd">omnesis sources add kondo</span>
+            </p>
+          </div>
+        </div>
+        <p>
+          Adding the source opens Kondo's sign-in in your browser; sign in with the account that
+          holds your inbox and allow Omnesis to read it. The redirect returns to the collector on a
+          loopback port (or to the Gateway when it has a public address); when the browser runs on
+          another machine, paste the address it lands on into the prompt. Omnesis keeps the grant
+          with the collector's other credentials and renews it in the background.
+        </p>
+        <ul>
+          <li>
+            <strong>Keep Kondo open.</strong> Kondo answers only while its extension has a tab open
+            in Chrome. Sign-in waits for one, and a sync that finds none stops with
+            <em>Open Kondo in one Chrome tab</em> and continues where it stopped once a tab is open
+            again. Nothing is lost while the tab is closed.
+          </li>
+          <li>
+            <strong>History and freshness.</strong> The first sync reads the conversations active in
+            the last year (the <code>historyDays</code> setting) across the inbox and the archive.
+            Later syncs read only the chats with new activity and re-render their days from the last
+            sync on. Kondo's history is a cache and can be incomplete; a resync reads every chat in
+            the window again.
+          </li>
+          <li>
+            <strong>People.</strong> Each person you message is identified by their LinkedIn member
+            id and public-profile address, and your own messages resolve to you. Kondo labels become
+            the documents' tags.
+          </li>
+          <li>
+            <strong>What is not indexed.</strong> Attachments, and messages deleted on LinkedIn:
+            Kondo reports neither, so a deleted message stays in its document. Each source reads one
+            LinkedIn inbox.
           </li>
         </ul>
 
@@ -651,7 +739,9 @@ WHERE contains(m.text, '&lt;@' || m.self_id || '&gt;')
             and unsent messages, messages marked deleted, and any folder matching the
             <em>Exclude folders</em> setting, which takes folder names such as
             <code>[Gmail]/All Mail</code>; <code>*</code> matches within a folder name and
-            <code>**</code> across folders.
+            <code>**</code> across folders. Symbolic links are skipped. On Windows, message paths
+            through a junction or symbolic link are refused; choose the actual folder rather than a
+            linked path.
           </li>
           <li>
             <strong>A folder it cannot read.</strong> An unreadable folder, or a Maildir that is not
@@ -703,18 +793,15 @@ WHERE contains(m.text, '&lt;@' || m.self_id || '&gt;')
           <li>
             <strong>Recovery.</strong> A wrong password or key fails the import with a clear message
             rather than a partial result. A backup in an unrecognized or unsupported format is
-            refused by name instead of crashing. Cancelling stops the import and deletes its
-            decrypted working files; messages already imported stay, and running the import again
-            adds the rest without duplicating them.
+            refused by name instead of crashing. Cancelling stops new import batches and deletes
+            decrypted working files once the worker has stopped. If cleanup cannot be confirmed,
+            Omnesis keeps those files private and logs the failure for investigation. Messages
+            already imported stay, and running the import again adds the rest without duplicating
+            them.
           </li>
         </ul>
 
         <h3 id="telegram">Telegram</h3>
-        <div class="callout warn">
-          <strong>Experimental.</strong> The Telegram source is unstable and offered in
-          <strong>Add source</strong> only when the gateway and the collector run with
-          <code>OMNESIS_EXPERIMENTAL=1</code>; see <a href="experimental">Experimental</a>.
-        </div>
         <p>
           Telegram Messages archives your own Telegram account — signed in as you, not as a bot —
           into Omnesis. It reads your chats through the Telegram API with a developer app that you
@@ -787,8 +874,17 @@ WHERE contains(m.text, '&lt;@' || m.self_id || '&gt;')
           </li>
           <li>
             <strong>Never archived.</strong> Secret chats, which Telegram keeps only on the two
-            devices in them; view-once photos and videos; messages under an auto-delete timer; and
-            stories.
+            devices in them, and stories.
+          </li>
+          <li>
+            <strong>Self-destructing messages.</strong> View-once photos and videos and messages
+            under an auto-delete timer are left out until you turn on
+            <em>Keep self-destructing messages</em> in the source's settings. With it on they are
+            archived as they arrive and stay in the index after their timer removes them from
+            Telegram; one deleted by hand before its timer runs still leaves the index, unless the
+            collector was offline until after the timer and learns of both at once. Turning it off
+            stops archiving new ones and keeps those already archived. Check
+            <a href="#telegram-terms">Telegram's terms</a> before turning it on.
           </li>
           <li>
             <strong>History.</strong> The whole history is read in the background, most recent chats
@@ -808,7 +904,7 @@ WHERE contains(m.text, '&lt;@' || m.self_id || '&gt;')
             it leaves your device list.
           </li>
         </ul>
-        <p>
+        <p id="telegram-terms">
           <strong>Telegram's terms.</strong> Using this source is subject to the
           <a href="https://telegram.org/tos">Telegram Terms of Service</a> and the
           <a href="https://core.telegram.org/api/terms">Telegram API Terms of Service</a>. It is
@@ -869,7 +965,9 @@ WHERE contains(m.text, '&lt;@' || m.self_id || '&gt;')
                 </td>
                 <td>
                   Markdown notes as documents, with frontmatter, tags, and wikilinks. Vaults with
-                  the same folder name on one collector remain separate sources.
+                  the same folder name on one collector remain separate sources. Links outside the
+                  selected vault are not indexed. If the vault path is redirected to another folder,
+                  restore the original folder or update the source's vault path before syncing.
                 </td>
               </tr>
               <tr>
@@ -899,9 +997,68 @@ WHERE contains(m.text, '&lt;@' || m.self_id || '&gt;')
                   up deleted ones.
                 </td>
               </tr>
+              <tr>
+                <td>
+                  Plaud<br /><span class="pill">any collector</span>
+                  <span class="pill">experimental</span>
+                </td>
+                <td>
+                  Recordings from Plaud voice recorders, one conversation document each, with
+                  Plaud's summary. Offered only when the collector runs with
+                  <code>OMNESIS_EXPERIMENTAL=1</code>. See <a href="#plaud">Plaud</a>.
+                </td>
+              </tr>
             </tbody>
           </table>
         </div>
+
+        <h3 id="plaud">Plaud</h3>
+        <p>
+          Plaud reads the recordings a <a href="https://www.plaud.ai/">Plaud</a> recorder uploaded
+          to Plaud's cloud. It is experimental: it uses the API Plaud's own web app uses, which is
+          not published and can change without notice, and the collector offers it only with
+          <code>OMNESIS_EXPERIMENTAL=1</code>. It signs in the way Plaud's app does: you enter the
+          email address of your Plaud account, Plaud emails a one-time code, and you enter the code.
+          Accounts created with Google or Apple sign-in have no emailed code and cannot be
+          connected.
+        </p>
+        <div class="term">
+          <pre><span class="t-p">$ </span><span class="t-cmd">omnesis sources add plaud</span></pre>
+        </div>
+        <ul>
+          <li>
+            <strong>Transcripts.</strong> When a transcriber is assigned (Settings → Models), the
+            collector downloads each recording's audio, has the gateway transcribe it and discards
+            the audio. It keeps the transcript, encrypted with the rest of the account's sign-in, so
+            a renamed recording or a new Plaud summary does not transcribe the audio again. Plaud's
+            own transcript, with its speaker labels, stands in when no transcriber is available,
+            when a recording is larger than the transcriber accepts (25 MiB), or when the
+            transcriber cannot read it. A recording with neither shows that no transcript is
+            available yet and is read again once Plaud finishes its own.
+          </li>
+          <li>
+            <strong>Summaries and details.</strong> Plaud's summary, key points and action items
+            become a section of the document; the recorder's name, the length, Plaud's keywords and
+            its speaker labels are searchable details.
+          </li>
+          <li>
+            <strong>Changes and deletions.</strong> Each sync, every 30 minutes by default, lists
+            your recordings and reads the ones that are new or changed. Once a day the listing also
+            removes recordings you deleted or moved to Plaud's trash. Several Plaud accounts can be
+            connected, one per address.
+          </li>
+          <li>
+            <strong>Signing in again.</strong> Plaud renews the sign-in on its own until it expires;
+            then the source needs authentication, and
+            <code>omnesis sources reauth plaud:&lt;email&gt;</code> asks Plaud for a new code.
+          </li>
+        </ul>
+        <p>
+          <strong>Plaud's terms.</strong> Using this source is subject to the
+          <a href="https://www.plaud.ai/pages/plaud-terms-of-service">Plaud Terms of Service</a>. It
+          is your responsibility to read them before connecting the source and to follow them while
+          you use it.
+        </p>
 
         <h2 id="coding-agents">Coding agents</h2>
         <p>
@@ -963,6 +1120,21 @@ WHERE contains(m.text, '&lt;@' || m.self_id || '&gt;')
                   conversation document is built. On several collectors it is a
                   <a href="#several-devices">per-device</a> source: each machine contributes its own
                   Codex home, which <strong>+ Add source</strong> can set separately for each
+                  collector.
+                </td>
+              </tr>
+              <tr>
+                <td>
+                  Antigravity Sessions<br /><span class="pill">any collector</span>
+                  <span class="pill">Local files</span>
+                </td>
+                <td>
+                  Root conversations from <code>~/.gemini/antigravity-cli/brain</code> and
+                  <code>~/.gemini/antigravity/brain</code>, enriched with titles and workspace paths
+                  from <code>conversation_summaries.db</code> when present while skipping subagent
+                  runs. On several collectors it is a
+                  <a href="#several-devices">per-device</a> source: each machine contributes its own
+                  Antigravity home, which <strong>+ Add source</strong> can set separately for each
                   collector.
                 </td>
               </tr>
@@ -1146,26 +1318,24 @@ WHERE contains(m.text, '&lt;@' || m.self_id || '&gt;')
               <tr>
                 <td>
                   Immich<br /><span class="pill">any collector</span>
-                  <span class="pill">API key</span> <span class="pill">experimental</span>
+                  <span class="pill">API key</span>
                 </td>
                 <td>
-                  <strong>Experimental</strong> — offered only when the gateway and collector run
-                  with <code>OMNESIS_EXPERIMENTAL=1</code>. One document per photo or video in a
-                  self-hosted Immich library — when and where it was taken, the people Immich
-                  recognised and you named, its albums, description and camera — with a link back to
-                  the asset. Never the images. See <a href="#immich">Immich</a>.
+                  One document per photo or video in a self-hosted Immich library — when and where
+                  it was taken, the people Immich recognised and you named, its albums, description
+                  and camera — with a link back to the asset. Never the images. See
+                  <a href="#immich">Immich</a>.
                 </td>
               </tr>
               <tr>
                 <td>
                   Paperless-ngx<br /><span class="pill">any collector</span>
-                  <span class="pill">API token</span> <span class="pill">Experimental</span>
+                  <span class="pill">API token</span>
                 </td>
                 <td>
                   Archived documents from a self-hosted Paperless-ngx, with their OCR text, notes,
                   correspondent, document type, tags and custom fields; custom field values are
-                  queryable in SQL. Offered only when the Gateway runs with
-                  <code>OMNESIS_EXPERIMENTAL=1</code> — see <a href="#paperless">Paperless-ngx</a>.
+                  queryable in SQL. See <a href="#paperless">Paperless-ngx</a>.
                 </td>
               </tr>
             </tbody>
@@ -1198,14 +1368,16 @@ WHERE contains(m.text, '&lt;@' || m.self_id || '&gt;')
           <li>
             <strong>Folders you name.</strong> There are no default folders. Name each one when you
             add the source; each machine that joins it names its own. An <em>Exclude</em> setting
-            takes glob patterns to skip inside those folders.
+            takes glob patterns to skip inside those folders, using <code>*</code>, <code>**</code>,
+            <code>?</code> and <code>{a,b}</code>.
           </li>
           <li>
             <strong>What it refuses.</strong> System and configuration folders such as
             <code>Library</code> and <code>.config</code>, build and dependency folders, and files
             that look like keys or secrets are never read, even inside a chosen folder. Git working
             trees and Obsidian vaults are skipped whole — the Obsidian source indexes vaults — and
-            naming one as a folder is refused at setup with the reason.
+            naming one as a folder is refused at setup with the reason. Protected configuration
+            locations are also refused when selected directly or reached through an alias.
           </li>
           <li>
             <strong>Files it cannot read.</strong> A damaged PDF keeps the text of the pages that
@@ -1225,11 +1397,6 @@ WHERE contains(m.text, '&lt;@' || m.self_id || '&gt;')
         </ul>
 
         <h3 id="immich">Immich</h3>
-        <div class="callout warn">
-          <strong>Experimental.</strong> The Immich source is unstable and offered in
-          <strong>Add source</strong> only when the gateway and the collector run with
-          <code>OMNESIS_EXPERIMENTAL=1</code>; see <a href="experimental">Experimental</a>.
-        </div>
         <p>
           Immich indexes one Immich user's photo and video library from a server you run, version
           3.0 or later. It reads text and metadata only: the capture time and place, the people
@@ -1296,11 +1463,6 @@ WHERE contains(m.text, '&lt;@' || m.self_id || '&gt;')
         </ul>
 
         <h3 id="paperless">Paperless-ngx</h3>
-        <p>
-          Paperless-ngx is <strong>experimental</strong>: it appears in the source picker only when
-          the Gateway runs with <code>OMNESIS_EXPERIMENTAL=1</code>, and its behavior may change
-          between releases.
-        </p>
         <p>
           Paperless-ngx indexes the documents a self-hosted
           <a href="https://docs.paperless-ngx.com/">Paperless-ngx</a> instance has archived; it
@@ -1394,9 +1556,10 @@ WHERE contains(m.text, '&lt;@' || m.self_id || '&gt;')
                 </td>
                 <td>
                   Visit, daily-rollup, and search-term analytics tables, plus a daily browsing
-                  summary document. Reads Chrome, Brave, Edge, and Vivaldi on any collector, plus
-                  Safari and Arc on a macOS collector. Omnesis reads private copies of the browser
-                  databases and never modifies the originals.
+                  summary document. Reads Chrome, Brave, Edge, and Vivaldi on macOS, Linux, and
+                  Windows collectors. Arc history is read on macOS and from its packaged Windows
+                  profile; Safari requires a macOS collector. Omnesis reads private copies of the
+                  browser databases and never modifies the originals.
                 </td>
               </tr>
               <tr>
@@ -1405,14 +1568,15 @@ WHERE contains(m.text, '&lt;@' || m.self_id || '&gt;')
                   <span class="pill">Paired extension</span>
                 </td>
                 <td>
-                  The full text of pages you visit, captured by the paired browser extension as one
+                  The full text of pages you visit, captured by the paired browser extension, or by
+                  <a href="setup#safari-iphone">Safari on a paired iPhone or iPad</a>, as one
                   document per page, plus a page-visits analytics table. Each visit records the
-                  paired browser and the Chrome profile name you entered during pairing, so visits
-                  from different profiles stay apart; a page document names the profile that last
-                  changed it. Omnesis never fetches URLs it finds in other sources — only pages you
-                  open in the browser are captured. When another source indexes the same item (a
-                  GitHub issue, say), links prefer that source's document and keep the captured page
-                  attached to it.
+                  paired browser and the Chrome profile name you entered during pairing, or the
+                  phone and <em>Safari</em>, so visits from different profiles stay apart; a page
+                  document names the profile that last changed it. Omnesis never fetches URLs it
+                  finds in other sources — only pages you open in the browser are captured. When
+                  another source indexes the same item (a GitHub issue, say), links prefer that
+                  source's document and keep the captured page attached to it.
                 </td>
               </tr>
             </tbody>
@@ -1524,6 +1688,29 @@ WHERE contains(m.text, '&lt;@' || m.self_id || '&gt;')
               </tr>
               <tr>
                 <td>
+                  Omamobile Messages<br /><span class="pill">Linux collector</span>
+                  <span class="pill">experimental</span>
+                </td>
+                <td>
+                  SMS and MMS from the Messages app of an
+                  <a href="https://omamobile.org/">Omamobile</a> phone, one conversation document
+                  per contact and day. Offered only when the collector runs with
+                  <code>OMNESIS_EXPERIMENTAL=1</code>. See <a href="#omamobile">Omamobile</a>.
+                </td>
+              </tr>
+              <tr>
+                <td>
+                  Omamobile Phone<br /><span class="pill">Linux collector</span>
+                  <span class="pill">experimental</span>
+                </td>
+                <td>
+                  The call rows and per-day documents from the Phone app of an Omamobile phone.
+                  Offered only when the collector runs with <code>OMNESIS_EXPERIMENTAL=1</code>. See
+                  <a href="#omamobile">Omamobile</a>.
+                </td>
+              </tr>
+              <tr>
+                <td>
                   Apple Voicemail<br /><span class="pill">macOS 26+ collector</span>
                   <span class="pill">Full Disk Access</span>
                 </td>
@@ -1548,6 +1735,41 @@ WHERE contains(m.text, '&lt;@' || m.self_id || '&gt;')
             </tbody>
           </table>
         </div>
+
+        <h3 id="omamobile">Omamobile</h3>
+        <p>
+          On a phone running <a href="https://omamobile.org/">Omamobile</a>, the Omnesis collector
+          runs as it does on any Linux machine, and two sources read what the phone's own Phone and
+          Messages apps keep in <code>~/.local/share/omatel/</code> (or under
+          <code>$XDG_DATA_HOME</code>). They are experimental: the collector offers them only with
+          <code>OMNESIS_EXPERIMENTAL=1</code>, and only once one of those apps has created its
+          store.
+        </p>
+        <div class="term">
+          <pre><span class="t-p">$ </span><span class="t-cmd">omnesis sources add omatel-messages</span>
+<span class="t-p">$ </span><span class="t-cmd">omnesis sources add omatel-calls</span></pre>
+        </div>
+        <ul>
+          <li>
+            <strong>What is read.</strong> Messages: one conversation document per contact and day,
+            with attachments named, and the <code>omatel_messages</code> table, which holds who,
+            when and the delivery state but not the text. Phone: one call-log document per day and
+            the <code>omatel_call_log</code> table, one row per call.
+          </li>
+          <li>
+            <strong>Changes and deletions.</strong> The sources read the stores without changing
+            them and sync when they change. Only the conversations and days that changed are sent
+            again, such as a message that was delivered or retried. A conversation, message or call
+            you delete on the phone is removed from Omnesis too: its document at the next sync, and
+            its row in the messages or calls table once several syncs have found it gone. While a
+            store cannot be found, for example during a move of its folder, nothing is removed.
+          </li>
+          <li>
+            <strong>Updates.</strong> If the phone's apps move to a store layout this version of
+            Omnesis does not know, the source stops with an error that asks you to update Omnesis
+            rather than read the new layout wrongly.
+          </li>
+        </ul>
 
         <h2 id="finance-fitness">Finance &amp; fitness</h2>
         <div class="table-wrap">
@@ -1579,7 +1801,9 @@ WHERE contains(m.text, '&lt;@' || m.self_id || '&gt;')
                   allows a new app 1,000 reads a day, so the source is added with a 30-minute sync
                   interval, and for an account with many activities a first sync or a resync can
                   take several days to fetch every activity's details, while new activities keep
-                  being listed.
+                  being listed. Strava activity and athlete IDs retain their full 64-bit precision.
+                  When upgrading, update the collector hosting Strava as well as the gateway;
+                  existing accounts and sync progress are kept without reconnecting or resyncing.
                 </td>
               </tr>
               <tr>
@@ -1599,7 +1823,9 @@ WHERE contains(m.text, '&lt;@' || m.self_id || '&gt;')
                 </td>
                 <td>
                   Accounts, balances, and transactions from European banks as analytics tables, plus
-                  transaction documents; one instance per connected bank.
+                  transaction documents; one instance per connected bank. When the bank fails to
+                  return an account's balance, its transactions still sync and the source shows a
+                  notice until a later sync fetches the balance.
                 </td>
               </tr>
               <tr>
@@ -1741,6 +1967,18 @@ WHERE contains(m.text, '&lt;@' || m.self_id || '&gt;')
                   <a href="connect#openclaw-hermes">OpenClaw and Hermes</a>. The installed plugin
                   pushes its transcript to the gateway, which renders a document per conversation
                   per day.
+                </td>
+              </tr>
+              <tr>
+                <td>
+                  Recordings<br /><span class="pill">gateway</span>
+                  <span class="pill">Android</span> <span class="pill">experimental</span>
+                </td>
+                <td>
+                  <strong>Experimental</strong> — offered only when the gateway runs with
+                  <code>OMNESIS_EXPERIMENTAL=1</code>. In-person conversations recorded on an
+                  Android phone, transcribed by the gateway and indexed as one document per
+                  recording. See <a href="experimental#recordings">Experimental</a>.
                 </td>
               </tr>
             </tbody>
@@ -2003,6 +2241,40 @@ WHERE contains(m.text, '&lt;@' || m.self_id || '&gt;')
           <code>omnesis broker status</code> runs the same check on every link.
         </p>
 
+        <h3 id="storage-retention">Storage and retention</h3>
+        <p>
+          <strong>Settings → Storage</strong> compares document payload by source and month and
+          offers two ways to remove older documents from Omnesis. Neither changes the originals in
+          your connected service. Contact documents and documents with ambiguous dates are exempt
+          from age-based trimming. Orange shading under the cumulative source chart shows data
+          scheduled for removal.
+        </p>
+        <ul>
+          <li>
+            <strong>One-off trim:</strong> choose a source and cutoff date, then confirm once.
+            Omnesis saves the request and removes all eligible older documents in background
+            batches, resuming after a gateway restart. The source row shows progress and completion.
+            Removed items are suppressed locally so a later sync does not immediately restore them.
+            Other sources and newer documents are outside the approved selection.
+          </li>
+          <li>
+            <strong>Rolling retention:</strong> choose how many days to keep for one source and
+            confirm automatic removal. Older stored documents are removed in background batches, and
+            older incoming documents are filtered out. Turn it off to stop automatic removal.
+            Widening the window permits older data to be imported again; a completed source may need
+            a resync to fetch history it no longer visits.
+          </li>
+        </ul>
+        <p>
+          The existing <code>maxAge</code> import setting keeps its meaning: narrowing it filters
+          incoming documents and does not authorize deletion of existing data. A source with both an
+          import window and rolling retention accepts only documents within both windows. Rolling
+          retention applies to source documents, not analytics rows or collector-owned archives.
+          Deleting documents makes database pages reusable but may not shrink files on disk. See
+          <a href="operating#storage">Storage protection</a> for capacity limits and what happens
+          when space runs low.
+        </p>
+
         <h3 id="day-to-day">Day-to-day tasks</h3>
         <p>
           Each task names the portal action on the <strong>Sources</strong> page first, then the CLI
@@ -2061,16 +2333,25 @@ WHERE contains(m.text, '&lt;@' || m.self_id || '&gt;')
                 </td>
               </tr>
               <tr>
-                <td>Rebuild</td>
+                <td>Resync</td>
                 <td>
-                  <strong>Resync</strong>, or <code>omnesis sources resync &lt;id&gt;</code>.<br />
-                  Deletes everything the source has indexed and syncs it again from scratch. Use it
-                  only when the indexed data must be rebuilt, or after widening the source's
-                  <code>maxAge</code> to fetch the older history (see
-                  <a href="operating#configuration">Configuration</a>). The CLI asks first; pass
-                  <code>--yes</code> in scripts. Pages captured by the browser extension cannot be
-                  resynced, because the gateway has nowhere to fetch them again from. A phone source
-                  is resynced from the CLI only; the phone sends its data again.
+                  <strong>Resync…</strong>, or <code>omnesis sources resync &lt;id&gt;</code>.<br />
+                  Reads the source again from the start, in one of two ways.
+                  <strong>In place</strong>, the default, deletes nothing: each item updates the
+                  record already indexed, so records keep their place, items you deleted one by one
+                  stay deleted, and search keeps working meanwhile. Use it to pick up anything a
+                  sync missed, or after widening the source's <code>maxAge</code> to fetch the older
+                  history (see <a href="operating#configuration">Configuration</a>). Because it
+                  never deletes, it does not clear duplicate or stray records.
+                  <strong>From scratch</strong>, <code>--from-scratch</code> in the CLI, deletes
+                  everything the source has indexed and then imports it again: search for the source
+                  is empty until it finishes, and items you had deleted one by one come back. Use it
+                  when the indexed data must be rebuilt. The CLI asks before a from-scratch resync;
+                  pass <code>--yes</code> in scripts. <strong>Resync</strong> on a source's page in
+                  the mobile apps offers the same two ways, in place selected. Pages captured by the
+                  browser extension cannot be resynced, because the gateway has nowhere to fetch
+                  them again from. A phone source has no Resync in the portal: resync it from the
+                  CLI or the mobile apps, and the phone sends its data again.
                 </td>
               </tr>
               <tr>
@@ -2281,10 +2562,22 @@ WHERE contains(m.text, '&lt;@' || m.self_id || '&gt;')
           from the portal or the CLI. When another iPhone already sends Apple Health, the app offers
           <strong>Keep using the other iPhone</strong>, <strong>Use both iPhones</strong>, or
           <strong>Use only this iPhone</strong>. Turning on a per-device source on a second phone
-          adds that phone's data and keeps the first phone's history. See
-          <a href="apps">Mobile apps</a>.
+          adds that phone's data and keeps the first phone's history. When the first phone is no
+          longer paired or runs an app too old to share the source, the app asks nothing and adds
+          this phone, Apple Health included; the first phone's data stays, it sends nothing until it
+          is paired again or updated, and its status says which. See
+          <a href="apps#several-phones">Mobile apps</a>.
         </p>
 
+        <p>
+          For a device you have permanently stopped using, use <em>Forget device</em> in Settings →
+          Devices instead of detaching its sources one by one. The portal and both mobile apps keep
+          its indexed history by default, without expecting the forgotten device to sync again or
+          reporting its pairing and sync errors. Sources with no remaining active device become
+          historical. You can instead confirm removal of data held only by that device; other
+          devices' data, shared data still in use and history already kept from forgotten devices
+          stay. See <a href="setup#tokens">Devices, integrations and tokens</a>.
+        </p>
         <h3 id="members-detach-resync">Members, detaching, and re-syncing</h3>
         <p>
           <code>omnesis sources members &lt;id&gt;</code> lists a source's mode and each member with
@@ -2300,10 +2593,12 @@ WHERE contains(m.text, '&lt;@' || m.self_id || '&gt;')
           with the same outcome.
         </p>
         <p>
-          <code>omnesis sources resync &lt;id&gt; --device &lt;device&gt;</code> re-syncs one member
-          of a shared or per-device source and leaves the others alone. On a per-device source, that
-          member's data is deleted and synced again; on a shared source, only that member's sync
-          progress starts over, because the data is shared.
+          <code>omnesis sources resync &lt;id&gt; --device &lt;device&gt;</code>, or picking the
+          device in the portal's Resync dialog, re-syncs one member of a shared or per-device source
+          and leaves the others alone. In place, that member's sync progress starts over and nothing
+          is deleted. From scratch applies to a per-device source only: that member's data is
+          deleted and synced again. A member of a shared source is always resynced in place, because
+          the data is shared; resync the whole source to rebuild it from scratch.
         </p>
         <p>
           If shared members disagree about whether an item was deleted — one reports it gone while

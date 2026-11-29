@@ -4,10 +4,6 @@
 import { Hono, type MiddlewareHandler } from "hono";
 import { HTTPException } from "hono/http-exception";
 import { matchedRoutes } from "hono/route";
-import { strictRoute } from "./http/scope.js";
-import { httpActivityName, withActivity } from "./observability/main-activity.js";
-type Db = Database.Database;
-import { join } from "node:path";
 import {
   DEFAULT_PUSH_RELAY_URL,
   DEFAULT_SYNC_LEASE_TTL,
@@ -17,7 +13,9 @@ import {
 } from "@omnesis/config";
 import {
   createLogger,
+  experimentalEnabled,
   parseDuration,
+  ownedProcessCleanupReceipt,
   type HostNetwork,
   type WsRequestPayload,
 } from "@omnesis/core";
@@ -27,8 +25,35 @@ import {
   type DeviceId,
   type DeviceRecord,
 } from "@omnesis/types";
-import { lookupToken, lookupSession } from "./data/repositories/TokenRepository.js";
-import { getDevice } from "./data/repositories/DeviceRepository.js";
+import { incompleteRequestBodyResponse, isIncompleteRequestBody } from "./http/incomplete-body.js";
+import { resolveRequestOAuthUrls } from "./http/oauth-request.js";
+import { PairingQrService } from "./http/services/PairingQrService.js";
+import { mountTailscaleRoutes } from "./http/routes/tailscale.js";
+import { mountRemoteAccessRoutes } from "./http/routes/remote-access.js";
+import { AddressChecks } from "./remote-access/address-check.js";
+import { HostAccess } from "./remote-access/host-access.js";
+import { HostTailscaleService } from "./remote-access/host-tailscale.js";
+import { RemoteAccessSettingsStore } from "./remote-access/settings.js";
+import { McpAddresses, relayStateFrom } from "./remote-access/mcp-addresses.js";
+import { homeSignInMiddleware, mcpAddressGate } from "./http/mcp-address-gate.js";
+import { mountPortalSignalRoutes } from "./http/routes/portal-signals.js";
+import { PortalSignals } from "./portal-signals/hub.js";
+import { isLoopbackIp, markRelayRequestExposure } from "./http/client-ip.js";
+
+import { labFeatureEnabled } from "./lab/store.js";
+import { LabService } from "./lab/service.js";
+import { mountLabRoutes } from "./http/routes/lab.js";
+
+import { strictRoute } from "./http/scope.js";
+import { httpActivityName, withActivity } from "./observability/main-activity.js";
+type Db = Database.Database;
+import { join } from "node:path";
+import { isTokenActive, lookupToken, lookupSession } from "./data/repositories/TokenRepository.js";
+import { finishDocumentCascade } from "./absence/document-cascade.js";
+import { StorageRetentionService } from "./storage/retention.js";
+import { StorageService } from "./storage/service.js";
+import { mountStorageRoutes } from "./http/routes/storage.js";
+import { getDevice, isRevokedDeviceKey } from "./data/repositories/DeviceRepository.js";
 import {
   CLIENT_VERSION_PARAM,
   createReportedVersionRecorder,
@@ -58,6 +83,7 @@ import { createCollectorDeviceResolver } from "./collector-device-resolver.js";
 import { mountLoopRoutes } from "./brain/http.js";
 import { mountTaskRoutes } from "./brain/tasks/http.js";
 import { getNoteRuns } from "./brain/note-agent/storage.js";
+import { resolveBrainSettings } from "./brain/config.js";
 import { mountBrainAdminRoutes } from "./brain/admin-http.js";
 import { mountCognitionRoutes } from "./http/routes/cognition.js";
 import { mountTemporalRoutes } from "./http/routes/temporal.js";
@@ -66,6 +92,7 @@ import { cognitionTranscriptsDir } from "./brain/transcripts.js";
 import { mountPushRoutes } from "./http/routes/push.js";
 import { type EventBus } from "./events.js";
 import { registerModelRoutes } from "./models/routes.js";
+import { registerDecisionRoutes } from "./models/decision-routes.js";
 import { CaptureRoutingService } from "./dictation/capture-routing.js";
 import { WatchRoutingService } from "./dictation/watch-routing.js";
 import { mountCaptureRoutes, mountWatchCaptureRoutes } from "./http/routes/watch-capture.js";
@@ -73,8 +100,22 @@ import { mountTranscribeRoutes } from "./http/routes/transcribe.js";
 import { mountTranscriptionVocabularyRoutes } from "./http/routes/transcription-vocabulary.js";
 import { mountVoiceNoteRoutes } from "./http/routes/voice-notes.js";
 import { VoiceNoteService, pendingVoiceNoteIds } from "./voice-notes/index.js";
+import { mountRecordingRoutes } from "./http/routes/recordings.js";
+import {
+  DEFAULT_CONVERSATION_GAP_SECONDS,
+  RecordingTranscriptionService,
+} from "./recordings/index.js";
+import { calendarEventsFrom } from "./recordings/calendar.js";
+import { TemporalQueryService } from "./enrichment/temporal/temporal-query-service.js";
+import {
+  OMNESIS_RECORDINGS_PROVIDER_ID,
+  OMNESIS_RECORDINGS_SOURCE_ID,
+  buildRecordingDocument,
+  seedOmnesisRecordingsSourceMeta,
+} from "./sources/omnesis-recordings/index.js";
 import { mountOcrRoutes } from "./http/routes/ocr.js";
-import { HttpError, errorResponse } from "./http/errors.js";
+import { ForbiddenError, HttpError, errorResponse } from "./http/errors.js";
+import { credentialedCorsOrigins, portalSessionMayAct } from "./http/session-origin.js";
 import { requestIdMiddleware } from "./http/middleware/request-id.js";
 import { requestContextMiddleware } from "./http/middleware/request-context.js";
 import { corsMiddleware } from "./http/middleware/cors.js";
@@ -103,7 +144,13 @@ import { DeviceService } from "./http/services/DeviceService.js";
 import { PushRegistrationService } from "./http/services/PushRegistrationService.js";
 import { mountStatusRoutes, mountDbSizeRoute } from "./http/routes/status.js";
 import { mountPortalRoutes } from "./http/routes/portal.js";
+import { mountPortalHandoffRoutes } from "./http/routes/portal-handoff.js";
+import { devicePathObservation } from "./http/device-path-observation.js";
 import { mountAdminRoutes } from "./http/routes/admin.js";
+import { mountDirectCandidateRoutes } from "./http/routes/direct-candidates.js";
+import { mountDeviceEnrollmentRoutes } from "./http/routes/device-enrollment.js";
+import { mountCloudPairingRoutes } from "./http/routes/cloud-pairing.js";
+import { mountStepUp } from "./http/step-up.js";
 import { mountBackupRoutes } from "./http/routes/backup.js";
 import { mountExportRoutes } from "./http/routes/export.js";
 import { mountModelCredentialsRoutes } from "./http/routes/model-credentials.js";
@@ -119,6 +166,7 @@ import { mountWebCapturePolicyRoutes } from "./http/routes/web-capture-policy.js
 import { WebCapturePolicyService } from "./sources/web/capture-policy.js";
 import { registerWebPreviewAdmission } from "./sources/web/preview-admission.js";
 import { DocumentPreviewService, deletePreviewsSafely } from "./previews/service.js";
+import { createDeclaredPreviewAdmission } from "./previews/declared-admission.js";
 import { mountDocumentPreviewRoutes } from "./http/routes/document-previews.js";
 import { getOwnedWebDomains } from "./owned-web-domains.js";
 import { mountWatchV2Routes } from "./http/routes/watch.js";
@@ -160,7 +208,8 @@ import { AccessService } from "./access/service.js";
 import { HostCallAuthorizer } from "./access/host-call-authority.js";
 import { HostIdentityVerifier } from "./access/host-identity.js";
 import { resolveDeviceAnswerScope } from "./access/device-answer-scope.js";
-import { resolveMcpRequestResource, resolveOAuthUrls } from "./access/oauth-urls.js";
+import { pendingCertificateOrigins } from "./access/certificate-pending.js";
+import { resolveMcpRequestResource } from "./access/oauth-urls.js";
 import { mountSubscriptionRoutes } from "./http/routes/subscriptions.js";
 import { mountNotificationRoutes } from "./http/routes/notifications.js";
 import { mountMobilePermissionHealthRoute } from "./http/routes/mobile-permission-health.js";
@@ -178,6 +227,9 @@ import {
   portalCsrfToken,
   sessionCookieName,
 } from "./http/cookies.js";
+import { createConversationSearch } from "./sources/omnesis-chat/search.js";
+import type { StorageAccounting } from "./storage/accounting.js";
+import type { StoragePressureManager } from "./storage/pressure.js";
 import type { SemanticSearchStatus } from "@omnesis/source-sdk";
 import type { DiskUsageSnapshot } from "@omnesis/core/doctor";
 import type { TlsLifecyclePort } from "./http/routes/admin/internals.js";
@@ -301,10 +353,6 @@ export function createServer(
     onSubscriptionService?: (service: SubscriptionService) => void;
     /** Receives the started status cache so the composition root can stop it before closing DBs. */
     onStatusCache?: (cache: StatusCache) => void;
-    /** SQLCipher key of the main store, for the `POST /sql` worker's own read-only handle. */
-    sqlEncryptionKey?: Buffer | null;
-    /** Receives the `POST /sql` runner so the composition root can stop its worker on shutdown. */
-    onSqlQueryRunner?: (runner: import("./sql-query-runner.js").SqlQueryRunner) => void;
     /**
      * Low-disk write guard. Free MB on the gateway DB volume below
      * which `DocumentService` rejects ingestion with 507. Resolved by
@@ -367,6 +415,8 @@ export function createServer(
     wsServer?: DeviceWsServer;
     /** Shared fleet-doctor coordinator. Production passes the WS lifecycle singleton. */
     deviceDoctorService?: DeviceDoctorService;
+    /** Transfers doctor cleanup ownership to the enclosing process shutdown fence. */
+    onDoctorCleanupOwner?: (owner: Pick<DoctorService, "cleanupFailure" | "close">) => void;
     /**
      * Each connected collector's source descriptors. Production passes the
      * instance the WS lifecycle prefetches into; without one, the routes fill
@@ -414,6 +464,16 @@ export function createServer(
        * worker owns the handle, so the caller can safely use the direct path.
        */
       deleteSourceIndex?: (sourceId: string) => Promise<number> | undefined;
+      deleteDocumentIndexBatch?: (
+        id: string,
+        limit: number,
+        sourceDeleted: boolean,
+      ) => Promise<import("./indexer/db.js").DocumentIndexDeleteBatchResult> | undefined;
+      deleteDocumentsIndexBatch?: (
+        ids: readonly string[],
+        limit: number,
+        sourceDeleted: boolean,
+      ) => Promise<import("./indexer/db.js").DocumentIndexDeleteBatchResult> | undefined;
       /** Latest docs/sec indexing throughput, or null when unknown. */
       getIndexRate?: () => number | null;
     };
@@ -438,6 +498,9 @@ export function createServer(
     modelManager?: ModelManager;
     /** Bundled and gateway-refreshed Models.dev model metadata and provider logos. */
     modelsDevCatalog?: import("./models/models-dev-catalog.js").ModelsDevCatalog;
+    decisionCatalog?: import("./models/models-dev-decisions.js").ModelsDevDecisionCatalog;
+    /** Decision model setup routes (probe, verify). */
+    decisionRoutes?: import("./models/decision-routes.js").DecisionRouteOptions;
     /** Snapshot getter for `/admin/system-info`. Required when modelManager is provided. */
     getSystemInfo?: () => SystemInfo;
     /** Inference overview getter — used by model routes. */
@@ -470,12 +533,17 @@ export function createServer(
     taskEffects?: import("./brain/tasks/service.js").TaskEffects;
     /** Receives the voice-note queue so the composition root can stop it on shutdown. */
     onVoiceNoteService?: (service: import("./voice-notes/index.js").VoiceNoteService) => void;
+    onRecordingService?: (
+      service: import("./recordings/index.js").RecordingTranscriptionService,
+    ) => void;
+    /** Tells the voices of recorded conversations apart; null while that is off or not ready. */
+    voiceSeparator?: () => import("./recordings/voices/voices.js").VoiceSeparator | null;
     /** Replay-only settable briefs decision clock (backtest mirror). */
     briefsClock?: import("./brain/virtual-clock.js").MutableClock;
     /** The interest ledger, for the Debug → Cognition tab. Omitted ⇒ the tab's routes 404. */
     interest?: import("./brain/interest/engine.js").InterestEngine;
     /**
-     * The Cognition Steward drainer's live-run registry, shared by the composition
+     * The Brain drainer's live-run registry, shared by the composition
      * root so `/admin/brain/runs` can flag the run executing right now.
      */
     cognitionActivity?: import("./brain/admin-http.js").RunActivityReader;
@@ -503,6 +571,8 @@ export function createServer(
     vetAssignment?: (
       role: import("@omnesis/core").CapabilityRole,
       value: import("@omnesis/core").AssignmentValue,
+      /** The whole config write, so a check can tell what else it changes. */
+      body: unknown,
     ) => Promise<{ ok: true } | { ok: false; reason: string }>;
     /** Built-in Codex backend status and device-login hooks, mounted with model routes. */
     getCodexStatus?: () => import("@omnesis/core").CodexBackendStatus;
@@ -558,6 +628,7 @@ export function createServer(
      * Online-backup service. When provided, mounts the
      * `/admin/backup*` routes.
      */
+    historyCleanup?: import("./storage/history-cleanup-service.js").HistoryCleanupService;
     backupService?: import("./http/services/BackupService.js").BackupService;
     /**
      * Portable data-export service. When provided, mounts the
@@ -577,6 +648,12 @@ export function createServer(
     /** Asks the expired-access sweep to re-read when it should next wake. */
     accessCleanupWake?: () => void;
     /**
+     * Tells open portals at once when something waiting for the owner changes.
+     * The gateway entry point shares it with producers it wires itself; a
+     * server made without one keeps its own.
+     */
+    portalSignals?: PortalSignals;
+    /**
      * Optional in-process event bus override. Defaults to the singleton
      * exported from events.ts; tests can pass a fresh bus to avoid
      * cross-test leakage.
@@ -594,6 +671,15 @@ export function createServer(
      * doctor. Optional so test gateways need not walk a config dir.
      */
     getDiskUsage?: () => DiskUsageSnapshot | null;
+    storagePressure?: StoragePressureManager;
+    storageReads?: import("./storage/reads.js").StorageReads;
+    assertStorageCanGrow?: () => void;
+    getStorageLogical?: () => StorageAccounting | null;
+    getStorageIndex?: () => import("./storage/index-accounting.js").IndexStorageAccounting | null;
+    onStorageService?: (service: StorageService) => void;
+    refreshStorageIfStale?: () => void;
+    getStorageAccountingStatus?: () => import("./storage/accounting-status.js").StorageAccountingStatus;
+    refreshStorage?: () => Promise<void>;
     /**
      * Called after a model-provider credential file is written or
      * cleared. The gateway uses this to rebuild the affected provider in
@@ -624,10 +710,17 @@ export function createServer(
      * so unit tests that build a server without TLS wiring can omit it.
      */
     tlsFingerprintSha256?: string | (() => string);
+    /** Public SNI leaf used by cloud pairing; direct QR continues to use its default certificate. */
+    cloudTlsFingerprintSha256?: string | (() => string | undefined);
+    tlsSpkiFingerprintSha256?: string | (() => string);
+    cloudTlsSpkiFingerprintSha256?: () => string | undefined;
     /** The served certificate's lifecycle, for `/admin/tls`. */
     tlsLifecycle?: TlsLifecyclePort;
+    cloudRelayManagement?: import("@omnesis/cloud-relay").CloudRelayManagement;
     /** Who minted the served certificate and the file an agent on this machine trusts it by. */
     agentCertificateTrust?: () => AgentCertificateTrust;
+    /** Where the plain-HTTP MCP address for agents on this computer stands. */
+    localMcp?: () => import("./local-mcp-listener.js").LocalMcpState;
     /** HTTPS origins allowed in explicitly system-trusted V4 pairing payloads. */
     systemTrustPairingOrigins?: readonly string[] | (() => readonly string[]);
     /** Hosts the served certificate covers with a publicly trusted chain, at any port. */
@@ -649,15 +742,35 @@ export function createServer(
      */
     hostNetwork?: () => HostNetwork | null;
     /**
-     * Externally-reachable HTTPS base URL of this gateway (no trailing
-     * slash). Forwarded to a collector's `auth.begin` so a source's
-     * `authFlow` can build `${publicBaseUrl}/oauth/callback`. Populated by
-     * `index.ts` from `runtime-settings.ts`; unset keeps the local-only
-     * `localhost:3003` callback fallback.
+     * The gateway's public address and the MCP resources it implies, read on
+     * every use: MCP OAuth derives its issuer from it, and a collector's
+     * `auth.begin` gets it so a source's `authFlow` can build
+     * `${publicBaseUrl}/oauth/callback`. Unset keeps loopback-only MCP OAuth
+     * and the local-only `localhost:3003` callback fallback.
      */
-    publicBaseUrl?: string;
-    /** Exact externally reachable MCP protected-resource URLs. */
-    mcpResourceUrls?: readonly string[];
+    publicAddress?: import("./public-address.js").PublicAddressSource;
+    cloudRelayExposure?: () => boolean;
+    cloudIdentitySource?: () =>
+      import("./http/services/CloudPairingConfiguration.js").CloudPairingIdentity | undefined;
+    cloudPairingPublicOrigin?: () => string | undefined;
+    /** A device waits for approval. `name` and `kind` are its own, untrusted description. */
+    onCloudPairingRequest?: (request: {
+      requestId: string;
+      expiresAt: number;
+      name: string;
+      kind: string;
+    }) => void;
+    /** A device joined with nobody approving it; see `PairingServiceDeps`. */
+    onDeviceJoined?: import("./http/services/PairingService.js").PairingServiceDeps["onDeviceJoined"];
+    /** The gateway's own tailnet device; present when the installation has its helper program. */
+    tailscaleEmbed?: import("./tailscale-embed/service.js").TailscaleEmbedService;
+    /** The Omnesis relay origin the gateway is enrolled under, once it has one. */
+    relayPublicOrigin?: () => string | undefined;
+    cloudIdentity?: {
+      identity: import("@omnesis/cloud-relay").IdentityProvider;
+      ownerAccountId: string;
+    };
+    additionalOAuthIssuerUrls?: import("./access/oauth-urls.js").OAuthIssuerSource;
     /**
      * Gateway listen port. Advertises the local MCP setup address and scopes the portal session
      * cookie name per-port (see `sessionCookieName(port)` in
@@ -685,6 +798,73 @@ export function createServer(
   },
 ) {
   const app = strictRoute(new Hono<AppEnv>());
+  const portalSignals = opts?.portalSignals ?? new PortalSignals();
+  // The connectivity choices that belong to no single way in. Every gateway has them: the owner's
+  // own domain and Tailscale already on the computer need neither optional feature.
+  const remoteAccessSettings = opts?.configDir
+    ? new RemoteAccessSettingsStore(opts.configDir)
+    : undefined;
+  // Tailscale already on this computer forwards to the port the gateway listens on.
+  const hostTailscale = opts?.port ? new HostTailscaleService(opts.port) : undefined;
+  // What it lets the Internet reach through Funnel, under the owner's choices.
+  const hostAccess =
+    hostTailscale && remoteAccessSettings
+      ? new HostAccess(hostTailscale, remoteAccessSettings)
+      : undefined;
+  // The gateway's own addresses on the home network, found as pairing finds them: none while it
+  // listens on this machine alone.
+  const bindsLoopbackOnly = (bind: string) => bind === "localhost" || isLoopbackIp(bind);
+  const homeNetwork =
+    opts?.port && !bindsLoopbackOnly(process.env.OMNESIS_BIND ?? "0.0.0.0")
+      ? new PairingQrService({
+          pairingKind: () => null,
+          discoverIdentities: async () =>
+            (await import("@omnesis/core")).discoverNetworkIdentities(),
+          listenPort: opts.port,
+          advertisedLocalName: opts.advertisedPairingHost,
+          hostNames: opts.pairingHostNames,
+          inContainer: opts.inContainer,
+          hostNetwork: opts.hostNetwork,
+        })
+      : undefined;
+  // Which addresses answer MCP, and how far; enforced wherever the owner's choices are kept.
+  const mcpAddresses = remoteAccessSettings
+    ? new McpAddresses({
+        settings: remoteAccessSettings,
+        ...(homeNetwork ? { home: { origins: () => homeNetwork.homeNetworkOrigins() } } : {}),
+        publicBaseUrl: () => opts?.publicAddress?.baseUrl(),
+        ...(opts?.relayPublicOrigin ? { relayOrigin: opts.relayPublicOrigin } : {}),
+        ...(opts?.cloudRelayManagement
+          ? { relayState: relayStateFrom(opts.cloudRelayManagement) }
+          : {}),
+        ...(opts?.tailscaleEmbed ? { tailscale: opts.tailscaleEmbed } : {}),
+        ...(hostAccess ? { host: hostAccess } : {}),
+      })
+    : undefined;
+  // Agents sign in through every way in's own address: the relay's and the Tailscale device's
+  // from the caller, this computer's Tailscale address while it serves the gateway.
+  const oauthIssuers: import("./access/oauth-urls.js").OAuthIssuerSource | undefined = mcpAddresses
+    ? () => [
+        ...(typeof opts?.additionalOAuthIssuerUrls === "function"
+          ? opts.additionalOAuthIssuerUrls()
+          : (opts?.additionalOAuthIssuerUrls ?? [])),
+        ...mcpAddresses.hostIssuer(),
+      ]
+    : opts?.additionalOAuthIssuerUrls;
+  app.use("*", async (c, next) => {
+    let release: (() => void) | undefined;
+    if (opts?.cloudRelayExposure?.()) {
+      // node-ws writes its upgrade symbol onto this exact original bindings object.
+      const bindings = typeof c.env === "object" && c.env !== null ? c.env : {};
+      c.env = bindings;
+      release = markRelayRequestExposure(bindings);
+    }
+    try {
+      await next();
+    } finally {
+      release?.();
+    }
+  });
 
   if (opts?.requestAdmission) app.use("*", opts.requestAdmission);
   app.use("*", requestIdMiddleware());
@@ -697,6 +877,24 @@ export function createServer(
     "*",
     corsMiddleware(() => opts?.configStore?.get().gateway?.cors),
   );
+  // Single-writer gate. Falls back to directWriteGate(db) when the
+  // caller didn't provide one.
+  const w: WriteGate = opts?.writeGate ?? directWriteGate(db);
+  const accessService = new AccessService(db, w);
+
+  // An address the owner turned MCP off on serves none of MCP's paths; an agent the owner
+  // connected there is told why.
+  if (mcpAddresses) {
+    app.use(
+      "*",
+      mcpAddressGate(
+        mcpAddresses,
+        (rawToken, resource) => accessService.lookupAccessToken(rawToken, resource) !== null,
+      ),
+    );
+    // Agents on the home network sign in through the address they used, once the owner allows it.
+    app.use("*", homeSignInMiddleware(mcpAddresses));
+  }
 
   // Centralized error mapping. Every route handler can either:
   //
@@ -718,6 +916,13 @@ export function createServer(
   app.onError((err, c) => {
     if (err instanceof HttpError) {
       return errorResponse(c, err);
+    }
+    // A body cut off in transit (a phone suspended mid-upload) is "send it
+    // again", not a verdict on the payload — see `http/incomplete-body.ts`.
+    if (isIncompleteRequestBody(c, err)) {
+      const reqId = (c.get("requestId") as string | undefined) ?? "?";
+      log.warn(`408 incomplete request body on ${c.req.method} ${c.req.path} [req=${reqId}]`);
+      return incompleteRequestBodyResponse(c);
     }
     if (err instanceof HTTPException) {
       // Most commonly: validate(json) middleware encountered a malformed
@@ -777,11 +982,6 @@ export function createServer(
     );
   });
 
-  // Single-writer gate. Falls back to directWriteGate(db) when the
-  // caller didn't provide one.
-  const w: WriteGate = opts?.writeGate ?? directWriteGate(db);
-  const accessService = new AccessService(db, w);
-
   // Per-port session cookie name — see `sessionCookieName` in
   // `http/cookies.ts`. The auth middleware (below) and the portal routes
   // both read/write this exact name; threading it through a single const
@@ -804,8 +1004,13 @@ export function createServer(
   // backfill, so it routes through the worker (serialized, owning the usearch
   // handle) when one is running, falling back to the direct path otherwise.
   const indexWriteGate: IndexWriteGate | undefined = opts?.indexDb
-    ? workerCoordinatedIndexWriteGate(opts.indexDb, (sourceId) =>
-        opts?.indexerControl?.deleteSourceIndex?.(sourceId),
+    ? workerCoordinatedIndexWriteGate(
+        opts.indexDb,
+        (sourceId) => opts?.indexerControl?.deleteSourceIndex?.(sourceId),
+        (id, limit, sourceDeleted) =>
+          opts?.indexerControl?.deleteDocumentIndexBatch?.(id, limit, sourceDeleted),
+        (ids, limit, sourceDeleted) =>
+          opts?.indexerControl?.deleteDocumentsIndexBatch?.(ids, limit, sourceDeleted),
       )
     : undefined;
 
@@ -857,6 +1062,7 @@ export function createServer(
     // Low-disk ingestion guard. Inert unless both the DB path and a
     // threshold are wired (production always wires both; most tests omit).
     gatewayDbPath: dbPath,
+    assertStorageCanGrow: opts?.assertStorageCanGrow,
     minFreeDiskBytes:
       opts?.minFreeDiskMb !== undefined ? opts.minFreeDiskMb * 1024 * 1024 : undefined,
   });
@@ -866,6 +1072,12 @@ export function createServer(
     {
       wakeMergeEval: opts?.peopleControl?.wakeMergeEval,
       fastApplyMergeRules: opts?.peopleControl?.fastApplyMergeRules,
+      ...(opts?.configStore
+        ? {
+            getBrainExcludedSources: () =>
+              resolveBrainSettings(opts.configStore!.get().brain).excludedSources,
+          }
+        : {}),
     },
     opts?.ioGate,
   );
@@ -906,11 +1118,12 @@ export function createServer(
           recordPresence: (args) => w.recordAnalyticsPresence(args),
           recordRestorerOmissions: (args) => w.recordAnalyticsRestorerOmissions(args),
         },
-        opts?.minFreeDiskMb === undefined || dbPath === undefined
+        !opts?.assertStorageCanGrow && (opts?.minFreeDiskMb === undefined || dbPath === undefined)
           ? undefined
           : {
-              dbPath,
-              minFreeBytes: opts.minFreeDiskMb * 1024 * 1024,
+              dbPath: dbPath ?? ".",
+              minFreeBytes: (opts?.minFreeDiskMb ?? 0) * 1024 * 1024,
+              assertStorageCanGrow: opts?.assertStorageCanGrow,
             },
       )
     : null;
@@ -1018,7 +1231,12 @@ export function createServer(
     const authHeader = c.req.header("Authorization");
     if (authHeader?.startsWith("Bearer ")) {
       const rawToken = authHeader.slice(7);
-      const oauthUrls = resolveOAuthUrls(c.req.url, opts?.publicBaseUrl, opts?.mcpResourceUrls);
+      const oauthUrls = resolveRequestOAuthUrls(
+        c,
+        opts?.publicAddress?.baseUrl(),
+        opts?.publicAddress?.mcpResourceUrls(),
+        oauthIssuers,
+      );
       const principal =
         c.req.path === "/mcp" && oauthUrls
           ? (() => {
@@ -1080,13 +1298,26 @@ export function createServer(
       if (sessionId) {
         const { info: session, expired } = lookupSession(db, sessionId);
         if (session) {
+          const csrfToken = portalCsrfToken(sessionId);
+          // A cookie alone does not show the portal sent a state-changing
+          // request: a page on a sibling site can make the browser attach it.
+          // See `http/session-origin.ts`.
+          if (
+            !portalSessionMayAct(
+              { method: c.req.method, header: (name) => c.req.header(name) },
+              csrfToken,
+              credentialedCorsOrigins(opts?.configStore?.get().gateway?.cors),
+            )
+          ) {
+            throw new ForbiddenError("Forbidden: cross-site request refused");
+          }
           auth = {
             authMethod: "portal-session",
             deviceId: null,
             credentialDeviceId: session.credentialDeviceId,
             tokenId: session.tokenId,
             scopes: session.scopes,
-            csrfToken: portalCsrfToken(sessionId),
+            csrfToken,
           };
           // A paired Portal has its own device and its cookie traffic is useful
           // activity evidence for that row. A raw-token login instead borrows a
@@ -1124,6 +1355,12 @@ export function createServer(
     return next();
   });
 
+  app.use(
+    "*",
+    devicePathObservation(
+      opts?.wsServer ? (id, path) => opts.wsServer!.noteConnectionPath(id, path) : undefined,
+    ),
+  );
   app.use("*", requestContextMiddleware());
 
   // Per-token / per-endpoint access logging — runs after auth +
@@ -1165,6 +1402,14 @@ export function createServer(
       return;
     }
     await runWithPriority(priority, () => next());
+  });
+
+  // A passkey on the gateway's own page before an administrative action that loosens it, for
+  // requests through the relay and devices that joined on their own. Before any guarded route.
+  mountStepUp(app, {
+    enrollment: () => opts?.cloudRelayManagement?.accountPairingIdentity?.()?.enrollment,
+    enrollmentMethod: (deviceId) =>
+      getDevice(db, deviceId as DeviceId)?.enrollment?.method ?? undefined,
   });
 
   // ── Closure helpers shared across route modules ─────────────────────
@@ -1323,11 +1568,45 @@ export function createServer(
     statusCache,
     sourceService,
     wsServer: opts?.wsServer,
+    onDeviceJoined: opts?.onDeviceJoined,
+  });
+  // A collector on the owner's tailnet joins as the Tailscale device it proved to be.
+  opts?.tailscaleEmbed?.useAdmission({
+    revokedAt: (identity) => pairingService.provenCollectorRevokedAt(identity),
+    admit: async (input) => {
+      let result: Awaited<ReturnType<typeof pairingService.admitProvenCollector>>;
+      try {
+        result = await pairingService.admitProvenCollector(input);
+      } catch (err) {
+        log.warn(
+          `Tailscale join could not be admitted: ${err instanceof Error ? err.message : String(err)}`,
+        );
+        return {
+          outcome: "failed",
+          error: "The gateway could not admit this collector. Try again.",
+        };
+      }
+      if (result.outcome === "invalid" || result.outcome === "conflict")
+        return { outcome: "failed", error: result.error };
+      if (result.outcome !== "paired-device" || result.device.kind !== "collector")
+        return { outcome: "failed", error: "The gateway could not admit this collector." };
+      return {
+        outcome: "paired-device",
+        credentials: {
+          device: { id: result.device.id, name: result.device.name, kind: "collector" },
+          tokenId: result.tokenId,
+          token: result.token,
+          scopes: result.scopes,
+        },
+      };
+    },
   });
 
   const authService = new AuthService({
     db,
     writeGate: w,
+    redeemEnrollmentPairing: (pairingCode, capabilities) =>
+      pairingService.redeem({ pairingCode, capabilities }),
     statusCache,
     sessionTtlMs: opts?.timings?.sessionTtlMs,
     sessionRefreshThrottleMs: opts?.timings?.sessionRefreshThrottleMs,
@@ -1341,6 +1620,48 @@ export function createServer(
 
   // ── Routes ──────────────────────────────────────────────────────────
   mountMobilePermissionHealthRoute(app, mobilePermissionHealthService);
+  const labService = new LabService(db, w, async () => {
+    await agentDeps.agentService?.refreshLabFeatures();
+  });
+  mountLabRoutes(app, labService);
+  if (opts?.storagePressure) {
+    const retention = new StorageRetentionService({
+      db,
+      writeGate: w,
+      sourceWriteEpochFence,
+      reads: opts.storageReads,
+      captureAuthority: opts.configStore
+        ? () => opts.configStore!.captureRevisionFence()
+        : undefined,
+      finishCascade: async (cascade) => {
+        await finishDocumentCascade(cascade, {
+          deleteIndex: indexWriteGate
+            ? (ids) => indexWriteGate.deleteChunksByDocuments(ids)
+            : undefined,
+          cascadeCognition: (ids) => cascadeCognitiveStateThroughGate(db, w, ids),
+          acknowledge: (id, part) => w.acknowledgeAbsenceCascade(id, part),
+        });
+      },
+    });
+    const storage = new StorageService({
+      historyCleanup: opts.historyCleanup,
+      pressure: opts.storagePressure,
+      physical: opts.getDiskUsage ?? (() => null),
+      logical: opts.getStorageLogical ?? (() => null),
+      index: opts.getStorageIndex ?? (() => null),
+      refresh: opts.refreshStorage ?? (() => Promise.resolve()),
+      refreshIfStale: opts.refreshStorageIfStale,
+      accountingStatus: opts.getStorageAccountingStatus,
+      configStore: opts.configStore,
+      retention,
+      sourceWriteEpochFence,
+      sourceExists: (sourceId) => getSource(db, SourceId(sourceId)) !== null,
+      db,
+      writeGate: w,
+    });
+    mountStorageRoutes(app, storage);
+    opts.onStorageService?.(storage);
+  }
 
   const watchRouting = new WatchRoutingService({
     getConfig: () => opts?.configStore?.get() ?? opts?.config,
@@ -1357,6 +1678,8 @@ export function createServer(
 
   // Status block 1: /health, /config, /admin/config*, /status
   mountStatusRoutes(app, {
+    tailscaleEmbed: !!opts?.tailscaleEmbed,
+    getLabStatus: () => labService.flags(),
     db,
     dbPath,
     config: opts?.config,
@@ -1376,6 +1699,7 @@ export function createServer(
     getTranscriptionVocabularyEnabled: () =>
       opts?.transcriptionVocabularyService?.enabled() ?? false,
     getDiskUsage: opts?.getDiskUsage,
+    getStoragePressure: () => opts?.storagePressure?.snapshot() ?? null,
     vetAssignment: opts?.vetAssignment,
   });
 
@@ -1392,6 +1716,7 @@ export function createServer(
     registerModelRoutes(app, {
       modelManager: opts.modelManager,
       modelsDevCatalog: opts.modelsDevCatalog,
+      decisionCatalog: opts.decisionCatalog,
       configStore: opts.configStore,
       getSystemInfo: opts.getSystemInfo,
       getInferenceOverview: opts.getInferenceOverview,
@@ -1414,6 +1739,8 @@ export function createServer(
     });
   }
 
+  if (opts?.decisionRoutes) registerDecisionRoutes(app, opts.decisionRoutes);
+
   // Speech-to-text route for source audio from the collector. Mounted only
   // when a transcribe service was wired.
   if (opts?.transcribeService) {
@@ -1435,15 +1762,30 @@ export function createServer(
   // `/portal/*` catch-all. Otherwise a real client reaches the HTML shell instead
   // of the JSON approval endpoints even though the route-level tests pass.
   mountOAuthAccessRoutes(app, accessService, {
-    publicBaseUrl: opts?.publicBaseUrl,
+    publicAddress: opts?.publicAddress,
     ...(opts?.port ? { loopbackBaseUrl: `https://localhost:${opts.port}` } : {}),
-    mcpResourceUrls: opts?.mcpResourceUrls,
+    additionalOAuthIssuerUrls: oauthIssuers,
     authorizationNotifier: opts?.accessAuthorizationNotifier,
-    onAuthorizationPending: opts?.accessCleanupWake,
+    // A request arrived or was decided: wake the expiry sweep and the portals.
+    onAuthorizationPending: () => {
+      opts?.accessCleanupWake?.();
+      portalSignals.publish("access");
+    },
     onDeviceLevelChanged: () => statusCache.bump(),
     tlsFingerprintSha256: opts?.tlsFingerprintSha256,
     listenPort: opts?.port,
     agentCertificateTrust: opts?.agentCertificateTrust,
+    ...(mcpAddresses ? { mcpAddresses } : {}),
+    ...(opts?.localMcp ? { localMcp: opts.localMcp } : {}),
+    ...(opts?.tailscaleEmbed || opts?.cloudRelayManagement
+      ? {
+          pendingCertificateOrigins: () =>
+            pendingCertificateOrigins({
+              ...(opts.tailscaleEmbed ? { tailscale: opts.tailscaleEmbed } : {}),
+              ...(opts.cloudRelayManagement ? { relay: opts.cloudRelayManagement } : {}),
+            }),
+        }
+      : {}),
   });
   mountLegacyMcpCutoverRoute(app, {
     getDevice: (deviceId) => getDevice(db, deviceId),
@@ -1451,6 +1793,25 @@ export function createServer(
   });
 
   // Portal block (redirect, source-meta, login/logout/session, SPA static)
+  // Ahead of the portal's own routes, whose `/portal/*` fallback serves the page.
+  mountPortalSignalRoutes(app, portalSignals, {
+    // A stream lives only as long as what opened it: a portal session that is
+    // still current, or a token that is still active.
+    stillAuthorized: (c) => {
+      const auth = c.get("auth");
+      if (auth.authMethod === "portal-session") {
+        const sessionId = getSessionCookie(c.req.header("Cookie"), cookieName);
+        return (
+          sessionId !== null &&
+          sessionId !== undefined &&
+          lookupSession(db, sessionId).info !== null
+        );
+      }
+      if (auth.authMethod === "bearer" && auth.tokenId && auth.deviceId)
+        return isTokenActive(db, auth.tokenId, auth.deviceId);
+      return false;
+    },
+  });
   mountPortalRoutes(app, {
     db,
     portalRoot: join(import.meta.dirname, "..", "portal"),
@@ -1458,6 +1819,15 @@ export function createServer(
     sourceService,
     sessionTtlMs: opts?.timings?.sessionTtlMs,
     sessionCookieName: cookieName,
+  });
+  // Opening the gateway's own address already signed in (cloud relay only).
+  mountPortalHandoffRoutes(app, {
+    db,
+    writeGate: w,
+    gatewayOrigin: () =>
+      opts?.cloudRelayManagement?.accountPairingIdentity?.()?.enrollment.gatewayPasskey?.()?.origin,
+    sessionCookieName: cookieName,
+    sessionTtlMs: opts?.timings?.sessionTtlMs,
   });
 
   // /db-size — registered between portal and admin in the original.
@@ -1536,6 +1906,7 @@ export function createServer(
         }
       : {}),
   });
+  opts?.onDoctorCleanupOwner?.(doctorService);
   const deviceDoctorService =
     opts?.deviceDoctorService ??
     new DeviceDoctorService({
@@ -1578,17 +1949,37 @@ export function createServer(
     scheduler: opts?.scheduler,
     backgroundJobs: opts?.backgroundJobs,
     pairingTtlMs: opts?.timings?.pairingTtlMs,
-    publicBaseUrl: opts?.publicBaseUrl,
+    publicBaseUrl: () => opts?.publicAddress?.baseUrl(),
     resolveCollectorDeviceId,
     resolveCollectorDeviceIdForType,
     resolveCollectorDeviceIdForReauth,
     deviceForSource,
     pairingService,
     tlsFingerprintSha256: opts?.tlsFingerprintSha256,
+    tlsSpkiFingerprintSha256: opts?.tlsSpkiFingerprintSha256,
+    cloudTlsSpkiFingerprintSha256: opts?.cloudTlsSpkiFingerprintSha256,
     tlsLifecycle: opts?.tlsLifecycle,
+    cloudRelayManagement: opts?.cloudRelayManagement,
     systemTrustPairingOrigins:
-      opts?.systemTrustPairingOrigins ?? (opts?.publicBaseUrl ? [opts.publicBaseUrl] : []),
+      opts?.systemTrustPairingOrigins ??
+      (() => {
+        const address = opts?.publicAddress?.baseUrl();
+        return address ? [address] : [];
+      }),
     publiclyTrustedPairingHosts: opts?.publiclyTrustedPairingHosts,
+    ...(remoteAccessSettings
+      ? { pairingPrefersRelay: () => remoteAccessSettings.get().first === "relay" }
+      : {}),
+    ...(opts?.tailscaleEmbed
+      ? {
+          tailnetPairingAddress: () => {
+            const origin = opts.tailscaleEmbed!.tailnetOrigin();
+            return origin
+              ? { origin, trusted: opts.tailscaleEmbed!.tailnetCertificateTrusted() }
+              : null;
+          },
+        }
+      : {}),
     advertisedPairingHost: opts?.advertisedPairingHost,
     certificateRenewsAt: opts?.certificateRenewsAt,
     pairingHostNames: opts?.pairingHostNames,
@@ -1602,15 +1993,79 @@ export function createServer(
     hostFleetUpdateService: opts?.hostFleetUpdateService,
     watermarkService,
   });
+  mountDirectCandidateRoutes(app, { configDir: opts?.configDir, port: opts?.port });
+  mountTailscaleRoutes(app, opts?.tailscaleEmbed);
+  if (remoteAccessSettings && mcpAddresses) {
+    mountRemoteAccessRoutes(app, {
+      settings: remoteAccessSettings,
+      checks: new AddressChecks(),
+      ...(hostAccess ? { hostAccess } : {}),
+      publicAddress: opts?.publicAddress,
+      mcpAddresses,
+      tailscaleEmbed: !!opts?.tailscaleEmbed,
+      ...(opts?.localMcp ? { localMcp: opts.localMcp } : {}),
+      ...(opts?.cloudRelayManagement ? { relay: opts.cloudRelayManagement } : {}),
+      ...(opts?.tailscaleEmbed ? { tailscale: opts.tailscaleEmbed } : {}),
+    });
+  }
+  const localSpkiFingerprint = () =>
+    typeof opts?.tlsSpkiFingerprintSha256 === "function"
+      ? opts.tlsSpkiFingerprintSha256()
+      : opts?.tlsSpkiFingerprintSha256;
+  mountDeviceEnrollmentRoutes(app, {
+    db,
+    writeGate: w,
+    spkiFingerprints: () =>
+      [opts?.cloudTlsSpkiFingerprintSha256?.(), localSpkiFingerprint()].filter(
+        (fingerprint): fingerprint is string => !!fingerprint,
+      ),
+  });
+  // A sign-in request decided by its owner, on the Devices page or with a passkey:
+  // open portals re-read what waits. Registered ahead of the routes it follows.
+  for (const decided of ["/admin/cloud-pairing/decision", "/devices/:flow/approval"]) {
+    app.use(decided, async (c, next) => {
+      await next();
+      if (c.req.method === "POST" && c.res.ok) portalSignals.publish("devices");
+    });
+  }
+  mountCloudPairingRoutes(
+    app,
+    w,
+    () => {
+      const fingerprint = opts?.cloudTlsFingerprintSha256 ?? opts?.tlsFingerprintSha256;
+      return (typeof fingerprint === "function" ? fingerprint() : fingerprint) ?? "";
+    },
+    opts?.cloudIdentity,
+    () => opts?.publicAddress?.baseUrl(),
+    opts?.cloudIdentitySource,
+    opts?.cloudPairingPublicOrigin,
+    opts?.cloudRelayManagement?.managedGoogleBrowser?.bind(opts.cloudRelayManagement),
+    opts?.cloudRelayManagement
+      ? () => ({
+          activated: opts.cloudRelayManagement!.accountModeActivated?.() ?? false,
+          identity: opts.cloudRelayManagement!.accountPairingIdentity?.(),
+          broker: opts.cloudRelayManagement!.managedAccountBrowser?.(),
+        })
+      : undefined,
+    (request) => {
+      opts?.onCloudPairingRequest?.(request);
+      portalSignals.publish("devices");
+    },
+    opts?.cloudTlsSpkiFingerprintSha256,
+    // A device the owner revoked waits for a person when its key signs in again.
+    (devicePublicKey) => isRevokedDeviceKey(db, devicePublicKey),
+  );
 
-  // Document previews: stored and served generically; each source that keeps
-  // them registers its own admission rule.
+  // Document previews: stored and served generically. A gateway-hosted source
+  // that keeps them registers its own admission rule; a collector's source
+  // declares them in its descriptor.
   const previewService = previewStore
     ? new DocumentPreviewService({
         db,
         store: previewStore,
         gatePush: (sourceIds, auth) => sourceService.gatePush(sourceIds, auth),
         streamFor: (sourceId, auth) => sourceService.streamFor(sourceId, auth),
+        declared: createDeclaredPreviewAdmission({ db, descriptors: collectorDescriptors }),
       })
     : undefined;
 
@@ -1708,6 +2163,12 @@ export function createServer(
   // An injected `deviceAnswerScope` (a test double) takes precedence.
   agentDeps.deviceAnswerScope ??= (deviceId, tokenId) =>
     resolveDeviceAnswerScope(db, deviceId, tokenId);
+  if (opts?.searchPipeline) {
+    agentDeps.conversationSearch ??= createConversationSearch({
+      pipeline: opts.searchPipeline,
+      db,
+    });
+  }
   mountAgentRoutes(app, agentDeps);
   const mcpHttpRuntime = mountMcpStreamableRoutes(app, {
     notesRuntime: () => getOmnesisNotesRuntime(),
@@ -1721,8 +2182,8 @@ export function createServer(
         device.capabilities.agentIntegration !== undefined
       );
     },
-    publicBaseUrl: opts?.publicBaseUrl,
-    mcpResourceUrls: opts?.mcpResourceUrls,
+    publicAddress: opts?.publicAddress,
+    additionalOAuthIssuerUrls: oauthIssuers,
     recordMcpToolInvocation: (input) => accessService.recordMcpToolInvocation(input),
     hostCalls: new HostCallAuthorizer(db, new HostIdentityVerifier()),
     recordDirectAuditEvent: async (input) => {
@@ -1730,7 +2191,7 @@ export function createServer(
     },
   });
   opts?.onMcpHttpRuntime?.(mcpHttpRuntime);
-  mountPrivacyRoutes(app, agentDeps);
+  mountPrivacyRoutes(app, agentDeps, () => portalSignals.publish("answers"));
   // OMNESIS.md. Defaulted from `configDir` the same way the privacy policy
   // store is below, so a server built with a config directory serves it
   // without the composition root having to pass the store twice.
@@ -1749,10 +2210,12 @@ export function createServer(
           reviewWatchExistence: createWatchExistenceReviewer(
             agentDeps.privacyReviewer ?? new PrivacyReviewer({ resolveBackend: () => null }),
           ),
+          onApprovalsChanged: () => portalSignals.publish("watches"),
         })
       : undefined);
   if (subscriptionService) opts?.onSubscriptionService?.(subscriptionService);
   mountSubscriptionRoutes(app, {
+    isEnabled: () => labFeatureEnabled(db, "watches"),
     service: subscriptionService,
     getAnswerService: () => agentDeps.answerService,
     // The same authoring path the operator's own compile route takes, so a
@@ -1770,14 +2233,26 @@ export function createServer(
       : {}),
   });
   mountNotificationRoutes(app, {
-    claim: (deviceId) => w.claimNotification({ deviceId, now: Date.now() }),
+    claim: (deviceId, support = {}) =>
+      w.claimNotification({
+        deviceId,
+        now: Date.now(),
+        supportsPairingNotifications: support.pairingNotifications === true,
+        ...(support.tailscaleJoinNotifications === true
+          ? { supportsTailscaleJoinNotifications: true }
+          : {}),
+      }),
     confirm: (deviceId, deliveryId) =>
       w.confirmNotification({ deviceId, deliveryId, now: Date.now() }),
   });
 
   // /documents/:id/refs + /links/stats — registered after search but
   // before people in the original.
-  mountDocumentRefsRoute(app, { db, documentService });
+  mountDocumentRefsRoute(app, {
+    db,
+    documentService,
+    ...(previewService ? { previews: previewService } : {}),
+  });
 
   // /documents/:id/graph — multi-edge-type subgraph for the portal's
   // graph-debug page. Registered before the /documents/:id catch-all so
@@ -1899,11 +2374,87 @@ export function createServer(
     });
     voiceNotes.start();
     opts.onVoiceNoteService?.(voiceNotes);
+    // Recorded conversations (Omnesis Lab): a phone uploads a long recording
+    // in chunks and the gateway transcribes them as they arrive. The queue
+    // runs whatever the Lab choice, so sessions accepted before Recordings was
+    // switched off still converge; the routes 404 without it.
+    const recordingsEnabled = () => labFeatureEnabled(db, "recordings");
+    const recordings = new RecordingTranscriptionService({
+      writeGate: w,
+      readDb: db,
+      transcribe: (audio, mimeType, transcribeOpts) =>
+        transcribeService.transcribeOutcome(audio, mimeType, transcribeOpts),
+      readiness: () => transcribeService.settledReadiness(),
+      ingest: (docs) => documentService.ingest(docs),
+      deleteDocument: (externalId) =>
+        documentService.deleteByIds(OMNESIS_RECORDINGS_PROVIDER_ID, OMNESIS_RECORDINGS_SOURCE_ID, [
+          externalId,
+        ]),
+      buildDocument: buildRecordingDocument,
+      ...(opts.voiceSeparator ? { voices: opts.voiceSeparator } : {}),
+      // Read on every pass, so a changed retention applies without a restart.
+      keepAudioDays: () => opts.configStore?.get().inference?.recordings?.keepAudioDays ?? 0,
+      // Read on every pass too: turning it off deletes the enrolled voice.
+      selfVoice: () => opts.configStore?.get().inference?.recordings?.selfVoice ?? "off",
+      conversationGapMs: () =>
+        (opts.configStore?.get().inference?.recordings?.conversationGapSeconds ??
+          DEFAULT_CONVERSATION_GAP_SECONDS) * 1000,
+      // Suggestions read the owner's calendars through the same time index
+      // the portal's Calendar and the agent read.
+      calendarEvents: calendarEventsFrom(
+        db,
+        () =>
+          new TemporalQueryService(db, opts.analyticsDb, {
+            ...(opts.temporalStoreReads ? { storeReads: opts.temporalStoreReads } : {}),
+          }),
+      ),
+    });
+    recordings.start();
+    // Switching recognition off also refuses enrolments under way, even if it
+    // is switched on again before they finish; a pass alone could miss that.
+    // Told as the change takes effect, not when an `onChange` listener would
+    // be reached, which can be after it was switched on again.
+    opts.configStore?.onCommit((before, after) => {
+      const setting = after.inference?.recordings?.selfVoice ?? "off";
+      if (before.inference?.recordings?.selfVoice !== after.inference?.recordings?.selfVoice) {
+        recordings.selfVoiceSettingChanged(setting).catch((err: unknown) => {
+          log.warn(
+            `Deleting the owner's voice failed: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        });
+      }
+    });
+
     const getDictationStatus = opts.getDictationStatus;
     mountVoiceNoteRoutes(app, {
       service: voiceNotes,
       // A recording that arrives while the Whisper runtime probe is still
       // running waits for its answer rather than being refused on a "not yet".
+      getStatus: async () => {
+        await transcribeService.settledReadiness();
+        return getDictationStatus();
+      },
+      // A moment marked in a recorded conversation is recorded only while
+      // Recordings is on, as its routes are.
+      markRecording: (recordingId: string, noteId: string, markedAt: string) =>
+        recordings.mark(recordingId, noteId, markedAt),
+      recordingsEnabled,
+    });
+
+    // The source is listed only while Recordings is on in Omnesis Lab, which
+    // can be switched on without a restart; its display identity is seeded in
+    // experimental mode, so the row never shows without its label and icon.
+    if (experimentalEnabled()) {
+      seedOmnesisRecordingsSourceMeta(w).catch((err: unknown) => {
+        log.warn(
+          `Recordings source-meta seed failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      });
+    }
+    opts.onRecordingService?.(recordings);
+    mountRecordingRoutes(app, {
+      service: recordings,
+      enabled: recordingsEnabled,
       getStatus: async () => {
         await transcribeService.settledReadiness();
         return getDictationStatus();
@@ -1953,7 +2504,7 @@ export function createServer(
 
   // /admin/brain/* — the operator inspection surface the `omnesis
   // briefs` CLI drives (same live feature gate: 404 unless active).
-  mountBrainAdminRoutes(app, {
+  const brainAdmin = mountBrainAdminRoutes(app, {
     db,
     writeGate: w,
     getStatus: opts?.getBriefsStatus,
@@ -1987,13 +2538,13 @@ export function createServer(
   });
 
   // /sql, /analytics/*, /sqlite/*, /analytics/activity/:table.
-  mountAnalyticsRoutes(app, {
+  const analyticsRoutes = mountAnalyticsRoutes(app, {
     db,
     analyticsService,
     sourceService,
+    // Read-worker gate — runs `/sql` off the main event loop.
+    ioGate: opts?.ioGate,
     webCapturePolicy: () => webCapturePolicy.ingestPolicy(),
-    sqlEncryptionKey: opts?.sqlEncryptionKey,
-    onSqlQueryRunner: opts?.onSqlQueryRunner,
   });
 
   // Push status / test, used by `omnesis push status|test`. Shares the
@@ -2015,5 +2566,29 @@ export function createServer(
     );
   }
 
-  return app;
+  let closePromise: Promise<void> | undefined;
+  return Object.assign(app, {
+    close: () =>
+      (closePromise ??= (async () => {
+        const results = await Promise.allSettled([
+          Promise.resolve().then(() => brainAdmin.close()),
+          Promise.resolve().then(() => analyticsRoutes.close()),
+          ...(opts?.onDoctorCleanupOwner
+            ? []
+            : [Promise.resolve().then(() => doctorService.close())]),
+        ]);
+        const failures = results.flatMap((result) =>
+          result.status === "rejected" ? [result.reason] : [],
+        );
+        if (failures.length) {
+          const marked = failures.find((error) => ownedProcessCleanupReceipt(error) !== undefined);
+          const error = new AggregateError(failures, "Gateway route cleanup failed", {
+            cause: marked ?? failures[0],
+          });
+          const receipt = ownedProcessCleanupReceipt(marked);
+          if (receipt) Object.assign(error, { cleanupFailure: receipt.failure });
+          throw error;
+        }
+      })()),
+  });
 }

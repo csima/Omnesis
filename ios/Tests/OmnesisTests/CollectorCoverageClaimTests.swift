@@ -4,11 +4,10 @@
 @testable import Omnesis
 import XCTest
 
-/// A cycle publishes a coverage claim only when it has something to say about
-/// the history behind it. The collector never drops a buffered page (a full
-/// buffer refuses the next one and its cursor stays put), so its cycles claim
-/// nothing, even one that ran into a full buffer; the claim's wire format is
-/// still covered for the gateway's sake.
+/// A cycle's coverage claim and how it reaches the gateway. The offline
+/// buffer no longer drops queued pages (see `CollectorBackpressureTests`), so
+/// no cycle makes a claim today; these pin that a healthy cycle claims
+/// nothing and that a claim, when one is made, rides the sync status.
 final class CollectorCoverageClaimTests: XCTestCase {
     private var directory: URL!
 
@@ -82,7 +81,7 @@ final class CollectorCoverageClaimTests: XCTestCase {
         }
     }
 
-    /// A page fat enough that a handful of them overrun a small buffer cap.
+    /// A page of invented rows.
     private func page(rowCount: Int, cursorPage: Int, hasMore: Bool) -> SyncResult {
         let records: [[String: JSONValue]] = (0 ..< rowCount).map { row in
             [
@@ -137,20 +136,6 @@ final class CollectorCoverageClaimTests: XCTestCase {
             claim,
             "A healthy cycle claims nothing: `complete` would be a promise, and any line is a warning"
         )
-    }
-
-    /// A cycle that ran into a full buffer lost nothing, so it claims
-    /// nothing: the pages it couldn't buffer are read again later.
-    func testCycleThatFilledTheBufferClaimsNothing() async throws {
-        let pages = (0 ..< 8).map { page(rowCount: 8, cursorPage: $0, hasMore: $0 < 7) }
-        let recorder = try await runCycle(
-            pages: pages,
-            bufferConfig: OfflineBuffer.Config(maxSizeBytes: 4096, warningSizeBytes: 2048)
-        )
-
-        let coverage = await recorder.completedCoverage
-        let claim = try XCTUnwrap(coverage, "The cycle must have completed")
-        XCTAssertNil(claim)
     }
 
     // MARK: - What reaches the gateway

@@ -8,7 +8,7 @@ import { randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import { SourceId, SCOPE_READ, SCOPE_READ_BULK, SCOPE_WRITE_ALL } from "@omnesis/types";
 import { omnesisConfigSchema } from "@omnesis/config";
-import { createDatabase } from "../../db.js";
+import { createFreshTestDatabase } from "../../testing/fresh-database.js";
 import { createServer } from "../../server.js";
 import { createDevice } from "../../data/repositories/DeviceRepository.js";
 import { createToken } from "../../data/repositories/TokenRepository.js";
@@ -34,6 +34,9 @@ import type { Db } from "../../data/types.js";
 
 /** Substitute only native inference; framing, selection, routes and note writes stay real. */
 class ScriptedWhisperWorker implements WhisperWorkerProcess {
+  private readonly closure = Promise.withResolvers<void>();
+  readonly joined = this.closure.promise;
+  joinedConfirmed = false;
   requests: WhisperRequestHeader[] = [];
   private message?: (value: WhisperWorkerMessage) => void;
   private readonly decoder = new FrameDecoder((value) => {
@@ -50,7 +53,11 @@ class ScriptedWhisperWorker implements WhisperWorkerProcess {
   write(frame: Buffer): void {
     this.decoder.push(frame);
   }
-  kill(): void {}
+  kill(): Promise<void> {
+    this.joinedConfirmed = true;
+    this.closure.resolve();
+    return this.joined;
+  }
   onExit(): void {}
   onMessage(handler: (value: WhisperWorkerMessage) => void): void {
     this.message = handler;
@@ -82,7 +89,7 @@ const audio = new Uint8Array([1, 2, 3]);
 beforeEach(() => {
   directory = mkdtempSync(join(tmpdir(), "omnesis-vocabulary-pipeline-"));
   const path = join(directory, "gateway.db");
-  db = createDatabase(path);
+  db = createFreshTestDatabase(path);
   enabled = undefined;
   lookupFails = false;
   vocabularyReads = 0;

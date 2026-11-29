@@ -3,7 +3,7 @@
 
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { defineCommand, runCommand } from "citty";
 import { describe, test, expect, vi, beforeEach, afterEach } from "vitest";
@@ -13,7 +13,10 @@ import {
   getUpdateLockProcessGroup,
   UpdateLockBusyError,
 } from "@omnesis/core";
+import * as core from "@omnesis/core";
+import { UpdateProcessCleanupUncertainError } from "../update/process-cleanup.js";
 import { assertSourceNodeVersion } from "../update/source-node.js";
+import { npmRefusal } from "../update/build-tools.js";
 import {
   prepareSourceRecoveryLauncher,
   sourceRecoveryLauncher,
@@ -118,24 +121,21 @@ function fakeApplyState(initial: string | null = null): {
 }
 
 describe("spawnRunner environment", () => {
-  test.skipIf(process.platform === "win32")(
-    "a spec's variables reach the child on top of this process's own",
-    async () => {
-      const result = await spawnRunner(
-        {
-          command: process.execPath,
-          args: [
-            "-e",
-            "process.stdout.write(`${process.env.OMNESIS_TEST_HEAP}|${process.env.PATH ? 'path' : ''}`)",
-          ],
-          env: { OMNESIS_TEST_HEAP: "--max-old-space-size=4096" },
-        },
-        "capture",
-      );
-      expect(result.code).toBe(0);
-      expect(result.stdout).toBe("--max-old-space-size=4096|path");
-    },
-  );
+  test("a spec's variables reach the child on top of this process's own", async () => {
+    const result = await spawnRunner(
+      {
+        command: process.execPath,
+        args: [
+          "-e",
+          "process.stdout.write(`${process.env.OMNESIS_TEST_HEAP}|${process.env.PATH ? 'path' : ''}`)",
+        ],
+        env: { OMNESIS_TEST_HEAP: "--max-old-space-size=4096" },
+      },
+      "capture",
+    );
+    expect(result.code).toBe(0);
+    expect(result.stdout).toBe("--max-old-space-size=4096|path");
+  });
 });
 
 describe("spawnRunner trust for npm", () => {
@@ -145,7 +145,11 @@ describe("spawnRunner trust for npm", () => {
     const dir = mkdtempSync(join(tmpdir(), "omnesis-npm-trust-"));
     try {
       const npm = join(dir, "npm");
-      writeFileSync(npm, '#!/bin/sh\nprintf %s "$NODE_OPTIONS"\n', { mode: 0o755 });
+      const script = "process.stdout.write(process.env.NODE_OPTIONS ?? '');\n";
+      writeFileSync(npm, "#!/usr/bin/env node\n" + script, { mode: 0o755 });
+      const npmBin = join(dir, "node_modules", "npm", "bin");
+      mkdirSync(npmBin, { recursive: true });
+      writeFileSync(join(npmBin, "npm-cli.js"), script);
       const result = await spawnRunner(
         { command: npm, args, env: { NODE_OPTIONS: "--max-old-space-size=512" } },
         "capture",
@@ -157,24 +161,42 @@ describe("spawnRunner trust for npm", () => {
     }
   };
 
-  test.skipIf(process.platform === "win32")(
-    "npm gets the preload that keeps the distrusted roots out of its CA store",
-    async () => {
-      expect(await runNpm(["ci"])).toMatch(
-        /^--max-old-space-size=512 --import=file:\/\/\S+\/distrust-roots\.mjs$/u,
-      );
-    },
-  );
+  test("npm gets the preload that keeps the distrusted roots out of its CA store", async () => {
+    expect(await runNpm(["ci"])).toMatch(
+      /^--max-old-space-size=512 --import=file:\/\/\S+\/distrust-roots\.mjs$/u,
+    );
+  });
 
-  test.skipIf(process.platform === "win32")(
-    "npm run reaches no registry, so a build keeps exactly the NODE_OPTIONS it was given",
-    async () => {
-      expect(await runNpm(["run", "build"])).toBe("--max-old-space-size=512");
-    },
-  );
+  test("npm run reaches no registry, so a build keeps exactly the NODE_OPTIONS it was given", async () => {
+    expect(await runNpm(["run", "build"])).toBe("--max-old-space-size=512");
+  });
 });
 
 describe("spawnRunner outcome", () => {
+  test("retains the child fence for an explicit undefined cleanup marker", async () => {
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    const joined = vi.fn(),
+      beginChildJoin = vi.fn(() => ({ joined }));
+    const run = vi.spyOn(core, "runWindowsJob").mockResolvedValue({
+      exitCode: 0,
+      signal: null,
+      stdout: Buffer.alloc(0),
+      stderr: "",
+      cleanupFailure: undefined,
+    });
+    Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+    try {
+      await expect(
+        spawnRunner({ command: process.execPath, args: [] }, "capture", { beginChildJoin }),
+      ).rejects.toBeInstanceOf(UpdateProcessCleanupUncertainError);
+      expect(beginChildJoin).toHaveBeenCalledOnce();
+      expect(joined).not.toHaveBeenCalled();
+    } finally {
+      Object.defineProperty(process, "platform", platform);
+      run.mockRestore();
+    }
+  });
+
   test.skipIf(process.platform === "win32")(
     "a process ended by a signal reports that signal",
     async () => {
@@ -189,44 +211,39 @@ describe("spawnRunner outcome", () => {
 });
 
 describe("spawnRunner cancellation", () => {
-  test.skipIf(process.platform === "win32")(
-    "does not execute a gated command when process-group publication fails",
-    async () => {
-      const dir = mkdtempSync(join(tmpdir(), "omnesis-update-process-group-"));
-      const sentinel = join(dir, "executed");
-      const controller = new AbortController();
-      try {
-        await expect(
-          spawnRunner(
-            {
-              command: process.execPath,
-              args: ["-e", `require("node:fs").writeFileSync(${JSON.stringify(sentinel)}, "yes")`],
+  test("does not execute a gated command when process-group publication fails", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "omnesis-update-process-group-"));
+    const sentinel = join(dir, "executed");
+    const controller = new AbortController();
+    try {
+      await expect(
+        spawnRunner(
+          {
+            command: process.execPath,
+            args: ["-e", `require("node:fs").writeFileSync(${JSON.stringify(sentinel)}, "yes")`],
+          },
+          "capture",
+          {
+            signal: controller.signal,
+            onProcessGroup: () => {
+              throw new Error("lock publication failed");
             },
-            "capture",
-            {
-              signal: controller.signal,
-              onProcessGroup: () => {
-                throw new Error("lock publication failed");
-              },
-            },
-          ),
-        ).rejects.toThrow("lock publication failed");
-        expect(existsSync(sentinel)).toBe(false);
-      } finally {
-        controller.abort();
-        rmSync(dir, { recursive: true, force: true });
-      }
-    },
-  );
+          },
+        ),
+      ).rejects.toThrow("lock publication failed");
+      expect(existsSync(sentinel)).toBe(false);
+    } finally {
+      controller.abort();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 
-  test.skipIf(process.platform === "win32")(
-    "waits for an npm-like descendant process before resolving an abort",
-    async () => {
-      const dir = mkdtempSync(join(tmpdir(), "omnesis-update-process-group-"));
-      const ready = join(dir, "ready");
-      const signaled = join(dir, "signaled");
-      const exited = join(dir, "exited");
-      const descendant = `
+  test("waits for an npm-like descendant process before resolving an abort", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "omnesis-update-process-group-"));
+    const ready = join(dir, "ready");
+    const signaled = join(dir, "signaled");
+    const exited = join(dir, "exited");
+    const descendant = `
         const fs = require("node:fs");
         const [ready, signaled, exited] = process.argv.slice(1);
         process.on("SIGTERM", () => {
@@ -236,46 +253,53 @@ describe("spawnRunner cancellation", () => {
             process.exit(0);
           }, 100);
         });
-        fs.writeFileSync(ready, "yes");
+        fs.writeFileSync(ready, String(process.pid));
         setInterval(() => {}, 1000);
       `;
-      const parent = `
+    const parent = `
         const { spawn } = require("node:child_process");
         spawn(process.execPath, ["-e", ${JSON.stringify(descendant)}, ${JSON.stringify(ready)}, ${JSON.stringify(signaled)}, ${JSON.stringify(exited)}], { stdio: "ignore" });
         process.on("SIGTERM", () => {});
         setInterval(() => {}, 1000);
       `;
-      const controller = new AbortController();
-      const configDir = join(dir, "config");
-      const lock = acquireUpdateLock(configDir, { owner: "test update" });
-      let settled = false;
-      const run = spawnRunner({ command: process.execPath, args: ["-e", parent] }, "capture", {
-        signal: controller.signal,
-        onProcessGroup: (pid) => lock.setProcessGroup(pid),
-      }).finally(() => {
-        settled = true;
+    const controller = new AbortController();
+    const configDir = join(dir, "config");
+    const lock = acquireUpdateLock(configDir, { owner: "test update" });
+    let settled = false;
+    const run = spawnRunner({ command: process.execPath, args: ["-e", parent] }, "capture", {
+      signal: controller.signal,
+      onProcessGroup: (pid) => lock.setProcessGroup(pid),
+    }).finally(() => {
+      settled = true;
+    });
+    try {
+      await vi.waitFor(() => expect(existsSync(ready)).toBe(true), { timeout: 10_000 });
+      const descendantPid = Number(readFileSync(ready, "utf8"));
+      expect(getUpdateLockProcessGroup(configDir)).toMatchObject({
+        state: "active",
+        pid: expect.any(Number),
       });
-      try {
-        await vi.waitFor(() => expect(existsSync(ready)).toBe(true));
-        expect(getUpdateLockProcessGroup(configDir)).toMatchObject({
-          state: "active",
-          pid: expect.any(Number),
-        });
-        controller.abort();
+      controller.abort();
+      if (process.platform !== "win32") {
         await vi.waitFor(() => expect(existsSync(signaled)).toBe(true));
         expect(settled).toBe(false);
-
-        await expect(run).resolves.toMatchObject({ code: expect.any(Number) });
-        expect(existsSync(exited)).toBe(true);
-        expect(getUpdateLockProcessGroup(configDir)).toEqual({ state: "none" });
-      } finally {
-        controller.abort();
-        await run.catch(() => undefined);
-        lock.release();
-        rmSync(dir, { recursive: true, force: true });
       }
-    },
-  );
+
+      await expect(run).resolves.toMatchObject({ code: expect.any(Number) });
+      if (process.platform === "win32") {
+        // forced Windows job cancellation cannot run a Unix SIGTERM handler.
+        expect(() => process.kill(descendantPid, 0)).toThrow();
+      } else {
+        expect(existsSync(exited)).toBe(true);
+      }
+      expect(getUpdateLockProcessGroup(configDir)).toEqual({ state: "none" });
+    } finally {
+      controller.abort();
+      await run.catch(() => undefined);
+      lock.release();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 /** The commit a checkout ran before an update, and the one it moved to. */
@@ -402,6 +426,46 @@ describe("updateNpmGlobal", () => {
     });
     expect(runner.calls[1].mode).toBe("inherit");
     expect(output()).toContain("Updated to 0.3.0.");
+  });
+
+  describe("when the update's install lost ffmpeg-static", () => {
+    const warning = "ffmpeg's download failed during this update";
+    const updateRunner = () =>
+      fakeRunner([
+        { code: 0, stdout: "0.3.0\n" },
+        { code: 0, stdout: "" },
+      ]);
+
+    test("a gateway host is told what to do, and the update still succeeds", async () => {
+      await updateNpmGlobal(
+        { channel: "stable", dryRun: false },
+        makeDeps(updateRunner(), {
+          roles: hostRoles({ gateway: supervised }),
+          ffmpegMissing: () => true,
+        }),
+      );
+      expect(output()).toContain("Updated to 0.3.0.");
+      expect(output()).toContain(warning);
+    });
+
+    test("a gateway host that kept it hears nothing", async () => {
+      await updateNpmGlobal(
+        { channel: "stable", dryRun: false },
+        makeDeps(updateRunner(), {
+          roles: hostRoles({ gateway: supervised }),
+          ffmpegMissing: () => false,
+        }),
+      );
+      expect(output()).not.toContain(warning);
+    });
+
+    test("a host without a gateway never decodes audio, so it hears nothing", async () => {
+      await updateNpmGlobal(
+        { channel: "stable", dryRun: false },
+        makeDeps(updateRunner(), { ffmpegMissing: () => true }),
+      );
+      expect(output()).not.toContain(warning);
+    });
   });
 
   test("a signal stops the package process tree before rollback", async () => {
@@ -1627,7 +1691,7 @@ describe("executing a host's plan", () => {
     );
     expect(executed(runner)).toContain("/home/example/.local/bin/hermes gateway restart");
     const restart = runner.calls.find((call) => call.spec.command.endsWith("/hermes"));
-    expect(restart?.spec.env?.PATH?.split(":")[0]).toBe("/home/example/.local/bin");
+    expect(restart?.spec.env?.PATH?.split(delimiter)[0]).toBe("/home/example/.local/bin");
     expect(output()).not.toContain("Could not restart hermes");
   });
 
@@ -3291,6 +3355,67 @@ describe("rolling back a failed update", () => {
     });
   });
 
+  describe("a machine where npm does not run", () => {
+    // A launchd or systemd PATH can hold `node` with no `npm` beside it. Once
+    // the checkout moves that is `npm ci` exiting 127, a rollback whose own
+    // `npm ci` exits 127 too, and an unfinished update that refuses every
+    // later command, so npm is demanded before the checkout moves.
+    const noNpm = () => npmRefusal({ platform: "darwin", runs: (command) => command !== "npm" });
+
+    test("the update refuses, says npm does not run, and executes nothing", async () => {
+      const runner = fakeRunner([managed, clean, tags, clean, manifest, clean]);
+      const failure = await source(makeDeps(runner, { npmRefusal: noNpm })).then(
+        unexpectedSuccess,
+        (err: unknown) => err as CliError,
+      );
+      expect(failure.exitCode).toBe(EXIT_USER_ERROR);
+      expect(failure.message).toContain("`npm` does not run on this PATH");
+      expect(failure.message).toContain("still on its current release");
+      expect(executed(runner)).toEqual([]);
+    });
+
+    test("the refusal records no apply state and takes no backup", async () => {
+      // No state says an update is under way, so the launcher still starts
+      // every daemon: the difference from a rollback that could not run.
+      const runner = fakeRunner([managed, clean, tags, clean, manifest, clean]);
+      const applyState = fakeApplyState();
+      const backup = vi.fn(() => Promise.resolve());
+      await source(
+        makeDeps(runner, { npmRefusal: noNpm, applyState: applyState.store, backup }),
+      ).then(unexpectedSuccess, () => undefined);
+      expect(applyState.writes).toEqual([]);
+      expect(backup).not.toHaveBeenCalled();
+    });
+
+    test("npm is named ahead of missing build tools, whose install command would not fix it", async () => {
+      const runner = fakeRunner([managed, clean, tags, clean, manifest, clean]);
+      const failure = await source(
+        makeDeps(runner, {
+          npmRefusal: noNpm,
+          missingBuildTools: () => ({ missing: ["make"], installCommand: null }),
+        }),
+      ).then(unexpectedSuccess, (err: unknown) => err as Error);
+      expect(failure.message).toContain("`npm` does not run on this PATH");
+      expect(failure.message).not.toContain("missing make");
+    });
+
+    test("a dry run says so without failing, so the operator can see it coming", async () => {
+      const runner = fakeRunner([managed, clean, tags, clean, manifest, clean]);
+      await updateSourceCheckout(
+        { rootDir, edge: false, dryRun: true },
+        makeDeps(runner, { npmRefusal: noNpm }),
+      );
+      expect(logged.join("\n")).toContain("`npm` does not run on this PATH");
+      expect(executed(runner)).toEqual([]);
+    });
+
+    test("a machine where npm runs is not stopped", async () => {
+      const runner = fakeRunner([...preflight, clean, clean, clean]);
+      await source(makeDeps(runner, { npmRefusal: () => null }));
+      expect(executed(runner)).toContain("npm ci");
+    });
+  });
+
   describe("an install that fails over the previous build's node_modules", () => {
     // npm installs over the root node_modules a workspace checkout already
     // has, and some transitions between two lockfiles crash that in-place
@@ -3480,6 +3605,35 @@ describe("rolling back a failed update", () => {
         },
       };
     }
+
+    test("an unjoined build cannot retry, roll back, or restart stopped daemons", async () => {
+      const error = new UpdateProcessCleanupUncertainError(
+        new Error("invented abort"),
+        new Error("invented unjoined descendant"),
+      );
+      const recorded = recording([...preflight, clean]);
+      const run: CommandRunner = (spec, mode, control) => {
+        if (spec.command === "npm" && spec.args[0] === "ci") return Promise.reject(error);
+        return recorded.runner.run(spec, mode, control);
+      };
+      await expect(
+        source(
+          makeDeps(
+            { run, calls: recorded.runner.calls },
+            {
+              ...recorded.services,
+              roles: hostRoles({ gateway: supervised, collector: supervised }),
+              buildMemoryTight: () => true,
+            },
+          ),
+        ),
+      ).rejects.toBe(error);
+      expect(recorded.services.stopService).toHaveBeenCalled();
+      expect(recorded.services.startService).not.toHaveBeenCalled();
+      expect(recorded.services.restartService).not.toHaveBeenCalled();
+      expect(executed(recorded.runner)).not.toContain("rm -rf node_modules");
+      expect(executed(recorded.runner)).not.toContain(`git checkout --detach ${previousRef}`);
+    });
 
     test("a killed build says the machine most likely ran out of memory, and how to update", async () => {
       const { runner } = recording([...preflight, clean, clean, killedBuild, ...rollback]);
@@ -4938,6 +5092,27 @@ describe("a package install another update already moved to the target", () => {
 });
 
 describe("waiting for another update on this host", () => {
+  test("cleanup uncertainty keeps the real host transaction fenced", async () => {
+    const configDir = mkdtempSync(join(tmpdir(), "omnesis-unjoined-update-"));
+    const error = new UpdateProcessCleanupUncertainError(
+      undefined,
+      new Error("invented unjoined child"),
+    );
+    let held: ReturnType<typeof acquireUpdateLock> | undefined;
+    try {
+      await expect(
+        runWithUpdateLock(configDir, false, async (lock) => {
+          held = lock;
+          throw error;
+        }),
+      ).rejects.toBe(error);
+      expect(() => acquireUpdateLock(configDir, { owner: "invented competing update" })).toThrow();
+    } finally {
+      held?.release();
+      rmSync(configDir, { recursive: true, force: true });
+    }
+  });
+
   test("waits for the holder, saying who it waits for, then runs the transaction", async () => {
     const configDir = mkdtempSync(join(tmpdir(), "omnesis-cli-update-lock-"));
     const holder = acquireUpdateLock(configDir, {
@@ -5288,6 +5463,40 @@ describe("handing the rest of an update to the build it installed", () => {
         sourceDeps(events, [...successfulUpdate, clean, clean, clean], { continueAfterApply }),
       );
       expect(events.slice(3)).toEqual(["npm run build", "copy", "restart collector"]);
+    });
+
+    test("an unjoined continuation leaves pre-build daemon obligations held", async () => {
+      const events: string[] = [];
+      const error = new UpdateProcessCleanupUncertainError(
+        undefined,
+        new Error("invented cleanup uncertainty"),
+      );
+      const startService = vi.fn((_component: ServiceComponent) => Promise.resolve());
+      const restartService = vi.fn((_component: ServiceComponent) => Promise.resolve());
+      const held = { setStep: vi.fn(), setProcessGroup: vi.fn(), reclaim: vi.fn(() => true) };
+      await expect(
+        updateSourceCheckout(
+          { rootDir, edge: false, dryRun: false },
+          sourceDeps(events, [...successfulUpdate, clean, clean, clean], {
+            roles: hostRoles({ gateway: supervised, collector: supervised }),
+            buildMemoryTight: () => true,
+            updateLock: held,
+            continueAfterApply: () => Promise.reject(error),
+            stopService: vi.fn((component: ServiceComponent) => {
+              events.push(`stop ${component}`);
+              return Promise.resolve();
+            }),
+            startService,
+            restartService,
+          }),
+        ),
+      ).rejects.toBe(error);
+      expect(events).toContain("stop collector");
+      expect(events).toContain("stop gateway");
+      expect(startService).not.toHaveBeenCalled();
+      expect(restartService).not.toHaveBeenCalled();
+      expect(held.reclaim).not.toHaveBeenCalled();
+      expect(events).not.toContain(`git checkout --detach ${PREVIOUS}`);
     });
 
     test("daemons stopped for the build are left to the installed build that restarts them", async () => {

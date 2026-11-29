@@ -41,6 +41,24 @@ describe("deviceCapabilitySchema", () => {
       "WS hello",
     ).toBe(accepted);
   });
+  describe("the pairing-reminder capability", () => {
+    test("is an optional typed boolean", () => {
+      expect(deviceCapabilitySchema.parse({ pairingNotifications: true })).toEqual({
+        pairingNotifications: true,
+      });
+      const refused = deviceCapabilitySchema.safeParse({ pairingNotifications: "yes" });
+      expect(refused.error?.issues.map(({ path, message }) => ({ path, message }))).toEqual([
+        {
+          path: ["pairingNotifications"],
+          message: "Invalid input: expected boolean, received string",
+        },
+      ]);
+      expect(deviceCapabilitySchema.parse({ pairingNotifications: false })).toEqual({
+        pairingNotifications: false,
+      });
+      expect(deviceCapabilitySchema.parse({})).toEqual({});
+    });
+  });
   test("accepts only the affirmative remote-doctor capability", () => {
     expect(deviceCapabilitySchema.safeParse({ deviceDoctor: true }).success).toBe(true);
     expect(deviceCapabilitySchema.safeParse({ deviceDoctor: false }).success).toBe(false);

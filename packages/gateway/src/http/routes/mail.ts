@@ -2,12 +2,12 @@
 // Copyright (c) 2026 Adrien Conrath
 
 import { trySourceId } from "@omnesis/types";
-import type Database from "better-sqlite3";
 import { documentsMetadataCodec } from "../../data/json-columns.js";
 import { getSyncState } from "../../data/repositories/SyncStateRepository.js";
 import { BadRequestError, NotFoundError } from "../errors.js";
 import { decodePageCursor, encodePageCursor } from "../pagination-cursor.js";
 import { scope } from "../scope.js";
+import type Database from "better-sqlite3";
 import type { RouteApp } from "./types.js";
 
 type Db = Database.Database;
@@ -57,7 +57,7 @@ interface MailCursor {
   rowid?: number;
 }
 
-export interface MailFreshness {
+interface MailFreshness {
   lastSyncedAt: string | null;
   lagSec: number | null;
   lastDocumentAt: string | null;
@@ -65,7 +65,7 @@ export interface MailFreshness {
   healthy: boolean;
 }
 
-export interface MailItem {
+interface MailItem {
   id: string;
   externalId: string;
   gmailId: string | null;

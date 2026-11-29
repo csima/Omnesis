@@ -9,6 +9,8 @@
 
 import { randomUUID } from "node:crypto";
 import { existsSync, unlinkSync } from "node:fs";
+import { join as fixtureJoin } from "node:path";
+import { tmpdir as fixtureTmpdir } from "node:os";
 import {
   AccountId,
   SourceType,
@@ -17,12 +19,8 @@ import {
   type SourceId,
 } from "@omnesis/types";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
-import {
-  createDatabase,
-  deleteAllBySource,
-  upsertWithCursor,
-  upsertWithCursorYieldable,
-} from "../../db.js";
+import { deleteAllBySource, upsertWithCursor, upsertWithCursorYieldable } from "../../db.js";
+import { createFreshTestDatabase } from "../../testing/fresh-database.js";
 import { createDevice } from "./DeviceRepository.js";
 import {
   addSourceMember,
@@ -78,8 +76,8 @@ describe("replica deletion claims across the member lifecycle", () => {
     }).id;
 
   beforeEach(() => {
-    dbPath = `/tmp/omnesis-test-${randomUUID()}.db`;
-    db = createDatabase(dbPath);
+    dbPath = fixtureJoin(fixtureTmpdir(), `omnesis-test-${randomUUID()}.db`);
+    db = createFreshTestDatabase(dbPath);
     macA = host("mac-a");
     macB = host("mac-b");
     sourceId = createSource(db, {

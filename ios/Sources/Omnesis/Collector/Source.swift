@@ -81,6 +81,14 @@ public struct PairingCapabilities: Codable, Equatable, Sendable {
     /// tell a pinned phone apart before its certificate renews. Absent from
     /// the pairing exchange, where the gateway itself chose the mode.
     public let tls: TLS?
+    /// This app routes a device waiting for the owner's approval (`device-pairing`) and one
+    /// that joined (`device-joined`). Sent by every build; optional so a capability set from
+    /// an older app still decodes.
+    public var pairingNotifications: Bool?
+    /// This app routes a device waiting to join through Tailscale (`tailscale-join`) and
+    /// one that joined (`tailscale-joined`). Sent by every build; optional so a capability
+    /// set from an older app still decodes.
+    public var tailscaleJoinNotifications: Bool?
 
     /// Wire shape of ``tls``: `{"mode": "system" | "pinned-leaf" | "legacy"}`.
     public struct TLS: Codable, Equatable, Sendable {
@@ -117,7 +125,9 @@ public struct PairingCapabilities: Codable, Equatable, Sendable {
                 contract.replicaVersionPolicy.map { (contract.sourceType, $0) }
             }),
             syncLease: contracts.contains { $0.multiDeviceMode == .replicated },
-            tls: tlsMode.map { TLS(mode: $0.rawValue) }
+            tls: tlsMode.map { TLS(mode: $0.rawValue) },
+            pairingNotifications: true,
+            tailscaleJoinNotifications: true
         )
     }
 
@@ -130,6 +140,8 @@ public struct PairingCapabilities: Codable, Equatable, Sendable {
             "replicaVersionPolicies": .object(replicaVersionPolicies.mapValues(JSONValue.string)),
             "syncLease": .bool(syncLease),
         ]
+        if let pairingNotifications { result["pairingNotifications"] = .bool(pairingNotifications) }
+        if let tailscaleJoinNotifications { result["tailscaleJoinNotifications"] = .bool(tailscaleJoinNotifications) }
         if let hostname { result["hostname"] = .string(hostname) }
         if let version { result["version"] = .string(version) }
         if let suggestedName { result["suggestedName"] = .string(suggestedName) }
@@ -251,32 +263,23 @@ public protocol OmnesisSource: Sendable {
     /// as soon as they have no more data for the current cycle.
     func sync(cursor: SyncCursor?) async throws -> SyncResult
 
-    /// The cursor a pass starts from, given the one last saved. Called once
-    /// per pass before the first `sync`; the result is saved with the
-    /// first page. Sources that plan each pass (Apple Health sweeps every
-    /// type for recent samples before resuming its backfill) reset that
-    /// plan here; the default keeps the cursor as it is.
-    func cursorForNewPass(_ cursor: SyncCursor?) -> SyncCursor?
-
     /// Called only after a page's upload payload is durably buffered, before
     /// its cursor advances. Source-local delivery marks must not advance in
     /// `sync` itself: a buffer failure must leave that page replayable.
     func didBuffer(_ result: SyncResult) async throws
 
-    /// Whether history older than what a pass reads first is still unread
-    /// after `cursor`: work for a long background task rather than a short
-    /// wake. Sources that read everything every pass have none.
-    func hasHistoryPending(cursor: SyncCursor?) -> Bool
+    /// Called once when a collector pass starts, with the cursor it loaded.
+    /// The returned cursor is what the pass's first `sync` receives. A source
+    /// that orders its reads within a pass resets that order here, so every
+    /// pass — and so every short background wake — starts with what matters
+    /// most rather than wherever an interrupted pass left off.
+    func beginPass(cursor: SyncCursor?) -> SyncCursor?
 }
 
 extension OmnesisSource {
     public func didBuffer(_: SyncResult) async throws {}
 
-    public func hasHistoryPending(cursor _: SyncCursor?) -> Bool {
-        false
-    }
-
-    public func cursorForNewPass(_ cursor: SyncCursor?) -> SyncCursor? {
+    public func beginPass(cursor: SyncCursor?) -> SyncCursor? {
         cursor
     }
 
@@ -347,62 +350,49 @@ public struct Batch: Codable, Equatable, Sendable {
         createdAt = try c.decode(Date.self, forKey: .createdAt)
     }
 
-    /// Derive an id like `20260418T145023123-a1b2c3d4` that carries the
-    /// time the batch was made: each id is at least a millisecond after
-    /// the one before it in this process. That holds within one process
-    /// only, so the queue's order comes from `OfflineBuffer`'s sequence,
-    /// never from these ids.
-    public static func makeId() -> String {
-        makeId(millis: IdClock.shared.next())
+    /// Derive an id like `20260418T145023123-a1b2c3d4` that sorts
+    /// lexicographically in the order batches were produced. With a
+    /// `sourceId`, the id ends in that source's key
+    /// (`20260418T145023123-a1b2c3d4-s0f1e2d3c`) so the offline buffer can
+    /// account each source's share from file names alone.
+    public static func makeId(now: Date = Date(), sourceId: String) -> String {
+        "\(makeId(now: now))-s\(sourceKey(for: sourceId))"
     }
 
-    /// An id stamped with `now` exactly, for batches made to look older.
-    public static func makeId(now: Date) -> String {
-        makeId(millis: Int64((now.timeIntervalSince1970 * 1000).rounded(.down)))
+    /// A short, stable key for a source id: 32-bit FNV-1a, hex.
+    public static func sourceKey(for sourceId: String) -> String {
+        var hash: UInt32 = 0x811C_9DC5
+        for byte in sourceId.utf8 {
+            hash ^= UInt32(byte)
+            hash = hash &* 0x0100_0193
+        }
+        return String(format: "%08x", hash)
     }
 
-    private static func makeId(millis: Int64) -> String {
+    /// The source key a batch id carries, or "" for an id without one
+    /// (batches queued by older builds, hand-made test ids).
+    public static func sourceKey(fromId id: String) -> String {
+        guard let marker = id.range(of: "-s", options: .backwards) else { return "" }
+        let key = id[marker.upperBound...]
+        guard key.count == 8, key.allSatisfy(\.isHexDigit) else { return "" }
+        return String(key)
+    }
+
+    public static func makeId(now: Date = Date()) -> String {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = TimeZone(identifier: "UTC")!
-        let seconds = millis.quotientAndRemainder(dividingBy: 1000)
         let components = calendar.dateComponents(
-            [.year, .month, .day, .hour, .minute, .second],
-            from: Date(timeIntervalSince1970: TimeInterval(seconds.quotient))
+            [.year, .month, .day, .hour, .minute, .second, .nanosecond],
+            from: now
         )
+        let millis = (components.nanosecond ?? 0) / 1_000_000
         let stamp = String(
             format: "%04d%02d%02dT%02d%02d%02d%03d",
             components.year ?? 0, components.month ?? 0, components.day ?? 0,
             components.hour ?? 0, components.minute ?? 0, components.second ?? 0,
-            Int(seconds.remainder)
+            millis
         )
         let suffix = UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(8).lowercased()
         return "\(stamp)-\(suffix)"
-    }
-
-    /// How long ago the batch with this id was made, read from the stamp
-    /// `makeId` puts first; `nil` for an id it didn't make.
-    static func age(ofId id: String, now: Date = Date()) -> TimeInterval? {
-        guard id.count >= 18 else { return nil }
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(identifier: "UTC")
-        formatter.dateFormat = "yyyyMMdd'T'HHmmssSSS"
-        guard let made = formatter.date(from: String(id.prefix(18))) else { return nil }
-        return now.timeIntervalSince(made)
-    }
-
-    /// Milliseconds for batch ids, never repeating or going back.
-    private final class IdClock: @unchecked Sendable {
-        static let shared = IdClock()
-        private let lock = NSLock()
-        private var last: Int64 = 0
-
-        func next() -> Int64 {
-            let now = Int64((Date().timeIntervalSince1970 * 1000).rounded(.down))
-            return lock.withLock {
-                last = max(now, last + 1)
-                return last
-            }
-        }
     }
 }

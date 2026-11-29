@@ -17,6 +17,7 @@ import {
   makeResponseOk,
   newCorrelationId,
   parseRequestPayload,
+  parseEventPayload,
   parseResponsePayload,
   PROTOCOL_VERSION,
   type WsCommand,
@@ -39,9 +40,14 @@ import {
   type SourceId,
   type TokenId,
 } from "@omnesis/types";
+import { DevicePathTelemetry } from "./device-path-telemetry.js";
 import { getDevice } from "./data/repositories/DeviceRepository.js";
-import { isTokenActive, lookupToken } from "./data/repositories/TokenRepository.js";
-import { wsHelloRateLimiter, type IpRateLimiter } from "./rate-limit.js";
+import {
+  isTokenActive,
+  lookupToken,
+  type ValidatedToken,
+} from "./data/repositories/TokenRepository.js";
+import { wsHelloRateLimiter, type RateLimiter } from "./rate-limit.js";
 import { withActivity } from "./observability/main-activity.js";
 import type { WriteGate } from "./write-gate.js";
 
@@ -71,6 +77,15 @@ export interface WsLiveness {
 
 interface ConnectionState {
   authenticated: boolean;
+  /**
+   * The hello has been acknowledged and the connect hooks have run, so the
+   * device holds its connect-time state (a collector's `sources.snapshot` is
+   * already on the wire). Only such a socket counts as connected and takes
+   * commands: one dispatched earlier would reach the device ahead of that
+   * state, and a snapshot computed before the command's effect would then
+   * arrive after it.
+   */
+  ready: boolean;
   deviceId: DeviceId | null;
   deviceKind: DeviceKind | null;
   scopes: Scope[];
@@ -78,7 +93,7 @@ interface ConnectionState {
   authTimer: ReturnType<typeof setTimeout> | null;
   /** Source IP captured at upgrade time. Populated from the HTTP
    *  upgrade request by the index.ts handler. Used by the hello
-   *  handshake's per-IP rate limiter. */
+   *  handshake's budget of failed token checks. */
   clientIp: string;
   /** Ping/terminate channel, when the caller supplied the raw socket. */
   liveness: WsLiveness | null;
@@ -94,6 +109,8 @@ export interface DeviceConnection {
 }
 
 export interface WsUpgradeAuth {
+  /** Advisory transport observation, never used for authentication. */
+  connectionPath?: import("@omnesis/core").ConnectionPath;
   tokenId: TokenId;
   deviceId: DeviceId;
   scopes: Scope[];
@@ -198,6 +215,13 @@ export interface DeviceWsOptions {
  *      so a peer that vanished without a FIN stops counting as connected.
  */
 export class DeviceWsServer {
+  private readonly paths = new DevicePathTelemetry();
+  connectionPath(deviceId: DeviceId) {
+    return this.paths.snapshot(deviceId);
+  }
+  noteConnectionPath(deviceId: DeviceId, path: import("@omnesis/core").ConnectionPath) {
+    this.paths.request(deviceId, path);
+  }
   private connections = new Map<WsHandle, ConnectionState>();
   private byDevice = new Map<DeviceId, Set<WsHandle>>();
   /**
@@ -220,10 +244,8 @@ export class DeviceWsServer {
   private readonly onDeviceDisconnected: DeviceWsOptions["onDeviceDisconnected"];
   private readonly onCollectorConnected: DeviceWsOptions["onCollectorConnected"];
   private readonly onCollectorDisconnected: DeviceWsOptions["onCollectorDisconnected"];
-  // Per-IP rate limiter for token checks. Applied before token lookup so a
-  // brute-forcer can't run thousands of candidate tokens against the WS
-  // surface inside a window.
-  private readonly helloLimiter: IpRateLimiter = wsHelloRateLimiter();
+  // Per-address budget of failed token checks; see `checkToken`.
+  private readonly helloLimiter: RateLimiter = wsHelloRateLimiter();
   private readonly maxConnections: number;
 
   constructor(opts: DeviceWsOptions) {
@@ -247,8 +269,8 @@ export class DeviceWsServer {
    * an unauthenticated socket and waiting for an application-frame `hello`.
    */
   authenticateUpgradeToken(clientIp: string, token: string): WsUpgradeAuthResult {
-    const limit = this.helloLimiter.consume(clientIp);
-    if (limit) {
+    const check = this.checkToken(clientIp, token);
+    if (check === "rate_limited") {
       return {
         ok: false,
         status: 429,
@@ -256,17 +278,38 @@ export class DeviceWsServer {
         message: "too many WebSocket authentication attempts",
       };
     }
-
-    const info = lookupToken(this.db, token);
-    if (!info) {
+    if (check === "invalid_token") {
       log.warn(`Rejected WS upgrade from ${clientIp} — invalid token`);
       return { ok: false, status: 401, code: "invalid_token", message: "invalid token" };
     }
-
     return {
       ok: true,
-      auth: { tokenId: info.id, deviceId: info.deviceId, scopes: info.scopes },
+      auth: { tokenId: check.id, deviceId: check.deviceId, scopes: check.scopes },
     };
+  }
+
+  /**
+   * Checks a device token on behalf of `clientIp`, charging the address's
+   * budget only when the token is missing or invalid.
+   *
+   * A valid token is accepted even when the address has spent its budget.
+   * The budget is shared by everything behind one address — a household
+   * NAT, a container port proxy, a reverse proxy — so refusing valid tokens
+   * there would let one failing client (a revoked device retrying, a hostile
+   * neighbour) lock the owner's own devices out of their gateway. Accepting
+   * them leaves a guesser free to keep trying, but only at the cost of one
+   * hash and one indexed read each, against 128 random bits per token: no
+   * online rate makes guessing feasible. Past the budget, failures answer
+   * `rate_limited` so a misbehaving client backs off, and every refusal is
+   * logged for the operator.
+   */
+  private checkToken(
+    clientIp: string,
+    token: string | undefined,
+  ): ValidatedToken | "invalid_token" | "rate_limited" {
+    const info = token ? lookupToken(this.db, token) : null;
+    if (info) return info;
+    return this.helloLimiter.consume(clientIp) ? "rate_limited" : "invalid_token";
   }
 
   start(): void {
@@ -333,6 +376,7 @@ export class DeviceWsServer {
 
     this.connections.set(ws, {
       authenticated: false,
+      ready: false,
       deviceId: null,
       deviceKind: null,
       scopes: [],
@@ -457,8 +501,9 @@ export class DeviceWsServer {
     }
 
     if (isWsEvent(parsed)) {
-      const name = isKnownEventType(parsed.type) ? `ws ${parsed.type}` : "ws (unknown)";
-      withActivity(name, () => this.handleEvent(state, parsed));
+      const known = isKnownEventType(parsed.type);
+      const name = known ? `ws ${parsed.type}` : "ws (unknown)";
+      withActivity(name, () => this.handleEvent(ws, state, parsed));
       return;
     }
   }
@@ -499,6 +544,7 @@ export class DeviceWsServer {
     if (!state) return;
     if (state.authTimer) clearTimeout(state.authTimer);
     if (state.deviceId) {
+      this.paths.close(ws, state.deviceId);
       const set = this.byDevice.get(state.deviceId);
       if (set) {
         set.delete(ws);
@@ -586,14 +632,14 @@ export class DeviceWsServer {
     timeoutMs?: number,
     requiredScope?: Scope,
   ): Promise<WsResponsePayload<K>> {
-    const sockets = this.byDevice.get(deviceId);
-    if (!sockets || sockets.size === 0) {
+    const sockets = this.readySockets(deviceId);
+    if (sockets.length === 0) {
       return Promise.reject(new Error(`device ${deviceId} not connected`));
     }
     // Pick a connection carrying the required delivery credential. A device
     // can have multiple simultaneous sockets under distinct least-privilege
     // tokens, so choosing an arbitrary one would bypass the receive scope.
-    const ws = [...sockets].find((socket) => {
+    const ws = sockets.find((socket) => {
       if (!requiredScope) return true;
       const state = this.connections.get(socket);
       return !!state && state.scopes.includes(requiredScope);
@@ -630,13 +676,18 @@ export class DeviceWsServer {
 
   /** Is the given device connected, optionally under a token with an exact scope? */
   isConnected(deviceId: DeviceId, requiredScope?: Scope): boolean {
-    const set = this.byDevice.get(deviceId);
-    if (!set || set.size === 0) return false;
-    if (!requiredScope) return true;
-    return [...set].some((socket) => {
+    return this.readySockets(deviceId).some((socket) => {
+      if (!requiredScope) return true;
       const state = this.connections.get(socket);
       return !!state && state.scopes.includes(requiredScope);
     });
+  }
+
+  /** A device's sockets whose handshake has completed; see `ConnectionState.ready`. */
+  private readySockets(deviceId: DeviceId): WsHandle[] {
+    const set = this.byDevice.get(deviceId);
+    if (!set) return [];
+    return [...set].filter((socket) => this.connections.get(socket)?.ready === true);
   }
 
   /**
@@ -708,20 +759,19 @@ export class DeviceWsServer {
       // Legacy fallback for older local clients/tests mounted without the
       // production upgrade-auth middleware. The real /device/ws route validates
       // tokens before upgrade and passes state.upgradeAuth into onOpen().
-      const limit = this.helloLimiter.consume(state.clientIp);
-      if (limit) {
+      const check = this.checkToken(state.clientIp, payload.token);
+      if (check === "rate_limited") {
         this.sendRaw(ws, makeResponseErr(cmd.id, "rate_limited", "too many hello attempts"));
         this.closeConnection(ws, "hello rate limited");
         return;
       }
-      if (!payload.token) {
+      if (check === "invalid_token" && !payload.token) {
         this.sendRaw(ws, makeResponseErr(cmd.id, "invalid_token", "missing token"));
         this.closeConnection(ws, "missing hello token");
         return;
       }
-      const tokenInfo = lookupToken(this.db, payload.token);
-      if (tokenInfo) {
-        info = { tokenId: tokenInfo.id, deviceId: tokenInfo.deviceId, scopes: tokenInfo.scopes };
+      if (check !== "invalid_token") {
+        info = { tokenId: check.id, deviceId: check.deviceId, scopes: check.scopes };
       }
     }
     if (!info) {
@@ -834,6 +884,10 @@ export class DeviceWsServer {
       if (this.connections.get(ws) !== state) return;
     }
 
+    // From here to the connect hook below runs without yielding, so no
+    // command can be dispatched to this socket ahead of what that hook sends.
+    state.ready = true;
+    this.paths.open(ws, auth.deviceId, state.upgradeAuth?.connectionPath);
     this.sendRaw(
       ws,
       makeResponseOk(cmd.id, {
@@ -885,8 +939,13 @@ export class DeviceWsServer {
     }
   }
 
-  private handleEvent(state: ConnectionState, event: WsEvent): void {
+  private handleEvent(ws: WsHandle, state: ConnectionState, event: WsEvent): void {
     if (!state.deviceId) return;
+    if (event.type === "connection.path") {
+      const parsed = parseEventPayload("connection.path", event.payload);
+      if (parsed.ok) this.paths.update(ws, state.deviceId, parsed.value.path);
+      return;
+    }
     const conn: DeviceConnection = { deviceId: state.deviceId, scopes: state.scopes };
     // Fire-and-forget device touch — activity beacon, same rationale as
     // the heartbeat loop in start().

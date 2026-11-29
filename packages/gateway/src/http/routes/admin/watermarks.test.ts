@@ -3,9 +3,11 @@
 
 import { existsSync, unlinkSync } from "node:fs";
 import { randomUUID } from "node:crypto";
+import { join as fixtureJoin } from "node:path";
+import { tmpdir as fixtureTmpdir } from "node:os";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import { SCOPE_ADMIN } from "@omnesis/types";
-import { createDatabase } from "../../../db.js";
+import { createFreshTestDatabase } from "../../../testing/fresh-database.js";
 import { createServer } from "../../../server.js";
 import { createDevice } from "../../../data/repositories/DeviceRepository.js";
 import { createToken } from "../../../data/repositories/TokenRepository.js";
@@ -17,8 +19,8 @@ let app: ReturnType<typeof createServer>;
 let dbPath: string;
 
 beforeEach(() => {
-  dbPath = `/tmp/omnesis-watermarks-route-test-${randomUUID()}.db`;
-  db = createDatabase(dbPath);
+  dbPath = fixtureJoin(fixtureTmpdir(), `omnesis-watermarks-route-test-${randomUUID()}.db`);
+  db = createFreshTestDatabase(dbPath);
   app = createServer(db, dbPath);
 });
 

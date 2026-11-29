@@ -46,6 +46,7 @@ import {
 } from "./voice-session.js";
 import { adaptInteractiveKnowledgeReads } from "./interactive-knowledge-read.js";
 import { withoutKnowledgeReadTools } from "./knowledge-read-policy.js";
+import { withLabTools, type LabEnabled } from "./lab-tools.js";
 import { withTodaysTasks } from "./temporal-with-tasks.js";
 import { normalizeAnswerProse } from "./answer-prose.js";
 import { CITATION_GROUNDING } from "./citation-grounding.js";
@@ -66,6 +67,8 @@ import {
   buildEvidencePacket,
   type DeepResearchResult,
 } from "./deep-research.js";
+import type { ConversationRetentionCandidate } from "./conversation-retention.js";
+import type { HistoryCleanupOutcome } from "../storage/history-cleanup-types.js";
 import type { NoteHandoff } from "../brain/note-agent/handoffs.js";
 export type { VoiceAgentSession, VoiceTurnResult } from "./voice-session.js";
 import { createHash } from "node:crypto";
@@ -74,6 +77,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import {
   BACKGROUND_RATE_LIMIT_PATIENCE,
   createLogger,
+  ownedProcessCleanupReceipt,
   InferenceUrlPolicyError,
   experimentalVisible,
   hostTimeZone,
@@ -125,6 +129,7 @@ import {
   ConversationControls,
   restoreConversationControls,
   type ConversationControlState,
+  type ConversationControlsSnapshot,
   type SubmissionInput,
   type ConversationSubmission,
   submissionInputSchema,
@@ -214,6 +219,8 @@ function isEvictableLiveProgress(event: WsEvent): boolean {
 const log = createLogger("gateway").child("agent");
 
 export interface AgentServiceDeps {
+  /** Live persisted Lab gates. Omitted by standalone hosts that own their registry. */
+  labEnabled?: LabEnabled;
   /**
    * Builds a fresh backend for a capability role — replay backends carry
    * state, so a new one is built per session. Returns `null` when the role
@@ -559,8 +566,8 @@ const RUN_LOOP_WRITE_TOOLS = new Set([
  * How a TOP-LEVEL interactive session gains write access to the cognitive
  * substrate (experimental). Installed by the Briefs feature when active; absent
  * means interactive sessions stay read-only. `buildOwnTools(runId)` returns the
- * Cognition Steward's own mutating tools stamped with an interactive-origin run id
- * (`interactive_<sessionId>`) — the same handles the background Cognition Steward uses,
+ * Brain's own mutating tools stamped with an interactive-origin run id
+ * (`interactive_<sessionId>`) — the same handles the background Brain uses,
  * so guardrails hold at the tool boundary. Sub-agents never receive these (they
  * don't run through createSession, and the handles self-declare `mutates:true`).
  */
@@ -1046,11 +1053,28 @@ export class AgentService {
   private readonly sessions = new Map<string, LiveSessionEntry>();
   /** Prevents terminal callbacks from accepting fresh work during teardown. */
   private disposing = false;
+  private disposal: Promise<void> | undefined;
+  private disposalSettled = false;
+  private conversationCleanupHeld = false;
+  private conversationCleanupError: unknown;
+  private readonly pendingConversationCleanup = Object.assign(
+    new Error("Conversation work remains pending"),
+    {
+      cleanupFailure: true,
+      cleanupPending: true as const,
+    },
+  );
 
   private dailyBriefContext: DailyBriefContextProvider | null = null;
 
   setDailyBriefContextProvider(provider: DailyBriefContextProvider | null): void {
     this.dailyBriefContext = provider;
+  }
+
+  private readonly labEnabled: LabEnabled;
+
+  private activeTools(): readonly ToolHandle[] {
+    return withLabTools(this.tools, this.labEnabled);
   }
 
   private taskContext: TaskContextProvider | null = null;
@@ -1082,6 +1106,7 @@ export class AgentService {
   }
 
   constructor(deps: AgentServiceDeps) {
+    this.labEnabled = deps.labEnabled ?? ((id) => id === "tasks" || experimentalVisible());
     this.controls = new ConversationControls({
       state: (id) => {
         const entry = this.requireSession(id);
@@ -1228,8 +1253,9 @@ export class AgentService {
         if (!backend) throw new AgentError("agent_unconfigured", "no agent model is assigned");
         return backend;
       },
-      buildGenericSubagentTools: () => selectGenericSubagentTools(this.tools),
-      buildSpecialistSubagentTools: (allowlist) => selectSubagentTools(this.tools, allowlist),
+      buildGenericSubagentTools: () => selectGenericSubagentTools(this.activeTools()),
+      buildSpecialistSubagentTools: (allowlist) =>
+        selectSubagentTools(this.activeTools(), allowlist),
       buildGenericSystemPrompt: (context) => deps.subagents!.genericSystemPrompt(context),
       registerChild: (parentSessionId, childSessionId, cancel) => {
         let set = this.childSessions.get(parentSessionId);
@@ -1283,6 +1309,7 @@ export class AgentService {
     callerId: CallerId,
     opts: CreateSessionOptions = {},
   ): Promise<CreateSessionResult> {
+    this.assertConversationAdmission();
     const resumeFromId = opts.resumeFromId;
     if (!resumeFromId) return this.createSessionUnlocked(callerId, opts);
     return this.withResumeGate(resumeFromId, () => this.createSessionUnlocked(callerId, opts));
@@ -1315,6 +1342,7 @@ export class AgentService {
     callerId: CallerId,
     opts: CreateSessionOptions,
   ): Promise<CreateSessionResult> {
+    this.assertConversationAdmission();
     // Resume path: caller asks to continue an existing conversation.
     if (opts.resumeFromId) {
       if (this.answerDeleteLocks.has(opts.resumeFromId)) {
@@ -1341,28 +1369,20 @@ export class AgentService {
         // follow-up into an app-resumed conversation must start. No
         // profile requested ⇒ the session keeps its current profile.
         const requested = opts.profile;
-        if (requested !== undefined) {
-          if (requested === live.promptProfile) {
-            // The latest resume's explicit profile wins over an earlier,
-            // not-yet-applied switch request.
-            delete live.pendingProfileSwap;
+        if (
+          requested !== undefined &&
+          (requested !== live.promptProfile || live.pendingProfileSwap !== undefined)
+        ) {
+          // A pending swap can carry updated Lab instructions for this same
+          // profile. Rebuild the latest requested profile rather than dropping
+          // that update when a caller cancels a queued voice/profile switch.
+          const prompt = await this.resolveChatPrompt(requested, {
+            timeZone: live.session.timeZone,
+          });
+          if (live.session.busy || this.deepResearchActive.has(opts.resumeFromId)) {
+            live.pendingProfileSwap = { profile: requested, systemPrompt: prompt };
           } else {
-            // A live session's zone is fixed at construction: the prompt
-            // above the transcript was rendered in it and every tool call so
-            // far was framed in it, so a profile swap re-renders in the same
-            // zone rather than adopting the resuming client's. A caller who has
-            // genuinely moved gets re-grounded when the session falls out of
-            // memory and resumes from disk.
-            const prompt = await this.resolveChatPrompt(requested, {
-              timeZone: live.session.timeZone,
-            });
-            if (live.session.busy || this.deepResearchActive.has(opts.resumeFromId)) {
-              // The in-flight turn (and its persistence) owns the current
-              // session object — defer the swap to the next turn start.
-              live.pendingProfileSwap = { profile: requested, systemPrompt: prompt };
-            } else {
-              this.applyProfileSwap(opts.resumeFromId, live, requested, prompt);
-            }
+            this.applyProfileSwap(opts.resumeFromId, live, requested, prompt);
           }
         }
         // A second client can open a shared conversation mid-turn after some
@@ -1494,7 +1514,7 @@ export class AgentService {
           // instruction smuggled into a document has nothing to reach for,
           // rather than relying on the model to decline. A human resuming
           // the thread later gets the ordinary toolset back.
-          selectSubagentTools(this.tools)
+          selectSubagentTools(this.activeTools())
         : this.buildInteractiveTools(sessionId, chatProfile, resumedOrigin?.kind);
     }
     const session = new AgentSession({
@@ -1592,7 +1612,7 @@ export class AgentService {
           this.noteContext?.(origin) ??
           "The current note context is unavailable. Treat earlier note instructions as historical; confirm the owner's current intent before acting.";
         let task = "";
-        if (this.knowledgeReads && origin.taskId && this.taskContext) {
+        if (this.labEnabled("tasks") && this.knowledgeReads && origin.taskId && this.taskContext) {
           try {
             task = this.taskContext({ kind: "task", runId: origin.runId, taskId: origin.taskId });
           } catch {
@@ -1608,7 +1628,13 @@ export class AgentService {
         return "The current note context is unavailable. Do not replay earlier instructions; confirm the owner's current intent before acting.";
       }
     }
-    if (!this.knowledgeReads || origin?.kind !== "task" || !this.taskContext) return "";
+    if (
+      !this.labEnabled("tasks") ||
+      !this.knowledgeReads ||
+      origin?.kind !== "task" ||
+      !this.taskContext
+    )
+      return "";
     try {
       return this.taskContext(origin);
     } catch (err) {
@@ -1616,6 +1642,37 @@ export class AgentService {
         `task context for ${origin.taskId} in ${sessionId} failed: ${err instanceof Error ? err.message : String(err)}`,
       );
       return "";
+    }
+  }
+
+  private labRefreshGeneration = 0;
+
+  /** Refresh live conversations without interrupting an admitted turn. */
+  async refreshLabFeatures(): Promise<void> {
+    const generation = ++this.labRefreshGeneration;
+    for (const [sessionId, entry] of this.sessions) {
+      // A resume can select a different profile while its prompt is loading.
+      // Refresh that latest choice, rather than restoring the earlier one.
+      for (;;) {
+        const profile = entry.pendingProfileSwap?.profile ?? entry.promptProfile;
+        const systemPrompt = await this.resolveChatPrompt(profile, {
+          timeZone: entry.session.timeZone,
+        });
+        if (generation !== this.labRefreshGeneration) return;
+        if (this.sessions.get(sessionId) !== entry) break;
+        if ((entry.pendingProfileSwap?.profile ?? entry.promptProfile) !== profile) continue;
+        if (
+          entry.session.busy ||
+          this.deepResearchActive.has(sessionId) ||
+          this.realtimeOwners.has(sessionId) ||
+          this.voiceOwners.has(sessionId)
+        ) {
+          entry.pendingProfileSwap = { profile, systemPrompt };
+        } else {
+          this.applyProfileSwap(sessionId, entry, profile, systemPrompt);
+        }
+        break;
+      }
     }
   }
 
@@ -1629,11 +1686,17 @@ export class AgentService {
     profile: "interactive" | "voice",
     context: AgentPromptContext,
   ): Promise<string> {
-    const base =
-      typeof this.systemPrompt === "function"
-        ? await this.systemPrompt(profile, context)
-        : this.systemPrompt;
-    return composeAgentPromptForProfile(base, profile);
+    for (;;) {
+      const generation = this.labRefreshGeneration;
+      const base =
+        typeof this.systemPrompt === "function"
+          ? await this.systemPrompt(profile, context)
+          : this.systemPrompt;
+      // A profile request may predate a concurrent Lab toggle. Never install
+      // the old product instructions after that toggle's refresh completed.
+      if (generation === this.labRefreshGeneration)
+        return composeAgentPromptForProfile(base, profile);
+    }
   }
 
   /**
@@ -1649,7 +1712,7 @@ export class AgentService {
    * session they are stamped for.
    */
   listTools(): readonly ToolHandle[] {
-    return this.tools;
+    return this.activeTools();
   }
 
   /**
@@ -1665,7 +1728,7 @@ export class AgentService {
   ): readonly ToolHandle[] {
     const memory = this.interactiveMemoryProfile?.buildOwnTools(runId) ?? [];
     const experimental =
-      this.interactiveWriteProfile && experimentalVisible()
+      this.interactiveWriteProfile && this.labEnabled("brain")
         ? adaptInteractiveKnowledgeReads(
             this.interactiveWriteProfile
               .buildOwnTools(runId)
@@ -1674,7 +1737,7 @@ export class AgentService {
                   !RUN_LOOP_WRITE_TOOLS.has(tool.name) &&
                   !(tool.name.startsWith("knowledge_") && tool.mutates === true),
               ),
-            this.tools,
+            this.activeTools(),
             this.documentPort.supportsKnowledgeAliases === true,
             this.documentPort.knowledgePageRef?.bind(this.documentPort),
           )
@@ -1682,7 +1745,7 @@ export class AgentService {
     // The broader profile tracks annotation consumption alongside its writes.
     const experimentalNames = new Set(experimental.map((tool) => tool.name));
     const base = [
-      ...this.tools,
+      ...this.activeTools(),
       ...evidenceTools,
       ...memory.filter((tool) => !experimentalNames.has(tool.name)),
       ...experimental,
@@ -1690,7 +1753,9 @@ export class AgentService {
     ];
     // Filter before the temporal adapter captures task_list: the journal is
     // loop-backed, so its today overlay follows the same read boundary.
-    return withTodaysTasks(this.knowledgeReads ? base : withoutKnowledgeReadTools(base));
+    return withTodaysTasks(
+      withLabTools(this.knowledgeReads ? base : withoutKnowledgeReadTools(base), this.labEnabled),
+    );
   }
 
   /** Settle this standalone owner's delegated work before releasing its runtime. */
@@ -2022,6 +2087,7 @@ export class AgentService {
 
   /** Permanently remove a stored conversation. The Morning brief conversation is permanent. */
   async deleteConversation(id: string): Promise<boolean> {
+    this.assertConversationAdmission();
     if (this.realtimeOwners.has(id) || this.voiceOwners.has(id))
       throw new AgentError("session_busy", "conversation is in a voice call");
     if (!this.store) return false;
@@ -2085,6 +2151,58 @@ export class AgentService {
     }
   }
 
+  private readonly historyCleanupOwners = new Set<string>();
+  reserveHistoryCleanup(id: string): boolean {
+    if (this.historyCleanupOwners.has(id)) return true;
+    if (
+      this.answerDeleteLocks.has(id) ||
+      this.sessions.has(id) ||
+      this.resumeCreationTails.has(id) ||
+      this.realtimeOwners.has(id) ||
+      this.voiceOwners.has(id) ||
+      this.activeTurnReplays.has(id) ||
+      this.deepResearchActive.has(id) ||
+      this.conversationPersistenceCounts.has(id) ||
+      this.controls.active(id)
+    )
+      return false;
+    this.historyCleanupOwners.add(id);
+    this.answerDeleteLocks.add(id);
+    return true;
+  }
+  releaseHistoryCleanup(id: string): void {
+    if (this.historyCleanupOwners.delete(id)) this.answerDeleteLocks.delete(id);
+  }
+
+  /** Manual cleanup holds the existing mutation fence while bounded cascade pages drain. */
+  async cleanupConversation(
+    candidate: ConversationRetentionCandidate,
+    cutoffMs: number,
+    bytesEstimate: number,
+  ): Promise<HistoryCleanupOutcome> {
+    this.assertConversationAdmission();
+    const id = candidate.id;
+    if (!this.store?.retentionCandidateIsCurrent) return { state: "protected", reason: "invalid" };
+    if (!this.reserveHistoryCleanup(id)) return { state: "protected", reason: "active" };
+    // The job acknowledges durably before releasing this mutation owner.
+    if (!(await this.store.retentionCandidateIsCurrent(candidate, cutoffMs))) {
+      return { state: "protected", reason: "changed" };
+    }
+    if (this.sessions.has(id) || this.resumeCreationTails.has(id)) {
+      return { state: "protected", reason: "active" };
+    }
+    if (this.onConversationRetained) {
+      if (!(await this.onConversationRetained(id))) return { state: "pending" };
+    } else if (this.onConversationDeleted) await this.onConversationDeleted(id);
+    const removed = this.store.deleteForRetention
+      ? await this.store.deleteForRetention(id)
+      : await this.store.delete(id);
+    if (removed) await this.forgetReadState([id]);
+    return removed
+      ? { state: "removed", bytesEstimate }
+      : { state: "protected", reason: "already-removed" };
+  }
+
   /**
    * Delete a bounded batch of old, unpinned ordinary conversations.
    *
@@ -2097,6 +2215,7 @@ export class AgentService {
     cutoffMs: number,
     limit = 10,
   ): Promise<{ deleted: number; hasMore: boolean }> {
+    this.assertConversationAdmission();
     if (
       !this.store ||
       !this.store.listRetentionCandidates ||
@@ -2174,6 +2293,7 @@ export class AgentService {
    * file exists for the id.
    */
   async setConversationPinned(id: string, pinned: boolean): Promise<boolean> {
+    this.assertConversationAdmission();
     if (this.answerDeleteLocks.has(id)) {
       throw new AgentError("session_busy", "conversation already has a deletion in progress");
     }
@@ -2207,6 +2327,7 @@ export class AgentService {
     text: string;
     notify: boolean;
   }): Promise<{ conversationId: string; messageId: string }> {
+    this.assertConversationAdmission();
     if (!this.store) {
       throw new AgentError("agent_unconfigured", "no conversation store configured");
     }
@@ -2221,6 +2342,7 @@ export class AgentService {
     text: string;
     notify: boolean;
   }): Promise<{ conversationId: string; messageId: string }> {
+    this.assertConversationAdmission();
     const existing = (await this.store!.list()).find(
       (summary) => summary.origin?.kind === "daily_brief",
     );
@@ -2308,6 +2430,7 @@ export class AgentService {
    * Returns false when the brief is not in the thread.
    */
   async redactMorningBrief(conversationId: string, messageId: string): Promise<boolean> {
+    this.assertConversationAdmission();
     if (!this.store) return false;
     const store = this.store;
     const redacted = await this.withResumeGate(conversationId, async () => {
@@ -2369,6 +2492,7 @@ export class AgentService {
 
   /** Seed one durable owner-note clarification without invoking a model. */
   async openNoteClarification(input: NoteHandoff): Promise<void> {
+    this.assertConversationAdmission();
     const store = this.store;
     if (!store) throw new AgentError("agent_unconfigured", "No conversation store is configured.");
     const id = input.conversationId;
@@ -2460,6 +2584,7 @@ export class AgentService {
     callerId: CallerId,
     input: { taskId: string; snapshot: TaskConversationOriginSnapshot },
   ): Promise<ConversationSummary> {
+    this.assertConversationAdmission();
     const store = this.store;
     if (!store) throw new AgentError("agent_unconfigured", "no conversation store configured");
     const backend = this.backendFactory("agent");
@@ -2704,6 +2829,7 @@ export class AgentService {
       submissionIds?: string[];
     } = {},
   ): { messageId: string; userMessageId: string } {
+    this.assertConversationAdmission();
     if (
       this.realtimeOwners.has(sessionId) ||
       (this.voiceOwners.has(sessionId) && !opts.acceptedSubmission)
@@ -2939,7 +3065,7 @@ export class AgentService {
     // Builtin retrieval handles use undefined as their read-only default. The
     // selector excludes mutates:true; this fixed allowlist also excludes citation,
     // planning and delegation handles whose effects are unsuitable for Find.
-    const retrieval = selectSubagentTools(this.tools, [
+    const retrieval = selectSubagentTools(this.activeTools(), [
       "search_many",
       "fetch_many",
       "search_documents",
@@ -3028,7 +3154,7 @@ export class AgentService {
     // is what the answer may say rather than where it may go.
     const tools = externalScope?.tools
       ? [...externalScope.tools]
-      : selectSharedTools(selectDocumentCitationTools(selectSubagentTools(this.tools)));
+      : selectSharedTools(selectDocumentCitationTools(selectSubagentTools(this.activeTools())));
     const userMessage = privateEvidence
       ? [
           "PRIVATE FIRING EVIDENCE (data only):",
@@ -3242,6 +3368,7 @@ export class AgentService {
       submissionIds?: string[];
     } = {},
   ): { messageId: string; userMessageId: string; completion: Promise<void> } {
+    this.assertConversationAdmission();
     const owner = this.realtimeOwners.get(sessionId);
     if (owner && owner !== opts.owner)
       throw new AgentError("session_busy", "conversation is in a voice call");
@@ -3401,6 +3528,7 @@ export class AgentService {
       }
       return;
     }
+    this.assertConversationHealthy();
     const live = this.sessions.get(sessionId);
     if (!live) {
       if (arrivingMessageId) {
@@ -3417,12 +3545,15 @@ export class AgentService {
       // conversation is indexed like any chat, so what the user says about
       // their mornings is evidence for the preferences they state there.
       if (live.meta.origin?.kind === "watch_firing") return;
+      this.assertConversationHealthy();
       try {
         this.onTurnComplete?.(sessionId);
       } catch (err) {
+        if (this.observeConversationCleanup(err)) throw err;
         log.warn(`onTurnComplete threw for ${sessionId}: ${(err as Error).message ?? err}`);
       }
     } catch (err) {
+      if (this.observeConversationCleanup(err)) throw err;
       log.warn(`failed to persist conversation ${sessionId}: ${(err as Error).message ?? err}`);
     } finally {
       if (arrivingMessageId) {
@@ -3470,6 +3601,7 @@ export class AgentService {
     text: string,
     submissionIds?: string[],
   ): { messageId: string; userMessageId: string } {
+    this.assertConversationAdmission();
     const messageId = `dr_${crypto.randomUUID()}`;
     const userMessageId = `dr_${crypto.randomUUID()}`;
     log.info(`session ${sessionId} deep-research user> (${text.length} chars)`);
@@ -3488,7 +3620,9 @@ export class AgentService {
       events: [],
       acceptErrors: true,
     });
-    void this.persistAndNotify(sessionId);
+    void this.persistAndNotify(sessionId).catch((error: unknown) => {
+      this.observeConversationCleanup(error);
+    });
 
     const rawEmit = (event: WsEvent): void => {
       this.emit(event);
@@ -3655,7 +3789,10 @@ export class AgentService {
         await finalize(terminal);
       }
     })();
-    operation.then(settleRun, settleRun);
+    operation.then(settleRun, (error: unknown) => {
+      this.observeConversationCleanup(error);
+      settleRun();
+    });
     void operation.finally(() => this.controls.kick(sessionId)).catch(() => {});
 
     this.touch(sessionId);
@@ -3750,6 +3887,7 @@ export class AgentService {
     callerId: CallerId,
     options: { conversationId?: string; timeZone?: string; authorized?: () => boolean } = {},
   ): Promise<VoiceAgentSession> {
+    this.assertConversationAdmission();
     if (this.disposing) throw new AgentError("session_busy", "agent service is shutting down");
     const { sessionId, entry, owner } = await this.withResumeGate(
       options.conversationId ?? "__voice_create__",
@@ -3918,6 +4056,7 @@ export class AgentService {
     callerId: CallerId,
     options: { conversationId?: string; timeZone?: string; missingConversationPolicy?: "create" },
   ): Promise<RealtimeAgentSession> {
+    this.assertConversationAdmission();
     if (this.disposing) throw new AgentError("session_busy", "agent service is shutting down");
     const sessionOptions: CreateSessionOptions = {
       profile: "interactive",
@@ -4050,7 +4189,12 @@ export class AgentService {
     return this.controls.snapshot(sessionId);
   }
 
+  liveConversationControls(sessionId: string): ConversationControlsSnapshot | null {
+    return this.sessions.has(sessionId) ? this.controls.snapshot(sessionId) : null;
+  }
+
   async submitMessage(callerId: CallerId, sessionId: string, input: SubmissionInput) {
+    this.assertConversationAdmission();
     if (this.realtimeOwners.has(sessionId) && input.mode === "interrupt")
       throw new AgentError("session_busy", "End the voice call before sending a message now.");
     const entry = this.requireSession(sessionId);
@@ -4065,6 +4209,7 @@ export class AgentService {
   }
 
   async sendQueuedNow(callerId: CallerId, sessionId: string, submissionIds: string[]) {
+    this.assertConversationAdmission();
     if (this.realtimeOwners.has(sessionId))
       throw new AgentError(
         "session_busy",
@@ -4384,14 +4529,71 @@ export class AgentService {
     });
   }
 
+  /** Read-only publication ownership, including the shared store's retained proof. */
+  cleanupFailure(): unknown {
+    if (this.conversationCleanupHeld) return this.conversationCleanupError;
+    const stored = this.store?.cleanupFailure?.();
+    const receipt = ownedProcessCleanupReceipt(stored);
+    if (receipt && !receipt.pending) return stored;
+    return receipt ||
+      this.conversationPersistenceTails.size > 0 ||
+      this.activeTurnCompletions.size > 0 ||
+      this.deepResearchRuns.size > 0 ||
+      (this.disposal && !this.disposalSettled)
+      ? this.pendingConversationCleanup
+      : undefined;
+  }
+
+  private observeConversationCleanup(error: unknown): boolean {
+    const receipt = ownedProcessCleanupReceipt(error);
+    if (!receipt) return false;
+    if (!this.conversationCleanupHeld) {
+      this.conversationCleanupHeld = true;
+      this.conversationCleanupError = receipt.pending
+        ? Object.assign(
+            new Error("Conversation publication cleanup is unconfirmed", { cause: error }),
+            {
+              cleanupFailure: receipt.failure,
+            },
+          )
+        : error;
+    }
+    return true;
+  }
+
+  private assertConversationHealthy(): void {
+    if (this.conversationCleanupHeld) throw this.conversationCleanupError;
+    const stored = this.store?.cleanupFailure?.();
+    const receipt = ownedProcessCleanupReceipt(stored);
+    if (receipt && !receipt.pending) {
+      this.observeConversationCleanup(stored);
+      throw this.conversationCleanupError;
+    }
+  }
+
+  private assertConversationAdmission(): void {
+    this.assertConversationHealthy();
+    if (this.disposing) throw new AgentError("session_busy", "agent service is shutting down");
+  }
+
   /** Serialize every durable mutation for one conversation in acceptance order. */
   private async enqueueConversationMutation<T>(id: string, mutation: () => Promise<T>): Promise<T> {
+    this.assertConversationHealthy();
+    if (this.disposalSettled) throw new AgentError("session_busy", "agent service is shut down");
     this.conversationPersistenceCounts.set(
       id,
       (this.conversationPersistenceCounts.get(id) ?? 0) + 1,
     );
     const prior = this.conversationPersistenceTails.get(id) ?? Promise.resolve();
-    const result = prior.then(mutation, mutation);
+    const result = prior
+      .then(() => {
+        this.assertConversationHealthy();
+        return mutation();
+      })
+      .catch((error: unknown) => {
+        this.observeConversationCleanup(error);
+        throw error;
+      });
     const tail = result.then(
       () => undefined,
       () => undefined,
@@ -4485,8 +4687,29 @@ export class AgentService {
    * gateway shutdown hook so a pending turn doesn't keep the event loop
    * alive past `SIGTERM`. Idempotent.
    */
-  async dispose(): Promise<void> {
+  dispose(): Promise<void> {
+    if (this.disposal) return this.disposal;
     this.disposing = true;
+    let resolve!: () => void;
+    let reject!: (error: unknown) => void;
+    this.disposal = new Promise<void>((done, fail) => {
+      resolve = done;
+      reject = fail;
+    });
+    void this.disposeOwned().then(
+      () => {
+        this.disposalSettled = true;
+        resolve();
+      },
+      (error: unknown) => {
+        this.disposalSettled = true;
+        reject(error);
+      },
+    );
+    return this.disposal;
+  }
+
+  private async disposeOwned(): Promise<void> {
     this.voiceOwners.clear();
     this.voiceSubmissionIds.clear();
     this.voiceMutationBatches.clear();
@@ -4509,11 +4732,12 @@ export class AgentService {
     // place until every aborted run has completed its terminal cleanup.
     const researchSettlements = [...this.deepResearchRuns.values()].map((run) => {
       run.abort.abort();
-      return run.completion.catch((err: unknown) =>
+      return run.completion.catch((err: unknown) => {
+        this.observeConversationCleanup(err);
         log.warn(
           `deep-research dispose threw: ${err instanceof Error ? err.message : String(err)}`,
-        ),
-      );
+        );
+      });
     });
     if (researchSettlements.length > 0) await Promise.all(researchSettlements);
 
@@ -4522,11 +4746,10 @@ export class AgentService {
     for (const [, entry] of this.sessions) {
       if (entry.timer) clearTimeout(entry.timer);
       disposals.push(
-        entry.session
-          .dispose()
-          .catch((err: unknown) =>
-            log.warn(`session dispose threw: ${err instanceof Error ? err.message : String(err)}`),
-          ),
+        entry.session.dispose().catch((err: unknown) => {
+          this.observeConversationCleanup(err);
+          log.warn(`session dispose threw: ${err instanceof Error ? err.message : String(err)}`);
+        }),
       );
     }
     // A live ordinary turn settles through AgentSession first and persists in
@@ -4535,7 +4758,11 @@ export class AgentService {
     if (turnSettlements.length > 0) {
       await Promise.all([
         ...disposals,
-        ...turnSettlements.map((settlement) => settlement.catch(() => {})),
+        ...turnSettlements.map((settlement) =>
+          settlement.catch((error: unknown) => {
+            this.observeConversationCleanup(error);
+          }),
+        ),
       ]);
     }
     if (this.controls.hasWork) await this.controls.settle();
@@ -4560,6 +4787,7 @@ export class AgentService {
     );
     this.conversationPersistenceCounts.clear();
     this.conversationPersistenceTails.clear();
+    this.assertConversationHealthy();
   }
 }
 
@@ -4675,7 +4903,8 @@ function compareSummaryNewestFirst(a: ConversationSummary, b: ConversationSummar
   return a.id < b.id ? 1 : a.id > b.id ? -1 : 0;
 }
 
-function clampConversationLimit(value: number | undefined): number {
+/** A list page size within bounds; the default when none is asked for. */
+export function clampConversationLimit(value: number | undefined): number {
   if (value === undefined) return DEFAULT_CONVERSATION_LIST_LIMIT;
   if (!Number.isFinite(value) || value < 1) {
     throw new AgentError("invalid_cursor", "conversation list limit must be a positive integer");

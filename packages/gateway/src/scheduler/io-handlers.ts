@@ -36,6 +36,7 @@ import {
   type PersonSortBy,
 } from "../data/repositories/PersonRepository.js";
 import { getPersonDocuments } from "../data/repositories/DocumentPeopleRepository.js";
+import { listMergeRuleGroups, type MergeRuleGroupsOptions } from "../domain/merge/rule-groups.js";
 import { listMergeJudgeWork } from "../domain/merge/merge-judge.js";
 import { assemblePersonLookup } from "../domain/person-lookup.js";
 import { countMessagesByPerson, type MessageCountsQuery } from "../domain/message-counts.js";
@@ -54,6 +55,13 @@ import {
   type AgentSearchProvenanceOptions,
   type GraphContextProvenanceOptions,
 } from "../search/agent-provenance.js";
+import { readSearchResultLinks } from "../search/result-links.js";
+import {
+  readPrivacyConversationExchanges,
+  readPrivacyExchangeFeed,
+  type PrivacyConversationExchangesRequest,
+  type PrivacyExchangeFeedRequest,
+} from "../privacy/exchange-reads.js";
 import { computeSeedFromContacts } from "../domain/ContactCardBootstrap.js";
 import {
   computeInteractionScores,
@@ -109,7 +117,10 @@ import {
   nearDupFileLikeDocsSince,
 } from "../near-dupes/NearDupDfService.js";
 import { readNearDupDfBuiltAt, readNearDupDfMeta } from "../near-dupes/meta.js";
-import { readConversationRetentionCandidates } from "../agent/conversation-retention.js";
+import {
+  readConversationCleanupCandidates,
+  readConversationRetentionCandidates,
+} from "../agent/conversation-retention.js";
 import { knowledgeDiscoveryByMonth } from "../brain/knowledge/discovery-timeline.js";
 import {
   listOrganizationAdmissions,
@@ -125,6 +136,7 @@ import {
 } from "../brain/knowledge/review-selection.js";
 import {
   hasKnowledgeWorkFromExcludedSources,
+  hasRewrittenHistoryChangeWork,
   listStaleKnowledgeWork,
 } from "../brain/knowledge/work.js";
 import { readKnowledgeArcs } from "../brain/knowledge/engine-graph.js";
@@ -147,7 +159,9 @@ import {
 import { ioReadHandlers } from "./read-port.js";
 import { IO_READS } from "./io-read-ports.js";
 import type { SearchResultItem } from "../search/types.js";
+import type { IoIndexHandlers } from "./io-index-handlers.js";
 import type { IoJournalHandlers } from "./io-journal-handlers.js";
+import type { IoSqlHandlers } from "./io-sql-handlers.js";
 import type { UrlCanonicalizerSpec, TranscriptionContext } from "@omnesis/core";
 import type { ExtractedLinkBatchEntry } from "../domain/LinkExtraction.js";
 import type { ConversationRetentionFile } from "../agent/conversation-retention.js";
@@ -204,6 +218,8 @@ export const ioHandlers = {
   "io.knowledgeStaleWork": (db: Db, limit: number) => listStaleKnowledgeWork(db, limit),
   "io.knowledgeHasExcludedWork": (db: Db, excludedSources: string[]) =>
     hasKnowledgeWorkFromExcludedSources(db, excludedSources),
+  "io.knowledgeHasRewrittenHistoryWork": (db: Db, now: number, recentWindowMs: number) =>
+    hasRewrittenHistoryChangeWork(db, now, recentWindowMs),
   "io.knowledgeArcs": (db: Db, inputs: string[], bound: number) =>
     readKnowledgeArcs(db, inputs, bound),
   "io.knowledgeDiscoveryBacklog": (db: Db, options: KnowledgeDiscoveryBacklogOptions) =>
@@ -225,6 +241,11 @@ export const ioHandlers = {
     dateScanPending: countPendingDateExtraction(db),
     corpusTotal: (db.prepare("SELECT COUNT(*) AS n FROM documents").get() as { n: number }).n,
   }),
+  "io.conversationCleanupCandidates": (
+    _db: Db,
+    files: readonly ConversationRetentionFile[],
+    cutoffMs: number,
+  ) => readConversationCleanupCandidates(files, cutoffMs),
   "io.conversationRetentionCandidates": (
     _db: Db,
     files: ConversationRetentionFile[],
@@ -286,6 +307,11 @@ export const ioHandlers = {
   "io.mergeCandidateVisibility": (db: Db, opts: { status: "pending" | "accepted" | "denied" }) =>
     explainMergeCandidateVisibility(db, opts),
 
+  // The People → Rules page (GET /people/merge-rule-groups). Grouping resolves
+  // the winner of every active rule and enriching a page reads its people's
+  // documents, so the read grows with the store and stays off the main thread.
+  "io.mergeRuleGroups": (db: Db, opts: MergeRuleGroupsOptions) => listMergeRuleGroups(db, opts),
+
   // Legacy LIKE search (GET /documents/search) — a leading-wildcard
   // `content LIKE '%q%'` full-table scan. Low-traffic legacy path, moved off
   // the main thread for the same reason as its siblings.
@@ -326,6 +352,22 @@ export const ioHandlers = {
     hits: SearchResultItem[],
     options: GraphContextProvenanceOptions,
   ) => enrichGraphContextHits(db, hits, options),
+
+  // The links of the results a search returns. They sit in a document's
+  // metadata, after its text, so each read walks the whole text.
+  "io.searchResultLinks": (db: Db, documentIds: string[]) => readSearchResultLinks(db, documentIds),
+
+  // The Privacy page's exchange pages. Each joins its exchanges with their
+  // release, approval and audit records, reads the agent transcripts a
+  // failure is presented from, and builds the page's presentation: work that
+  // grows with the transcripts' size.
+  "io.privacyExchangeFeed": (db: Db, request: PrivacyExchangeFeedRequest, now: number) =>
+    readPrivacyExchangeFeed(db, request, now),
+  "io.privacyConversationExchanges": (
+    db: Db,
+    request: PrivacyConversationExchangesRequest,
+    now: number,
+  ) => readPrivacyConversationExchanges(db, request, now),
 
   // ── people compute (read halves of compute/upsert splits) ─────────
   "io.peopleCountsChunk": (db: Db, cursor: string | null, batchSize: number) =>
@@ -480,7 +522,7 @@ export const ioHandlers = {
     nearDupFileLikeDocsSince(db, builtAtSec, fileLikeDocTypes),
 } as const;
 
-export type IoHandlers = typeof ioHandlers & IoJournalHandlers;
+export type IoHandlers = typeof ioHandlers & IoJournalHandlers & IoSqlHandlers & IoIndexHandlers;
 export type IoOpName = keyof IoHandlers;
 
 export type IoArgs<K extends IoOpName> = IoHandlers[K] extends (db: Db, ...rest: infer A) => unknown

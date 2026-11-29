@@ -12,10 +12,16 @@ import dev.omnesis.android.transport.http.postJson
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
 
-/** Device-scoped notification lease client. Notification text only crosses the paired channel. */
+/**
+ * Device-scoped notification lease client. Notification text only crosses the paired channel.
+ *
+ * Every claim says this app routes the pairing and Tailscale join notifications.
+ */
 class NotificationsClient(private val http: GatewayHttp) {
     suspend fun claim(): ClaimedNotificationDelivery? {
         val request = http.newRequest(http.urlFor("notifications/claim"))
+            .header("X-Omnesis-Pairing-Notifications", "1")
+            .header("X-Omnesis-Tailscale-Join-Notifications", "1")
             .post("{}".toRequestBody(JSON_MEDIA))
             .build()
         val body = http.execute(request)

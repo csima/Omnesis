@@ -9,7 +9,7 @@ type Db = Database.Database;
 
 import { ProviderId, SourceId } from "@omnesis/types";
 import { directWriteGate } from "../../write-gate.js";
-import { createDatabase } from "../../db.js";
+import { createFreshTestDatabase } from "../../testing/fresh-database.js";
 
 import {
   CONVERSATION_CITATION_LINK_TYPE,
@@ -17,9 +17,11 @@ import {
   upsertConversationCitations,
   type ConversationRecordCitationInput,
 } from "./citation-writer.js";
+import { join as fixtureJoin } from "node:path";
+import { tmpdir as fixtureTmpdir } from "node:os";
 
 function testDbPath(): string {
-  return `/tmp/omnesis-citation-writer-test-${randomUUID()}.db`;
+  return fixtureJoin(fixtureTmpdir(), `omnesis-citation-writer-test-${randomUUID()}.db`);
 }
 function cleanupDb(path: string): void {
   for (const suffix of ["", "-wal", "-shm", "-journal"]) {
@@ -73,7 +75,7 @@ describe("upsertConversationCitations", () => {
 
   beforeEach(() => {
     dbPath = testDbPath();
-    db = createDatabase(dbPath);
+    db = createFreshTestDatabase(dbPath);
   });
   afterEach(() => {
     db.close();
@@ -209,7 +211,7 @@ describe("upsertConversationCitations — record citations", () => {
   let db: Db;
   beforeEach(() => {
     dbPath = testDbPath();
-    db = createDatabase(dbPath);
+    db = createFreshTestDatabase(dbPath);
   });
   afterEach(() => {
     db.close();
@@ -318,7 +320,7 @@ describe("findConversationDocId", () => {
   let db: Db;
   beforeEach(() => {
     dbPath = testDbPath();
-    db = createDatabase(dbPath);
+    db = createFreshTestDatabase(dbPath);
   });
   afterEach(() => {
     db.close();

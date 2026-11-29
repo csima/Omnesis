@@ -120,6 +120,7 @@ struct MainMenuDrawer: View {
                 menuSection
                 conversationsHeader
                 AgentConversationsList(onSelect: { item in
+                    AutomationTouchLog.menuAction("menu.conversation")
                     // Always return to the Agent surface before resuming
                     // — taps from non-Agent sections (e.g. Search) would
                     // otherwise load the conversation in the background
@@ -158,6 +159,7 @@ struct MainMenuDrawer: View {
     private var actionBar: some View {
         HStack(spacing: Theme.Spacing.md) {
             Button {
+                AutomationTouchLog.menuAction("menu.settings")
                 onOpenSettings()
             } label: {
                 Image(systemName: "gearshape")
@@ -178,10 +180,12 @@ struct MainMenuDrawer: View {
             .buttonStyle(.plain)
             .accessibilityLabel(store.statusSnapshot?.modelHealth?.needsAttention == true
                 ? "Settings, models need attention" : "Settings")
+            .accessibilityIdentifier("menu.settings")
 
             Spacer(minLength: 0)
 
             Button {
+                AutomationTouchLog.menuAction("menu.newConversation")
                 store.agent.newConversation()
                 select(.agent)
             } label: {
@@ -243,9 +247,7 @@ struct MainMenuDrawer: View {
             row(id: "search", icon: "magnifyingglass", label: "Search", isActive: selection == .search) {
                 select(.search)
             }
-            // Tasks is a standard surface: shown whenever the gateway serves
-            // it, never gated on experimental mode. Its label carries today's
-            // open count, "Tasks (4)".
+            // Lab gates come from the paired gateway.
             if store.tasksAvailable {
                 row(
                     id: "tasks",
@@ -279,7 +281,7 @@ struct MainMenuDrawer: View {
                 select(.privacy)
             }
 
-            if store.experimentalEnabled {
+            if store.watchesEnabled {
                 row(
                     id: "watches",
                     // An eye rather than a bell: a watch is a standing question
@@ -373,7 +375,10 @@ struct MainMenuDrawer: View {
     )
         -> some View {
         HStack(spacing: 0) {
-            Button(action: action) {
+            Button {
+                AutomationTouchLog.menuAction("menu.\(id)")
+                action()
+            } label: {
                 HStack(spacing: 14) {
                     Image(systemName: icon)
                         .font(.system(size: 18))
@@ -415,7 +420,10 @@ struct MainMenuDrawer: View {
                 .accessibilityLabel(warning.label)
             }
             if let trailingAction {
-                Button(action: trailingAction.onTap) {
+                Button {
+                    AutomationTouchLog.menuAction("menu.\(trailingAction.id)")
+                    trailingAction.onTap()
+                } label: {
                     Image(systemName: trailingAction.icon)
                         .font(.system(size: 17, weight: .medium))
                         .foregroundStyle(Theme.accent)

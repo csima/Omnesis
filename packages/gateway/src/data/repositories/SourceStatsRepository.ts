@@ -198,10 +198,10 @@ export function computeSourceStatsRow(
     dataSize: dataSize ?? 0,
     totalUnits,
     capturedVersion,
-    capturedDocCount,
     ...(versionRow === undefined && statements > 1 && !db.inTransaction
       ? { provisional: true }
       : {}),
+    capturedDocCount,
   };
 }
 

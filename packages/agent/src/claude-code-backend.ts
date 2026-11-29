@@ -17,7 +17,9 @@
  * Omnesis' tools are served by an in-process MCP server tunnelled over the
  * CLI's own control channel — no socket, no port, no extra process. The turn
  * then verifies what the CLI reports: a session advertising any tool outside
- * that server, or a model reaching for one, fails closed.
+ * that server, or a model reaching for one, fails closed. The one call let
+ * through is an Omnesis tool's bare name: the session does not offer it, so
+ * the CLI refuses it with an error and the model can retry with the real one.
  *
  * Omnesis never reads, stores or relays Claude credentials. The CLI uses
  * whatever login its owner made with `claude auth login` (or a
@@ -35,6 +37,9 @@ import { promisify } from "node:util";
 
 import {
   createLogger,
+  nodeCommandInvocation,
+  execWindowsJob,
+  spawnWindowsJob,
   readPackageVersion,
   type AgentContextAssessment,
   type AgentEvent,
@@ -47,14 +52,13 @@ import {
   DEFAULT_MAX_TOOL_ITERATIONS,
   probeTurnEvents,
   summarizeToolArgs,
-  toolResultHasErrors,
   wrapEvent,
   type ChatBackend,
   type ToolHandle,
   type TurnInput,
 } from "./backend.js";
 import { stripLocalTimeAnnotationsDeep } from "./local-times.js";
-import { serializeToolResultForModel } from "./tool-result-text.js";
+import { fitToolResultForModel, type BudgetedToolResult } from "./tool-result-budget.js";
 import { renderTranscriptUserInput } from "./transcript-user-input.js";
 import { CONTEXT_WINDOW_EXCEEDED_MESSAGE, OUTPUT_TRUNCATED_MESSAGE } from "./turn-outcome.js";
 import { toolInputJsonSchema } from "./zod-to-json-schema.js";
@@ -74,6 +78,53 @@ export const CLAUDE_CODE_MIN_VERSION = "2.1.259";
 /** The in-process MCP server name; Claude Code prefixes its tools `mcp__omnesis__`. */
 export const CLAUDE_CODE_TOOL_SERVER = "omnesis";
 const TOOL_PREFIX = `mcp__${CLAUDE_CODE_TOOL_SERVER}__`;
+
+/**
+ * How many calls to a bare Omnesis tool name (`fetch_many` for
+ * `mcp__omnesis__fetch_many`) one turn may make. The session does not offer
+ * such a name, so the CLI refuses each call and the model can retry with the
+ * offered one; past this many it is stuck, and the turn fails.
+ */
+export const CLAUDE_CODE_MAX_REFUSED_TOOL_CALLS = 3;
+
+/**
+ * The MCP tool-output limit, in tokens, every session is started with
+ * (`MAX_MCP_OUTPUT_TOKENS`): the CLI's documented default, pinned, because
+ * without the variable a CLI release or a remotely served setting can change
+ * it. A result over it is saved to a file the model is told to read, and an
+ * Omnesis session has no tool that reads files.
+ */
+export const CLAUDE_CODE_MCP_OUTPUT_TOKENS = 25_000;
+
+/**
+ * The length past which Claude Code saves a tool's text result to a file
+ * whatever its token count. Fixed in the CLI: `MAX_MCP_OUTPUT_TOKENS` does not
+ * move it.
+ */
+export const CLAUDE_CODE_TOOL_RESULT_FILE_CHARS = 50_000;
+
+/**
+ * The characters of tool-result text an Omnesis tool call hands Claude Code;
+ * a longer result is shrunk to fit (see `fitToolResultForModel`). Below both
+ * limits with a tenth to spare: under the file threshold, and under twice the
+ * token limit, since the CLI estimates four characters to the token and
+ * leaves a result whose estimate is at most half the limit uncounted, so a
+ * result this long never reaches the limit or the token-count request the
+ * CLI makes above that half.
+ */
+export const CLAUDE_CODE_TOOL_RESULT_BUDGET_CHARS = Math.floor(
+  0.9 * Math.min(CLAUDE_CODE_TOOL_RESULT_FILE_CHARS, CLAUDE_CODE_MCP_OUTPUT_TOKENS * 2),
+);
+
+/**
+ * Appended to the system prompt of a turn with tools. The shared instructions
+ * name tools as every other backend serves them, bare; Claude Code serves
+ * them through Omnesis' MCP server, under its prefix.
+ */
+export function claudeCodeToolNamingNote(tools: readonly ToolHandle[]): string {
+  const example = tools[0]?.name ?? "search";
+  return `Tool names: these instructions name each Omnesis tool without a prefix, but in this session every Omnesis tool is available only as ${TOOL_PREFIX}<name>. Call \`${example}\` as \`${TOOL_PREFIX}${example}\`, and never call a bare name.`;
+}
 
 /** Environment the CLI inherits. Anything else — API keys above all — stays out. */
 const SAFE_CLAUDE_CODE_ENV_KEYS = new Set([
@@ -137,6 +188,7 @@ const ISOLATION_ENV: Readonly<Record<string, string>> = Object.freeze({
   ENABLE_CLAUDEAI_MCP_SERVERS: "false",
   ENABLE_TOOL_SEARCH: "false",
   CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "1",
+  MAX_MCP_OUTPUT_TOKENS: String(CLAUDE_CODE_MCP_OUTPUT_TOKENS),
 });
 
 /**
@@ -282,6 +334,7 @@ export class ClaudeCodeRuntime implements ClaudeCodeTurnRunner {
   private readonly idleTimeoutMs: number;
   private readonly log: Logger;
   private resolvedCommand: string | null = null;
+  private cleanupFailure: unknown;
 
   constructor(opts: ClaudeCodeRuntimeOptions) {
     this.workspaceDir = opts.workspaceDir;
@@ -294,8 +347,27 @@ export class ClaudeCodeRuntime implements ClaudeCodeTurnRunner {
     this.log = opts.logger ?? log;
   }
 
+  private assertCleanupConfirmed(): void {
+    if (this.cleanupFailure !== undefined)
+      throw Object.assign(
+        new Error("Claude Code process cleanup was not confirmed; runtime reuse is blocked", {
+          cause: this.cleanupFailure,
+        }),
+        { cleanupFailure: this.cleanupFailure },
+      );
+  }
+
+  private recordCleanupFailure(error: unknown): boolean {
+    if (error !== null && typeof error === "object" && "cleanupFailure" in error) {
+      this.cleanupFailure ??= error;
+      return true;
+    }
+    return false;
+  }
+
   /** The `claude` executable, resolved once and then reused until {@link forgetCommand}. */
   async resolveCommand(): Promise<string> {
+    this.assertCleanupConfirmed();
     if (this.resolvedCommand) return this.resolvedCommand;
     const command = await resolveClaudeCodeCommand({
       commandOverride: this.commandOverride,
@@ -321,14 +393,20 @@ export class ClaudeCodeRuntime implements ClaudeCodeTurnRunner {
     const command = await this.resolveCommand();
     let output: string;
     try {
-      const result = await execFileAsync(command, ["--version"], {
-        env: this.childEnv,
-        timeout: timeoutMs,
-        windowsHide: true,
-      });
+      const invocation = nodeCommandInvocation(command, ["--version"]);
+      const result = await (process.platform === "win32" ? execWindowsJob : execFileAsync)(
+        invocation.command,
+        invocation.args,
+        {
+          env: this.childEnv,
+          timeout: timeoutMs,
+          windowsHide: true,
+        },
+      );
       output = `${result.stdout}${result.stderr}`;
     } catch (err) {
       this.forgetCommand();
+      if (this.recordCleanupFailure(err)) throw err;
       throw new Error(`Claude Code probe failed: ${conciseError(err)}`, { cause: err });
     }
     const version = parseClaudeCodeVersion(output);
@@ -350,13 +428,19 @@ export class ClaudeCodeRuntime implements ClaudeCodeTurnRunner {
     const command = await this.resolveCommand();
     let stdout: string;
     try {
-      const result = await execFileAsync(command, ["auth", "status", "--json"], {
-        env: this.childEnv,
-        timeout: timeoutMs,
-        windowsHide: true,
-      });
+      const invocation = nodeCommandInvocation(command, ["auth", "status", "--json"]);
+      const result = await (process.platform === "win32" ? execWindowsJob : execFileAsync)(
+        invocation.command,
+        invocation.args,
+        {
+          env: this.childEnv,
+          timeout: timeoutMs,
+          windowsHide: true,
+        },
+      );
       stdout = String(result.stdout);
     } catch (err) {
+      if (this.recordCleanupFailure(err)) throw err;
       // Signed out is exit 1 with the same JSON on stdout.
       const out = (err as { stdout?: unknown }).stdout;
       if (typeof out !== "string" || !out.trim()) throw err;
@@ -380,6 +464,7 @@ export class ClaudeCodeRuntime implements ClaudeCodeTurnRunner {
 
   /** The CLI's model catalog, from a session that never sends a prompt. */
   async listModels(timeoutMs = 30_000): Promise<ClaudeCodeModelInfo[]> {
+    this.assertCleanupConfirmed();
     await ensureWorkspace(this.workspaceDir);
     const command = await this.resolveCommand();
     await this.assertNoManagedPolicyConflict();
@@ -390,6 +475,9 @@ export class ClaudeCodeRuntime implements ClaudeCodeTurnRunner {
       cwd: this.workspaceDir,
       env: this.childEnv,
       log: this.log,
+      onCleanupFailure: (error) => {
+        this.cleanupFailure = error;
+      },
       onMessage: () => {},
       onMcpMessage: () => Promise.resolve(undefined),
       onUnexpectedRequest: (subtype) => {
@@ -425,6 +513,7 @@ export class ClaudeCodeRuntime implements ClaudeCodeTurnRunner {
 
     let command: string;
     try {
+      this.assertCleanupConfirmed();
       await ensureWorkspace(this.workspaceDir);
       command = await this.resolveCommand();
       await this.assertNoManagedPolicyConflict();
@@ -450,6 +539,7 @@ export class ClaudeCodeRuntime implements ClaudeCodeTurnRunner {
       startupTimeoutMs: this.startupTimeoutMs,
       idleTimeoutMs: this.idleTimeoutMs,
       signal,
+      log: this.log,
     });
     const session = new ClaudeCodeProcess({
       command,
@@ -461,6 +551,9 @@ export class ClaudeCodeRuntime implements ClaudeCodeTurnRunner {
       cwd: this.workspaceDir,
       env: this.childEnv,
       log: this.log,
+      onCleanupFailure: (error) => {
+        this.cleanupFailure = error;
+      },
       onMessage: (message) => turn.onMessage(message),
       onMcpMessage: (message) => turn.onMcpMessage(message),
       onUnexpectedRequest: (subtype) =>
@@ -478,7 +571,11 @@ export class ClaudeCodeRuntime implements ClaudeCodeTurnRunner {
         const initialized = await session.request({
           subtype: "initialize",
           ...(input.tools.length > 0 ? { sdkMcpServers: [CLAUDE_CODE_TOOL_SERVER] } : {}),
-          systemPrompt: [input.systemPrompt],
+          systemPrompt: [
+            input.tools.length > 0
+              ? `${input.systemPrompt}\n\n${claudeCodeToolNamingNote(input.tools)}`
+              : input.systemPrompt,
+          ],
         });
         // Nothing of the conversation leaves Omnesis until the CLI has shown
         // it built a session without agents or commands of its own.
@@ -572,6 +669,13 @@ class ClaudeCodeTurn {
   private idleTimer: ReturnType<typeof setTimeout> | undefined;
   /** Set once the CLI's `system/init` matched the locked-down session asked for. */
   private verified = false;
+  /** The tools the verified session offers the model; empty until it is verified. */
+  private offeredTools: ReadonlySet<string> = new Set();
+  /**
+   * `tool_use` ids of calls to a name the session does not offer, each true
+   * once the CLI has answered it with its refusal.
+   */
+  private readonly refusedToolUses = new Map<string, boolean>();
   private toolsInFlight = 0;
 
   constructor(
@@ -584,6 +688,7 @@ class ClaudeCodeTurn {
       startupTimeoutMs: number;
       idleTimeoutMs: number;
       signal?: AbortSignal;
+      log: Logger;
     },
   ) {
     this.handles = new Map(opts.input.tools.map((h) => [h.name, h]));
@@ -727,6 +832,7 @@ class ClaudeCodeTurn {
       );
       return;
     }
+    this.offeredTools = new Set(offered);
     this.verified = true;
   }
 
@@ -802,10 +908,13 @@ class ClaudeCodeTurn {
   }
 
   /**
-   * A model block must be text, thinking, or a `tool_use` of an Omnesis tool.
-   * Anything else — a built-in, server-side (web search) or MCP tool, a tool
-   * result Omnesis did not produce, or a block type this code does not know —
-   * fails the turn. Returns false after failing it.
+   * A model block must be text, thinking, or a `tool_use` of an Omnesis tool
+   * the verified session offers. A `tool_use` of an offered tool's bare name
+   * is the model misnaming it: the session cannot run that name, so the CLI
+   * refuses the call and the model may retry. Anything else — a built-in,
+   * server-side (web search) or MCP tool, a tool result Omnesis did not
+   * produce, or a block type this code does not know — fails the turn.
+   * Returns false after failing it.
    */
   private checkToolUse(block: Record<string, unknown> | null): boolean {
     const type = stringField(block, "type") ?? "";
@@ -813,12 +922,25 @@ class ClaudeCodeTurn {
     const name = stringField(block, "name") ?? "";
     if (
       type === "tool_use" &&
+      this.offeredTools.has(name) &&
       name.startsWith(TOOL_PREFIX) &&
       this.handles.has(name.slice(TOOL_PREFIX.length))
     ) {
       const id = stringField(block, "id");
+      if (id && this.refusedToolUses.has(id)) {
+        this.violation(`Claude Code reused the id of a refused call for "${name}".`);
+        return false;
+      }
       if (id) this.omnesisToolUseIds.add(id);
       return true;
+    }
+    if (
+      type === "tool_use" &&
+      name !== "" &&
+      !this.offeredTools.has(name) &&
+      this.offeredTools.has(`${TOOL_PREFIX}${name}`)
+    ) {
+      return this.refuseToolUse(stringField(block, "id"), name);
     }
     this.violation(
       type === "tool_use" || type.endsWith("_use")
@@ -828,17 +950,55 @@ class ClaudeCodeTurn {
     return false;
   }
 
-  /** Every tool result the CLI reports must answer an Omnesis tool call. */
+  /**
+   * Note a call to a bare Omnesis tool name, which the CLI will refuse. The
+   * same block arrives streamed and then whole, so it counts once by its id.
+   */
+  private refuseToolUse(id: string | null, name: string): boolean {
+    if (!id) {
+      this.violation(`Claude Code attempted to use "${name}" without a call id.`);
+      return false;
+    }
+    if (this.omnesisToolUseIds.has(id)) {
+      this.violation(`Claude Code reused the id of an Omnesis tool call for "${name}".`);
+      return false;
+    }
+    if (this.refusedToolUses.has(id)) return true;
+    this.refusedToolUses.set(id, false);
+    if (this.refusedToolUses.size > CLAUDE_CODE_MAX_REFUSED_TOOL_CALLS) {
+      this.fail(
+        "claude_code_unknown_tool_loop",
+        `The model kept calling tools that do not exist (${this.refusedToolUses.size} calls, last "${name}"), so Omnesis stopped the turn.`,
+      );
+      return false;
+    }
+    this.opts.log.warn(
+      `Claude Code model called bare "${name}" instead of ${TOOL_PREFIX}${name} (${this.refusedToolUses.size}/${CLAUDE_CODE_MAX_REFUSED_TOOL_CALLS}); the CLI refuses it`,
+    );
+    return true;
+  }
+
+  /**
+   * Every tool result the CLI reports must answer an Omnesis tool call, or be
+   * the CLI's one error refusing a call to a name the session does not offer.
+   */
   private checkToolResults(message: Record<string, unknown>): void {
     const content = asRecord(message.message)?.content;
     if (!Array.isArray(content)) return;
     for (const block of content.map(asRecord)) {
       if (stringField(block, "type") !== "tool_result") continue;
       const id = stringField(block, "tool_use_id");
-      if (!id || !this.omnesisToolUseIds.has(id)) {
-        this.violation("Claude Code reported the result of a tool Omnesis did not run.");
-        return;
+      if (id && this.omnesisToolUseIds.has(id)) continue;
+      if (id && this.refusedToolUses.get(id) === false && block?.is_error === true) {
+        this.refusedToolUses.set(id, true);
+        continue;
       }
+      this.violation(
+        id && this.refusedToolUses.has(id)
+          ? "Claude Code reported a result for a call it should have refused."
+          : "Claude Code reported the result of a tool Omnesis did not run.",
+      );
+      return;
     }
   }
 
@@ -919,11 +1079,15 @@ class ClaudeCodeTurn {
     // annotations the model may have copied from tool output.
     const rawArgs = stripLocalTimeAnnotationsDeep(params?.arguments ?? {});
     if (this.completed) {
-      return mcpToolResult({ kind: "error", code: "stale_tool_call", message: "turn has ended" });
+      return mcpToolResult(
+        deliverToolResult({ kind: "error", code: "stale_tool_call", message: "turn has ended" }),
+      );
     }
     if (!this.verified) {
       this.violation("Claude Code called a tool before reporting its session.");
-      return mcpToolResult({ kind: "error", code: "unverified_session", message: "turn refused" });
+      return mcpToolResult(
+        deliverToolResult({ kind: "error", code: "unverified_session", message: "turn refused" }),
+      );
     }
 
     this.toolCalls += 1;
@@ -983,10 +1147,21 @@ class ClaudeCodeTurn {
         this.armIdleTimer();
       }
     }
+    const delivered = deliverToolResult(result, this.opts.input.timeZone);
+    if (delivered.shrink) {
+      const { originalCharacters, deliveredCharacters, omittedItems, cut } = delivered.shrink;
+      log.warn(
+        `Shrank ${tool} result ${callId} from ${originalCharacters} to ${deliveredCharacters} chars for Claude Code (${omittedItems} trailing items omitted${cut ? ", text cut" : ""})`,
+      );
+    }
     this.queue.push(
-      wrapEvent("agent.tool.result", { ...base, result, durationMs: Date.now() - start }),
+      wrapEvent("agent.tool.result", {
+        ...base,
+        result: delivered.result,
+        durationMs: Date.now() - start,
+      }),
     );
-    return mcpToolResult(result, this.opts.input.timeZone);
+    return mcpToolResult(delivered);
   }
 
   onExit(code: number | null, sig: NodeJS.Signals | null): void {
@@ -1012,7 +1187,7 @@ class ClaudeCodeTurn {
     this.queue.push(wrapEvent("agent.error", { ...this.ids, code, message }));
     this.complete("error", { code, message });
     // Nothing more from this process may reach the conversation.
-    void this.session?.dispose();
+    void this.session?.dispose().catch(() => {});
   }
 
   /** A breach of the locked-down session: stop the CLI at once, without a grace period. */
@@ -1091,6 +1266,7 @@ interface ClaudeCodeProcessOptions {
   /** A control request Omnesis never registered for: a hook, an elicitation, a permission prompt. */
   onUnexpectedRequest?(subtype: string): void;
   onExit?(code: number | null, sig: NodeJS.Signals | null): void;
+  onCleanupFailure?(error: unknown): void;
 }
 
 /** One `claude -p` process: newline-delimited JSON both ways, with request/response control frames. */
@@ -1107,14 +1283,37 @@ class ClaudeCodeProcess {
 
   start(): void {
     if (this.proc) return;
-    const proc = spawn(this.opts.command, [...this.opts.args], {
-      cwd: this.opts.cwd,
-      env: this.opts.env,
-      stdio: ["pipe", "pipe", "pipe"],
-      windowsHide: true,
-    });
+    const invocation = nodeCommandInvocation(this.opts.command, this.opts.args);
+    const job =
+      process.platform === "win32"
+        ? spawnWindowsJob(invocation.command, invocation.args, {
+            cwd: this.opts.cwd,
+            env: this.opts.env,
+          })
+        : null;
+    const proc =
+      job ??
+      spawn(invocation.command, invocation.args, {
+        cwd: this.opts.cwd,
+        env: this.opts.env,
+        stdio: ["pipe", "pipe", "pipe"],
+        windowsHide: true,
+      });
     this.proc = proc;
-    this.exited = new Promise((resolve) => proc.once("exit", () => resolve()));
+    this.exited = (
+      job?.jobClosed ?? new Promise<void>((resolve) => proc.once("close", () => resolve()))
+    ).catch((error: unknown) => {
+      // Keep the runtime's undefined sentinel distinct from a failed join.
+      throw error === undefined
+        ? Object.assign(
+            new Error("Claude Code process cleanup was not confirmed", { cause: error }),
+            { cleanupFailure: error },
+          )
+        : error;
+    });
+    // Observe early rejection while a turn is active; dispose still awaits the
+    // same promise and refuses to release the session on uncertain cleanup.
+    void this.exited.catch((error: unknown) => this.opts.onCleanupFailure?.(error));
     createInterface({ input: proc.stdout }).on("line", (line) =>
       markActivity("agent.claudeCode.message", () => this.handleLine(line)),
     );
@@ -1126,13 +1325,20 @@ class ClaudeCodeProcess {
     proc.stdin.on("error", () => {
       /* the exit handler reports a dead process */
     });
-    proc.once("error", (err) => {
+    let failed = false;
+    const startFailed = (err: Error): void => {
+      if (failed || this.disposed) return;
+      failed = true;
       this.rejectAll(new Error(`Claude Code failed to start: ${err.message}`));
-      if (!this.disposed) this.opts.onExit?.(null, null);
-    });
+      this.opts.onExit?.(null, null);
+    };
+    proc.once("error", startFailed);
+    void job?.jobReady.catch((err: unknown) =>
+      startFailed(err instanceof Error ? err : new Error(String(err))),
+    );
     proc.once("exit", (code, sig) => {
       this.rejectAll(new Error(`Claude Code exited (${sig ?? code ?? "unknown"})`));
-      if (!this.disposed) this.opts.onExit?.(code, sig);
+      if (!this.disposed && !failed) this.opts.onExit?.(code, sig);
     });
   }
 
@@ -1462,10 +1668,21 @@ export function claudeCodeUserContent(input: TurnInput): Array<Record<string, un
   ];
 }
 
-function mcpToolResult(result: ToolResult, timeZone?: string): Record<string, unknown> {
+/** The text a tool result reaches the model as, within the CLI's tool-output limits. */
+function deliverToolResult(result: ToolResult, timeZone?: string): BudgetedToolResult {
+  return fitToolResultForModel(result, CLAUDE_CODE_TOOL_RESULT_BUDGET_CHARS, { timeZone });
+}
+
+/**
+ * A tool call's MCP reply. Only a call that failed as a whole is an error:
+ * the CLI delivers an error's text as an error message, cut to its first and
+ * last few thousand characters, so a batch with one failed or omitted entry
+ * would lose every entry in its middle. Such entries carry their own errors.
+ */
+function mcpToolResult(delivered: BudgetedToolResult): Record<string, unknown> {
   return {
-    content: [{ type: "text", text: serializeToolResultForModel(result, { timeZone }) }],
-    isError: toolResultHasErrors(result),
+    content: [{ type: "text", text: delivered.text }],
+    isError: delivered.result.kind === "error",
   };
 }
 

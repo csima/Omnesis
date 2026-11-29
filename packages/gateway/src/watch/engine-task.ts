@@ -113,6 +113,7 @@ export interface WatchV2EngineTunables {
 }
 
 export interface WatchV2EngineOptions {
+  readonly enabled?: () => boolean;
   /**
    * The journal, already settled on its path.
    *
@@ -393,9 +394,23 @@ export function openWatchStores(
 ): { ok: true; stores: WatchStores } | { ok: false; reason: string } {
   const open = (): EncryptedSqliteDatabase => {
     const handle = openEncryptedSqlite(options.journalPath, { key: options.storageKey });
-    handle.pragma("journal_mode = WAL");
-    handle.pragma(`busy_timeout = ${options.busyTimeoutMs ?? DEFAULT_BUSY_TIMEOUT_MS}`);
-    return handle;
+    try {
+      handle.pragma("journal_mode = WAL");
+      handle.pragma(`busy_timeout = ${options.busyTimeoutMs ?? DEFAULT_BUSY_TIMEOUT_MS}`);
+      return handle;
+    } catch (error) {
+      const failures: unknown[] = [error];
+      try {
+        handle.close();
+      } catch (cleanup) {
+        failures.push(cleanup);
+      }
+      if (failures.length > 1)
+        throw new AggregateError(failures, "Watch store initialization and cleanup failed", {
+          cause: error,
+        });
+      throw error;
+    }
   };
 
   let db: EncryptedSqliteDatabase | undefined;
@@ -435,9 +450,21 @@ export function openWatchStores(
       },
     };
   } catch (err) {
-    adminDb?.close();
-    db?.close();
-    return { ok: false, reason: err instanceof Error ? err.message : String(err) };
+    const failures: unknown[] = [];
+    for (const handle of [adminDb, db]) {
+      try {
+        handle?.close();
+      } catch (cleanup) {
+        failures.push(cleanup);
+      }
+    }
+    const reason = err instanceof Error ? err.message : String(err);
+    return {
+      ok: false,
+      reason:
+        reason +
+        (failures.length ? ` (${failures.length} watch connection cleanup failure(s))` : ""),
+    };
   }
 }
 
@@ -478,6 +505,7 @@ export function startWatchV2Engine(options: WatchV2EngineOptions): WatchV2Engine
   const analytics: AnalyticsPort = analyticsPortFor(options.analyticsDb);
 
   const host = new WatchEngineHost({
+    ...(options.enabled ? { enabled: options.enabled } : {}),
     db,
     journal: options.journal,
     ...(options.journalHistories ? { journalHistories: options.journalHistories } : {}),
@@ -519,8 +547,23 @@ export function startWatchV2Engine(options: WatchV2EngineOptions): WatchV2Engine
     initialArgs: undefined,
     isIdle: (result) => result.idle,
     async run(_args, ctx): Promise<TaskOutcome<unknown, EvaluationResult>> {
+      if (options.enabled && !options.enabled())
+        return {
+          kind: "done",
+          value: {
+            watches: 0,
+            events: 0,
+            firings: 0,
+            paused: 0,
+            delivered: 0,
+            suppressed: 0,
+            idle: true,
+          },
+        };
       try {
-        const result = await host.evaluate(ctx.shouldYield);
+        const result = await host.evaluate(
+          () => (options.enabled && !options.enabled()) || ctx.shouldYield(),
+        );
         if (!result.idle) {
           log.debug(
             `evaluated ${result.watches} watch(es) over ${result.events} event(s): ` +

@@ -17,16 +17,18 @@
 
 import { randomUUID } from "node:crypto";
 import { existsSync, unlinkSync } from "node:fs";
+import { join as fixtureJoin } from "node:path";
+import { tmpdir as fixtureTmpdir } from "node:os";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import { Scheduler } from "../scheduler.js";
 import { TaskExecutionError } from "../types.js";
-import { createDatabase } from "../../db.js";
+import { createFreshTestDatabase } from "../../testing/fresh-database.js";
 import { WriterTaskRunner } from "./writer.js";
 import type { Task, TaskOutcome } from "../types.js";
 import type { WalCheckpointRun } from "../../workers/wal-checkpoint.js";
 
 function testDbPath(): string {
-  return `/tmp/omnesis-test-${randomUUID()}.db`;
+  return fixtureJoin(fixtureTmpdir(), `omnesis-test-${randomUUID()}.db`);
 }
 
 function cleanupDb(path: string): void {
@@ -49,7 +51,7 @@ describe("WriterTaskRunner — end-to-end with Scheduler", () => {
     dbPath = testDbPath();
     // Create + migrate the DB on main thread first; the worker opens
     // with fileMustExist:true.
-    const db = createDatabase(dbPath);
+    const db = createFreshTestDatabase(dbPath);
     db.close();
 
     runner = new WriterTaskRunner({
@@ -176,6 +178,26 @@ describe("writer watchdog description", () => {
     // Oldest first: the op that has been held longest is the one that
     // explains the stall, and it must not be buried behind newer arrivals.
     expect(line).toBe("holding: links.upsertExtractedLinksBatch for 458s, io.recent for 3s");
+  });
+});
+
+describe("writer WAL cut metrics", () => {
+  test("count the steps that cut the WAL file and the bytes they cut, apart from copies", () => {
+    const runner = new WriterTaskRunner({
+      gatewayDbPath: testDbPath(),
+      journalMode: "WAL",
+      workerUrl: WORKER_URL,
+    });
+    const record = (
+      runner as unknown as { recordCheckpoint(run: WalCheckpointRun): void }
+    ).recordCheckpoint.bind(runner);
+    record({ mode: "RESTART", outcome: "rewound", log: 0, checkpointed: 0, ms: 1 });
+    record({ mode: "CUT", outcome: "cut", log: 3, checkpointed: 0, cutBytes: 4_096, ms: 1 });
+    record({ mode: "CUT", outcome: "cut", log: 5, checkpointed: 0, cutBytes: 1_024, ms: 1 });
+    record({ mode: "PASSIVE", outcome: "copied", log: 5, checkpointed: 5, ms: 1 });
+    const metrics = runner.walCheckpointMetrics(60)!;
+    expect(metrics).toMatchObject({ runs: 4, rewinds: 1, cuts: 2, cutBytes: 5_120 });
+    expect(metrics.lifetime).toMatchObject({ runs: 4, rewinds: 1, cuts: 2, cutBytes: 5_120 });
   });
 });
 

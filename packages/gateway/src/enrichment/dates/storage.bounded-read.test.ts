@@ -4,9 +4,11 @@
 import { existsSync, unlinkSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 
+import { join as fixtureJoin } from "node:path";
+import { tmpdir as fixtureTmpdir } from "node:os";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
-import { createDatabase } from "../../db.js";
+import { createFreshTestDatabase } from "../../testing/fresh-database.js";
 import { MIGRATIONS } from "../../data/migrations.js";
 import { upsertDocuments } from "../../data/repositories/DocumentRepository.js";
 import {
@@ -71,8 +73,8 @@ describe("fetchDateExtractionBatch reads a bounded batch", () => {
   let dbPath: string;
 
   beforeEach(() => {
-    dbPath = `/tmp/omnesis-test-${randomUUID()}.db`;
-    db = createDatabase(dbPath);
+    dbPath = fixtureJoin(fixtureTmpdir(), `omnesis-test-${randomUUID()}.db`);
+    db = createFreshTestDatabase(dbPath);
     upsertDocuments(
       db,
       Array.from({ length: 240 }, (_, n) => inventedDoc(n)),

@@ -116,6 +116,8 @@ export type IndexerInit = {
   indexerBetweenPageSleepMs: number;
   /** Catch-up pacing for a backlogged scan. See `indexer.catchUp`. */
   indexerCatchUp: IndexerCatchUpSettings;
+  /** Keyword-index rebuild pacing. See `indexer.lexicalRebuild`. */
+  lexicalRebuild: { batchSize: number; pauseMs: number };
   /** Whether to run the heavy reindexMissing scan once at boot. */
   reindexMissingAtBoot: boolean;
   /** Chunker max chunk length, chars. See `indexer.chunker.chunkSize`. */
@@ -136,6 +138,7 @@ export type IndexerInit = {
    * `gateway.minFreeDiskMb` (default 500).
    */
   minFreeDiskMb: number;
+  storagePressure?: { blocked: boolean; validUntil: number };
   /**
    * Per-model retrieval encoding: none | text-prefix | api-param.
    * Resolved at boot from `search.embedderPrefixes.enabled` × the family /
@@ -149,6 +152,11 @@ export type IndexerInit = {
   usearchBackfillPageSize?: number;
   /** Optional cold-rebuild checkpoint interval, ms; production uses the write handle default. */
   usearchCheckpointIntervalMs?: number;
+  /**
+   * Test seam: one Int32 cell. While it is non-zero the cold rebuild waits at
+   * its next page boundary, still serving messages. Production leaves it unset.
+   */
+  usearchBackfillHold?: SharedArrayBuffer;
   /**
    * The gateway's memory budget (see `memory-budget.ts`). The worker holds the
    * HNSW graph in memory only while it fits; absent, nothing is checked.
@@ -179,7 +187,7 @@ export type MainToIndexer =
   | {
       type: "deleteDocumentIndexBatch";
       id: number;
-      documentId: string;
+      documentId: string | readonly string[];
       limit: number;
       sourceDeleted: boolean;
     }
@@ -191,6 +199,7 @@ export type MainToIndexer =
   // (the scheduler's admission control is engaged). Sent on change only. The
   // scan returns to its configured pace while it is true.
   | { type: "pressure"; userActive: boolean }
+  | { type: "storagePressure"; blocked: boolean; validUntil: number }
   // Hot-reload of per-source maxAge map. Sent on every config.changed where
   // dataRetention or sources.<id>.maxAge moved. Worker swaps the map atomically.
   | { type: "updateCutoffs"; cutoffs: IndexerCutoffMap }
@@ -210,6 +219,10 @@ export type MainToIndexer =
   // save can't be cut short by the 5s dispose ack — otherwise the next boot
   // rebuilds (~18 min) instead of restoring from the sidecar / plaintext file.
   | { type: "flushSave"; id: number }
+  // Make the backfilled keyword-index build of `version` the active index (see
+  // indexer/lexical-index-store.ts). The main thread sends it once its in-memory
+  // index of that version is ready; the worker runs it between its other jobs.
+  | { type: "lexicalSwitch"; id: number; version: number }
   | { type: "shutdown" };
 
 /** Stable IDs for the worker-hosted background jobs surfaced to /admin/background-jobs. */
@@ -298,14 +311,26 @@ export type IndexerToMain =
   | { type: "pausedAck"; id: number }
   // Confirms a `flushSave` request: indexing is frozen, any in-flight cycle has
   // drained, and the HNSW graph has been saved to disk (stamping
-  // `usearch_saved_seq`). `ok` is false if the save itself threw (the gateway
-  // then proceeds; the next boot rebuilds, fail-safe).
+  // `usearch_saved_seq`). `ok` is false if no graph is held in memory or the save
+  // threw (the gateway then proceeds; the next boot rebuilds or reopens what is on
+  // disk, fail-safe).
   | { type: "flushSaveComplete"; id: number; ok: boolean }
+  // A keyword-index build of `version` has copied every chunk and waits for
+  // the switch. Sent each time the worker finds one waiting, so a main thread
+  // that missed it (restarted, or busy) hears it again.
+  | { type: "lexicalBackfilled"; version: number }
+  // Answer to `lexicalSwitch`: whether the build was switched in (false when it
+  // was superseded meanwhile), or why it failed.
+  | { type: "lexicalSwitchResult"; id: number; switched: boolean; error?: string }
   | IndexerJobUpdate
   // Whether the HNSW graph is being built, serving, or released for lack of
   // memory (semantic search degraded, keyword search only).
   | ({ type: "vectorIndex" } & SemanticSearchStatus)
-  | { type: "shutdownComplete" }
+  | {
+      type: "shutdownComplete";
+      /** The thread still holds a local model it cannot free; keep it alive (see `llama-models.ts`). */
+      keepThread?: boolean;
+    }
   | {
       /**
        * Boot-phase progress. Covers model weight loading (from
@@ -420,6 +445,7 @@ export type IoInit = {
    * the workers start.
    */
   watchJournal?: { path: string; keyHex?: string };
+  indexStore?: { path: string; keyHex?: string };
 };
 
 // Compute call/result reuse the writer's shapes: same dispatch envelope
@@ -503,4 +529,8 @@ export type BuildEmbedderToMain =
   | { type: "embedError"; id: number; error: string }
   | { type: "embedQueryResult"; id: number; vector: number[] }
   | { type: "embedQueryError"; id: number; error: string }
-  | { type: "shutdownComplete" };
+  | {
+      type: "shutdownComplete";
+      /** The thread still holds a local model it cannot free; keep it alive (see `llama-models.ts`). */
+      keepThread?: boolean;
+    };

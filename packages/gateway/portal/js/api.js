@@ -47,7 +47,9 @@ function resetSessionExpired() {
  * custom error-message extraction) that opt out of the consolidated
  * helper.
  */
-export async function apiFetch(input, init = {}) {
+export async function apiFetch(input, options = {}) {
+  // `stepUpAnnounced`: the button already said it asks for the passkey, so no extra sheet before it.
+  const { stepUpAnnounced = false, ...init } = options;
   const method = String(init.method || "GET").toUpperCase();
   const unsafe = !["GET", "HEAD", "OPTIONS"].includes(method);
   const headers = { "Content-Type": "application/json", ...(init.headers || {}) };
@@ -61,7 +63,78 @@ export async function apiFetch(input, init = {}) {
   };
   const res = await fetch(input, merged);
   if (res.status === 401) fireSessionExpired();
+  if ((res.status === 428 || res.status === 403) && unsafe && isSameOriginInput(input))
+    return stepUpAndRetry(input, init, res, headers, stepUpAnnounced);
   return res;
+}
+
+// What a person reads when a step-up can't go ahead. Never the gateway's own wording.
+const STEP_UP_REFUSED =
+  "That passkey can't approve changes here. Use the passkey you set up for this gateway.";
+const SECURITY_LOCK =
+  "Security lock is on. This change can only be made on the computer running Omnesis right now.";
+const STEP_UP_UNAVAILABLE_HERE =
+  "Passkeys can't be used on this gateway right now. Make this change on the computer running Omnesis.";
+const STEP_UP_CANCELLED = "Nothing changed.";
+
+/** A step-up error a page shows as it is (`stepUp`), whatever error codes it otherwise maps. */
+function stepUpError(GatewayPasskeyError, message) {
+  return Object.assign(new GatewayPasskeyError(message), { stepUp: true });
+}
+
+/**
+ * Some administrative actions need the owner's passkey on this gateway's page first (a
+ * "step-up", see packages/gateway/src/http/step-up.ts). The gateway says so with 428
+ * `STEP_UP_REQUIRED`; this runs the passkey prompt for that one request and sends it again,
+ * once. While no step-up can start it answers 403 `STEP_UP_UNAVAILABLE`, which becomes an error
+ * a person can act on. Any other answer goes back to the caller unchanged.
+ *
+ * Unless the button already said so (`announced`), a small sheet says why the passkey prompt is coming
+ * before the browser asks. The sheet only explains: the step-up itself stays bound to this one
+ * request, as the gateway issues it.
+ */
+async function stepUpAndRetry(input, init, res, headers, announced = false) {
+  if (Object.keys(headers).some((name) => name.toLowerCase() === "x-omnesis-step-up")) return res;
+  let refusal;
+  try {
+    refusal = await res.clone().json();
+  } catch {
+    return res;
+  }
+  if (refusal?.code === "STEP_UP_UNAVAILABLE") {
+    const { GatewayPasskeyError } = await import("./lib/gateway-passkey.js");
+    throw stepUpError(
+      GatewayPasskeyError,
+      refusal.detail?.reason === "security-lock" ? SECURITY_LOCK : STEP_UP_UNAVAILABLE_HERE,
+    );
+  }
+  if (res.status !== 428 || refusal?.code !== "STEP_UP_REQUIRED") return res;
+  const { stepUp, STEP_UP_HEADER, GatewayPasskeyError } = await import("./lib/gateway-passkey.js");
+  if (!announced) {
+    const { confirmStepUp } = await import("./lib/step-up-sheet.js");
+    if (!(await confirmStepUp({ signal: init.signal })))
+      throw stepUpError(GatewayPasskeyError, STEP_UP_CANCELLED);
+  }
+  let stepUpId;
+  try {
+    stepUpId = await stepUp(refusal.detail, {
+      post: async (path, body, signal) => {
+        const response = await apiFetch(path, {
+          method: "POST",
+          body: JSON.stringify(body),
+          ...(signal ? { signal } : {}),
+        });
+        if (path === "/admin/step-up" && response.status === 403)
+          throw stepUpError(GatewayPasskeyError, STEP_UP_REFUSED);
+        return response;
+      },
+      ...(init.signal ? { signal: init.signal } : {}),
+    });
+  } catch (error) {
+    if (error instanceof GatewayPasskeyError) error.stepUp = true;
+    throw error;
+  }
+  return apiFetch(input, { ...init, headers: { ...(init.headers || {}), [STEP_UP_HEADER]: stepUpId } });
 }
 
 function isSameOriginInput(input) {
@@ -84,13 +157,19 @@ export async function checkSession() {
   // expected on first paint, not a session that just expired. Use raw
   // fetch so we don't trip the session-expired event before the user
   // has even logged in.
-  const res = await fetch("/portal/api/session", { credentials: "same-origin" });
-  const data = await res.json();
-  _authenticated = data.authenticated;
-  _scope = data.scope ?? null;
-  _csrfToken = data.authenticated ? (data.csrfToken ?? null) : null;
-  if (data.authenticated) resetSessionExpired();
-  return data;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 10_000);
+  try {
+    const res = await fetch("/portal/api/session", { credentials: "same-origin", signal: controller.signal });
+    const data = await res.json();
+    _authenticated = data.authenticated;
+    _scope = data.scope ?? null;
+    _csrfToken = data.authenticated ? (data.csrfToken ?? null) : null;
+    if (data.authenticated) resetSessionExpired();
+    return data;
+  } finally {
+    clearTimeout(timeout);
+  }
 }
 
 /**
@@ -181,6 +260,7 @@ const fetchOpts = (init = {}) => ({ credentials: "same-origin", ...init });
 async function request(method, path, opts = {}) {
   const init = {
     method,
+    ...(opts.signal ? { signal: opts.signal } : {}),
     ...(opts.cache ? { cache: opts.cache } : {}),
     headers:
       opts.body !== undefined || (opts.csrf && _csrfToken)
@@ -189,7 +269,8 @@ async function request(method, path, opts = {}) {
             ...(opts.csrf && _csrfToken ? { "X-Omnesis-CSRF": _csrfToken } : {}),
           }
         : undefined,
-    body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+    // A FormData body sets its own multipart Content-Type, boundary included.
+    body: opts.form ?? (opts.body !== undefined ? JSON.stringify(opts.body) : undefined),
   };
   let url = path;
   if (opts.query) {
@@ -280,6 +361,9 @@ export const searchAgentContext = (text, limit = 30) =>
  * anchor the help reads "from:alice@example.com" forever, which the
  * user explicitly didn't want.
  */
+export const getLab = () => request("GET", "/admin/lab");
+export const setLabFeature = (id, enabled) => request("PUT", `/admin/lab/${encodeURIComponent(id)}`, { body: { enabled } });
+
 export const getStatus = () => request("GET", "/status");
 
 export const getDocument = (id) => request("GET", `/documents/${encodeURIComponent(id)}`);
@@ -695,7 +779,7 @@ export const getBackgroundJobs = () => request("GET", "/admin/background-jobs");
  */
 export const getDoctorReport = () => request("GET", "/admin/doctor");
 
-// --- Cognition (read-only Cognition Steward debug surface) ---
+// --- Cognition (read-only Brain debug surface) ---
 // Every one of these is a GET against the `/admin/brain/*` read surface —
 // the Cognition debug tab is strictly read-only, so there is no mutating
 // counterpart here (no dismiss/wipe). All 404 unless the Brain is active
@@ -830,8 +914,8 @@ export const getCalendarItem = (id, timeZone) =>
 // that shape so view code can always destructure `.items` regardless
 // of which endpoint it consumes.
 
-export async function listDevices() {
-  const data = await request("GET", "/admin/devices");
+export async function listDevices(signal) {
+  const data = await request("GET", "/admin/devices", { signal });
   return { items: data.items ?? data.devices ?? [], pageInfo: data.pageInfo };
 }
 
@@ -890,10 +974,17 @@ export const revokeDevice = (deviceId, impactFingerprint) => {
   );
 };
 
-// Permanent delete of a revoked device's row. The gateway refuses while the
-// device still hosts sources.
-export const forgetDevice = (deviceId) =>
-  request("DELETE", `/admin/devices/${encodeURIComponent(deviceId)}?forget=true`).then(() => true);
+/** Review the source history affected by permanently forgetting a device. */
+export const getDeviceForgetImpact = (deviceId) =>
+  request("GET", `/admin/devices/${encodeURIComponent(deviceId)}/forget-impact`);
+
+/** Forget a device, applying the explicitly reviewed history choice when supplied. */
+export const forgetDevice = (deviceId, options = {}) => {
+  const query = new URLSearchParams({ forget: "true" });
+  if (options.data) query.set("data", options.data);
+  if (options.impactFingerprint) query.set("impactFingerprint", options.impactFingerprint);
+  return request("DELETE", `/admin/devices/${encodeURIComponent(deviceId)}?${query}`).then(() => true);
+};
 
 /** Withdraw one phone's relay consent and invalidate its opaque relay credential. */
 export const withdrawRelayPushConsent = (deviceId) =>
@@ -909,7 +1000,7 @@ export const withdrawRelayPushConsent = (deviceId) =>
 export const fleetUpdateTarget = () => request("GET", "/admin/fleet/target");
 
 /** Read the latest per-device health-check state and completed reports. */
-export const getFleetDoctor = () => request("GET", "/admin/fleet/doctor");
+export const getFleetDoctor = (signal) => request("GET", "/admin/fleet/doctor", { signal });
 
 /**
  * Ask every applicable device, or an explicit subset, to run its local
@@ -940,8 +1031,9 @@ export const getHostFleetUpdate = () =>
 export const startHostFleetUpdate = (planId) =>
   request("POST", "/admin/fleet/host-update", { body: { planId } });
 
-export async function listTokens(deviceId) {
+export async function listTokens(deviceId, signal) {
   const data = await request("GET", "/admin/tokens", {
+    signal,
     query: deviceId ? { deviceId } : undefined,
   });
   return { items: data.items ?? data.tokens ?? [], pageInfo: data.pageInfo };
@@ -955,6 +1047,10 @@ export const revokeTokenById = (id) =>
 /** Every connection an agent holds on this gateway, with the access levels they can share. */
 export const getAccessOverview = () =>
   request("GET", "/admin/access", { cache: "no-store" });
+
+/** Only the agent access requests waiting for the owner, light enough to read from every page. */
+export const getPendingAccessRequests = () =>
+  request("GET", "/portal/api/access/pending", { cache: "no-store" });
 
 /**
  * Resolve the short code shown by an MCP client's authorization window: the
@@ -1084,11 +1180,11 @@ export const getSourceRecent = (sourceId, limit = 25, cursor) =>
 
 // --- Sources (gateway admin API + sync status) ---
 
-export async function getAdminSources() {
+export async function getAdminSources(signal) {
   // The canonical Page<T> shape — { items, pageInfo } — plus `pendingRemovals`,
   // the sources that have been removed but whose data is still being deleted.
   // Those have no `sources` row left to appear in `items`.
-  const data = await request("GET", "/admin/sources");
+  const data = await request("GET", "/admin/sources", { signal });
   return {
     items: data.items ?? data.sources ?? [],
     pageInfo: data.pageInfo,
@@ -1096,9 +1192,9 @@ export async function getAdminSources() {
     internalSources: data.internalSources ?? [],
   };
 }
-export const getAdminSyncStatus = () => request("GET", "/admin/sync/status");
-export const getOverallStatus = () => request("GET", "/status");
-export const getIndexStats = () => request("GET", "/index/stats");
+export const getAdminSyncStatus = (signal) => request("GET", "/admin/sync/status", { signal });
+export const getOverallStatus = (signal) => request("GET", "/status", { signal });
+export const getIndexStats = (signal) => request("GET", "/index/stats", { signal });
 
 /**
  * Trigger a sync. A source one device syncs answers
@@ -1155,19 +1251,22 @@ export const getSourceWatermark = (sourceId) =>
   request("GET", "/admin/watermarks", { query: { sourceId } });
 
 /**
- * Wipe a source's data and sync it again from scratch. Without `deviceId`
- * every document of the source goes; with one, only what that device holds —
- * its documents, analytics rows and cursor on a partitioned source, just its
- * cursor on a replicated one (siblings are untouched either way). Answers
- * `{ ok, scope: "source" | "stream" | "cursor", deviceIds }` — `scope` is what
- * was wiped, `deviceIds` the devices the sync command reached (empty when
- * none is online; the sync then waits for one). A refusal's `code` is
- * DEVICE_NOT_MEMBER or RESYNC_NOT_PER_DEVICE (a per-device resync on a
- * source whose mode has no per-device cursor).
+ * Resync a source. `mode` is "in-place" — nothing is deleted, the source is
+ * read again and each item updates the record it already has — or
+ * "from-scratch", which deletes what the source ingested first. With
+ * `deviceId`, only that device is resynced: its own stream on a partitioned
+ * source, its cursor on a replicated one (always in place — its records are
+ * shared; siblings are untouched either way). Answers
+ * `{ ok, mode, scope: "source" | "stream" | "cursor", deviceIds, … }` —
+ * `mode` is what was applied, `scope` the slice it applied to, `deviceIds`
+ * the devices the sync command reached (empty when none is online; the sync
+ * then waits for one). A refusal's `code` is DEVICE_NOT_MEMBER,
+ * RESYNC_NOT_PER_DEVICE (a per-device resync on a source whose mode has no
+ * per-device cursor) or RESYNC_PUSH_ONLY.
  */
-export const resyncSource = (sourceId, deviceId) =>
+export const resyncSource = (sourceId, { deviceId, mode }) =>
   request("POST", `/admin/sources/${encodeURIComponent(sourceId)}/resync`, {
-    body: deviceId ? { deviceId } : {},
+    body: deviceId ? { deviceId, mode } : { mode },
   });
 
 export const removeAdminSource = (sourceId) =>
@@ -1191,7 +1290,7 @@ export const resumeSource = (sourceId) =>
  * so the Add Source modal can route the selection to the right collector when
  * more than one advertises the same descriptor.
  */
-export const getSourceDescriptorsUnion = () => request("GET", "/admin/source-descriptors");
+export const getSourceDescriptorsUnion = (signal) => request("GET", "/admin/source-descriptors", { signal });
 
 export const getSourcesSnapshot = (deviceId) =>
   request("GET", "/admin/sources/snapshot", { query: deviceId ? { deviceId } : undefined });
@@ -1222,6 +1321,7 @@ export const addSource = ({ deviceId, descriptorId, accountIds, params }) =>
 // --- Config (unified omnesis.json) ---
 
 export const getAdminConfig = () => request("GET", "/admin/config");
+export const getTelemetryStatus = () => request("GET", "/admin/telemetry");
 
 /**
  * Returns the raw text body, not JSON — the config view feeds this
@@ -1695,15 +1795,6 @@ export const rebuildIndex = (mode = "graceful") =>
 export const assignCapability = (role, assignment) =>
   patchAdminConfig({ inference: { assignments: { [role]: assignment } } });
 
-export const addHttpBackend = (key, url, apiKey, apiPathPrefix, allowRemoteInference = false) => {
-  const cfg = { type: "http", url };
-  if (apiKey) cfg.apiKey = apiKey;
-  if (apiPathPrefix) cfg.apiPathPrefix = apiPathPrefix;
-  const inference = { backends: { [key]: cfg } };
-  if (allowRemoteInference) inference.allowRemoteInference = true;
-  return patchAdminConfig({ inference });
-};
-
 export const removeHttpBackend = (key) =>
   patchAdminConfig({ inference: { backends: { [key]: null } } });
 
@@ -1717,6 +1808,41 @@ export const verifyBackendModel = (key, model, role, force = false) =>
   request("POST", `/admin/inference/backends/${encodeURIComponent(key)}/verify`, {
     body: { model, role, force },
   });
+
+// --- Decision model setup ---
+// A backend's decision API is saved and assigned with one PATCH /admin/config
+// (see lib/backend-setup.js); these routes check it.
+
+/** Models a saved backend's local decision server lists: `{ok, models, listed, reason?}`. */
+export const probeBackendDecisionModels = (key) =>
+  request("POST", `/admin/inference/backends/${encodeURIComponent(key)}/decision/probe`);
+
+/**
+ * Models a decision server not saved yet lists, for the setup forms:
+ * `{url, auth?, apiKey?, protocol?, preset?, backendKey?}` → the same shape as
+ * above. `backendKey` sends that saved backend's key when no key is typed. The
+ * gateway applies its cloud-inference policy, so an off-host URL is refused
+ * unless cloud inference is allowed.
+ */
+export const probeDecisionEndpoint = ({ url, auth, apiKey, protocol, preset, backendKey }) =>
+  request("POST", "/admin/inference/decision/probe", {
+    body: {
+      url,
+      ...(auth ? { auth } : {}),
+      ...(apiKey ? { apiKey } : {}),
+      ...(protocol ? { protocol } : {}),
+      ...(preset ? { preset } : {}),
+      ...(backendKey ? { backendKey } : {}),
+    },
+  });
+
+/** One test decision: `{ok, answeredBy?, latencyMs?, status?, reason?}`. */
+export const verifyBackendDecision = (key, model) =>
+  request("POST", `/admin/inference/backends/${encodeURIComponent(key)}/decision/verify`, { body: { model } });
+
+/** The same test decision, on TypeSafe. */
+export const verifyTypeSafeDecision = (model) =>
+  request("POST", "/admin/inference/typesafe/verify", { body: { model } });
 
 export const refreshCodexBackend = () =>
   request("POST", "/admin/inference/codex/refresh");
@@ -1760,3 +1886,102 @@ export const getKnowledgeLibraryRetirement = (id) => request("GET", `/admin/brai
 export const getKnowledgeNodeDecisions = (id) => request("GET", `/admin/brain/knowledge/${encodeURIComponent(id)}/decisions`);
 
 export const getKnowledgePendingWork = (query = {}) => request("GET", "/admin/brain/knowledge/pending-work", { query });
+
+// Storage controls share portal authentication, CSRF, and error handling.
+export const getStorage = () => request("GET", "/admin/storage", { cache: "no-store" });
+export const setStoragePolicy = (policy) => request("PATCH", "/admin/storage/policy", { body: policy });
+export const startStorageTrim = (sourceId, before) => request("POST", "/admin/storage/trim/jobs", { body: { sourceId, before } });
+export const setStorageRetention = (sourceId, maxAgeDays) => request("PATCH", "/admin/storage/retention", { body: { sourceId, maxAgeDays } });
+export const refreshStorage = () => request("POST", "/admin/storage/refresh", { body: {} });
+export const getStorageCleanupJobs = () => request("GET", "/admin/storage/cleanup/jobs", { cache: "no-store" });
+export const startStorageCleanup = (body) => request("POST", "/admin/storage/cleanup/jobs", { body });
+export const cancelStorageCleanup = (id) => request("POST", `/admin/storage/cleanup/jobs/${encodeURIComponent(id)}/cancel`, { body: {} });
+
+// --- Recorded conversations (experimental) ---
+// A phone on the table records a conversation and the gateway transcribes it.
+// Every route 404s when experimental mode is off.
+
+const recordingPath = (id) => `/recordings/${encodeURIComponent(id)}`;
+
+/** The most recent recordings, newest first: `{ recordings }`. */
+export const listRecordings = (limit = 100) => request("GET", "/recordings", { query: { limit } });
+
+/** One recording as the list shows it, with its chunks: `{ recording, chunks }`. */
+export const getRecordingChunks = (id) => request("GET", `${recordingPath(id)}/chunks`);
+
+/**
+ * A recording's speakers, with how long each spoke and what they said first,
+ * and the people present without a turn: `{ speakers, participants }`.
+ */
+export const getRecordingSpeakers = (id) => request("GET", `${recordingPath(id)}/speakers`);
+
+/**
+ * Say who speaker `speaker` is: `{ self: true }`, `{ personId }`, `{ name }`
+ * or `{ clear: true }`. Answers the session's speakers after the change.
+ */
+export const setRecordingSpeaker = (id, speaker, mapping) =>
+  request("PUT", `${recordingPath(id)}/speakers/${encodeURIComponent(String(speaker))}`, {
+    body: mapping,
+  });
+
+/** Add someone present without a turn: `{ personId }` or `{ name }`. Answers `{ participants }`. */
+export const addRecordingParticipant = (id, participant) =>
+  request("POST", `${recordingPath(id)}/participants`, { body: participant });
+
+/** Remove a participant by its key. Answers `{ participants }`. */
+export const removeRecordingParticipant = (id, key) =>
+  request("DELETE", `${recordingPath(id)}/participants/${encodeURIComponent(key)}`);
+
+/** Delete a recording with its chunks, any kept audio, and its document. */
+export const deleteRecording = (id) => request("DELETE", recordingPath(id));
+
+/** A chunk's kept audio as a Blob; throws with `status` 404 when none is kept. */
+export async function getRecordingChunkAudio(id, seq) {
+  const res = await request("GET", `${recordingPath(id)}/chunks/${encodeURIComponent(String(seq))}/audio`, {
+    raw: true,
+  });
+  return res.blob();
+}
+
+/**
+ * Who likely took part in a recording and what it was, from the owner's
+ * calendar and names heard in it: `{ suggestions }`. Nothing is applied. With
+ * `conversation`, for that conversation of a split all-day recording.
+ */
+export const getRecordingSuggestions = (id, conversation) =>
+  request("GET", `${recordingPath(id)}/suggestions`, {
+    ...(conversation === undefined ? {} : { query: { conversation } }),
+  });
+
+/** Stop offering one suggestion for a recording. */
+export const dismissRecordingSuggestion = (id, key) =>
+  request("POST", `${recordingPath(id)}/suggestions/dismiss`, { body: { key } });
+
+/** Give a recording the owner's title; null goes back to the date-based one. Answers its summary. */
+export const setRecordingTitle = (id, title) =>
+  request("PUT", `${recordingPath(id)}/title`, { body: { title } });
+
+/**
+ * The owner's enrolled voice: `{ setting, ready, minSpeechMs, profile }`,
+ * `profile` null until one is enrolled.
+ */
+export const getSelfVoice = () => request("GET", "/recordings/self-voice", { cache: "no-store" });
+
+/** Enrol the owner's voice from a clip of them reading aloud; answers the new status. */
+export function enrollSelfVoice(audio, filename = "voice") {
+  const form = new FormData();
+  form.set("audio", audio, filename);
+  return request("PUT", "/recordings/self-voice", { form });
+}
+
+/** Delete the owner's enrolled voice. */
+export const deleteSelfVoice = () => request("DELETE", "/recordings/self-voice");
+
+/**
+ * Give conversation `n` of a split all-day recording the owner's title; null
+ * goes back to the time-based one. Answers the recording's summary.
+ */
+export const setRecordingConversationTitle = (id, n, title) =>
+  request("PUT", `${recordingPath(id)}/conversations/${encodeURIComponent(String(n))}/title`, {
+    body: { title },
+  });

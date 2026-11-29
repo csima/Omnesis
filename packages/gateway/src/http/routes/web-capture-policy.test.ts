@@ -13,6 +13,8 @@
 
 import { existsSync, rmSync, unlinkSync } from "node:fs";
 import { randomUUID } from "node:crypto";
+import { join as fixtureJoin } from "node:path";
+import { tmpdir as fixtureTmpdir } from "node:os";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import {
   DEFAULT_WEB_CAPTURE_RULES,
@@ -21,7 +23,7 @@ import {
 } from "@omnesis/provider-web/capture-policy";
 import { SCOPE_ADMIN, SCOPE_READ, SCOPE_WRITE_ALL, SourceType, writeScope } from "@omnesis/types";
 import { SourceId, type Scope } from "@omnesis/types";
-import { createDatabase } from "../../db.js";
+import { createFreshTestDatabase } from "../../testing/fresh-database.js";
 import { createServer } from "../../server.js";
 import { DocumentPreviewStore } from "../../previews/store.js";
 import { AnalyticsDb } from "../../analytics-db.js";
@@ -107,9 +109,12 @@ function webDocUrls(): string[] {
 }
 
 beforeEach(async () => {
-  dbPath = `/tmp/omnesis-capture-policy-test-${randomUUID()}.db`;
-  analyticsPath = `/tmp/omnesis-capture-policy-test-${randomUUID()}.duckdb`;
-  db = createDatabase(dbPath);
+  dbPath = fixtureJoin(fixtureTmpdir(), `omnesis-capture-policy-test-${randomUUID()}.db`);
+  analyticsPath = fixtureJoin(
+    fixtureTmpdir(),
+    `omnesis-capture-policy-test-${randomUUID()}.duckdb`,
+  );
+  db = createFreshTestDatabase(dbPath);
   analyticsDb = new AnalyticsDb(analyticsPath);
   await analyticsDb.open();
   previewPath = `/tmp/omnesis-capture-policy-test-${randomUUID()}.previews.db`;

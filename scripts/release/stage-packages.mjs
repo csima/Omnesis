@@ -28,6 +28,7 @@ import {
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { transformManifest } from "./transform-manifest.mjs";
+import { telemetryBuildCommit } from "./telemetry-build.mjs";
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 
@@ -37,12 +38,17 @@ const EXCLUDED = new Set();
 
 /** Per-package runtime assets to copy in addition to dist/. */
 const EXTRA_ASSETS = {
+  "@omnesis/cloud-relay": [{ from: "src/account-browser.js", to: "dist/account-browser.js" }],
   "@omnesis/agent-integration": [
+    // Canonical builtin-only helpers keep the standalone runtime manifest
+    // independent of other Omnesis packages.
+    { from: "../platform/dist", to: "dist/private-platform" },
     { from: "openclaw-entry.mjs", to: "openclaw-entry.mjs" },
     { from: "openclaw.plugin.json", to: "openclaw.plugin.json" },
     { from: "hermes/__init__.py", to: "hermes/__init__.py" },
     { from: "hermes/adapter.py", to: "hermes/adapter.py" },
     { from: "hermes/plugin.yaml", to: "hermes/plugin.yaml" },
+    { from: "hermes/windows-files.mjs", to: "hermes/windows-files.mjs" },
   ],
   "@omnesis/gateway": [
     { from: "portal", to: "portal" },
@@ -229,6 +235,14 @@ export function stagePackage({ dir, pkg }, outBase, opts = {}) {
     filter: (src) => !TEST_FILE.test(relative(distDir, src)),
   });
 
+  if (pkg.name === "@omnesis/gateway") {
+    writeFileSync(
+      join(stageDir, "dist", "telemetry-build.json"),
+      JSON.stringify({ gitCommit: telemetryBuildCommit(repoRoot, { allowArchiveProof: true }) }) +
+        "\n",
+    );
+  }
+
   for (const asset of runtimeAssetsFor(pkg.name)) {
     const assetSource = join(srcDir, asset.from);
     mkdirSync(dirname(join(stageDir, asset.to)), { recursive: true });
@@ -247,7 +261,7 @@ export function stagePackage({ dir, pkg }, outBase, opts = {}) {
   return stageDir;
 }
 
-const isEntrypoint = process.argv[1] === fileURLToPath(import.meta.url);
+const isEntrypoint = import.meta.main;
 if (isEntrypoint) {
   const outFlag = process.argv.indexOf("--out");
   const outBase = outFlag !== -1 ? process.argv[outFlag + 1] : join(repoRoot, "release", "staging");

@@ -3,17 +3,130 @@
 
 import { execFile } from "node:child_process";
 import { createServer, type Server } from "node:http";
+import { createRequire } from "node:module";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { runCommand } from "citty";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, test, vi } from "vitest";
+import { resolveToken } from "@omnesis/core";
+import { buildCliFx, gatewayJson, withSpinner, EXIT_AUTH, EXIT_USER_ERROR } from "../utils.js";
 import { DEFAULT_REQUEST_TIMEOUT_S, parseRequestTimeoutMs } from "./sql.js";
+import { statusCommand } from "./status.js";
+import { renderStatus } from "./status-render.js";
 import type { AddressInfo } from "node:net";
+
+vi.mock("@omnesis/core", async (original) => ({
+  ...(await original<typeof import("@omnesis/core")>()),
+  resolveToken: vi.fn(),
+}));
+vi.mock("../utils.js", async (original) => ({
+  ...(await original<typeof import("../utils.js")>()),
+  gatewayJson: vi.fn(),
+  buildCliFx: vi.fn(),
+  withSpinner: vi.fn(async (_label: string, operation: () => Promise<unknown>) => operation()),
+  missingTokenMessage: vi.fn(() => "Invented admin token is missing"),
+}));
+vi.mock("./status-render.js", () => ({ renderStatus: vi.fn() }));
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  vi.mocked(resolveToken).mockReturnValue("invented-admin-token");
+  vi.mocked(gatewayJson).mockImplementation(async (path) => {
+    const responses: Record<string, unknown> = {
+      "/admin/sources": {
+        items: [{ id: "invented:fixture", type: "invented", accountId: "fixture", config: {} }],
+      },
+      "/admin/sync/status": { items: [{ sourceId: "invented:fixture", state: "idle" }] },
+      "/status": { dbSizeBytes: 4096, diskUsage: { totalBytes: 8192 } },
+      "/index/stats": null,
+      "/analytics/catalog": { tables: [] },
+      "/admin/source-descriptors": { items: [{ id: "invented", unitName: "items" }] },
+      "/admin/process-vitals?window=60": null,
+      "/health": { version: "1.2.3" },
+      "/admin/devices": { items: [] },
+      "/documents/stats": { stats: {} },
+    };
+    if (!(path in responses)) throw new Error("Unexpected gateway request");
+    return responses[path] as never;
+  });
+});
+afterEach(() => vi.restoreAllMocks());
+
+test("--json prints one complete status object without terminal rendering or FX requests", async () => {
+  const output = vi.spyOn(process.stdout, "write").mockReturnValue(true);
+  await runCommand(statusCommand, { rawArgs: ["--json"] });
+  expect(output).toHaveBeenCalledTimes(1);
+  const serialized = String(output.mock.calls[0]![0]);
+  const data = JSON.parse(serialized);
+  expect(data).toMatchObject({
+    dbSizeBytes: 4096,
+    diskUsageBytes: 8192,
+    gatewayVersion: "1.2.3",
+    statuses: [{ sourceId: "invented:fixture", state: "idle", unitName: "items" }],
+  });
+  expect(Number.isFinite(Date.parse(data.timestamp))).toBe(true);
+  expect(serialized).toMatch(/\n$/);
+  expect(serialized).not.toContain("\u001b");
+  expect(renderStatus).not.toHaveBeenCalled();
+  expect(buildCliFx).not.toHaveBeenCalled();
+  expect(withSpinner).not.toHaveBeenCalled();
+});
+
+test("human status retains the spinner, FX and renderer path", async () => {
+  const output = vi.spyOn(process.stdout, "write").mockReturnValue(true);
+  await runCommand(statusCommand, { rawArgs: [] });
+  expect(withSpinner).toHaveBeenCalledTimes(1);
+  expect(buildCliFx).toHaveBeenCalledTimes(1);
+  expect(renderStatus).toHaveBeenCalledWith(
+    expect.objectContaining({ gatewayVersion: "1.2.3" }),
+    undefined,
+  );
+  expect(output).not.toHaveBeenCalled();
+});
+
+test("--json preserves the missing-token error without writing a JSON success", async () => {
+  vi.mocked(resolveToken).mockReturnValue(null);
+  const output = vi.spyOn(process.stdout, "write").mockReturnValue(true);
+  await expect(runCommand(statusCommand, { rawArgs: ["--json"] })).rejects.toMatchObject({
+    exitCode: EXIT_AUTH,
+  });
+  expect(output).not.toHaveBeenCalled();
+  expect(gatewayJson).not.toHaveBeenCalled();
+});
+
+test("--json keeps the existing partial-outage defaults machine readable", async () => {
+  vi.mocked(gatewayJson).mockRejectedValue(new TypeError("fetch failed"));
+  const output = vi.spyOn(process.stdout, "write").mockReturnValue(true);
+  await runCommand(statusCommand, { rawArgs: ["--json"] });
+  expect(JSON.parse(String(output.mock.calls[0]![0]))).toMatchObject({
+    statuses: [],
+    dbSizeBytes: null,
+    indexStats: null,
+    gatewayVersion: null,
+  });
+});
+
+test("--watch --json is refused before gateway calls or terminal side effects", async () => {
+  // An unfixed command must fail locally rather than opening a real watch socket.
+  vi.mocked(resolveToken).mockReturnValue(null);
+  const output = vi.spyOn(process.stdout, "write").mockReturnValue(true);
+  await expect(runCommand(statusCommand, { rawArgs: ["--watch", "--json"] })).rejects.toMatchObject(
+    {
+      exitCode: EXIT_USER_ERROR,
+      message: "--json cannot be combined with --watch",
+    },
+  );
+  expect(gatewayJson).not.toHaveBeenCalled();
+  expect(output).not.toHaveBeenCalled();
+  expect(withSpinner).not.toHaveBeenCalled();
+});
 
 const execFileAsync = promisify(execFile);
 const entry = fileURLToPath(new URL("../index.ts", import.meta.url));
+const loader = pathToFileURL(createRequire(import.meta.url).resolve("tsx")).href;
 
 /** Fictional gateway answering only what `omnesis status` reads. */
 const ROUTES: Record<string, unknown> = {
@@ -68,14 +181,18 @@ describe("omnesis status --json", () => {
   });
 
   it("prints the status payload as JSON and exits 0, not the text table", async () => {
-    const { stdout } = await execFileAsync("npx", ["tsx", entry, "status", "--json"], {
-      env: {
-        ...process.env,
-        OMNESIS_CONFIG_DIR: configDir,
-        OMNESIS_GATEWAY_URL: url,
-        OMNESIS_TOKEN: "fictional-test-token",
+    const { stdout } = await execFileAsync(
+      process.execPath,
+      ["--import", loader, entry, "status", "--json"],
+      {
+        env: {
+          ...process.env,
+          OMNESIS_CONFIG_DIR: configDir,
+          OMNESIS_GATEWAY_URL: url,
+          OMNESIS_TOKEN: "fictional-test-token",
+        },
       },
-    });
+    );
     const payload = JSON.parse(stdout) as {
       statuses: Array<{ sourceId: string; state: string }>;
       gatewayVersion: string | null;

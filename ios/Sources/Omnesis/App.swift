@@ -67,7 +67,13 @@ public struct OmnesisApp: App {
             // simulator (which the offscreen snapshot harness can't — it
             // reports zero safe area); `scroll-stress` drives the
             // scroll-to-bottom UI test. No-op unless the env var is set.
-            if ProcessInfo.processInfo.environment["DEMO_REALTIME_SCROLL"] == "1" {
+            if ProcessInfo.processInfo.environment["DEMO_HEALTHKIT_PROBE"] == "1" {
+                // Apple Health sync against the simulator's HealthKit store;
+                // driven by OmnesisHealthKitUITests.
+                HealthKitProbeRoot()
+            } else if let scenario = Self.cloudPairingDemoScenario {
+                cloudPairingDemoRoot(scenario)
+            } else if ProcessInfo.processInfo.environment["DEMO_REALTIME_SCROLL"] == "1" {
                 RealtimeScrollDemoSurface()
             } else if Self.settingsPreview {
                 settingsPreviewRoot
@@ -100,7 +106,7 @@ public struct OmnesisApp: App {
             switch phase {
             case .active:
                 WatchRelayReceiver.shared.retryComplicationCaptures()
-                Task { await store.onActive() }
+                Task { await store.onActiveThenRotateDeviceToken() }
             case .background:
                 Task { await store.onBackground() }
             default:
@@ -141,6 +147,7 @@ public struct OmnesisApp: App {
             }
         #if DEBUG
             .demoUIScale()
+            .automationTouchLog()
         #endif
     }
 
@@ -180,6 +187,23 @@ public struct OmnesisApp: App {
 
     static var settingsPreview: Bool {
         ProcessInfo.processInfo.environment["DEMO_SETTINGS_PREVIEW"] == "1"
+    }
+
+    static var cloudPairingDemoScenario: String? {
+        #if OMNESIS_REALTIME_VOICE && targetEnvironment(simulator)
+        CloudPairingDemoSurface.Scenario(rawValue: ProcessInfo.processInfo.environment["DEMO_CLOUD_PAIRING"] ?? "")?.rawValue
+        #else
+        nil
+        #endif
+    }
+
+    @ViewBuilder
+    private func cloudPairingDemoRoot(_ scenario: String) -> some View {
+        #if OMNESIS_REALTIME_VOICE && targetEnvironment(simulator)
+        if let mode = CloudPairingDemoSurface.Scenario(rawValue: scenario) { CloudPairingDemoSurface(scenario: mode) }
+        #else
+        EmptyView()
+        #endif
     }
 
     /// `DEMO_HOME_PREVIEW=attention` boots the whole home shell over a
@@ -534,7 +558,7 @@ public final class AppStore {
     // MARK: - Coordinators
 
     @ObservationIgnored
-    private let pairingCoord: PairingCoordinator
+    let pairingCoord: PairingCoordinator
     @ObservationIgnored
     private let syncCoord: SyncCoordinator
     @ObservationIgnored
@@ -819,6 +843,10 @@ public final class AppStore {
         adminCoord.wsConnected
     }
 
+    public var connectionPath: GatewayConnectionPath? {
+        adminCoord.connectionPath
+    }
+
     public var wsState: DeviceSocket.ConnectionState {
         adminCoord.wsState
     }
@@ -896,6 +924,18 @@ public final class AppStore {
     /// stays hidden by default.
     public var experimentalEnabled: Bool {
         adminCoord.statusSnapshot?.experimental ?? false
+    }
+
+    public var labAvailable: Bool {
+        statusSnapshot?.labAvailable == true
+    }
+
+    public var brainEnabled: Bool {
+        statusSnapshot?.brainEnabled == true
+    }
+
+    public var watchesEnabled: Bool {
+        statusSnapshot?.watchesEnabled == true
     }
 
     /// Whether the paired gateway runs in developer mode (`OMNESIS_DEV_MODE`).
@@ -981,9 +1021,9 @@ public final class AppStore {
     }
 
     /// Whether the paired gateway serves Tasks (`/status` → `tasks.available`).
-    /// Not an experimental surface: any gateway that serves it shows it.
+    /// The gateway advertises the effective Lab gate.
     public var tasksAvailable: Bool {
-        adminCoord.statusSnapshot?.tasks?.available == true
+        adminCoord.statusSnapshot?.tasksAvailable == true
     }
 
     /// Open tasks on today's page — the count on the drawer's Tasks entry.
@@ -1710,6 +1750,11 @@ public final class AppStore {
 
     // MARK: - Pairing (delegates to PairingCoordinator + orchestrates)
 
+    public func updateGatewayURL(_ url: URL) throws {
+        try pairingCoord.updateGatewayURL(url)
+        reload()
+    }
+
     public func reload() {
         pushRegistrationAttempts.invalidate()
         pushCallbackRequests.invalidate()
@@ -1720,7 +1765,7 @@ public final class AppStore {
         pushGatewayRegistrationFailure = nil
         relayPushConsentRequest = nil
         let state = pairingCoord.reload()
-        TaskWidgetAppBridge.configure(pairing: pairingCoord.pairing)
+        AppExtensionPairing.configure(pairing: pairingCoord.pairing)
         TranscriptionVocabularyCache.shared.configure(pairing: pairingCoord.pairing, enabled: false)
         if let pairing = pairingCoord.pairing, localSourceOwner.deviceId == nil {
             // A launch that finds a pairing and no recorded owner gives the pairing the local source state.
@@ -1813,7 +1858,7 @@ public final class AppStore {
         adminCoord.stopAdmin()
         agentCoord.teardown()
         NotificationClaimCredentials.clear()
-        TaskWidgetAppBridge.clear()
+        AppExtensionPairing.clear()
         clearPushRegistrationAfterPairingLoss()
         // Wipe the pending notes queue only once the pairing is
         // actually cleared — notes are user-authored content, and a
@@ -1849,12 +1894,16 @@ public final class AppStore {
     /// durable for the next foreground or process launch.
     func retryPendingDeviceRevocation() async {
         while let pending = pairingCoord.pendingRevocation() {
-            let session: URLSessionLike = if let revocationSession {
-                revocationSession
-            } else if pending.tlsMode == .pinnedLeaf, let fingerprint = pending.fingerprint {
-                PinnedSession(fingerprintHex: fingerprint, host: pending.url.host).session
-            } else {
-                URLSession.shared
+            let session: URLSessionLike
+            if let revocationSession { session = revocationSession } else {
+                let resolved = OmnesisURLSession.resolveSession(
+                    tlsMode: pending.tlsMode.rawValue,
+                    fingerprint: pending.fingerprint,
+                    host: pending.url.host,
+                    spkiFingerprint: pending.spkiFingerprint,
+                    directRoute: pending.directRoute
+                )
+                session = resolved === URLSession.shared ? resolved : GatewayOwnedSession(resolved)
             }
             do {
                 try await AdminClient(
@@ -1902,7 +1951,7 @@ public final class AppStore {
         guard pairingCoord.clear() else { return }
         phoneSetup.endForPairingLoss()
         NotificationClaimCredentials.clear()
-        TaskWidgetAppBridge.clear()
+        AppExtensionPairing.clear()
         clearPushRegistrationAfterPairingLoss()
         await syncCoord.tearDownCollector()
         PairingCoordinator.wipeBufferDirectory()
@@ -2160,16 +2209,13 @@ public final class AppStore {
         )
         backgroundDelivery = installer
         await installer.install { [weak self] in
-            // HealthKit counts the wake as handled when this returns, and iOS
-            // may suspend the app soon after, so it waits for the sync and
-            // its drain (or for the wake's time to run short).
-            await self?.handleHealthKitWake()
+            // Awaited, not fired and forgotten: HealthKit's observer
+            // completion runs when this returns, and iOS may suspend the
+            // app as soon as it does. Returns once the sync — upload
+            // included — has finished, or the wake is nearly out of time.
+            await self?.syncCoord.syncForObserverWake(sourceId: "apple-health:local")
         }
         #endif
-    }
-
-    private func handleHealthKitWake() async {
-        await syncCoord.handleHealthKitWake(sourceId: "apple-health:local")
     }
 
     // MARK: - Photos opt-in / opt-out
@@ -2431,7 +2477,8 @@ public final class AppStore {
     }
 
     func onActive() async {
-        TaskWidgetAppBridge.configure(pairing: pairingCoord.pairing)
+        adminCoord.appDidBecomeActive()
+        AppExtensionPairing.configure(pairing: pairingCoord.pairing)
         Task { await TranscriptionVocabularyCache.shared.refreshIfDue() }
         // Decide navigation before any sync/network await. This gives the
         // explicit fresh/exact-conversation choice a generation immediately,
@@ -2527,6 +2574,7 @@ public final class AppStore {
     }
 
     func onBackground() async {
+        adminCoord.appDidEnterBackground()
         // Withdraw first: leaving the app means nothing is being read, and
         // waiting behind a full sync risks the app suspending before the mark
         // goes out. An answer arriving right after the phone goes in a pocket
@@ -2571,8 +2619,8 @@ public final class AppStore {
         try await adminCoord.removeSource(sourceId: sourceId)
     }
 
-    public func resync(sourceId: String) async throws {
-        try await adminCoord.resync(sourceId: sourceId)
+    public func resync(sourceId: String, mode: SourceResyncMode) async throws {
+        try await adminCoord.resync(sourceId: sourceId, mode: mode)
     }
 
     /// Groups the source list by type for display — mirrors how the
@@ -2604,13 +2652,21 @@ public final class AppStore {
     /// Run after a successful pair / pair-async / reload to spin up the
     /// collector and admin clients on the new pairing.
     private func rebuildAfterPairingChange() async {
-        TaskWidgetAppBridge.configure(pairing: pairingCoord.pairing)
+        AppExtensionPairing.configure(pairing: pairingCoord.pairing)
         await rebuildCollectorWithCurrentSources()
         guard let pairing = pairingCoord.pairing else { return }
         await restoreLocalSourceIntentState(pairing: pairing)
         guard pairingCoord.pairing?.pairingGeneration == pairing.pairingGeneration,
               pairingCoord.pairing?.url == pairing.url else { return }
-        adminCoord.rebuildAdmin(pairing: pairing) { [weak self] admin, p in
+        let hintRefresher = pairingCoord.hintRefresher(pairing: pairing) { [weak self] current in
+            try Self.publishDirectHints(
+                current,
+                currentPairing: self?.pairingCoord.pairing,
+                notificationStore: NotificationClaimCredentials.sharedKeychain(),
+                publishWidget: TaskWidgetAppBridge.configure(pairing:)
+            )
+        }
+        adminCoord.rebuildAdmin(pairing: pairing, hintRefresher: hintRefresher) { [weak self] admin, currentPairing in
             // Drained before registration, not alongside it: an intent an
             // earlier pairing of this gateway left behind has to settle (or
             // be dropped as stale) before this pairing states which sources
@@ -2618,7 +2674,7 @@ public final class AppStore {
             // A re-pair that adopts the same device id can still
             // replay a queued detach, which pauses the source.
             await self?.reconcileLocalSourceMembership()
-            await self?.registerLocalSources(admin: admin, pairing: p)
+            await self?.registerLocalSources(admin: admin, pairing: currentPairing)
             self?.permissionHealthCoordinator.allowReportingAgain()
         }
         evaluatePhoneSetup(for: pairing)
@@ -2630,6 +2686,20 @@ public final class AppStore {
         // APNs token when notifications are already allowed — iOS re-fires
         // `didRegister…` with the same (or rotated) token.
         Task { await self.requestPushAndRegister() }
+    }
+
+    /// Fresh route facts can update availability without replacing any consumer's authority or token.
+    static func publishDirectHints(
+        _ current: Pairing,
+        currentPairing: Pairing?,
+        notificationStore: PairingStore,
+        publishWidget: (Pairing?) -> Void
+    ) throws {
+        guard let currentPairing, currentPairing.sameAuthority(as: current),
+              currentPairing.directCandidates == current.directCandidates else { return }
+        try OmnesisURLSession.updateDirectCandidates(expected: current, candidates: current.directCandidates ?? [])
+        publishWidget(current)
+        try? NotificationClaimCredentialProvisioner.updateDirectCandidates(pairing: current, store: notificationStore)
     }
 
     /// Build the iOS-side source list from the user's HK toggles and
@@ -3324,6 +3394,7 @@ extension AppStore {
         statusSnapshot: StatusSnapshot? = nil,
         indexStats: IndexStats? = nil,
         wsState: DeviceSocket.ConnectionState? = nil,
+        connectionPath: GatewayConnectionPath? = nil,
         sourceIconByType: [String: String] = [:],
         sourceIconById: [String: String] = [:],
         sourceLabelByType: [String: String] = [:],
@@ -3371,6 +3442,7 @@ extension AppStore {
             statusSnapshot: statusSnapshot,
             indexStats: indexStats,
             wsState: wsState,
+            connectionPath: connectionPath,
             sourceIconByType: sourceIconByType,
             sourceIconById: sourceIconById,
             sourceLabelByType: sourceLabelByType,

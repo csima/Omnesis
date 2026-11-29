@@ -15,12 +15,16 @@ import { bm25Search } from "./bm25.js";
 import { buildLexicalIndexData } from "./lexical-index-data.js";
 import { LexicalIndexFollower } from "./lexical-index-follower.js";
 import { closeTempDb } from "./test-utils.js";
+import { join as fixtureJoin } from "node:path";
+import { tmpdir as fixtureTmpdir } from "node:os";
 
 let db: Db;
 let follower: LexicalIndexFollower | undefined;
 
 beforeEach(() => {
-  db = createIndexDatabase(`/tmp/omnesis-lexical-follower-${randomUUID()}.db`);
+  db = createIndexDatabase(
+    fixtureJoin(fixtureTmpdir(), `omnesis-lexical-follower-${randomUUID()}.db`),
+  );
 });
 
 afterEach(() => {
@@ -56,6 +60,23 @@ function rowidOf(id: string): number {
 }
 
 describe("LexicalIndexFollower", () => {
+  test("hands its ranker's alerts to its owner", () => {
+    vi.useFakeTimers();
+    write("a", "budget review");
+    const alerts: { reason: string; changeSeq: number }[] = [];
+    follower = new LexicalIndexFollower(db, { onAlert: (a) => alerts.push(a) });
+    const data = buildLexicalIndexData(db);
+    follower.attach(data);
+    write("b", "zephyr quokka");
+    write("c", "marathon training");
+    db.prepare(
+      "DELETE FROM chunks_fts_changes WHERE seq < (SELECT max(seq) FROM chunks_fts_changes)",
+    ).run();
+    vi.advanceTimersByTime(0);
+    expect(follower.ranker!.declined).toBe(true);
+    expect(alerts).toMatchObject([{ reason: "log-pruned", changeSeq: data.changeSeq }]);
+  });
+
   test("catches the ranker up between queries, with no query involved", () => {
     vi.useFakeTimers();
     write("a", "budget review");

@@ -183,7 +183,12 @@ export {
   mailHeaderRelevancePenalty,
 } from "./mail-markup.js";
 
-export { atomicWriteFile, atomicWriteFileSync } from "./atomic-write.js";
+export {
+  atomicWriteFile,
+  atomicWriteFileSync,
+  fsyncDirSync,
+  fsyncFileSync,
+} from "./atomic-write.js";
 export {
   newerSettingsPath,
   restoreNewerSettings,
@@ -206,6 +211,7 @@ export {
 
 export {
   acquireUpdateLock,
+  beginUpdateLockChildJoin,
   adoptUpdateLock,
   getUpdateLockProcessGroup,
   UpdateLockBusyError,
@@ -214,6 +220,7 @@ export {
   updateLockHolderLabel,
   waitForUpdateLock,
   type UpdateLock,
+  type UpdateLockChildJoin,
   type AdoptUpdateLockOptions,
   type UpdateLockOptions,
   type UpdateLockProcessGroup,
@@ -416,6 +423,7 @@ export {
   PRIVATE_UMASK,
   applyPrivateUmask,
   ensurePrivateDirSync,
+  ensurePrivateDirs,
   ensurePrivateFileSync,
 } from "./security-files.js";
 
@@ -428,6 +436,7 @@ export {
   markSecretFileEncryptionRequiredSync,
   isEncryptedSecretFile,
   readSecretTextFile,
+  decodeSecretTextFileValue,
   readSecretTextFileSync,
   readSecretJsonFile,
   readSecretJsonFileSync,
@@ -743,6 +752,9 @@ export {
   pairingHost,
   pairingPlatformForKind,
   pairingReachRank,
+  relayPairingAddressOption,
+  RELAY_PAIRING_ADDRESS_LABEL,
+  RELAY_PAIRING_ADDRESS_SUMMARY,
   type AwayFromHomeHint,
   type PairingAddressContext,
   type PairingAddressOption,
@@ -885,6 +897,7 @@ export {
   fileKindName,
   resolveEffectiveMimeType,
   buildAttachmentDocument,
+  buildMediaAttachmentDocument,
   deriveAttachmentStableId,
   assignAttachmentSeqs,
   formatAttachmentMarkers,
@@ -897,6 +910,7 @@ export {
 
 export type {
   AttachmentInfo,
+  AttachmentChildMeta,
   AttachmentExtractionConfig,
   ExtractionResult,
   AttachmentExtractFn,
@@ -910,8 +924,11 @@ export type {
   TranscriptionVocabularyEntry,
 } from "./transcription.js";
 export {
+  AUDIO_TOO_LARGE,
   AUDIO_UNREADABLE,
+  AudioRejectedError,
   AudioUnreadableError,
+  MAX_TRANSCRIBE_AUDIO_BYTES,
   MAX_TRANSCRIPTION_MS,
   TRANSCRIBE_AUDIO_UNREADABLE_CODE,
   TRANSCRIBE_REPORT_UNREADABLE_HEADER,
@@ -919,7 +936,11 @@ export {
   transcriptionPlaceholderNote,
   transcriptionSyncIssues,
 } from "./transcription.js";
-export type { TranscriptionBacklog, TranscriptionPlaceholderState } from "./transcription.js";
+export type {
+  AudioRejectionReason,
+  TranscriptionBacklog,
+  TranscriptionPlaceholderState,
+} from "./transcription.js";
 
 export type { OcrFn, OcrResult } from "./ocr.js";
 
@@ -1206,6 +1227,12 @@ export {
   PROVIDER_PRESETS,
   getPreset,
   getPresetByUrl,
+  findPreset,
+  fillDecisionPresetUrl,
+  providerPresetView,
+  splitPresetViews,
+  decisionUrlPlaceholders,
+  isWorkersAiModelId,
   PROVIDER_BRANDS,
   getProviderBrand,
   resolveModelDisplay,
@@ -1222,6 +1249,7 @@ export {
   InferenceUrlPolicyError,
   assertInferenceUrlAllowed,
   classifyInferenceIp,
+  isLoopbackInferenceUrl,
   fetchWithInferenceUrlPolicy,
   fetchAllowingSlowResponse,
   BACKGROUND_RATE_LIMIT_PATIENCE,
@@ -1253,6 +1281,7 @@ export type {
   CompleteCapability,
   TranscribeCapability,
   TranscriptionResult,
+  TranscriptSegment,
   OcrCapability,
   EntailCapability,
   EntailVerdict,
@@ -1260,6 +1289,7 @@ export type {
   DecisionCapability,
   DecisionQuestion,
   DecisionRequest,
+  DecisionText,
   DecisionResult,
   DecisionCassetteEntry,
   CapabilityRole,
@@ -1281,6 +1311,15 @@ export type {
   ResolvedCodex,
   ResolvedClaudeCode,
   ResolvedTypeSafe,
+  ResolvedDecisionBackend,
+  BackendDecisionStatus,
+  HttpBackendDecisionConfig,
+  DecisionAuth,
+  DecisionPresetUrlParam,
+  DecisionProtocol,
+  DecisionScoreField,
+  DecisionModelOption,
+  ProviderPresetView,
   BackendStatus,
   CodexBackendStatus,
   ClaudeCodeBackendStatus,
@@ -1300,6 +1339,7 @@ export type {
   DegradedRole,
   ConfigHealth,
   ProviderPreset,
+  ProviderDecisionPreset,
   ProviderBrand,
   ModelDisplay,
   RecentModelHistory,
@@ -1380,7 +1420,12 @@ export {
   MAX_SYNC_ISSUES,
 } from "./sync-issues.js";
 
-export { createPrivateScratch, type PrivateScratch } from "./private-scratch.js";
+export {
+  createPrivateScratch,
+  createPrivateScratchAsync,
+  type PrivateScratch,
+  type AsyncPrivateScratch,
+} from "./private-scratch.js";
 export {
   localGatewayRequestUrl,
   resolveHostToLoopback,
@@ -1410,3 +1455,69 @@ export { oauthCallbackHost } from "./oauth-callback-host.js";
 
 export { SPEECH_TO_SPEECH_MODEL, speechToSpeechAssignment } from "./models/speech-to-speech.js";
 export { CLI_COMMAND_ENV, operatorCommand } from "./operator-command.js";
+export { nodeCommandInvocation, type NodeCommandInvocation } from "./node-command.js";
+export { resolveNpmInvocation, type ResolveNpmInvocationOptions } from "./node-command.js";
+export { killWindowsProcessTree, terminateChildProcess } from "./child-termination.js";
+export { installParentShutdownHandler, requestChildShutdown } from "./parent-shutdown.js";
+export { spawnOwnedChildProcess, type OwnedChildProcess } from "./owned-child-process.js";
+export {
+  WindowsProcessTree,
+  windowsEnvironmentValue,
+  type WindowsProcessIdentity,
+  type WindowsProcessTreeOptions,
+} from "./windows-process-tree.js";
+
+export {
+  killWindowsJob,
+  runWindowsJob,
+  spawnWindowsJob,
+  type WindowsJobProcess,
+  windowsJobInvocation,
+  type WindowsJobOptions,
+  type WindowsJobResult,
+} from "./windows-job.js";
+
+export { connectionPathSchema, parseConnectionPath } from "./connection-path.js";
+export type { ConnectionPath } from "./connection-path.js";
+
+export {
+  commandTimeoutError,
+  describeCommandForDiagnostics,
+  execWindowsJob,
+} from "./windows-job-exec.js";
+export { ownedProcessCleanupReceipt } from "./owned-process-cleanup.js";
+export {
+  OwnedProcessShutdownFence,
+  type OwnedProcessCleanup,
+} from "./owned-process-shutdown-fence.js";
+
+export {
+  inspectWindowsPrivatePathSync,
+  prepareWindowsPrivateStorageDirectorySync,
+  inspectWindowsPrivatePaths,
+  copyWindowsPrivateFile,
+  copyWindowsPrivateFileSync,
+  writeWindowsPrivateFileAtomicStream,
+  readWindowsPrivateFile,
+  readWindowsPrivateFileSync,
+  readWindowsPrivateFileContents,
+  readWindowsPrivateFileContentsSync,
+  createWindowsPrivateFile,
+  readWindowsRegularFilePrefix,
+} from "./windows-private-file.js";
+export {
+  DEFAULT_TAILSCALE_DEVICE_NAME,
+  isTailscaleNodeIdentity,
+  TAILSCALE_JOIN_POLICIES,
+  tailscaleAdminStateSchema,
+  tailscaleDeviceNaming,
+  tailscaleJoinAnswerSchema,
+  tailscaleJoinCredentialsSchema,
+  tailscaleJoinPolicySchema,
+  tailscaleJoinRequestSchema,
+  tailscaleNodeIdentity,
+  type TailscaleAdminState,
+  type TailscaleJoinAnswer,
+  type TailscaleJoinPolicy,
+  type TailscaleJoinRequest,
+} from "./tailscale-embed-wire.js";

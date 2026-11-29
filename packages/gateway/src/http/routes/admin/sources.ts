@@ -41,6 +41,7 @@ import {
 import { normalizeIcon } from "../../../icon-normalizer.js";
 import { gatewayHostedDescriptors } from "../../../internal-source-descriptors.js";
 import { assertMutableSource, listInternalSources } from "../../../internal-sources.js";
+import { labFeatureEnabled } from "../../../lab/store.js";
 import {
   SyncNowBadRequestError,
   SyncNowCoordinator,
@@ -416,7 +417,7 @@ export function mountSourceRoutes(app: RouteApp, deps: AdminRoutesDeps): void {
       // removals do — a client that ignores the field sees exactly what it
       // saw before, and one that reads it renders a read-only row with
       // counters and recent documents.
-      internalSources: listInternalSources(),
+      internalSources: listInternalSources((feature) => labFeatureEnabled(deps.db, feature)),
     });
   });
 
@@ -516,6 +517,7 @@ export function mountSourceRoutes(app: RouteApp, deps: AdminRoutesDeps): void {
         deviceId: did,
         multiDeviceMode: body.multiDeviceMode,
         pairingFence,
+        requestingDeviceId: c.get("auth").deviceId ?? undefined,
       }),
     );
     if (!updated) throw new NotFoundError("source not found");
@@ -697,8 +699,8 @@ export function mountSourceRoutes(app: RouteApp, deps: AdminRoutesDeps): void {
     async (c) => {
       const id = SourceId(c.req.param("id"));
       assertMutableSource(id);
-      const { deviceId } = c.req.valid("json");
-      const result = await sourceService.resync(id, deviceId);
+      const { deviceId, mode } = c.req.valid("json");
+      const result = await sourceService.resync(id, deviceId, mode ?? "from-scratch");
       return c.json({ ok: true, ...result });
     },
   );

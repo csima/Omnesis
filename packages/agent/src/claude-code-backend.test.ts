@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 Adrien Conrath
 
+import { execFileSync } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
@@ -14,14 +15,19 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 
 import {
+  CLAUDE_CODE_MAX_REFUSED_TOOL_CALLS,
+  CLAUDE_CODE_MCP_OUTPUT_TOKENS,
+  CLAUDE_CODE_TOOL_RESULT_BUDGET_CHARS,
+  CLAUDE_CODE_TOOL_RESULT_FILE_CHARS,
   ClaudeCodeBackend,
   ClaudeCodeRuntime,
   buildClaudeCodeEnv,
   claudeCodeSessionArgs,
+  claudeCodeToolNamingNote,
   claudeCodeUserContent,
   convertToolsToMcp,
   findManagedPolicyConflict,
@@ -204,6 +210,21 @@ describe("Claude Code session lockdown", () => {
     expect(env.DISABLE_AUTOUPDATER).toBe("1");
     expect(env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC).toBe("1");
   });
+
+  it("pins the MCP tool-output limit whatever the operator exported", () => {
+    expect(buildClaudeCodeEnv({ PATH: "/bin" }).MAX_MCP_OUTPUT_TOKENS).toBe(
+      String(CLAUDE_CODE_MCP_OUTPUT_TOKENS),
+    );
+    expect(
+      buildClaudeCodeEnv({ PATH: "/bin", MAX_MCP_OUTPUT_TOKENS: "500" }, ["MAX_MCP"])
+        .MAX_MCP_OUTPUT_TOKENS,
+    ).toBe("25000");
+    expect(CLAUDE_CODE_TOOL_RESULT_BUDGET_CHARS).toBe(45_000);
+    expect(CLAUDE_CODE_TOOL_RESULT_BUDGET_CHARS).toBeLessThan(CLAUDE_CODE_TOOL_RESULT_FILE_CHARS);
+    expect(CLAUDE_CODE_TOOL_RESULT_BUDGET_CHARS / 4).toBeLessThanOrEqual(
+      CLAUDE_CODE_MCP_OUTPUT_TOKENS / 2,
+    );
+  });
 });
 
 describe("Claude Code wire parsing", () => {
@@ -297,6 +318,228 @@ describe("Claude Code wire parsing", () => {
   });
 });
 
+function claudeOwnerCrashWrapper(crashed: string): string {
+  return `
+import {spawn} from 'node:child_process';
+import {createInterface} from 'node:readline';
+import {writeFileSync} from 'node:fs';
+const child=spawn(process.execPath,[${JSON.stringify(fakeClaude)},...process.argv.slice(2)],{stdio:['pipe','pipe','inherit']});
+process.stdin.pipe(child.stdin);
+child.once('exit',code=>process.exit(code??1));
+createInterface({input:child.stdout}).on('line',line=>{
+  if(line.includes('"models"')) {
+    writeFileSync(${JSON.stringify(crashed)},'requested');
+    process.kill(process.ppid,'SIGKILL');
+  } else process.stdout.write(line+String.fromCharCode(10));
+});
+`;
+}
+
+describe("Claude Code JavaScript executable portability", () => {
+  it("retains a deferred undefined session join failure before any later probe or turn", async () => {
+    const { EventEmitter } = await import("node:events"),
+      { PassThrough } = await import("node:stream");
+    const core = await import("@omnesis/core");
+    let refuseJoin!: (error: unknown) => void;
+    const jobClosed = new Promise<void>((_resolve, reject) => {
+      refuseJoin = reject;
+    });
+    const child = Object.assign(new EventEmitter(), {
+      pid: 12345,
+      stdin: new PassThrough(),
+      stdout: new PassThrough(),
+      stderr: new PassThrough(),
+      exitCode: null as number | null,
+      signalCode: null,
+      jobReady: Promise.resolve(),
+      jobClosed,
+      kill: vi.fn(() => true),
+    });
+    child.stdin.on("data", (bytes: Buffer) => {
+      for (const line of bytes.toString().trim().split("\n")) {
+        const request = JSON.parse(line);
+        child.stdout.write(
+          JSON.stringify({
+            type: "control_response",
+            response: {
+              subtype: "success",
+              request_id: request.request_id,
+              response: request.request?.subtype === "list_models" ? { models: [] } : {},
+            },
+          }) + "\n",
+        );
+      }
+    });
+    const spawn = vi
+      .spyOn(core, "spawnWindowsJob")
+      .mockReturnValue(child as unknown as ReturnType<typeof core.spawnWindowsJob>);
+    const execute = vi.spyOn(core, "execWindowsJob");
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    const runtime = new ClaudeCodeRuntime({
+      command: process.execPath,
+      workspaceDir: join(scratch(), "workspace"),
+      managedSettingsDirs: [],
+    });
+    Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+    try {
+      const listing = runtime.listModels();
+      void listing.catch(() => {});
+      await vi.waitFor(() => expect(child.stdin.writableEnded).toBe(true));
+      child.exitCode = 0;
+      child.emit("exit", 0, null);
+      child.emit("close", 0, null);
+      refuseJoin(undefined);
+      await expect(listing).rejects.toMatchObject({ cleanupFailure: undefined });
+      await expect(runtime.resolveCommand()).rejects.toThrow(/cleanup/u);
+      await expect(runtime.probeVersion()).rejects.toThrow(/cleanup/u);
+      await expect(runtime.authStatus()).rejects.toThrow(/cleanup/u);
+      await expect(runtime.listModels()).rejects.toThrow(/cleanup/u);
+      const events = await collect(
+        runtime.runTurn({
+          input: input(),
+          model: "invented-model",
+          toolTimeoutMs: 1000,
+          maxToolIterations: 1,
+        }),
+      );
+      expect(events).toContainEqual(expect.objectContaining({ type: "agent.error" }));
+      expect(events).toContainEqual(
+        expect.objectContaining({
+          type: "agent.message.end",
+          payload: expect.objectContaining({ stopReason: "error" }),
+        }),
+      );
+      expect(spawn).toHaveBeenCalledOnce();
+      expect(execute).not.toHaveBeenCalled();
+    } finally {
+      refuseJoin(undefined);
+      Object.defineProperty(process, "platform", platform);
+      vi.restoreAllMocks();
+      child.stdin.destroy();
+      child.stdout.destroy();
+      child.stderr.destroy();
+    }
+  });
+
+  it.each(["version", "auth"] as const)(
+    "does not turn unjoined %s output into a result or admit a fresh helper",
+    async (operation) => {
+      const dir = scratch();
+      const runtime = new ClaudeCodeRuntime({
+        command: process.execPath,
+        workspaceDir: join(dir, "workspace"),
+        env: process.env,
+        managedSettingsDirs: [],
+      });
+      const command = vi.spyOn(runtime, "resolveCommand").mockResolvedValue(process.execPath);
+      const core = await import("@omnesis/core");
+      const failure = Object.assign(new Error("invented probe failure"), {
+        code: "ETIMEDOUT",
+        stdout: JSON.stringify({ loggedIn: true }),
+        cleanupFailure: new Error("invented missing join"),
+      });
+      const execute = vi.spyOn(core, "execWindowsJob").mockRejectedValue(failure);
+      const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+      Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+      try {
+        await expect(
+          operation === "version" ? runtime.probeVersion() : runtime.authStatus(),
+        ).rejects.toBe(failure);
+        command.mockRestore();
+        await expect(runtime.resolveCommand()).rejects.toThrow(/cleanup/u);
+        await expect(runtime.probeVersion()).rejects.toThrow(/cleanup/u);
+        await expect(runtime.authStatus()).rejects.toThrow(/cleanup/u);
+        await expect(runtime.listModels()).rejects.toThrow(/cleanup/u);
+        expect(execute).toHaveBeenCalledOnce();
+      } finally {
+        Object.defineProperty(process, "platform", platform);
+        vi.restoreAllMocks();
+      }
+    },
+  );
+
+  it("syntax-checks the native crash fixture at the actual Node boundary", () => {
+    const file = join(scratch(), "owned-crash-wrapper.mjs");
+    writeFileSync(file, claudeOwnerCrashWrapper(join(scratch(), "invented-marker")));
+    expect(() =>
+      execFileSync(process.execPath, ["--check", file], { stdio: "pipe" }),
+    ).not.toThrow();
+  });
+
+  it.runIf(process.platform === "win32")(
+    "refuses another session after native cleanup is unconfirmed",
+    async () => {
+      const dir = scratch();
+      const command = join(dir, "owned-crash-wrapper.mjs");
+      const crashed = join(dir, "helper-crash-requested");
+      writeFileSync(command, claudeOwnerCrashWrapper(crashed));
+      const runtime = new ClaudeCodeRuntime({
+        command,
+        workspaceDir: join(dir, "workspace"),
+        env: process.env,
+        managedSettingsDirs: [],
+      });
+      await expect(runtime.listModels()).rejects.toThrow(/completion|cleanup|connection/u);
+      expect(existsSync(crashed)).toBe(true);
+      await expect(runtime.listModels()).rejects.toThrow(/cleanup/u);
+    },
+  );
+
+  it("probes and starts a JavaScript entry with literal spaces and shell metacharacters", async () => {
+    const dir = scratch();
+    const command = join(dir, "claude entry & $().mjs");
+    writeFileSync(command, readFileSync(fakeClaude), { mode: 0o700 });
+    const runtime = new ClaudeCodeRuntime({
+      workspaceDir: join(dir, "workspace"),
+      command,
+      env: process.env,
+      managedSettingsDirs: [],
+    });
+    await expect(runtime.probeVersion()).resolves.toMatchObject({ command, supported: true });
+    await expect(runtime.authStatus()).resolves.toMatchObject({ loggedIn: true });
+    expect((await runtime.listModels()).map((model) => model.value)).toEqual(["sonnet", "haiku"]);
+  });
+
+  it.each(process.platform === "win32" ? [false, true] : [false])(
+    "closes the session and its JavaScript wrapper (wrapperExits=%s)",
+    async (wrapperExits) => {
+      const dir = scratch();
+      const command = join(dir, "claude wrapper.mjs");
+      const childPidFile = join(dir, "child.pid");
+      const wrapperPidFile = join(dir, "wrapper.pid");
+      writeFileSync(
+        command,
+        `#!/usr/bin/env node
+import { spawn } from 'node:child_process';
+import { writeFileSync } from 'node:fs';
+writeFileSync(${JSON.stringify(wrapperPidFile)}, String(process.pid));
+const child = spawn(process.execPath, [${JSON.stringify(fakeClaude)}, ...process.argv.slice(2)], { detached: ${wrapperExits}, stdio: 'inherit' });
+child.once('spawn', () => {
+  writeFileSync(${JSON.stringify(childPidFile)}, String(child.pid));
+  if (${wrapperExits}) { child.unref(); process.exit(0); }
+});
+child.on('exit', (code) => process.exit(code ?? 1));
+process.on('SIGTERM', () => child.kill('SIGTERM'));
+`,
+        { mode: 0o700 },
+      );
+      const runtime = new ClaudeCodeRuntime({
+        workspaceDir: join(dir, "workspace"),
+        command,
+        env: process.env,
+        managedSettingsDirs: [],
+      });
+      await expect(runtime.listModels()).resolves.toHaveLength(2);
+      const childPid = Number(readFileSync(childPidFile, "utf8"));
+      const wrapperPid = Number(readFileSync(wrapperPidFile, "utf8"));
+      await vi.waitFor(() => {
+        expect(() => process.kill(childPid, 0)).toThrow();
+        expect(() => process.kill(wrapperPid, 0)).toThrow();
+      });
+    },
+  );
+});
+
 describe("Claude Code runtime against a scripted CLI", () => {
   it("probes the version, the login and the model catalog", async () => {
     const { runtime } = setup();
@@ -352,6 +595,7 @@ describe("Claude Code runtime against a scripted CLI", () => {
     expect(run.envKeys).not.toContain("ANTHROPIC_AUTH_TOKEN");
     expect(run.envKeys).not.toContain("OMNESIS_PRIVATE_TOKEN");
     expect(run.env.CLAUDE_CODE_DISABLE_CLAUDE_MDS).toBe("1");
+    expect(run.env.MAX_MCP_OUTPUT_TOKENS).toBe(String(CLAUDE_CODE_MCP_OUTPUT_TOKENS));
     expect(run.args).toContain("--model");
   });
 
@@ -482,6 +726,91 @@ describe("Claude Code runtime against a scripted CLI", () => {
 
   const searchTool = () => tool("search", () => ({ kind: "error", code: "x", message: "x" }));
 
+  describe("a model calling an Omnesis tool by its bare name", () => {
+    const bareTurn = async (env: Record<string, string>) => {
+      const { runtime } = setup({
+        OMNESIS_FAKE_CLAUDE_SCENARIO: "bare-tool",
+        OMNESIS_FAKE_CLAUDE_TOOL_ARGS: JSON.stringify({ query: "budget" }),
+        ...env,
+      });
+      const calls: unknown[] = [];
+      const search = tool("search", (args) => {
+        calls.push(args);
+        return { kind: "error", code: "synthetic", message: "three synthetic hits" };
+      });
+      const events = await collect(
+        new ClaudeCodeBackend({ model: "sonnet", runtime }).runTurn(input({ tools: [search] })),
+      );
+      return { events, calls };
+    };
+
+    it("recovers once the CLI refuses the call and the model retries with the offered name", async () => {
+      const { events, calls } = await bareTurn({});
+      expect(end(events).failure).toBeUndefined();
+      expect(end(events).stopReason).toBe("end_turn");
+      expect(calls).toEqual([{ query: "budget" }]);
+      expect(events.filter((e) => e.type === "agent.tool.start").map((e) => e.payload)).toEqual([
+        expect.objectContaining({ toolCallId: "toolu_fake_1", tool: "search" }),
+      ]);
+      expect(text(events)).toContain("three synthetic hits");
+    });
+
+    it(`allows ${CLAUDE_CODE_MAX_REFUSED_TOOL_CALLS} refused calls in a turn`, async () => {
+      const { events, calls } = await bareTurn({
+        OMNESIS_FAKE_CLAUDE_BARE_CALLS: String(CLAUDE_CODE_MAX_REFUSED_TOOL_CALLS),
+      });
+      expect(end(events).stopReason).toBe("end_turn");
+      expect(calls).toHaveLength(1);
+    });
+
+    it("fails the turn once the model keeps calling tools that do not exist", async () => {
+      const { events, calls } = await bareTurn({
+        OMNESIS_FAKE_CLAUDE_BARE_CALLS: String(CLAUDE_CODE_MAX_REFUSED_TOOL_CALLS + 1),
+      });
+      expect(end(events)).toMatchObject({
+        stopReason: "error",
+        failure: { code: "claude_code_unknown_tool_loop", backend: "claude-code" },
+      });
+      expect(end(events).failure?.message).toMatch(/kept calling tools that do not exist/);
+      expect(agentFailureScope(end(events).failure!)).toBe("request");
+      expect(calls).toEqual([]);
+    });
+
+    it.each([
+      ["ok", "a result that is not an error", /should have refused/],
+      ["repeat", "a second result", /should have refused/],
+      ["reuse-id", "an offered call under the refused call's id", /reused the id/],
+    ])("fails closed when the CLI follows a refused call with %s (%s)", async (mode, _, why) => {
+      const { events, calls } = await bareTurn({ OMNESIS_FAKE_CLAUDE_BARE_RESULT: mode });
+      expect(end(events)).toMatchObject({
+        stopReason: "error",
+        failure: { code: "claude_code_native_tool_unavailable" },
+      });
+      expect(end(events).failure?.message).toMatch(why);
+      expect(calls).toEqual([]);
+    });
+
+    it("tells the model the prefixed names its tools are served under", async () => {
+      const { runtime, records } = setup({
+        OMNESIS_FAKE_CLAUDE_SCENARIO: "tool",
+        OMNESIS_FAKE_CLAUDE_TOOL_ARGS: JSON.stringify({ query: "budget" }),
+      });
+      await collect(
+        new ClaudeCodeBackend({ model: "sonnet", runtime }).runTurn(
+          input({ tools: [searchTool()] }),
+        ),
+      );
+      const [run] = records();
+      const init = run.received.find((frame) => frame.type === "control_request") as {
+        request: { systemPrompt: string[] };
+      };
+      expect(init.request.systemPrompt).toEqual([
+        `You are the Omnesis agent.\n\n${claudeCodeToolNamingNote([searchTool()])}`,
+      ]);
+      expect(init.request.systemPrompt[0]).toContain("`search` as `mcp__omnesis__search`");
+    });
+  });
+
   it.each([
     ["no-init", "finishes without reporting its session"],
     ["untyped-init", "reports a session without a tool list"],
@@ -502,6 +831,9 @@ describe("Claude Code runtime against a scripted CLI", () => {
     ["unknown-block", "produces a block type Omnesis does not accept"],
     ["stream-native-tool", "streams the start of a built-in tool call"],
     ["unknown-omnesis-tool", "calls an mcp__omnesis__ tool Omnesis did not provide"],
+    ["bare-unknown-tool", "calls a bare name that is no Omnesis tool"],
+    ["bare-before-init", "calls a bare Omnesis tool name before reporting its session"],
+    ["foreign-mcp-tool", "calls a tool of an MCP server Omnesis did not configure"],
   ])("fails closed when the CLI %s (%s)", async (scenario) => {
     const { runtime, dir } = setup({ OMNESIS_FAKE_CLAUDE_SCENARIO: scenario });
     const events = await collect(
@@ -910,5 +1242,101 @@ describe("Claude Code runtime against a scripted CLI", () => {
     const { runtime, dir } = setup();
     await collect(new ClaudeCodeBackend({ model: "sonnet", runtime }).runTurn(input()));
     expect(readdirSync(join(dir, "workspace"))).toEqual([]);
+  });
+});
+
+describe("Claude Code tool results within the CLI's output limits", () => {
+  const PREFIX = "Tool said: ";
+
+  function hits(query: string, count: number, snippetChars: number): ToolResult {
+    return {
+      kind: "search.results",
+      query,
+      durationMs: 9,
+      results: Array.from({ length: count }, (_, i) => ({
+        documentId: `doc_${i}_${query.replace(/\W/g, "_")}`,
+        sourceType: "notes",
+        sourceId: "notes_synthetic",
+        title: `Synthetic Q4 budget note ${i}`,
+        snippet: "Line item for the synthetic budget review. "
+          .repeat(snippetChars / 43 + 1)
+          .slice(0, snippetChars),
+      })),
+    };
+  }
+
+  async function deliver(outcome: ToolResult) {
+    const { runtime } = setup({
+      OMNESIS_FAKE_CLAUDE_SCENARIO: "tool",
+      OMNESIS_FAKE_CLAUDE_TOOL_ARGS: JSON.stringify({ query: "budget" }),
+    });
+    const events = await collect(
+      new ClaudeCodeBackend({ model: "sonnet", runtime }).runTurn(
+        input({ tools: [tool("search_many", () => outcome)] }),
+      ),
+    );
+    expect(end(events).stopReason).toBe("end_turn");
+    const said = text(events);
+    expect(said.startsWith(PREFIX)).toBe(true);
+    const recorded = events
+      .filter((e) => e.type === "agent.tool.result")
+      .map((e) => (e.payload as { result: ToolResult }).result);
+    expect(recorded).toHaveLength(1);
+    const errorSuffix = " (error)";
+    const isError = said.endsWith(errorSuffix);
+    return {
+      delivered: said.slice(PREFIX.length, isError ? -errorSuffix.length : undefined),
+      isError,
+      recorded: recorded[0]!,
+    };
+  }
+
+  it("hands a normal-size result to the model unchanged", async () => {
+    const outcome = {
+      kind: "search.batch",
+      items: [hits("q1", 3, 120), { kind: "error", code: "synthetic", message: "no index" }],
+    } as ToolResult;
+    const { delivered, isError, recorded } = await deliver(outcome);
+    expect(delivered).toBe(JSON.stringify(outcome));
+    expect(recorded).toEqual(outcome);
+    expect(isError).toBe(false);
+  });
+
+  it("drops whole trailing batch items so a search_many result stays under the limits", async () => {
+    const items = Array.from({ length: 16 }, (_, i) => hits(`synthetic query ${i}`, 8, 450));
+    const outcome = { kind: "search.batch", items } as ToolResult;
+    expect(JSON.stringify(outcome).length).toBeGreaterThan(60_000);
+
+    const { delivered, isError, recorded } = await deliver(outcome);
+    expect(delivered.length).toBeLessThanOrEqual(CLAUDE_CODE_TOOL_RESULT_BUDGET_CHARS);
+    expect(isError).toBe(false);
+
+    const parsed = JSON.parse(delivered) as Extract<ToolResult, { kind: "search.batch" }>;
+    expect(parsed).toEqual(recorded);
+    expect(parsed.items).toHaveLength(16);
+    const kept = parsed.items.findIndex((item) => item.kind === "error");
+    expect(kept).toBeGreaterThan(0);
+    expect(parsed.items.slice(0, kept)).toEqual(items.slice(0, kept));
+    for (const item of parsed.items.slice(kept)) {
+      expect(item).toMatchObject({ kind: "error", code: "result_too_large" });
+      expect((item as { message: string }).message).toContain(
+        `only the first ${kept} of 16 queries came back`,
+      );
+    }
+  });
+
+  it("cuts an oversized result that is not a batch, with a truncation note", async () => {
+    const outcome = hits("synthetic marathon entry form", 160, 450);
+    expect(JSON.stringify(outcome).length).toBeGreaterThan(CLAUDE_CODE_TOOL_RESULT_FILE_CHARS);
+
+    const { delivered, isError, recorded } = await deliver(outcome);
+    expect(delivered.length).toBeLessThanOrEqual(CLAUDE_CODE_TOOL_RESULT_BUDGET_CHARS);
+    expect(isError).toBe(false);
+    const cut = delivered.indexOf("\n…\n");
+    expect(JSON.stringify(outcome).startsWith(delivered.slice(0, cut))).toBe(true);
+    expect(JSON.parse(delivered.slice(cut + 3))).toMatchObject({
+      truncated: { returnedCharacters: cut, totalCharacters: JSON.stringify(outcome).length },
+    });
+    expect(recorded).toEqual(outcome);
   });
 });

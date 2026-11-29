@@ -15,10 +15,16 @@
  *   init → ready (after model loads, watermark set)
  *   embedQuery{id,text} → embedQueryResult{id,vector} | embedQueryError{id,err}
  *   heartbeat every N ms so main can detect a wedged worker
- *   shutdown → shutdownComplete (main side calls worker.terminate())
+ *   shutdown → shutdownComplete (main side calls worker.terminate(), unless the
+ *   thread holds a model this host cannot free; see llama-models.ts)
  */
 
+import { assertNever } from "@omnesis/core";
 import Database from "better-sqlite3";
+import {
+  DOCUMENT_PURGE_BATCH_SIZE,
+  purgeDocumentIndexBatch,
+} from "../indexer/document-index-purge.js";
 type Db = Database.Database;
 import { existsSync } from "node:fs";
 import { parentPort } from "node:worker_threads";
@@ -58,8 +64,14 @@ import {
   invalidateVectorGraph,
 } from "../indexer/invalidate-semantic-index.js";
 import { GraphKeeper, planGraphAdmission } from "../indexer/graph-keeper.js";
+import { holdsUnfreeableLlamaModels } from "../llama-models.js";
 import { memoryHeadroom } from "../memory-budget.js";
 import { openEncryptedSqlite } from "../sqlite-encryption.js";
+import {
+  lexicalRebuildStep,
+  readLexicalIndexState,
+  switchLexicalIndex,
+} from "../indexer/lexical-index-store.js";
 import { computeRatePerSec, type IndexRateSample } from "./indexer-rate.js";
 import { shouldRunIndexCycle } from "./indexer-disk-guard.js";
 import { applyPendingPurges } from "./pending-source-purges.js";
@@ -162,7 +174,7 @@ const RATE_HISTORY_MAX_SAMPLES = 200;
 const PENDING_VECTOR_DELETE_BATCH = 512;
 /** How often a graph in memory checks it still has headroom. */
 const GRAPH_GUARD_INTERVAL_MS = 15_000;
-const PENDING_DOCUMENT_PURGE_BATCH = 1;
+const PENDING_DOCUMENT_PURGE_BATCH = DOCUMENT_PURGE_BATCH_SIZE;
 const rateHistory: IndexRateSample[] = [];
 /** Latest user-activity signal from the gateway; see the `pressure` message. */
 let userActive = false;
@@ -178,7 +190,7 @@ type DeferredSourceDelete = {
 };
 type DeferredDocumentDelete = {
   id: number;
-  documentId: string;
+  documentId: string | readonly string[];
   limit: number;
   sourceDeleted: boolean;
 };
@@ -230,6 +242,9 @@ let state: {
   cycleTimer: ReturnType<typeof setTimeout> | null;
   reconcileTimer: ReturnType<typeof setTimeout> | null;
   reindexMissingTimer: ReturnType<typeof setTimeout> | null;
+  /** Next tick of the keyword-index rebuild (see {@link runLexicalRebuildTick}). */
+  lexicalTimer: ReturnType<typeof setTimeout> | null;
+  lexicalRebuild: { batchSize: number; pauseMs: number };
   heartbeatInterval: ReturnType<typeof setInterval>;
   /**
    * Single in-flight gate shared by all three indexer jobs (cycle,
@@ -291,9 +306,17 @@ const DISK_SKIP_LOG_THROTTLE_MS = 60_000;
  * the configured floor so the cycle should be skipped. Skipped docs stay
  * pending and the next wake retries once disk frees.
  */
+// Capacity messages are buffered before init, unlike model-swap pause state.
+let storagePressure: { blocked: boolean; validUntil: number } | null = null;
+
 function diskOkForCycle(): boolean {
   if (!state) return false;
-  const { shouldRun, freeBytes } = shouldRunIndexCycle(state.indexDbPath, state.minFreeDiskMb);
+  const { shouldRun, freeBytes } = shouldRunIndexCycle(
+    state.indexDbPath,
+    state.minFreeDiskMb,
+    undefined,
+    storagePressure,
+  );
   if (!shouldRun) {
     const now = Date.now();
     if (now - state.lastDiskSkipLogAt > DISK_SKIP_LOG_THROTTLE_MS) {
@@ -302,7 +325,9 @@ function diskOkForCycle(): boolean {
       log(
         "warn",
         "indexer-worker",
-        `indexing paused: ${freeMb}MB free < ${state.minFreeDiskMb}MB minimum on the index.db volume — skipping cycle`,
+        storagePressure && (storagePressure.blocked || now >= storagePressure.validUntil)
+          ? "indexing paused: gateway storage capacity is blocked or unverified — skipping cycle"
+          : `indexing paused: ${freeMb}MB free < ${state.minFreeDiskMb}MB minimum on the index.db volume — skipping cycle`,
       );
     }
   }
@@ -421,28 +446,14 @@ function drainPendingDocumentPurges(): string | null {
     sourceDeletedOnly: true,
   });
   if (pending.length === 0) return null;
-  const completed: string[] = [];
   try {
-    for (const item of pending) {
-      const result = deleteChunksByDocumentBatch(
-        state.indexDb,
-        item.documentId,
-        64,
-        item.sourceDeleted,
-        { usearch: state.usearchHandle },
-      );
-      if (item.sourceDeleted && result.complete) completed.push(item.documentId);
-    }
-    if (completed.length === 0) return null;
-    const preparedVectorDeletes = preparePendingVectorDeletes(
-      state.indexDb,
-      state.usearchHandle,
-      PENDING_VECTOR_DELETE_BATCH,
+    purgeDocumentIndexBatch(
+      state,
+      pending.map((item) => item.documentId),
+      64,
+      true,
+      false,
     );
-    state.usearchHandle?.save();
-    refreshIndexStats(state.indexDb);
-    completePendingVectorDeletes(state.indexDb, preparedVectorDeletes);
-    completeDocumentIndexPurges(state.indexDb, completed);
     return null;
   } catch (err) {
     const message = `re-applying document-index retention deletion failed: ${
@@ -556,6 +567,17 @@ function flushDeferredDocumentDeletes(): void {
   }
 }
 
+/**
+ * Wait without blocking the event loop until the hold cell reads zero, so a
+ * held rebuild keeps serving messages. See `IndexerInit.usearchBackfillHold`.
+ */
+async function waitForBackfillRelease(hold: Int32Array): Promise<void> {
+  for (let value = Atomics.load(hold, 0); value !== 0; value = Atomics.load(hold, 0)) {
+    const wait = Atomics.waitAsync(hold, 0, value);
+    if (wait.async) await wait.value;
+  }
+}
+
 /** Construct the configured embedder (HTTP backend, or the local model). */
 let embeddingSequence = 0;
 
@@ -583,6 +605,7 @@ async function buildEmbedder(init: IndexerInit): Promise<import("../indexer/type
     embed: (texts) => observe(() => embedder.embed(texts)),
     embedQuery: (text) => observe(() => embedder.embedQuery(text)),
     dispose: () => embedder.dispose(),
+    ...(embedder.quiesce ? { quiesce: () => embedder.quiesce!() } : {}),
   };
 }
 
@@ -612,7 +635,38 @@ async function buildRawEmbedder(
   });
 }
 
+let storageWaitWake: (() => void) | null = null;
+
+async function awaitStorageForSemanticBoot(init: IndexerInit): Promise<boolean> {
+  while (
+    !shutdownRequested &&
+    !shouldRunIndexCycle(init.indexDbPath, init.minFreeDiskMb, undefined, storagePressure).shouldRun
+  ) {
+    post({
+      type: "vectorIndex",
+      state: "degraded",
+      reason: "Storage capacity is low or unverified; semantic indexing startup is paused.",
+    });
+    post({ type: "heartbeat", ts: Date.now() });
+    await new Promise<void>((resolve) => {
+      const wake = () => {
+        clearTimeout(timer);
+        storageWaitWake = null;
+        resolve();
+      };
+      const timer = setTimeout(wake, 30_000);
+      storageWaitWake = wake;
+    });
+  }
+  return !shutdownRequested;
+}
+let initialization: Promise<void> | null = null;
+let initializingEmbedder: import("../indexer/types.js").Embedder | null = null;
+let shutdownRequested = false;
+const queryWork = new Set<Promise<void>>();
+
 async function handleInit(init: IndexerInit): Promise<void> {
+  storagePressure = init.storagePressure ?? storagePressure;
   if (state) {
     log("warn", "indexer-worker", "init received twice — ignoring");
     return;
@@ -621,6 +675,16 @@ async function handleInit(init: IndexerInit): Promise<void> {
   try {
     const gatewayDb = openGatewayReadConn(init.gatewayDbPath, init.gatewayDbKeyHex);
     const indexDb = openIndexWriteConn(init.indexDbPath, init.indexDbKeyHex);
+    // Cleanup must remain reachable while graph startup is parked for storage.
+    startupIndexResources = { indexDb, usearchHandle: undefined };
+    flushDeferredSourceDeletes();
+    flushDeferredDocumentDeletes();
+    if (!init.lexicalOnly && !(await awaitStorageForSemanticBoot(init))) {
+      indexDb.close();
+      gatewayDb.close();
+      startupIndexResources = null;
+      return;
+    }
     // Detect a model swap that bypassed the runtime config-change path
     // (env-override edits while the gateway is down, same-name file
     // replaced with a different dim, fresh installs whose stamp is
@@ -653,6 +717,7 @@ async function handleInit(init: IndexerInit): Promise<void> {
       // The embedder is built here and reused below; the warm-up is paid once
       // either way.
       warmupEmbedder = await buildEmbedder(init);
+      initializingEmbedder = warmupEmbedder;
       post({ type: "bootProgress", stage: "warmup", progress: 0 });
       await warmupEmbedder.embed(["warmup"]);
       post({ type: "bootProgress", stage: "warmup", progress: 1 });
@@ -686,6 +751,9 @@ async function handleInit(init: IndexerInit): Promise<void> {
             loading: graphFileExisted && getUsearchBackfillCursor(indexDb) === null,
           })
         : ({ admitted: true } as const);
+      const backfillHold = init.usearchBackfillHold
+        ? new Int32Array(init.usearchBackfillHold)
+        : null;
       usearchHandle = new UsearchWriteHandle(init.usearchIndexPath, init.embedDim, {
         detached: !admission.admitted,
       });
@@ -696,8 +764,12 @@ async function handleInit(init: IndexerInit): Promise<void> {
         graphFileExisted,
         indexDbKey: init.indexDbKeyHex ? Buffer.from(init.indexDbKeyHex, "hex") : null,
         budget: init.memoryBudget ?? null,
+        canGrow: () =>
+          shouldRunIndexCycle(init.indexDbPath, init.minFreeDiskMb, undefined, storagePressure)
+            .shouldRun,
         pageSize: init.usearchBackfillPageSize,
         checkpointIntervalMs: init.usearchCheckpointIntervalMs,
+        ...(backfillHold ? { betweenPages: () => waitForBackfillRelease(backfillHold) } : {}),
         onProgress: (fraction) =>
           post({ type: "bootProgress", stage: "hnsw-backfill", progress: fraction }),
         onState: (graph) => post({ type: "vectorIndex", ...graph }),
@@ -732,12 +804,16 @@ async function handleInit(init: IndexerInit): Promise<void> {
     const source = new DirectDocumentSource(gatewayDb);
     const chunker = new DocumentChunker(init.chunkerChunkSize, init.chunkerOverlap);
     const embedder = init.lexicalOnly ? null : (warmupEmbedder ?? (await buildEmbedder(init)));
+    initializingEmbedder = embedder;
     currentCutoffs = init.cutoffs;
     const walProbe = indexDb.prepare<[], { log: number; checkpointed: number }>(
       "PRAGMA wal_checkpoint(NOOP)",
     );
     const indexer = new Indexer(indexDb, source, chunker, embedder, {
       getCutoff: (doc) => resolveCutoff(doc.sourceId),
+      canGrow: () =>
+        storagePressure === null ||
+        (!storagePressure.blocked && Date.now() < storagePressure.validUntil),
       pageSize: init.indexerPageSize,
       betweenPageSleepMs: init.indexerBetweenPageSleepMs,
       dbWriteBatchSize: init.dbWriteBatchSize,
@@ -828,6 +904,8 @@ async function handleInit(init: IndexerInit): Promise<void> {
       cycleTimer: null,
       reconcileTimer: null,
       reindexMissingTimer: null,
+      lexicalTimer: null,
+      lexicalRebuild: init.lexicalRebuild,
       heartbeatInterval,
       inFlightWork: null,
       pendingSourcePurges: new Set(listPendingSourceIndexPurges(indexDb)),
@@ -841,6 +919,8 @@ async function handleInit(init: IndexerInit): Promise<void> {
       lastDiskSkipLogAt: 0,
     };
     startupIndexResources = null;
+    initializingEmbedder = null;
+    if (shutdownRequested) return;
 
     // A prior worker may have stopped after acknowledging a source deletion
     // but before its trailing purge became durable. Replay that persisted
@@ -904,6 +984,7 @@ async function handleInit(init: IndexerInit): Promise<void> {
       // low disk — the periodic timers below still arm, so it retries
       // once disk frees and `lastCycleHadWork` stays false (idle cadence).
       if (diskOkForCycle()) {
+        if (graphKeeper && !(await graphKeeper.resumeStorageWork())) return;
         const startMs = Date.now();
         postJobUpdate("indexer.cycle", "started", { trigger: "boot" });
         let result;
@@ -1106,6 +1187,7 @@ async function handleInit(init: IndexerInit): Promise<void> {
     armCycle();
     armReconcile();
     armReindexMissing();
+    armLexicalRebuild(0);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     startupIndexResources = null;
@@ -1126,9 +1208,10 @@ async function handleInit(init: IndexerInit): Promise<void> {
     // Release a model the early mismatch warm-up loaded; nothing else holds it
     // once init fails. Guarded on the live state so a failure that lands after
     // the worker adopted the embedder cannot dispose the one it is using.
-    if (warmupEmbedder && state?.embedder !== warmupEmbedder) {
+    if (initializingEmbedder && state?.embedder !== initializingEmbedder) {
       try {
-        await warmupEmbedder.dispose?.();
+        await initializingEmbedder.dispose();
+        initializingEmbedder = null;
       } catch {
         /* disposal is best-effort on an already-failed boot */
       }
@@ -1170,6 +1253,7 @@ async function runIndexCycle(trigger: "timer" | "wake"): Promise<void> {
   postJobUpdate("indexer.cycle", "started", { trigger });
   const result = await runExclusive(async () => {
     try {
+      if (graphKeeper && !(await graphKeeper.resumeStorageWork())) return;
       const preCyclePurgeError = drainPendingSourcePurges();
       if (preCyclePurgeError) {
         throw new Error(`source purge failed: ${preCyclePurgeError}`);
@@ -1278,6 +1362,7 @@ async function runReindexMissingCycle(
   let outcome: ReindexMissingCycleOutcome = { status: "busy" };
   await runExclusive(async () => {
     try {
+      if (graphKeeper && !(await graphKeeper.resumeStorageWork())) return;
       const preCyclePurgeError = drainPendingSourcePurges();
       if (preCyclePurgeError) {
         throw new Error(`source purge failed: ${preCyclePurgeError}`);
@@ -1321,6 +1406,102 @@ async function runReindexMissingCycle(
   return outcome;
 }
 
+/** Pause between rebuild ticks while a user request is in flight. */
+const LEXICAL_BUSY_PAUSE_MS = 1_000;
+/** Check for rebuild work this often when there is none. */
+const LEXICAL_IDLE_MS = 60_000;
+/** Retry this soon when another indexer job held the worker, or it was quiesced. */
+const LEXICAL_RETRY_MS = 1_000;
+
+function armLexicalRebuild(delayMs: number): void {
+  if (!state || state.shuttingDown) return;
+  if (state.lexicalTimer) clearTimeout(state.lexicalTimer);
+  state.lexicalTimer = setTimeout(() => {
+    if (state) state.lexicalTimer = null;
+    void runLexicalRebuildTick().then(armLexicalRebuild, (err: unknown) => {
+      log(
+        "error",
+        "indexer-worker",
+        `keyword-index rebuild step failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      armLexicalRebuild(LEXICAL_IDLE_MS);
+    });
+  }, delayMs);
+}
+
+/**
+ * One tick of the keyword-index rebuild (see indexer/lexical-index-store.ts):
+ * copy one batch, as an exclusive indexer job so it never interleaves with a
+ * cycle's writes, and return the delay before the next tick. Steps that copy
+ * nothing (dropping a replaced or stale index, starting a build) run on in the
+ * same tick. A user request in flight stretches the pause, so the rebuild
+ * yields to foreground work. A build that has copied every chunk is announced
+ * to the main thread, which switches it in once its in-memory index of the new
+ * version is ready.
+ */
+async function runLexicalRebuildTick(): Promise<number> {
+  if (!state || state.shuttingDown) return LEXICAL_IDLE_MS;
+  // Quiesced for an embedder swap, or short of disk: try again later.
+  if (state.paused || !diskOkForCycle()) return LEXICAL_RETRY_MS * 5;
+  const { batchSize, pauseMs } = state.lexicalRebuild;
+  const outcome = await runExclusive((): Promise<"working" | "idle"> => {
+    try {
+      const db = state!.indexDb;
+      for (;;) {
+        const step = lexicalRebuildStep(db, { batchSize });
+        if (step === "backfilled-batch" || step === "retired-batch") {
+          return Promise.resolve("working");
+        }
+        // "idle" is the answer of every periodic check while there is no rebuild.
+        if (step !== "idle") log("info", "indexer-worker", `keyword-index rebuild: ${step}`);
+        if (step === "idle" || step === "backfill-complete") {
+          const { build } = readLexicalIndexState(db);
+          if (build?.backfilledAt) post({ type: "lexicalBackfilled", version: build.version });
+          return Promise.resolve("idle");
+        }
+      }
+    } finally {
+      drainPendingWake();
+    }
+  });
+  if (outcome === "skipped") return LEXICAL_RETRY_MS;
+  if (outcome === "idle") return LEXICAL_IDLE_MS;
+  return userActive ? Math.max(pauseMs, LEXICAL_BUSY_PAUSE_MS) : pauseMs;
+}
+
+/** Switch the backfilled keyword-index build in, between the worker's other jobs. */
+async function handleLexicalSwitch(id: number, version: number): Promise<void> {
+  for (;;) {
+    if (!state || state.shuttingDown) {
+      post({ type: "lexicalSwitchResult", id, switched: false, error: "indexer is shutting down" });
+      return;
+    }
+    let outcome: boolean | "skipped";
+    try {
+      outcome = await runExclusive(() =>
+        Promise.resolve(switchLexicalIndex(state!.indexDb, version)),
+      );
+    } catch (err) {
+      const error = err instanceof Error ? err.message : String(err);
+      log("error", "indexer-worker", `keyword-index switch to version ${version} failed: ${error}`);
+      post({ type: "lexicalSwitchResult", id, switched: false, error });
+      return;
+    }
+    if (outcome === "skipped") {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      continue;
+    }
+    drainPendingWake();
+    if (outcome) {
+      log("info", "indexer-worker", `keyword index switched to version ${version}`);
+      // The replaced index is dropped by the next rebuild tick.
+      armLexicalRebuild(0);
+    }
+    post({ type: "lexicalSwitchResult", id, switched: outcome });
+    return;
+  }
+}
+
 function handleWake(): void {
   if (!state || state.shuttingDown) return;
   // Debounce + coalesce now live in the main-thread Scheduler
@@ -1339,8 +1520,12 @@ async function handleEmbedQuery(id: number, text: string, sentAtMs: number): Pro
   //     Metal/CPU work.
   const recvAtMs = Date.now();
   const ipcInMs = recvAtMs - sentAtMs;
-  if (!state?.embedder) {
-    post({ type: "embedQueryError", id, error: "embedder not ready" });
+  if (shutdownRequested || !state?.embedder) {
+    post({
+      type: "embedQueryError",
+      id,
+      error: shutdownRequested ? "indexer shutting down" : "embedder not ready",
+    });
     return;
   }
   try {
@@ -1473,7 +1658,7 @@ function handleDeleteSourceIndex(id: number, sourceId: string): void {
 
 function handleDeleteDocumentIndexBatch(
   id: number,
-  documentId: string,
+  documentId: string | readonly string[],
   limit: number,
   sourceDeleted: boolean,
 ): void {
@@ -1483,67 +1668,63 @@ function handleDeleteDocumentIndexBatch(
     return;
   }
   try {
-    enqueueDocumentIndexPurge(resources.indexDb, documentId, sourceDeleted);
-    const result = deleteChunksByDocumentBatch(
-      resources.indexDb,
-      documentId,
+    const result = purgeDocumentIndexBatch(
+      resources,
+      typeof documentId === "string" ? [documentId] : documentId,
       limit,
       sourceDeleted,
-      {
-        usearch: resources.usearchHandle,
-      },
+      !!state?.inFlightWork,
     );
-    // A job that read this document before the message arrived can write it
-    // back afterwards. Keep the durable purge pending and make retention retry
-    // rather than unlinking the transcript on a premature "complete".
-    if (state?.inFlightWork) {
-      post({
-        type: "deleteDocumentIndexBatchResult",
-        id,
-        ...result,
-        complete: false,
-      });
-      return;
-    }
-    if (sourceDeleted && result.complete) {
-      const preparedVectorDeletes = preparePendingVectorDeletes(
-        resources.indexDb,
-        resources.usearchHandle,
-        PENDING_VECTOR_DELETE_BATCH,
-      );
-      resources.usearchHandle?.save();
-      refreshIndexStats(resources.indexDb);
-      completePendingVectorDeletes(resources.indexDb, preparedVectorDeletes);
-      completeDocumentIndexPurges(resources.indexDb, [documentId]);
-    }
     post({ type: "deleteDocumentIndexBatchResult", id, ...result });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    log(
-      "error",
-      "indexer-worker",
-      `document-index batch deletion for ${documentId} failed: ${message}`,
-    );
+    log("error", "indexer-worker", `document-index batch deletion failed: ${message}`);
     post({ type: "deleteDocumentIndexBatchError", id, error: message });
   }
 }
 
 async function handleShutdown(): Promise<void> {
+  if (shutdownRequested) return;
+  shutdownRequested = true;
+  storageWaitWake?.();
+  // Initialization owns native warmup before publishing state. It must finish
+  // before disposal; a JS embedding timeout does not stop the C++ operation.
+  if (state) {
+    state.shuttingDown = true;
+    state.indexer.stop();
+  }
+  await initialization;
   // The guard saves and releases the graph on its own timer; it must not fire
   // into databases this shutdown is about to close.
   graphKeeper?.stop();
   if (!state) {
-    post({ type: "shutdownComplete" });
+    try {
+      await initializingEmbedder?.dispose();
+      initializingEmbedder = null;
+    } catch (error) {
+      log(
+        "error",
+        "indexer-worker",
+        `native cleanup failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      return;
+    }
+    acknowledgeShutdown();
     return;
   }
-  if (state.shuttingDown) return;
   state.shuttingDown = true;
 
   if (state.cycleTimer) clearTimeout(state.cycleTimer);
   if (state.reconcileTimer) clearTimeout(state.reconcileTimer);
   if (state.reindexMissingTimer) clearTimeout(state.reindexMissingTimer);
+  if (state.lexicalTimer) clearTimeout(state.lexicalTimer);
   clearInterval(state.heartbeatInterval);
   state.indexer.stop();
+  // The indexer checks for a stop between pages, and one page is a single
+  // embed call over all of its chunks. Stop the local embedder starting more
+  // native calls, so the cycle ends once the calls already running finish.
+  // Its queued chunks fail as transient, and their documents stay pending.
+  void state.embedder?.quiesce?.();
 
   if (state.inFlightWork) {
     try {
@@ -1552,6 +1733,8 @@ async function handleShutdown(): Promise<void> {
       /* already logged */
     }
   }
+
+  await Promise.allSettled(queryWork);
 
   // Retry queued privacy cleanup before the last graph publication. When it
   // still fails, leave the prior snapshot untouched; the durable obligation
@@ -1569,8 +1752,15 @@ async function handleShutdown(): Promise<void> {
 
   try {
     await state.embedder?.dispose();
-  } catch {
-    /* best-effort */
+  } catch (error) {
+    log(
+      "error",
+      "indexer-worker",
+      `native cleanup failed: ${error instanceof Error ? error.message : String(error)}`,
+    );
+    // An acknowledgement authorizes thread termination; failed native cleanup
+    // remains owned by the gateway process shutdown boundary.
+    return;
   }
   try {
     state.indexDb.close();
@@ -1583,8 +1773,17 @@ async function handleShutdown(): Promise<void> {
     /* best-effort */
   }
 
-  // Main-side proxy terminates the worker after shutdownComplete.
-  post({ type: "shutdownComplete" });
+  acknowledgeShutdown();
+}
+
+/**
+ * Acknowledge shutdown. A thread holding a local model this host cannot free
+ * stays alive, since ending it would free the model (see `llama-models.ts`).
+ */
+function acknowledgeShutdown(): void {
+  const keepThread = holdsUnfreeableLlamaModels();
+  post({ type: "shutdownComplete", ...(keepThread ? { keepThread } : {}) });
+  if (!keepThread) parentPort!.close();
 }
 
 /**
@@ -1620,13 +1819,14 @@ async function handlePauseIndexing(id: number): Promise<void> {
  * RESTORES instead of rebuilding (~18 min for ~800k vectors). This is terminal:
  * stops new cycles and cooperatively stops the current index pass after its
  * pending embedding page settles, leaving the backlog for the next boot.
- * It then saves. `ok` is false if the save
- * threw — the gateway proceeds and the next boot rebuilds (fail-safe).
+ * It then saves. `ok` is false if no graph is held in memory to save (before
+ * init, keyword-only, or a graph over the memory budget) or the save threw — the
+ * gateway proceeds and the next boot rebuilds or reopens the file (fail-safe).
  */
 async function handleFlushSave(id: number): Promise<void> {
   if (!state) {
-    // Pre-init: no graph in memory, nothing to save.
-    post({ type: "flushSaveComplete", id, ok: true });
+    // Pre-init: no graph in memory, nothing was saved.
+    post({ type: "flushSaveComplete", id, ok: false });
     return;
   }
   state.paused = true;
@@ -1640,14 +1840,15 @@ async function handleFlushSave(id: number): Promise<void> {
     // The in-flight job's own handler logged; we only need it settled so the
     // graph is no longer moving before we save.
   }
-  let ok = true;
+  const handle = state.usearchHandle;
+  let ok = handle !== undefined && !handle.isDetached;
   const purgeError = drainPendingSourcePurges();
   if (purgeError) {
     ok = false;
     log("error", "indexer-worker", `flush-save deferred with source purge pending: ${purgeError}`);
   } else {
     try {
-      state.usearchHandle?.save();
+      handle?.save();
     } catch (err) {
       ok = false;
       log(
@@ -1681,11 +1882,17 @@ function handleUpdateCutoffs(cutoffs: IndexerCutoffMap): void {
 parentPort.on("message", (msg: MainToIndexer) => {
   switch (msg.type) {
     case "init":
-      void handleInit(msg);
+      if (!initialization && !shutdownRequested) initialization = handleInit(msg);
       break;
-    case "embedQuery":
-      void handleEmbedQuery(msg.id, msg.text, msg.sentAtMs);
+    case "embedQuery": {
+      const operation = handleEmbedQuery(msg.id, msg.text, msg.sentAtMs);
+      queryWork.add(operation);
+      void operation.then(
+        () => queryWork.delete(operation),
+        () => queryWork.delete(operation),
+      );
       break;
+    }
     case "runReindexMissing":
       void handleRunReindexMissing(msg.id);
       break;
@@ -1697,6 +1904,11 @@ parentPort.on("message", (msg: MainToIndexer) => {
       break;
     case "wake":
       handleWake();
+      break;
+    case "storagePressure":
+      storagePressure = { blocked: msg.blocked, validUntil: msg.validUntil };
+      storageWaitWake?.();
+      if (!msg.blocked) handleWake();
       break;
     case "pressure":
       userActive = msg.userActive;
@@ -1713,8 +1925,13 @@ parentPort.on("message", (msg: MainToIndexer) => {
     case "flushSave":
       void handleFlushSave(msg.id);
       break;
+    case "lexicalSwitch":
+      void handleLexicalSwitch(msg.id, msg.version);
+      break;
     case "shutdown":
       void handleShutdown();
       break;
+    default:
+      assertNever(msg);
   }
 });

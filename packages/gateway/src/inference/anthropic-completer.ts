@@ -7,14 +7,16 @@
  * sending it once a model refuses it.
  */
 
-import Anthropic from "@anthropic-ai/sdk";
 import {
   AnthropicOneShot,
   AnthropicTemperature,
   applyShape,
   responseText,
+  samplingClient,
+  withTemperature,
   type OneShotCapabilities,
 } from "./anthropic-messages.js";
+import type Anthropic from "@anthropic-ai/sdk";
 import type { CompleteCapability } from "@omnesis/core";
 
 export class AnthropicCompleter implements CompleteCapability {
@@ -27,7 +29,7 @@ export class AnthropicCompleter implements CompleteCapability {
   /** `capabilities`: what the Models API reports the model accepts, when the catalog has it. */
   constructor(modelId: string, apiKey: string, capabilities?: OneShotCapabilities) {
     this.modelId = modelId;
-    this.client = new Anthropic({ apiKey });
+    this.client = samplingClient({ apiKey });
     this.oneShot = new AnthropicOneShot(capabilities);
   }
 
@@ -61,12 +63,9 @@ export class AnthropicCompleter implements CompleteCapability {
       messages: [{ role: "user" as const, content: prompt }],
     };
     const response = await this.oneShot.send((shape) =>
-      this.temperature.send(opts?.temperature ?? 0.3, (temperature) => {
-        const shaped = applyShape(request, shape);
-        return this.client.messages.create(
-          temperature === undefined ? shaped : { ...shaped, temperature },
-        );
-      }),
+      this.temperature.send(opts?.temperature ?? 0.3, (temperature) =>
+        this.client.messages.create(withTemperature(applyShape(request, shape), temperature)),
+      ),
     );
     const usage = response.usage
       ? {

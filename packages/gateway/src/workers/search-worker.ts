@@ -38,6 +38,22 @@
  * meanwhile waits for at most one culture; a call before then builds whichever
  * model it needs that is not warm yet.
  *
+ * Shutdown: once the pool raises its shared stopping flag, every call this
+ * thread has not started is refused, so its `shutdown` is answered as soon as
+ * the running call returns. The pool stops the thread only after that answer:
+ * a thread terminated inside a usearch call aborts the process.
+ *
+ * Cancellation: a call carries a shared flag the pool raises once its caller
+ * has given up. A call whose flag is up when it is taken off the queue is
+ * answered at once without running, and candidate generation reads the flag
+ * between its stages. A stage already running finishes: neither a SQLite
+ * statement nor a usearch call can be interrupted, and the pool never
+ * terminates a worker to stop one.
+ *
+ * The lexical rankers' alerts (a delta filling, a ranker giving up) are
+ * forwarded to the pool, which hands them to the service that rebuilds the
+ * index.
+ *
  * Protocol: see `search-protocol.ts`. Transport is structured-clone
  * `postMessage`, never JSON — the request's `queryVector` (Float32Array) and
  * the result's `Infinity`/`NaN` scores + `bigint` usearch keys depend on it.
@@ -106,6 +122,15 @@ function openSearchIndexConn(
 /** The lexical index sent before `init` finished, attached once the handle exists. */
 let pendingLexical: LexicalIndexData | undefined;
 
+/** The pool's shutdown flag (see `SearchInit.stopping`); set from `init`. */
+let poolStopping: Int32Array | null = null;
+
+function stopRequested(): boolean {
+  return (
+    state?.shuttingDown === true || (poolStopping !== null && Atomics.load(poolStopping, 0) !== 0)
+  );
+}
+
 let state: {
   indexDb: Db;
   usearchRead: UsearchReadRegistry;
@@ -120,6 +145,7 @@ async function handleInit(init: SearchInit): Promise<void> {
     log("warn", "search-worker", "init received twice — ignoring");
     return;
   }
+  poolStopping = new Int32Array(init.stopping);
   try {
     const indexDb = openSearchIndexConn(init.indexDbPath, init.indexDbKeyHex, init.cacheSizeBytes);
     // Its own versioned read router — follows `active_version` on `maybeRefresh`
@@ -138,6 +164,7 @@ async function handleInit(init: SearchInit): Promise<void> {
           "search-worker",
           `lexical index catch-up failed: ${err instanceof Error ? err.message : String(err)}`,
         ),
+      onAlert: (alert) => post({ type: "lexicalIndexAlert", alert }),
     });
     state = { indexDb, usearchRead, lexical, heartbeatInterval, shuttingDown: false };
     if (pendingLexical) attachLexicalIndex(pendingLexical);
@@ -176,7 +203,7 @@ async function warmTemporalModels(): Promise<void> {
   try {
     for (const culture of TEMPORAL_INTENT_CULTURES) {
       await new Promise((resolve) => setImmediate(resolve));
-      if (!state || state.shuttingDown) return;
+      if (!state || stopRequested()) return;
       warmTemporalIntent(culture);
     }
     log("info", "search-worker", `date recognizer ready in ${Date.now() - started}ms`);
@@ -192,6 +219,29 @@ async function warmTemporalModels(): Promise<void> {
   }
 }
 
+const CANCELLED = "search call cancelled: its caller gave up";
+
+/** A checkpoint that throws once the pool has raised a call's cancel flag. */
+function cancelCheck(cancelled: SharedArrayBuffer | undefined): () => void {
+  if (!cancelled) return () => {};
+  const flag = new Int32Array(cancelled);
+  return () => {
+    if (Atomics.load(flag, 0) !== 0) throw new Error(CANCELLED);
+  };
+}
+
+/** Why a call taken off the queue is answered without running, or null when it runs. */
+function refusal(checkpoint: () => void): string | null {
+  if (!state) return "search-worker not initialized";
+  if (stopRequested()) return "search-worker shutting down";
+  try {
+    checkpoint();
+    return null;
+  } catch {
+    return CANCELLED;
+  }
+}
+
 /**
  * Run one operation and post its result, timed the same way for every
  * operation: the FIFO wait since the pool posted it, then the run itself.
@@ -199,6 +249,7 @@ async function warmTemporalModels(): Promise<void> {
 function answer(
   id: number,
   enqueueMs: number,
+  checkpoint: () => void,
   run: (live: NonNullable<typeof state>) => CandidateGenResult | TemporalIntent | null,
 ): void {
   // Stamp dequeue immediately so queueMs reflects the FIFO wait, computed even
@@ -206,12 +257,13 @@ function answer(
   const dequeueMs = Date.now();
   const queueMs = Math.max(0, dequeueMs - enqueueMs);
 
-  if (!state || state.shuttingDown) {
+  const refused = refusal(checkpoint);
+  if (refused !== null || !state) {
     post({
       type: "result",
       id,
       ok: false,
-      error: state ? "search-worker shutting down" : "search-worker not initialized",
+      error: refused ?? "search-worker not initialized",
       queueMs,
       execMs: 0,
       cpuUserUs: 0,
@@ -264,6 +316,7 @@ function attachLexicalIndex(data: LexicalIndexData): void {
 async function handleShutdown(): Promise<void> {
   if (!state) {
     post({ type: "shutdownComplete" });
+    parentPort!.close();
     return;
   }
   if (state.shuttingDown) return;
@@ -283,6 +336,7 @@ async function handleShutdown(): Promise<void> {
   }
 
   post({ type: "shutdownComplete" });
+  parentPort!.close();
 }
 
 parentPort.on("message", (msg: MainToSearch) => {
@@ -292,7 +346,8 @@ parentPort.on("message", (msg: MainToSearch) => {
       break;
     case "call": {
       const { request } = msg;
-      answer(msg.id, msg.enqueueMs, (live) =>
+      const checkpoint = cancelCheck(msg.cancelled);
+      answer(msg.id, msg.enqueueMs, checkpoint, (live) =>
         runCandidateGen(
           {
             indexDb: live.indexDb,
@@ -300,13 +355,16 @@ parentPort.on("message", (msg: MainToSearch) => {
             lexicalRanker: live.lexical.ranker,
           },
           request,
+          checkpoint,
         ),
       );
       break;
     }
     case "temporalIntent": {
       const { text, options } = msg;
-      answer(msg.id, msg.enqueueMs, () => parseTemporalIntent(text, options));
+      answer(msg.id, msg.enqueueMs, cancelCheck(msg.cancelled), () =>
+        parseTemporalIntent(text, options),
+      );
       break;
     }
     case "lexicalIndex":

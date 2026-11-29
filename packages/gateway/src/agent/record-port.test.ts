@@ -16,21 +16,25 @@
 
 import { randomUUID } from "node:crypto";
 import { existsSync, unlinkSync } from "node:fs";
+import { join as fixtureJoin } from "node:path";
+import { tmpdir as fixtureTmpdir } from "node:os";
 import { describe, test, expect, beforeEach, afterEach } from "vitest";
 import { RecordPortError } from "@omnesis/agent";
 import { recordReference, REDACTED_VALUE } from "@omnesis/core";
 import { ProviderId, SourceId } from "@omnesis/types";
 
 import { AnalyticsDb } from "../analytics-db.js";
-import { createDatabase } from "../db.js";
+import { createFreshTestDatabase } from "../testing/fresh-database.js";
 import { directWriteGate } from "../write-gate.js";
+import { captureActivity, nameStall } from "../observability/stall-test-utils.js";
 import { createGatewayRecordPort } from "./ports.js";
 import type Database from "better-sqlite3";
 import type { AnalyticsTableSchema } from "@omnesis/source-sdk";
+import type { ActivitySample } from "../observability/stall-protocol.js";
 
 type Db = Database.Database;
 
-const ANALYTICS_DB = `/tmp/omnesis-test-record-port-${randomUUID()}.db`;
+const ANALYTICS_DB = fixtureJoin(fixtureTmpdir(), `omnesis-test-record-port-${randomUUID()}.db`);
 
 // A fictional structured source with a 1:1 doc↔row binding + a sensitive
 // column. Invented data only (privacy rule).
@@ -115,8 +119,8 @@ beforeEach(async () => {
   await analytics.open();
   await analytics.ensureTable(txnSchema, "demo:acct1");
   await analytics.ensureTable(profileSchema, "demo:acct1");
-  sqlitePath = `/tmp/omnesis-test-record-port-sqlite-${randomUUID()}.db`;
-  db = createDatabase(sqlitePath);
+  sqlitePath = fixtureJoin(fixtureTmpdir(), `omnesis-test-record-port-sqlite-${randomUUID()}.db`);
+  db = createFreshTestDatabase(sqlitePath);
 });
 
 afterEach(async () => {
@@ -209,6 +213,28 @@ describe("createGatewayRecordPort", () => {
     );
     // A reference that names no stream is ambiguous on this table: no document is claimed.
     expect((await resolve([id])).boundDocumentId).toBeNull();
+  });
+
+  test("looks the bound document up under its own activity mark, after the catalog read", async () => {
+    // The lookup runs after the port's awaits, where the calling tool's mark
+    // no longer covers it: a stall there must still be named.
+    await analytics.ensureTable(txnSchema, "demo:acct2");
+    const docId = await insertBoundDoc("txn-1");
+    let seen: ActivitySample | undefined;
+    const prepare = db.prepare.bind(db);
+    db.prepare = ((sql: string) => {
+      if (/FROM documents INDEXED BY idx_documents_external_id_source/.test(sql)) {
+        seen = captureActivity();
+      }
+      return prepare(sql);
+    }) as typeof db.prepare;
+    const resolved = await createGatewayRecordPort(db, analytics).resolve({
+      reference: recordReference("demo_transactions", [{ name: "id", value: "txn-1" }]),
+      snapshot: { id: "txn-1", merchant: "Stellar Sound", occurred_at: "2026-05-01T10:00:00.000Z" },
+    });
+    expect(resolved.boundDocumentId).toBe(docId);
+    expect(seen).toBeDefined();
+    expect(nameStall(seen!).inner).toBe("agent.recordCitation");
   });
 
   test("boundDocumentId is null when no co-described document exists", async () => {

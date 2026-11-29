@@ -36,7 +36,7 @@ afterEach(() => {
 
 function allFiles(directory, prefix = "") {
   return readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
-    const relative = prefix ? join(prefix, entry.name) : entry.name;
+    const relative = prefix ? `${prefix}/${entry.name}` : entry.name;
     return entry.isDirectory() ? allFiles(join(directory, entry.name), relative) : [relative];
   });
 }
@@ -74,6 +74,8 @@ describe("runtime staging", () => {
 
     expect(names).toContain("@omnesis/gateway");
     expect(names).toContain("@omnesis/core");
+    expect(names).toContain("@omnesis/platform");
+    expect(names).toContain("@omnesis/cloud-relay");
     expect(names).toContain("@omnesis/provider-web");
     expect(names).not.toContain("@omnesis/collector");
     expect(names).not.toContain("@omnesis/provider-google");
@@ -104,22 +106,53 @@ describe("runtime staging", () => {
     expect(() => localRuntimeClosure([])).toThrow(/at least one runtime root/u);
   });
 
-  it("compiles every package in the staged closure", () => {
+  it("compiles every package in the staged closure in one process when there is room", () => {
     const entries = localRuntimeClosure("@omnesis/gateway");
     const calls = [];
 
-    compileRuntimeClosure(entries, (...args) => calls.push(args));
+    compileRuntimeClosure(entries, {
+      oneAtATime: false,
+      runCompiler: (...args) => calls.push(args),
+    });
 
     expect(calls).toHaveLength(1);
     const [executable, args, options] = calls[0];
     expect(executable).toBe(process.execPath);
     expect(args.slice(0, 2)).toEqual([
-      expect.stringMatching(/node_modules\/typescript\/bin\/tsc$/u),
+      expect.stringMatching(/node_modules[\\/]typescript[\\/]bin[\\/]tsc$/u),
       "--build",
     ]);
     expect(args.slice(2)).toEqual(entries.map((entry) => join(process.cwd(), entry.dir)));
-    expect(args).toEqual(expect.arrayContaining([expect.stringMatching(/packages\/near-dupes$/u)]));
+    expect(args).toEqual(
+      expect.arrayContaining([expect.stringMatching(/packages[\\/]near-dupes$/u)]),
+    );
     expect(options).toMatchObject({ stdio: "inherit" });
+  });
+
+  it("compiles the closure one project per process, dependencies first", () => {
+    const entries = localRuntimeClosure("omnesis");
+    const calls = [];
+
+    compileRuntimeClosure(entries, {
+      oneAtATime: true,
+      runCompiler: (...args) => calls.push(args),
+    });
+
+    const built = calls.map(([executable, args, options]) => {
+      expect(executable).toBe(process.execPath);
+      expect(args).toHaveLength(3);
+      expect(args[1]).toBe("--build");
+      expect(options).toMatchObject({ cwd: process.cwd(), stdio: "inherit" });
+      return args[2];
+    });
+    expect(new Set(built).size).toBe(built.length);
+    expect(built).toEqual(
+      expect.arrayContaining(entries.map((entry) => join(entry.dir, "tsconfig.json"))),
+    );
+    const at = (dir) => built.indexOf(join(dir, "tsconfig.json"));
+    expect(at("packages/types")).toBeLessThan(at("packages/core"));
+    expect(at("packages/core")).toBeLessThan(at("packages/gateway"));
+    expect(at("packages/gateway")).toBeLessThan(at("packages/cli"));
   });
 
   it("keeps prebuilt outputs out of the Docker build context", () => {
@@ -138,7 +171,10 @@ describe("runtime staging", () => {
 
     expect(manifest.packages.some((entry) => entry.name === "@omnesis/gateway")).toBe(true);
     expect(existsSync(join(directory, "packages/gateway/dist/index.js"))).toBe(true);
-    expect(statSync(join(directory, "packages/gateway/dist/index.js")).mode & 0o777).toBe(0o644);
+    expect(existsSync(join(directory, "packages/cloud-relay/dist/tunnel-client.js"))).toBe(true);
+    const entryMode = statSync(join(directory, "packages/gateway/dist/index.js")).mode;
+    if (process.platform === "win32") expect(entryMode & 0o200).toBe(0o200);
+    else expect(entryMode & 0o777).toBe(0o644);
     const schemaVersionModule = join(directory, "packages/gateway/dist/data/schema-version.js");
     expect(existsSync(schemaVersionModule)).toBe(true);
     const isolatedDirectory = mkdtempSync(join(tmpdir(), "omnesis-schema-version-"));

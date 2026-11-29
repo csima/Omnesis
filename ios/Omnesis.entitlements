@@ -14,6 +14,7 @@
         <string>$(AppIdentifierPrefix)$(OMNESIS_BUNDLE_ID)</string>
         <string>$(AppIdentifierPrefix)$(OMNESIS_BUNDLE_ID).notifications</string>
         <string>$(AppIdentifierPrefix)$(OMNESIS_BUNDLE_ID).task-widgets</string>
+        <string>$(AppIdentifierPrefix)$(OMNESIS_BUNDLE_ID).safari</string>
     </array>
 
     <!-- Lets the slow-answer push declare interruption-level
@@ -29,5 +30,11 @@
          use the production environment. -->
     <key>aps-environment</key>
     <string>$(OMNESIS_APNS_ENVIRONMENT)</string>
+    <!-- Passkey sign-in to the cloud account: the relay's domain lists this
+         app in its apple-app-site-association file. -->
+    <key>com.apple.developer.associated-domains</key>
+    <array>
+        <string>webcredentials:$(OMNESIS_CLOUD_RELAY_RP_ID)</string>
+    </array>
 </dict>
 </plist>

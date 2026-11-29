@@ -13,7 +13,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { describe, test, expect, beforeEach, afterEach } from "vitest";
 type Db = Database.Database;
 import { ProviderId, SourceId, type DocumentInput } from "@omnesis/types";
-import { createDatabase, deleteDocumentForUser, upsertDocuments } from "../../db.js";
+import { deleteDocumentForUser, upsertDocuments } from "../../db.js";
+import { createFreshTestDatabase } from "../../testing/fresh-database.js";
 import {
   appendOpenLoopLedger,
   createOpenLoop,
@@ -25,9 +26,11 @@ import { createObservation, getObservation } from "../storage/observations.js";
 import { buildOpenLoopDocumentInput } from "./document-projection.js";
 import { OPEN_LOOP_SOURCE_ID } from "./source-meta.js";
 import type Database from "better-sqlite3";
+import { join as fixtureJoin } from "node:path";
+import { tmpdir as fixtureTmpdir } from "node:os";
 
 function testDbPath(): string {
-  return `/tmp/omnesis-test-${randomUUID()}.db`;
+  return fixtureJoin(fixtureTmpdir(), `omnesis-test-${randomUUID()}.db`);
 }
 function cleanupDb(path: string): void {
   for (const suffix of ["", "-wal", "-shm", "-journal"]) {
@@ -61,7 +64,7 @@ describe("an explicit document delete through deleteDocumentForUser", () => {
   let db: Db;
   beforeEach(() => {
     path = testDbPath();
-    db = createDatabase(path);
+    db = createFreshTestDatabase(path);
   });
   afterEach(() => {
     db.close();

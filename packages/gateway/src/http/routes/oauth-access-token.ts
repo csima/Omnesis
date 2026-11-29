@@ -2,13 +2,13 @@
 // Copyright (c) 2026 Adrien Conrath
 
 import { createLogger } from "@omnesis/core";
+import { resolveRequestOAuthUrls } from "../oauth-request.js";
 
 import {
   ClientAssertionVerifier,
   JWT_BEARER_CLIENT_ASSERTION_TYPE,
   unverifiedAssertionSubject,
 } from "../../access/client-assertion.js";
-import { resolveOAuthUrls, type OAuthEndpointUrls } from "../../access/oauth-urls.js";
 import { oauthTokenRateLimiter } from "../../rate-limit.js";
 import { oauthRevokeForm, oauthTokenForm } from "../schemas/oauth-access.js";
 import { scope } from "../scope.js";
@@ -24,6 +24,7 @@ import {
   readOAuthForm,
   tokenMutationError,
 } from "./oauth-access-shared.js";
+import type { OAuthEndpointUrls } from "../../access/oauth-urls.js";
 import type { MiddlewareHandler } from "hono";
 import type { AccessService } from "../../access/service.js";
 import type { OAuthClientAuthMethod, OAuthClientCredentials } from "../../access/types.js";
@@ -54,8 +55,9 @@ export function mountOAuthTokenRoutes(
   app: RouteApp,
   access: AccessService,
   options: {
-    publicBaseUrl?: string;
-    mcpResourceUrls?: readonly string[];
+    /** The gateway's public address, read on every request so a saved one applies at once. */
+    publicAddress?: import("../../public-address.js").PublicAddressSource;
+    additionalOAuthIssuerUrls?: import("../../access/oauth-urls.js").OAuthIssuerSource;
     clientAssertionVerifier?: Pick<ClientAssertionVerifier, "verify">;
   },
 ): void {
@@ -177,7 +179,12 @@ export function mountOAuthTokenRoutes(
       if (!params.success) {
         return oauthError(c, 400, "invalid_request", "The token request is invalid.");
       }
-      const urls = resolveOAuthUrls(c.req.url, options.publicBaseUrl, options.mcpResourceUrls);
+      const urls = resolveRequestOAuthUrls(
+        c,
+        options.publicAddress?.baseUrl(),
+        options.publicAddress?.mcpResourceUrls(),
+        options.additionalOAuthIssuerUrls,
+      );
       if (!urls) return oauthConfigurationRequired(c);
       const grantType = params.data.grant_type;
       if (grantType !== "authorization_code" && grantType !== "refresh_token") {
@@ -205,7 +212,7 @@ export function mountOAuthTokenRoutes(
         return invalidClientError(c);
       }
       const expectedResource =
-        resource && urls.supportedResources.includes(resource) ? resource : urls.resource;
+        resource && urls.issuerResources.includes(resource) ? resource : urls.resource;
       const result =
         grantType === "authorization_code"
           ? await access.exchangeOAuthToken(
@@ -229,7 +236,7 @@ export function mountOAuthTokenRoutes(
                 ...(resource ? { resource } : {}),
               },
               expectedResource,
-              urls.supportedResources,
+              urls.issuerResources,
             );
       if (!result.ok && result.error === "invalid-client") {
         log.warn(`OAuth client authentication failed for ${grantType} using ${auth.method}`);
@@ -266,7 +273,12 @@ export function mountOAuthTokenRoutes(
           "Use exactly one client authentication method.",
         );
       }
-      const urls = resolveOAuthUrls(c.req.url, options.publicBaseUrl, options.mcpResourceUrls);
+      const urls = resolveRequestOAuthUrls(
+        c,
+        options.publicAddress?.baseUrl(),
+        options.publicAddress?.mcpResourceUrls(),
+        options.additionalOAuthIssuerUrls,
+      );
       if (!urls) return oauthConfigurationRequired(c);
       const auth = await authenticateClient(
         authorizationHeader,

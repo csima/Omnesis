@@ -74,6 +74,8 @@ import dev.omnesis.android.designsystem.components.SourceIconModel
 import dev.omnesis.android.designsystem.theme.OmSpacing
 import dev.omnesis.android.designsystem.theme.OmTheme
 import dev.omnesis.android.designsystem.theme.OmnesisTheme
+import dev.omnesis.android.transport.ResyncOffer
+import dev.omnesis.android.transport.dto.ResyncMode
 import dev.omnesis.android.ui.common.GatewayErrorView
 import dev.omnesis.android.ui.common.Loadable
 
@@ -109,7 +111,7 @@ fun SourceDetailContent(
     onOpenSettings: () -> Unit = {},
     onSyncNow: () -> Unit = {},
     onTogglePause: () -> Unit = {},
-    onResync: () -> Unit = {},
+    onResync: (ResyncMode) -> Unit = {},
     onRemove: () -> Unit = {},
     onLoadDebug: () -> Unit = {},
 ) {
@@ -172,7 +174,7 @@ private fun DetailBody(
     onOpenRecent: () -> Unit,
     onSyncNow: () -> Unit,
     onTogglePause: () -> Unit,
-    onResync: () -> Unit,
+    onResync: (ResyncMode) -> Unit,
     onRemove: () -> Unit,
     onLoadDebug: () -> Unit,
 ) {
@@ -212,6 +214,8 @@ private fun DetailBody(
             paused = detail.paused,
             inFlight = detail.actionInFlight,
             isInternal = detail.isInternal,
+            archived = detail.archived,
+            resync = detail.resync,
             onSyncNow = onSyncNow,
             onTogglePause = onTogglePause,
             onDebug = { showDebug = true; onLoadDebug() },
@@ -233,13 +237,23 @@ private fun DetailBody(
         )
     }
     if (showResyncConfirm) {
-        ConfirmDialog(
-            title = "Resync this source?",
-            body = "This deletes the source's documents and refetches everything from scratch.",
-            confirmLabel = "Resync",
-            onConfirm = { showResyncConfirm = false; onResync() },
-            onDismiss = { showResyncConfirm = false },
-        )
+        when (val offer = detail.resync) {
+            is ResyncOffer.Choice -> ResyncSheet(
+                sourceName = detail.label,
+                offer = offer,
+                brainNote = detail.resyncBrainNote,
+                onConfirm = { mode -> showResyncConfirm = false; onResync(mode) },
+                onDismiss = { showResyncConfirm = false },
+            )
+            ResyncOffer.WipeOnly -> ConfirmDialog(
+                title = ResyncCopy.WIPE_ONLY_TITLE,
+                body = ResyncCopy.WIPE_ONLY_BODY,
+                confirmLabel = ResyncCopy.WIPE_ONLY_CONFIRM,
+                onConfirm = { showResyncConfirm = false; onResync(ResyncMode.FROM_SCRATCH) },
+                onDismiss = { showResyncConfirm = false },
+            )
+            ResyncOffer.Unavailable -> Unit
+        }
     }
     if (showDebug) {
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -336,6 +350,8 @@ private fun ActionsSection(
     paused: Boolean,
     inFlight: Boolean,
     isInternal: Boolean = false,
+    archived: Boolean = false,
+    resync: ResyncOffer,
     onSyncNow: () -> Unit,
     onTogglePause: () -> Unit,
     onDebug: () -> Unit,
@@ -349,6 +365,7 @@ private fun ActionsSection(
     // deletion lives on that screen.
     Column {
         if (!isInternal) {
+            if (!archived) {
             ActionRow(
                 icon = Icons.Outlined.Sync,
                 label = if (inFlight) "Working…" else "Sync now",
@@ -369,6 +386,7 @@ private fun ActionsSection(
                 onClick = onTogglePause,
             )
             ActionDivider()
+            }
             ActionRow(
                 icon = Icons.Outlined.BugReport,
                 label = "Debug",
@@ -379,16 +397,20 @@ private fun ActionsSection(
                 onClick = onDebug,
             )
             ActionDivider()
-            ActionRow(
-                icon = Icons.Outlined.RestartAlt,
-                label = "Resync",
-                labelColor = c.danger,
-                iconColor = c.danger,
-                showChevron = !inFlight,
-                enabled = !inFlight,
-                onClick = onResync,
-            )
-            ActionDivider()
+            if (!archived && resync != ResyncOffer.Unavailable) {
+                // Red only where the action can do nothing but delete first.
+                val resyncColor = if (resync == ResyncOffer.WipeOnly) c.danger else c.textPrimary
+                ActionRow(
+                    icon = Icons.Outlined.RestartAlt,
+                    label = "Resync",
+                    labelColor = resyncColor,
+                    iconColor = resyncColor,
+                    showChevron = !inFlight,
+                    enabled = !inFlight,
+                    onClick = onResync,
+                )
+                ActionDivider()
+            }
             ActionRow(
                 icon = Icons.Outlined.Delete,
                 label = "Remove whole source",
@@ -459,7 +481,7 @@ private fun AboutSection(detail: SourceDetailUi, onOpenDeviceNotices: (String) -
         if (detail.isInternal) {
             KV("Host", "Gateway")
         } else {
-            HostDevices(detail.hostDevices, onOpenDeviceNotices)
+            HostDevices(detail.hostDevices, onOpenDeviceNotices, historical = detail.archived)
         }
         KV("Source ID", detail.sourceId, mono = true)
     }
@@ -510,7 +532,7 @@ private fun KV(key: String, value: String, mono: Boolean = false) {
 }
 
 @Composable
-private fun HostDevices(devices: List<SourceHostDeviceUi>, onOpenNotices: (String) -> Unit) {
+private fun HostDevices(devices: List<SourceHostDeviceUi>, onOpenNotices: (String) -> Unit, historical: Boolean = false) {
     if (devices.isEmpty()) return
     val c = OmTheme.colors
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
@@ -518,7 +540,7 @@ private fun HostDevices(devices: List<SourceHostDeviceUi>, onOpenNotices: (Strin
         // first device and devices without notices keep the same rhythm.
         Box(Modifier.heightIn(min = NOTICE_LINE_HEIGHT), contentAlignment = Alignment.CenterStart) {
             Text(
-                if (devices.size == 1) "Host device" else "Host devices",
+                if (historical) "Historical data from" else if (devices.size == 1) "Host device" else "Host devices",
                 fontSize = 12.sp,
                 color = c.textSecondary,
             )

@@ -9,7 +9,7 @@ satisfy the notice-retention requirements of the permissive licenses (MIT, BSD,
 ISC, Apache-2.0, OFL) and the weak-copyleft licenses (MPL-2.0, LGPL-3.0) those
 components carry.
 
-It includes a Models.dev catalog notice, a DuckDB httpfs extension notice and seven sections:
+It includes a Models.dev catalog notice, a DuckDB httpfs extension notice and eleven sections:
 
 1. **Vendored browser libraries** — minified JS bundles committed under
    `packages/gateway/portal/vendor/` and served by the gateway's web portal.
@@ -19,9 +19,14 @@ It includes a Models.dev catalog notice, a DuckDB httpfs extension notice and se
 4. **Browser-extension libraries** — code bundled into the Chrome extension.
 5. **Docker client binaries** — the Docker CLI and its Compose plugin, copied
    into the published `omnesis-updater` image.
-6. **iOS runtime dependencies** — SwiftDraw's native SVG renderer.
+6. **Native runtime dependencies** — SwiftDraw and AndroidSVG renderers.
 7. **Runtime npm production dependencies** — the transitive closure of production
    (non-dev) npm packages pulled in by the published `@omnesis/*` packages.
+8. **Android Google sign-in dependencies** — Credential Manager and Google's
+   identity SDK used by optional Google pairing.
+9. **Swift certificate parsing** — Apple's ASN.1 parser used for public-key pinning.
+10. **ACME protocol client** — gateway certificate issuance and renewal.
+11. **Passkey verification** — account registration and authentication with WebAuthn.
 
 Copyright holders and license identifiers below were verified against each
 package's own `LICENSE` file and `package.json` (and, for the vendored bundles,
@@ -59,6 +64,19 @@ notice. The data license is available at
 
 ---
 
+## SQLite Windows shared-memory recovery backport
+
+`patches/better-sqlite3-multiple-ciphers+13.0.3.patch` adapts SQLite's
+[Windows shared-memory recovery fix](https://sqlite.org/src/info/7c103a0b7d)
+to the encrypted binding's SQLite 3.53.4 amalgamation. The plain binding's
+SQLite 3.54.1 already includes the fix. The change resets the
+shared-memory header if an existing mapping prevents truncation while SQLite
+holds the exclusive initialization lock. This SQLite code remains in the
+[public domain](https://sqlite.org/copyright.html); it is not relicensed under
+Omnesis's AGPL. The dependency distributions retain their upstream notices.
+
+---
+
 ## Models.dev catalog snapshot
 
 `packages/gateway/models-dev/api.json` is a committed snapshot of the
@@ -66,6 +84,9 @@ notice. The data license is available at
 Models.dev project. Models.dev is licensed under MIT. Its upstream license text
 is retained at `packages/gateway/models-dev/LICENSE`; the snapshot source and
 checksum are recorded in `packages/gateway/models-dev/snapshot.json`.
+`packages/gateway/models-dev/decision.json` is a snapshot of its decision-model
+catalog (`api.json?type=decision`) under the same license, recorded in
+`packages/gateway/models-dev/decision-snapshot.json`.
 
 Provider SVG logos are fetched by the gateway at runtime and cached locally.
 They are not bundled in the repository or published packages. The marks remain
@@ -223,6 +244,12 @@ license:
 The complete upstream license is at
 <https://github.com/lucide-icons/lucide/blob/main/LICENSE>.
 
+The Wear OS app's button and status glyphs
+(`android/wear/src/main/res/drawable/ic_*.xml`, apart from the launcher icon)
+are path data from Google's [Material Icons](https://github.com/google/material-design-icons),
+licensed under the
+[Apache License 2.0](https://github.com/google/material-design-icons/blob/master/LICENSE).
+
 The website footer bundles the X and Discord SVG marks, the portal's
 Sources page bundles the Android mark (`packages/gateway/portal/img/android-logo.svg`),
 and the portal's Connect an agent dialog bundles the Claude mark
@@ -353,13 +380,19 @@ image. They are redistributed unmodified; neither is present in the
 Both carry their own `LICENSE` and `NOTICE` upstream; a redistributor of the
 image should retain this attribution.
 
-## 6. iOS runtime dependency
+## 6. Native runtime dependencies
 
 The iOS app uses **SwiftDraw 0.29.0** to parse and rasterize provider SVG logos
 fetched through the gateway. SwiftDraw is licensed under **zlib**; Copyright
 (c) 2019 Simon Whitty. Omnesis does not alter its source. The complete upstream
 license and source are at
 [SwiftDraw 0.29.0](https://github.com/swhitty/SwiftDraw/blob/0.29.0/LICENSE.txt).
+
+The Android app uses **AndroidSVG 1.4** (`com.caverock:androidsvg-aar`) to
+rasterize the gateway's shared Omnesis Lab icons. It is licensed under
+**Apache-2.0** and is used without source changes. The complete upstream
+[license](https://github.com/BigBadaboom/androidsvg/blob/master/LICENSE)
+is available with the source.
 
 The Omnesis Demo iPhone app also uses **WebRTC M155**, distributed as the standalone
 **shiguredo-webrtc-build m155.8059.4.1** XCFramework. It contains WebRTC and
@@ -392,13 +425,13 @@ de-duplicating by `name@version`. It includes optional production dependencies
 (e.g. platform-specific native binaries), so multiple platform variants of the
 same library each appear as a distinct entry.
 
-**532 distinct third-party production packages**, grouped by their declared SPDX
+**540 distinct third-party production packages**, grouped by their declared SPDX
 license expression:
 
 | Count | License (as declared in package metadata)            |
 | ----: | ---------------------------------------------------- |
 |   383 | MIT                                                  |
-|    38 | Apache-2.0                                           |
+|    46 | Apache-2.0                                           |
 |    30 | ISC                                                  |
 |    16 | BSD-3-Clause                                         |
 |    14 | MPL-2.0                                              |
@@ -420,11 +453,28 @@ license expression:
 |     1 | 0BSD                                                 |
 |     1 | Unlicense                                            |
 
+The gateway's optional `sherpa-onnx-node` (Apache-2.0), which tells the
+speakers of recorded conversations apart, adds itself and its seven
+platform-specific native packages (`sherpa-onnx-<platform>`), all Apache-2.0.
+The speaker models it runs are not distributed: the gateway downloads them on
+first use from Hugging Face, pinned by checksum — the pyannote
+segmentation-3.0 model (MIT, CNRS) and the 3D-Speaker ERes2Net base speaker
+embedding model (Apache-2.0, Alibaba), both exported to ONNX by the sherpa-onnx
+project.
+
 The experimental Telegram provider adds the MTProto client `@mtcute/*`
 (`core`, `node`, `file-id`, `tl-runtime`, `wasm`, `html-parser`,
 `markdown-parser`) and its `@fuman/*` utilities (`io`, `net`, `node`, `utils`),
 all MIT, plus `@types/events` (MIT) as a declared runtime dependency of
 `@mtcute/core`.
+
+Multilingual keyword search adds `snowball-stemmers` (ISC, Copyright Oleg
+Mazko), the JavaScript build of the Snowball stemming algorithms, used for
+Russian and Arabic, and `opencc-js` (MIT, Copyright The nk2028 Project), which
+converts Traditional Chinese characters to Simplified. The conversion
+dictionaries `opencc-js` ships are built from `opencc-data` and licensed under
+Apache-2.0; the package carries that notice in its `THIRD_PARTY_LICENSES.md`
+and the license text in `LICENSES/Apache-2.0.txt`.
 
 Notes on the non-normalized rows: the two `Apache 2.0` entries (`usearch`,
 `qrcode-terminal`) are Apache-2.0; the three bare `BSD` entries (`duck`,
@@ -449,6 +499,19 @@ npm ls --omit=dev --all --json > /tmp/prod-tree.json   # or parse package-lock.j
 makes its `RE2` constructor free the native memory it would otherwise leave on
 the module's fixed heap. Apache-2.0 §4(b) requires modified files to carry a
 notice of the change; the patch adds one.
+
+**`usearch@2.26.5`** (Apache-2.0): `patches/usearch+2.26.5.patch` adds
+Unicode Windows paths, delete-shared memory maps, 64-bit mapped file lengths,
+deterministic native reset, and atomic publication while readers retain an old
+map. The JavaScript wrapper checks the Windows binding capability. Windows
+source builds run `node scripts/ci/build-windows-usearch.mjs` after dependency
+installation to compile and prove the modified binding; other platforms keep
+their existing native binaries. Modified files retain their upstream notices
+and identify these changes.
+The patch also modifies the bundled NumKong ARM64 capability header to include
+`windows.h` before architecture-dependent SDK headers, and scopes MSVC x86
+capability detection to x86 targets. NumKong is Apache-2.0;
+its original copyright and license notices remain in the distribution.
 
 ### Copyleft and weak-copyleft dependencies (individual callout)
 
@@ -511,8 +574,96 @@ own source-availability / notice obligations.
 - `tslib@2.8.1` — 0BSD
 - `postal-mime@2.7.4` — MIT-0
 
+## 8. Android Google sign-in dependencies
+
+Optional Google pairing in the Android app uses:
+
+- `androidx.credentials:credentials:1.6.0` and
+  `androidx.credentials:credentials-play-services-auth:1.6.0`, licensed under
+  the [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0).
+  Their metadata is published in Google's Maven repository:
+  [Credential Manager POM](https://dl.google.com/dl/android/maven2/androidx/credentials/credentials/1.6.0/credentials-1.6.0.pom)
+  and [Play Services adapter POM](https://dl.google.com/dl/android/maven2/androidx/credentials/credentials-play-services-auth/1.6.0/credentials-play-services-auth-1.6.0.pom).
+- `com.google.android.libraries.identity.googleid:googleid:1.1.1`, whose
+  [published POM](https://dl.google.com/dl/android/maven2/com/google/android/libraries/identity/googleid/googleid/1.1.1/googleid-1.1.1.pom)
+  declares the [Android Software Development Kit License](https://developer.android.com/studio/terms.html).
+
+These dependencies are resolved through Gradle; their source is not vendored or
+relicensed under Omnesis's AGPL header. Google sign-in is disabled without the
+configured OAuth registrations; QR and manual pairing remain available.
+
+## 9. Swift certificate parsing
+
+Strict public-key pinning uses Apple's `swift-asn1` 1.7.4 to parse the complete
+certificate SubjectPublicKeyInfo. It is licensed under the
+[Apache License 2.0](https://github.com/apple/swift-asn1/blob/1.7.4/LICENSE.txt).
+The dependency is resolved through Swift Package Manager; its source is not
+vendored or relicensed under Omnesis's AGPL header.
+
+## 10. ACME protocol client
+
+Optional gateway certificate provisioning uses `acme-client` 5.4.0, licensed
+under the [MIT License](https://github.com/publishlab/node-acme-client/blob/master/LICENSE).
+The npm lockfile records its transitive dependency licenses. Its source is
+resolved through npm, rather than vendored or relicensed under Omnesis's AGPL
+header. ACME account and gateway TLS private keys remain on the gateway.
+
+## 11. Passkey verification
+
+Optional account passkeys use `@simplewebauthn/server` 14.1.0, licensed under
+the MIT License, copyright (c) 2020 Matthew Miller. The dependency and its
+transitive dependencies are resolved through npm; their upstream license files
+remain in the installed packages. Authenticator private keys remain with the
+user's credential provider. Omnesis stores public credential records only.
+
+## 12. Tailscale helper (`omnesis-tailnet`)
+
+The gateway image includes `omnesis-tailnet`, and a source install's build
+builds it (`npm run build`, or `npm run tailnet-helper:build` alone), with the Go
+toolchain installed on the machine or the official Go release it downloads from
+go.dev and checks against its published SHA-256 (BSD-3-Clause, The Go Authors;
+used to build, not shipped). It is a Go program the gateway runs once its
+owner turns on the gateway's own Tailscale device. It is a statically
+linked binary built from `packages/tailnet-helper/` (AGPL-3.0-or-later) and the
+Go modules below, resolved through `packages/tailnet-helper/go.sum`, together
+with the Go standard library (BSD-3-Clause, The Go Authors). None of them is
+vendored or relicensed under Omnesis's AGPL header; each module's license file
+travels with its source in the Go module cache.
+
+| Module                                                                                         | License      |
+| ---------------------------------------------------------------------------------------------- | ------------ |
+| `tailscale.com` (tsnet and its client libraries)                                               | BSD-3-Clause |
+| `github.com/tailscale/go-winio` (Windows named-pipe transport)                                 | MIT          |
+| `github.com/tailscale/wireguard-go`                                                            | MIT          |
+| `github.com/tailscale/hujson`, `github.com/tailscale/peercred`                                 | BSD-3-Clause |
+| `github.com/tailscale/web-client-prebuilt`                                                     | BSD-3-Clause |
+| `gvisor.dev/gvisor`                                                                            | Apache-2.0   |
+| `golang.org/x/crypto`, `net`, `oauth2`, `sync`, `sys`, `term`, `text`, `time`, `exp`           | BSD-3-Clause |
+| `filippo.io/edwards25519`, `github.com/hdevalence/ed25519consensus`                            | BSD-3-Clause |
+| `github.com/go-json-experiment/json`, `github.com/klauspost/compress`, `go4.org/netipx`        | BSD-3-Clause |
+| `github.com/creachadair/msync`, `github.com/godbus/dbus/v5`, `github.com/huin/goupnp`          | BSD-2-Clause |
+| `github.com/fxamacker/cbor/v2`, `github.com/gaissmai/bart`, `github.com/x448/float16`          | MIT          |
+| `github.com/jsimonetti/rtnetlink`, `github.com/mdlayher/netlink`, `github.com/mdlayher/socket` | MIT          |
+| `github.com/mitchellh/go-ps`                                                                   | MIT          |
+| `github.com/coder/websocket`                                                                   | ISC          |
+| `github.com/golang/groupcache`, `github.com/google/btree`, `go4.org/mem`                       | Apache-2.0   |
+| `github.com/pires/go-proxyproto`, `github.com/safchain/ethtool`                                | Apache-2.0   |
+
+`go version -m omnesis-tailnet` lists the exact module versions in a given
+binary.
+
+The local network test tools under `scripts/tailnet-test/control/` also build
+the pinned Tailscale SDK test coordinator and official CLI. Their dependencies
+are resolved separately in that directory's `go.mod` and `go.sum`; upstream
+sources and license notices remain in the Go module cache. These test tools are
+not included in the published Omnesis packages.
+
 ---
 
 _This document is a compliance aid, not legal advice. Redistributors should
 verify obligations against each component's own `LICENSE` file, which travels
 with the source and the installed `node_modules`._
+
+## Google sign-in artwork
+
+Google LLC retains the rights to the original Google G artwork bundled in the portal, native sign-in buttons and relay discovery page. Source: [official sign-in mark](https://developers.google.com/static/identity/images/g-logo.png). Its use is governed by Google's [Sign in with Google branding guidelines](https://developers.google.com/identity/branding-guidelines), rather than this repository's AGPL license. The artwork is copied without modification.

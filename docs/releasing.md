@@ -70,7 +70,15 @@ Publishing flips both at **stage time**, never in the repo:
   are declared per package in `EXTRA_ASSETS`: the gateway's `portal/` and the
   agent integration's OpenClaw manifest/entry plus Hermes adapter bundle. Staging
   rejects compiled modules whose TypeScript source no longer exists, preventing
-  incremental-build residue from entering a release.
+  incremental-build residue from entering a release. Gateway staging also writes
+  `dist/telemetry-build.json`: a clean commit is reported only when the constant
+  public upstream advertises it as a main/tag ref or it is proved reachable from
+  its main tip. Unknown, modified or
+  offline builds use `custom`; provenance failure never blocks packaging. Official image workflows
+  generate a gitignored, content-bound proof before Docker removes Git metadata.
+  The git-less build accepts that proof only while the Docker source inputs still
+  match; changed, missing or unverified archive inputs report `custom`. Local
+  checkouts always verify their live history rather than reuse an archive proof.
 - `scripts/release/publish.mjs --registry <url> [--tag <dist-tag>]
 [--access public|restricted] [--dry-run]` — stages and packs every package,
   then publishes the packed tarballs in dependency order (`publish-graph.mjs`).
@@ -233,6 +241,10 @@ can mint a fresh credential. Seed provenance is hashed from named input files,
 declared row counts are checked, and the main database `user_version` must match
 the declared schema version.
 
+Storage policy bindings, trim jobs and their cleanup links never cross this
+boundary. Source incarnation markers are also omitted; first boot creates
+fresh identities for the copied sources without inheriting deletion authority.
+
 The command prints the SHA-256 of `seeded-state-manifest.json`. Treat that digest
 as release metadata outside the artifact itself: a colocated manifest is not an
 authenticity boundary. To initialize the compiled image, mount the artifact
@@ -284,7 +296,9 @@ native files are `ios/project.yml` (`MARKETING_VERSION`), both iOS Info plists
 (`CFBundleShortVersionString`) and `android/app/build.gradle.kts`
 (`versionName`). Their build counters — `CURRENT_PROJECT_VERSION`,
 `CFBundleVersion`, `versionCode` — are deliberately untouched: they advance per
-store upload, independently of the product version.
+store upload, independently of the product version. The Wear OS app
+(`android/wear`) has no version of its own to edit: its build reads the
+application id, `versionName` and `versionCode` from the Android app's.
 
 The lockfile is refreshed with `--package-lock-only` rather than a full
 `npm install`, so versioning never rebuilds `node_modules` — which would be slow
@@ -540,24 +554,33 @@ A global package install pulls the gateway, the collector and every provider, so
 it pulls their native modules too. Whether a host needs a compiler depends on the
 module and the platform:
 
-| Module                                              | How it ships                                                                                                                                            | Needs a toolchain when                                                                                                                        |
-| --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
-| `better-sqlite3`, `better-sqlite3-multiple-ciphers` | `prebuild-install` fetches a prebuilt binary from the project's GitHub releases, falling back to `node-gyp rebuild`                                     | the release has no asset for the platform/ABI, or GitHub is unreachable. **Linux musl (Alpine) has no prebuilt asset** and always compiles    |
-| `@duckdb/node-api`                                  | depends on `@duckdb/node-bindings`, whose optional platform packages carry the binary (`{darwin,linux}-{arm64,x64}`)                                    | never — it does not build from source at all. There is **no musl package**, so Alpine is unsupported rather than slow                         |
-| `@resvg/resvg-js`                                   | optional platform packages, including `linux-{arm64,x64}-musl`                                                                                          | never on the supported matrix                                                                                                                 |
-| `sharp` (WhatsApp provider)                         | optional platform packages, including `linuxmusl-{arm64,x64}`                                                                                           | never on the supported matrix                                                                                                                 |
-| `usearch`                                           | prebuilds for `darwin-arm64+x64`, `linux-arm64`, `linux-x64`, resolved by `node-gyp-build`                                                              | musl, where the glibc prebuild will not load and `node-gyp-build` falls through to a source build                                             |
-| `node-llama-cpp`                                    | optional platform packages plus a `postinstall`, covering `mac-arm64-metal`, `mac-x64`, `linux-{x64,arm64,armv7l,riscv64}` and the CUDA/Vulkan variants | no bundle matches the host, in which case it builds llama.cpp with cmake                                                                      |
-| `smart-whisper` (optional)                          | no prebuilds — `node-gyp rebuild` on every install                                                                                                      | always, on every platform. It is an `optionalDependency`: a host without a toolchain gets an install that skips it and no local transcription |
+| Module                                              | How it ships                                                                                                                                            | Needs a toolchain when                                                                                                                                                                                               |
+| --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `better-sqlite3`, `better-sqlite3-multiple-ciphers` | `prebuild-install` fetches a prebuilt binary from the project's GitHub releases, falling back to `node-gyp rebuild`                                     | the release has no asset for the platform/ABI, or GitHub is unreachable. **Linux musl (Alpine) has no prebuilt asset** and always compiles                                                                           |
+| `@duckdb/node-api`                                  | depends on `@duckdb/node-bindings`, whose optional platform packages carry the binary (`{darwin,linux}-{arm64,x64}`)                                    | never — it does not build from source at all. There is **no musl package**, so Alpine is unsupported rather than slow                                                                                                |
+| `@resvg/resvg-js`                                   | optional platform packages, including `linux-{arm64,x64}-musl`                                                                                          | never on the supported matrix                                                                                                                                                                                        |
+| `sharp` (WhatsApp provider)                         | optional platform packages, including `linuxmusl-{arm64,x64}`                                                                                           | never on the supported matrix                                                                                                                                                                                        |
+| `usearch`                                           | prebuilds for `darwin-arm64+x64`, `linux-arm64`, `linux-x64`, resolved by `node-gyp-build`                                                              | musl, where the glibc prebuild will not load and `node-gyp-build` falls through to a source build                                                                                                                    |
+| `node-llama-cpp`                                    | optional platform packages plus a `postinstall`, covering `mac-arm64-metal`, `mac-x64`, `linux-{x64,arm64,armv7l,riscv64}` and the CUDA/Vulkan variants | no bundle matches the host, in which case it builds llama.cpp with cmake                                                                                                                                             |
+| `smart-whisper` (optional)                          | no prebuilds — `node-gyp rebuild` on every install                                                                                                      | always, on every platform. It is an `optionalDependency`: a host without a toolchain, or with GCC 14 or later, which rejects its whisper.cpp source (#891), gets an install that skips it and no local transcription |
 
 **Supported matrix:** macOS and Linux, `arm64` and `x64`. On glibc Linux and
 macOS every required module resolves to a prebuilt binary, so a package install
 needs a compiler only for the optional `smart-whisper` — and skips it, rather
-than failing, when there is none. On **musl Linux (Alpine)** the package channel
+than failing, when there is none or it cannot compile the addon. On **musl Linux (Alpine)** the package channel
 is not supported at all: `@duckdb/node-api` ships no musl package and does not
 build from source, so the gateway cannot run there however long you wait.
 `better-sqlite3` and `usearch` additionally compile from source on musl. Windows
 is unsupported.
+
+Windows source-runtime validation uses an explicit native preparation step after
+`node scripts/ci/npm-ci.mjs`: run `node scripts/ci/build-windows-usearch.mjs`
+with the MSVC C++ toolchain available. This compiles the patched USearch binding
+against the running Node's headers and proves atomic publication with live
+mapped readers, Unicode paths, 64-bit file lengths and deterministic disposal.
+The Windows wrapper rejects the unmodified prebuilt binding. This preparation
+is separate from package installation; it does not provide a Windows installer
+or change the supported package-release matrix above.
 
 `@mtcute/node` (the experimental Telegram provider) declares `better-sqlite3@^12`.
 A root `overrides` entry resolves it to the workspace's 13, so the lockfile holds

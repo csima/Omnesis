@@ -16,7 +16,7 @@ import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { describe, test, expect, beforeEach, afterEach } from "vitest";
 import { createLogger, type AgentEvent, type AgentTerminalFailure } from "@omnesis/core";
-import { createDatabase } from "../db.js";
+import { createFreshTestDatabase } from "../testing/fresh-database.js";
 import { directWriteGate } from "../write-gate.js";
 import { upsertDocuments } from "../data/repositories/DocumentRepository.js";
 import { applyExtractedDates } from "../enrichment/dates/storage.js";
@@ -68,7 +68,7 @@ const taskCtx: TaskContext = {
 };
 
 function testDbPath(): string {
-  return `/tmp/omnesis-test-${randomUUID()}.db`;
+  return join(tmpdir(), `omnesis-test-${randomUUID()}.db`);
 }
 
 function happyScript(input: TurnInput): AgentEvent[] {
@@ -93,7 +93,7 @@ function happyScript(input: TurnInput): AgentEvent[] {
   ];
 }
 
-describe("steward run drainer", () => {
+describe("Brain run drainer", () => {
   let dbPath: string;
   let db: Db;
   let dir: string;
@@ -103,12 +103,13 @@ describe("steward run drainer", () => {
 
   beforeEach(() => {
     dbPath = testDbPath();
-    db = createDatabase(dbPath);
+    db = createFreshTestDatabase(dbPath);
     dir = mkdtempSync(join(tmpdir(), "omnesis-run-drainer-"));
     transcripts = new FsCognitionTranscriptStore(join(dir, "t"));
     now = 100_000;
   });
-  afterEach(() => {
+  afterEach(async () => {
+    await transcripts.close();
     db.close();
     for (const suffix of ["", "-wal", "-shm", "-journal"]) {
       if (existsSync(dbPath + suffix)) unlinkSync(dbPath + suffix);

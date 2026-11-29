@@ -7,6 +7,7 @@ import { TASK_VIEW_KEYS } from "./tasks-model.js";
 import {
   SETTINGS_TAB_KEYS,
   DEFAULT_SETTINGS_TAB,
+  SETTINGS_TAB_RENAMES,
   SETTINGS_TABS_WITH_SECTION,
 } from "./settings-tabs.js";
 
@@ -133,6 +134,15 @@ export function parseRoute() {
     return { view: "tasks", taskView, ...(focusTaskId ? { focusTaskId } : {}) };
   }
 
+  // /portal/recordings[/<id>] — recorded conversations (experimental): the
+  // list, or one recording with its speakers and chunks.
+  const recordingsMatch = path.match(/^\/portal\/recordings(?:\/([^/]+))?\/?$/);
+  if (recordingsMatch) {
+    if (!recordingsMatch[1]) return { view: "recordings", recordingId: null };
+    const recordingId = decodePathSegment(recordingsMatch[1]);
+    return { view: "recordings", recordingId };
+  }
+
   if (path === "/portal/capture" || path === "/portal/capture/") {
     // `?day=YYYY-MM-DD` seeds the note history at that day — a
     // Manage-notes link from an old daily document lands on relevant
@@ -235,7 +245,9 @@ export function parseRoute() {
   if (settingsMatch || settingsAliasMatch) {
     const match = settingsMatch ?? settingsAliasMatch;
     const requested = match[1];
-    const tab = SETTINGS_TAB_KEYS.includes(requested) ? requested : DEFAULT_SETTINGS_TAB;
+    const tab = SETTINGS_TAB_KEYS.includes(requested)
+      ? requested
+      : (Object.hasOwn(SETTINGS_TAB_RENAMES, requested) ? SETTINGS_TAB_RENAMES[requested] : DEFAULT_SETTINGS_TAB);
     // A stray segment under a tab that owns none is dropped (and redirected
     // away); `modelsSection` is null for those.
     const modelsSection = SETTINGS_TABS_WITH_SECTION.includes(tab) ? (match[2] ?? null) : null;
@@ -262,6 +274,9 @@ export function parseRoute() {
       modelsSection,
       ...(pairRequest ? { pair: pairRequest } : {}),
       ...(deviceRequest ? { device: deviceRequest } : {}),
+      ...(deviceRequest && ["repair", "forget"].includes(new URLSearchParams(location.search).get("deviceAction"))
+        ? { deviceAction: new URLSearchParams(location.search).get("deviceAction") }
+        : {}),
       // Carry the query string across the rewrite: a tab that grows URL-carried
       // state must not lose it just because the caller used an older spelling.
       ...(isCanonical ? {} : { redirectTo: `${canonicalPath}${location.search}` }),
@@ -466,16 +481,17 @@ export function parseRoute() {
     };
   }
 
-  // Cognition debug sub-area (experimental): the read-only Cognition Steward
-  // cognitive-state inspector. `/portal/debug/cognition[/<section>[/<id>]]`.
+  // Cognition debug sub-area (experimental): the read-only Brain
+  // cognitive-state inspector. `/portal/debug/brain[/<section>[/<id>]]`.
   // Nested one level deeper than the other Debug tabs (overview / loops /
   // runs / observations / memory rail sections, most with an optional
   // selected-entity id for the master-detail right pane; "scheduled" is a
   // legacy alias the view resolves to runs), so it needs its own matcher
   // ahead of the single-segment `debugMatch` below (which would otherwise
   // never match a two-segment cognition path and fall through to search).
-  const cognitionMatch = path.match(
-    /^\/portal\/debug\/cognition(?:\/([a-z-]+)(?:\/(.+))?)?\/?$/,
+  const legacyBrainPath = path.match(/^\/portal\/debug\/cognition(?=\/|$)(.*)$/);
+  const cognitionMatch = (legacyBrainPath ? `/portal/debug/brain${legacyBrainPath[1]}` : path).match(
+    /^\/portal\/debug\/brain(?:\/([a-z-]+)(?:\/(.+))?)?\/?$/,
   );
   // Cognition section names that address the Calendar redirect to its tab.
   if (cognitionMatch && CALENDAR_COGNITION_SECTIONS.has(cognitionMatch[1])) {
@@ -490,20 +506,21 @@ export function parseRoute() {
     };
   }
   if (cognitionMatch && (!cognitionMatch[1] || cognitionMatch[1] === "overview")) {
-    return { view: "debug", tab: "cognition", cognitionTab: "runs", cognitionId: null,
-      redirectTo: "/portal/debug/cognition/runs" };
+    return { view: "debug", tab: "brain", cognitionTab: "runs", cognitionId: null,
+      redirectTo: "/portal/debug/brain/runs" };
   }
   if (cognitionMatch?.[1] === "loops") {
     const id = cognitionMatch[2] ? decodePathSegment(cognitionMatch[2]) : null;
-    return { view: "debug", tab: "cognition", cognitionTab: "knowledge", cognitionId: id,
-      redirectTo: `/portal/debug/cognition/knowledge${id ? `/${encodeURIComponent(id)}` : ""}?kind=loop` };
+    return { view: "debug", tab: "brain", cognitionTab: "knowledge", cognitionId: id,
+      redirectTo: `/portal/debug/brain/knowledge${id ? `/${encodeURIComponent(id)}` : ""}?kind=loop` };
   }
   if (cognitionMatch) {
     return {
       view: "debug",
-      tab: "cognition",
+      tab: "brain",
       cognitionTab: cognitionMatch[1] || "overview",
       cognitionId: cognitionMatch[2] ? decodeURIComponent(cognitionMatch[2]) : null,
+      ...(legacyBrainPath ? { redirectTo: `/portal/debug/brain${legacyBrainPath[1]}${location.search || ""}` } : {}),
     };
   }
 

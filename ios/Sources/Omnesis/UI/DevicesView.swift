@@ -32,7 +32,19 @@ struct DevicesView: View {
     @State private var loading = true
     @State private var loadError: Error?
     @State private var showPairSheet = false
+    @State private var showPairingRequests = false
+    /// A `tailscale-join` notification opened this screen: the gateway serves Tailscale join
+    /// requests even if this phone has not read its status yet.
+    @State private var tailscaleNotified = false
     @State private var repairTarget: DeviceRecord?
+
+    /// The kinds of waiting device this phone reviews from Waiting for your OK.
+    private var approvalKinds: DeviceApprovalKinds {
+        DeviceApprovalKinds(
+            tailscaleEmbed: store.statusSnapshot?.tailscaleEmbed == true || tailscaleNotified,
+            scopes: store.pairing?.scopes
+        )
+    }
 
     /// Preview-only flag: when true, `.task` never reaches the gateway, so a
     /// seeded snapshot renders deterministically. Always false in production.
@@ -69,6 +81,18 @@ struct DevicesView: View {
                 ToolbarItem(placement: .topBarLeading) {
                     SettingsBackButton()
                 }
+                if approvalKinds.any {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        GatewayPairingRequestsButton(
+                            kinds: approvalKinds,
+                            client: store.admin,
+                            tailscale: store.admin,
+                            isPresented: $showPairingRequests,
+                            // A device approved there is in the list underneath once it closes.
+                            onDismiss: { Task { await load() } }
+                        )
+                    }
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
                         showPairSheet = true
@@ -80,6 +104,7 @@ struct DevicesView: View {
             .toolbarBackground(Theme.bgPrimary, for: .navigationBar)
             .refreshable { await load() }
             .task { await load() }
+            .task(id: PendingPairingRequests.shared.openRequests) { await openRequestedPairingRequests() }
             .sheet(isPresented: $showPairSheet) {
                 PairDeviceView()
                     .environment(store)
@@ -111,10 +136,27 @@ struct DevicesView: View {
                 onExpand: { deviceId in await loadTokens(for: deviceId) },
                 onRevokeToken: { tokenId, deviceId in try await revokeToken(tokenId, deviceId: deviceId) },
                 onRevokeDevice: { device in try await revokeDevice(device) },
-                onForgetDevice: { device in try await forgetDevice(device) },
+                onForgetImpact: { device in
+                    guard let client = store.admin else { throw URLError(.cannotConnectToHost) }
+                    return try await client.forgetDeviceImpact(id: device.id)
+                },
+                onForgetDevice: { device, data, fingerprint in
+                    try await forgetDevice(device, data: data, fingerprint: fingerprint)
+                },
                 onRepairDevice: { device in repairTarget = device }
             )
         }
+    }
+
+    /// A notification tap or the home banner asked for Waiting for your OK. The request is used
+    /// once, also on a phone that may not open the list, so it never opens on a later visit.
+    private func openRequestedPairingRequests() async {
+        guard let open = PendingPairingRequests.shared.consumeOpen() else { return }
+        if open.tailscale { tailscaleNotified = true }
+        guard approvalKinds.any else { return }
+        // Devices is itself still arriving; a sheet asked for mid-transition is dropped.
+        guard await (try? Task.sleep(for: .milliseconds(450))) != nil else { return }
+        showPairingRequests = true
     }
 
     /// Revoke one token, then refresh that device's token list. Throws so the
@@ -137,12 +179,9 @@ struct DevicesView: View {
         return "Revoked \(device.name)."
     }
 
-    /// Delete a revoked device's row for good, then reload the list. The
-    /// gateway refuses while the device still hosts sources; that refusal
-    /// reaches the banner as the gateway's own message.
-    private func forgetDevice(_ device: DeviceRecord) async throws -> String {
+    private func forgetDevice(_ device: DeviceRecord, data: DeviceForgetData, fingerprint: String) async throws -> String {
         guard let client = store.admin else { throw URLError(.cannotConnectToHost) }
-        try await client.forgetDevice(id: device.id)
+        try await client.forgetDevice(id: device.id, data: data, impactFingerprint: fingerprint)
         tokensByDevice[device.id] = nil
         await load()
         return "Forgot \(device.name)."
@@ -218,8 +257,8 @@ struct DevicesList: View {
     var onRevokeToken: (String, String) async throws -> String = { _, _ in "" }
     /// Revoke a device; returns the banner text or throws.
     var onRevokeDevice: (DeviceRecord) async throws -> String = { _ in "" }
-    /// Forget a revoked device for good; returns the banner text or throws.
-    var onForgetDevice: (DeviceRecord) async throws -> String = { _ in "" }
+    var onForgetImpact: (DeviceRecord) async throws -> DeviceForgetImpact
+    var onForgetDevice: (DeviceRecord, DeviceForgetData, String) async throws -> String
     var onRepairDevice: (DeviceRecord) -> Void = { _ in }
 
     @State private var notice: Notice?
@@ -229,6 +268,7 @@ struct DevicesList: View {
     @State private var revokeDeviceConfirm: DeviceRecord?
     /// Revoked device queued for a forget confirm.
     @State private var forgetDeviceConfirm: DeviceRecord?
+    @State private var forgetImpact: DeviceForgetImpact?
     /// (tokenId, deviceId) queued for a revoke confirm.
     @State private var revokeTokenConfirm: TokenRef?
     @State private var busy = false
@@ -268,7 +308,10 @@ struct DevicesList: View {
         onExpand: @escaping (String) async -> Void = { _ in },
         onRevokeToken: @escaping (String, String) async throws -> String = { _, _ in "" },
         onRevokeDevice: @escaping (DeviceRecord) async throws -> String = { _ in "" },
-        onForgetDevice: @escaping (DeviceRecord) async throws -> String = { _ in "" },
+        onForgetImpact: @escaping (DeviceRecord) async throws -> DeviceForgetImpact = { _ in
+            throw URLError(.cannotConnectToHost)
+        },
+        onForgetDevice: @escaping (DeviceRecord, DeviceForgetData, String) async throws -> String = { _, _, _ in "" },
         onRepairDevice: @escaping (DeviceRecord) -> Void = { _ in },
         startOtherExpanded: Bool = false,
         seededFailure: SeededFailure? = nil
@@ -279,6 +322,7 @@ struct DevicesList: View {
         self.onExpand = onExpand
         self.onRevokeToken = onRevokeToken
         self.onRevokeDevice = onRevokeDevice
+        self.onForgetImpact = onForgetImpact
         self.onForgetDevice = onForgetDevice
         self.onRepairDevice = onRepairDevice
         self._showOther = State(initialValue: startOtherExpanded)
@@ -338,20 +382,19 @@ struct DevicesList: View {
             } message: { device in
                 Text("This revokes \(device.name) and all of its tokens. It must be re-paired to talk to the gateway again.")
             }
-            .alert(
-                "Forget device?",
-                isPresented: Binding(
-                    get: { forgetDeviceConfirm != nil },
-                    set: { if !$0 { forgetDeviceConfirm = nil } }
-                ),
-                presenting: forgetDeviceConfirm
-            ) { device in
-                Button("Forget", role: .destructive) { runForgetDevice(device) }
-                Button("Cancel", role: .cancel) {}
-            } message: { device in
-                Text(
-                    "This forgets \(device.name) for good. A device that still hosts sources is refused — remove those sources first."
-                )
+            .sheet(item: $forgetDeviceConfirm) { device in
+                if let forgetImpact {
+                    ForgetDeviceConfirmation(
+                        device: device,
+                        impact: forgetImpact,
+                        onRefresh: { try await onForgetImpact(device) },
+                        onForget: { data, fingerprint in
+                            let text = try await onForgetDevice(device, data, fingerprint)
+                            notice = Notice(ok: true, text: text)
+                        }
+                    )
+                    .omnesisColorScheme()
+                }
             }
             .alert(
                 "Revoke token?",
@@ -377,7 +420,7 @@ struct DevicesList: View {
             failure: failure(for: device),
             onExpand: { await onExpand(device.id) },
             onRevokeDevice: { revokeDeviceConfirm = device },
-            onForgetDevice: { forgetDeviceConfirm = device },
+            onForgetDevice: { prepareForgetDevice(device) },
             onRepairDevice: { onRepairDevice(device) },
             onRevokeToken: { tokenId in
                 revokeTokenConfirm = TokenRef(tokenId: tokenId, deviceId: device.id)
@@ -456,15 +499,17 @@ struct DevicesList: View {
         }
     }
 
-    private func runForgetDevice(_ device: DeviceRecord) {
+    private func prepareForgetDevice(_ device: DeviceRecord) {
+        guard !busy else { return }
         busy = true
         notice = nil
         Task {
             defer { busy = false }
             do {
-                notice = try await Notice(ok: true, text: onForgetDevice(device))
+                forgetImpact = try await onForgetImpact(device)
+                forgetDeviceConfirm = device
             } catch {
-                notice = Notice(ok: false, text: forgetFailureText(error), deviceId: device.id)
+                notice = Notice(ok: false, text: "Cannot review device sources: \(deviceGatewayMessage(error))", deviceId: device.id)
             }
         }
     }
@@ -485,22 +530,6 @@ struct DevicesList: View {
             }
         }
     }
-
-    /// The gateway refuses to delete a device that still hosts sources. Its
-    /// own message names the sources by id and points at a CLI command, which
-    /// is neither readable nor actionable on a phone: the remedy here is the
-    /// Sources screen. Every other refusal keeps the gateway's wording.
-    private func forgetFailureText(_ error: Error) -> String {
-        if let gatewayError = error as? GatewayClient.Error,
-           gatewayError.gatewayCode == Self.deviceStillHostsSourcesCode {
-            return "This device still hosts sources. Remove them from the Sources screen first, then forget it."
-        }
-        return "Forget failed: \(deviceGatewayMessage(error))"
-    }
-
-    /// The gateway's refusal code for forgetting a device that sources still
-    /// point at (`DELETE /admin/devices/:id?forget=true`).
-    private static let deviceStillHostsSourcesCode = "DEVICE_STILL_HOSTS_SOURCES"
 
     private func noticeBanner(_ notice: Notice) -> some View {
         Text(notice.text)
@@ -570,6 +599,8 @@ struct DevicesList: View {
 /// Shared by the device-management mutation surfaces.
 @available(iOS 17.0, *)
 func deviceGatewayMessage(_ error: Error) -> String {
+    // A phone the gateway asks to confirm it's the owner: say what to do, not what went wrong.
+    if let refusal = StepUpRefusal(error) { return "\(refusal.title). \(refusal.message)" }
     guard let gatewayError = error as? GatewayClient.Error else { return error.localizedDescription }
     return switch gatewayError {
     case .unauthorized: "not authorized"
@@ -579,6 +610,58 @@ func deviceGatewayMessage(_ error: Error) -> String {
     case .serverError(_, let body): gatewayError.gatewayMessage ?? (body.isEmpty ? "server error" : body)
     case .invalidResponse, .invalidURL: "bad gateway response"
     case .decoding: "could not read the response"
+    }
+}
+
+/// The Waiting for your OK entry and the sheet it opens, for the kinds of waiting device this
+/// phone reviews; with none, it is absent. It owns its sheet independently of the device
+/// list's refresh lifecycle; the screen that holds it can open the sheet too, through
+/// `isPresented`.
+@available(iOS 17.0, *)
+struct GatewayPairingRequestsButton: View {
+    let kinds: DeviceApprovalKinds
+    let client: (any GatewayPairingApproving)?
+    let tailscale: (any TailscaleJoinDeciding)?
+    private let isPresented: Binding<Bool>?
+    private let onDismiss: (() -> Void)?
+    @State private var ownPresented = false
+
+    init(
+        kinds: DeviceApprovalKinds,
+        client: (any GatewayPairingApproving)?,
+        tailscale: (any TailscaleJoinDeciding)? = nil,
+        isPresented: Binding<Bool>? = nil,
+        onDismiss: (() -> Void)? = nil
+    ) {
+        self.kinds = kinds
+        self.client = client
+        self.tailscale = tailscale
+        self.isPresented = isPresented
+        self.onDismiss = onDismiss
+    }
+
+    var body: some View {
+        let presented = isPresented ?? $ownPresented
+        if kinds.any {
+            Button(PairingApprovalPresentation.title, systemImage: "checkmark.shield") { presented.wrappedValue = true }
+                .accessibilityIdentifier("devices.pairingRequests")
+                .sheet(
+                    isPresented: presented,
+                    onDismiss: {
+                        // The home banner counts what is still waiting, not what was just decided.
+                        PendingPairingRequests.shared.requestRefresh()
+                        onDismiss?()
+                    },
+                    content: {
+                        GatewayPairingApprovalView(
+                            client: kinds.cloud ? client : nil,
+                            tailscale: kinds.tailscale ? tailscale : nil,
+                            focus: PendingPairingRequests.shared.focusedRequestId
+                        )
+                        .omnesisColorScheme()
+                    }
+                )
+        }
     }
 }
 
@@ -594,6 +677,35 @@ func deviceGatewayMessage(_ error: Error) -> String {
         )
     }
     .environment(AppStore.preview())
+}
+
+@available(iOS 17.0, *)
+#Preview("Devices — signed-in devices") {
+    NavigationStack {
+        DevicesView(
+            previewDevices: PreviewMocks.devicesWithSignInJoins,
+            previewTokens: PreviewMocks.deviceTokens
+        )
+    }
+    .environment(AppStore.preview())
+}
+
+@available(iOS 17.0, *)
+#Preview("Devices — Waiting for your OK entry") {
+    NavigationStack {
+        Theme.bgPrimary.ignoresSafeArea()
+            .navigationTitle("Devices")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    GatewayPairingRequestsButton(
+                        kinds: DeviceApprovalKinds(cloud: true, tailscale: true),
+                        client: PreviewMocks.pairingRequestsWithTrust,
+                        tailscale: PreviewMocks.tailscaleJoinRequestsTwo
+                    )
+                }
+            }
+    }
 }
 
 @available(iOS 17.0, *)

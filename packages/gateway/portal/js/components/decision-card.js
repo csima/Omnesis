@@ -55,9 +55,11 @@ const KNOWLEDGE_PURPOSES = new Set(["discovery", "impact", "review", "urgency"])
  * What a run-ledger verdict meant for the work it judged, by purpose (and,
  * for the task gates, by question). `label` is the verdict as a word,
  * `sentence` what happened because of it. A table with an `adopted` entry
- * reads a pass scored at or above ADOPT_SCORE as that stronger outcome.
+ * reads a pass scored at or above the row's threshold, which on a suggestion
+ * gate pass is its adoption cut, as that stronger outcome. Rows of the gate's first rubric
+ * recorded another threshold; their adoption cut was 1.5.
  */
-const ADOPT_SCORE = 1.5;
+const adoptionCut = (d) => (d.rubricVersion === "task-propose-v1" ? 1.5 : d.threshold);
 const LEDGER_OUTCOMES = {
   "worth-gate": {
     pass: ["pass", "Admitted for agent review."],
@@ -109,7 +111,7 @@ function ledgerOutcome(d) {
   if (d.reusedFrom)
     return { label: d.verdict, tone: TONES[d.verdict] ?? "neutral", sentence: "Reused a prior judgement; no model call was made for this entry." };
   const table = LEDGER_OUTCOMES[`${d.purpose}:${d.lane}`] ?? LEDGER_OUTCOMES[d.purpose];
-  const adopted = d.verdict === "pass" && table?.adopted && d.score >= ADOPT_SCORE;
+  const adopted = d.verdict === "pass" && table?.adopted && d.score >= adoptionCut(d);
   const key = adopted
     ? d.enforced === false ? "wouldAdopt" : "adopted"
     : d.verdict === "skip" && d.enforced === false ? "shadowSkip" : d.verdict;
@@ -224,14 +226,14 @@ function RecordRef({ view }) {
   if (view.purpose === "task-check" || view.purpose === "task-propose")
     return html`<a href=${internalKnowledgeHref(`loop:${view.recordId}`)}>Task <code>${view.recordId}</code></a>`;
   if (view.purpose === "observation-salience")
-    return html`<a href=${`/portal/debug/cognition/observations/${encodeURIComponent(view.recordId)}`}>Observation <code>${view.recordId}</code></a>`;
+    return html`<a href=${`/portal/debug/brain/observations/${encodeURIComponent(view.recordId)}`}>Observation <code>${view.recordId}</code></a>`;
   return html`${view.recordText && html`<span class="cognition-decision-record">${view.recordText}</span> `}<code>${view.recordId}</code>`;
 }
 
 function RunRef({ view }) {
   if (!view.runId) return view.knowledge ? null : html`Made outside any Brain run`;
   if (view.runAvailable === false) return html`No longer retained`;
-  return html`<a href=${`/portal/debug/cognition/runs/${encodeURIComponent(view.runId)}`}>View run</a>`;
+  return html`<a href=${`/portal/debug/brain/runs/${encodeURIComponent(view.runId)}`}>View run</a>`;
 }
 
 const delay = (milliseconds) => {
@@ -254,6 +256,7 @@ export function DecisionScheduling({ scheduling }) {
     ${differs && html`<dt>Proposed schedule</dt><dd>${proposed.tier} · ${timestamp(proposed.dueAt)}</dd>`}
     ${applied && html`<dt>Applied tier</dt><dd>${applied.tier}</dd><dt>Eligible from</dt><dd>${timestamp(applied.dueAt)}</dd>`}
     ${differs && applied && html`<dt>Schedule adjustment</dt><dd>The applied schedule incorporates existing work obligations.</dd>`}
+    ${scheduling.awaitingVerdict && html`<dt>Fallback</dt><dd>Routine, without a usable urgency verdict; judged again when the decision model answers</dd>`}
     ${scheduling.fallbackSoon && html`<dt>Fallback</dt><dd>Soon, without a usable urgency verdict</dd>`}
   </dl>`;
 }
@@ -412,7 +415,7 @@ function Body({ view, showSubject }) {
       <dt>Model</dt><dd>${view.modelId ? html`<code>${view.modelId}</code>` : "Not recorded"}</dd>
       <dt>Decided</dt><dd>${timestamp(view.createdAt)}</dd>
       ${(view.runId || !view.knowledge) && html`<dt>Run</dt><dd>${run}</dd>`}
-      ${view.batchId && html`<dt>Maintenance</dt><dd><a href=${`/portal/debug/cognition/maintenance/${encodeURIComponent(view.batchId)}`}>View batch</a></dd>`}
+      ${view.batchId && html`<dt>Maintenance</dt><dd><a href=${`/portal/debug/brain/maintenance/${encodeURIComponent(view.batchId)}`}>View batch</a></dd>`}
     </dl>
     ${view.bypass && html`<p>No model call: ${bypassReason(view.bypass)}. Work was admitted for inspection. ${view.bypass.inputBytes} input bytes / ${view.bypass.budgetBytes} budget bytes.</p>`}
     <${DecisionScheduling} scheduling=${view.scheduling} />

@@ -9,8 +9,10 @@ import dev.omnesis.android.transport.PermissionCapabilityState
 import dev.omnesis.android.transport.PermissionHealthSnapshot
 import dev.omnesis.android.transport.PermissionRepairAction
 import dev.omnesis.android.transport.PermissionRequirement
+import dev.omnesis.android.transport.ResyncStep
 import dev.omnesis.android.transport.SourceMultiDeviceMode
 import dev.omnesis.android.transport.activationFailureMessage
+import dev.omnesis.android.transport.dto.BackendConfig
 import dev.omnesis.android.transport.dto.AccessAuthorizationDecision
 import dev.omnesis.android.transport.dto.AccessAuthorizationSelection
 import dev.omnesis.android.transport.dto.AccessGrantRule
@@ -19,6 +21,7 @@ import dev.omnesis.android.transport.dto.AccessSourceMode
 import dev.omnesis.android.transport.dto.InternalSource
 import dev.omnesis.android.transport.dto.OmnesisJson
 import dev.omnesis.android.transport.dto.ModelBehaviorValues
+import dev.omnesis.android.transport.dto.ResyncMode
 import dev.omnesis.android.transport.http.GatewayHttp
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonObject
@@ -36,6 +39,66 @@ import org.junit.Test
 
 /** Route/shape contract for the mutating source actions (OkHttp MockWebServer). */
 class AdminClientTest {
+    @Test fun lab_load_and_toggle_use_authenticated_admin_routes() = runTest {
+        val response = """{"experimental":true,"features":[{"id":"brain","name":"Brain","description":"Background processing","enabled":true,"iconSvg":"<svg/>"}]}"""
+        server.enqueue(MockResponse().setBody(response))
+        val catalogue = client().lab()
+        assertEquals("<svg/>", catalogue.features.single().iconSvg)
+        server.takeRequest().also {
+            assertEquals("GET", it.method)
+            assertEquals("/admin/lab", it.path)
+            assertEquals("Bearer tok", it.getHeader("Authorization"))
+        }
+        server.enqueue(MockResponse().setBody(response))
+        assertTrue(client().setLabFeature("brain", true).features.single().enabled)
+        server.takeRequest().also {
+            assertEquals("PUT", it.method)
+            assertEquals("/admin/lab/brain", it.path)
+            assertEquals("{\"enabled\":true}", it.body.readUtf8())
+        }
+    }
+
+
+    @Test fun tailscale_join_requests_are_listed_and_decided_on_admin_routes() = runTest {
+        server.enqueue(MockResponse().setBody(
+            """{"requests":[{"id":"join-1","name":"maya-laptop","kind":"collector","machine":"maya-laptop","os":"macOS","login":"maya@example.com","requestedAt":"2026-11-14T18:00:00.000Z","expiresAt":"2026-11-14T18:10:00.000Z","futureField":1},""" +
+                """{"id":"join-2","name":"build-box","requestedAt":"2026-11-14T18:01:00.000Z","expiresAt":"2026-11-14T18:11:00.000Z"}]}""",
+        ))
+        val requests = client().tailscaleJoinRequests()
+        assertEquals(listOf("join-1", "join-2"), requests.map { it.id })
+        assertEquals("maya@example.com", requests[0].login)
+        assertEquals("collector", requests[0].kind)
+        assertNull(requests[1].machine)
+        server.takeRequest().also {
+            assertEquals("GET", it.method)
+            assertEquals("/admin/tailscale/join-requests", it.path)
+            assertEquals("Bearer tok", it.getHeader("Authorization"))
+            assertEquals("no-store", it.getHeader("Cache-Control"))
+        }
+
+        server.enqueue(MockResponse().setBody("""{"status":"approved"}"""))
+        assertEquals("approved", client().decideTailscaleJoin("join/1", true))
+        server.takeRequest().also {
+            assertEquals("POST", it.method)
+            // The id stays one path segment, whatever it holds.
+            assertEquals("/admin/tailscale/join-requests/join%2F1/decision", it.path)
+            assertEquals("""{"approve":true}""", it.body.readUtf8())
+        }
+        server.enqueue(MockResponse().setBody("""{"status":"denied"}"""))
+        assertEquals("denied", client().decideTailscaleJoin("join-2", false))
+        assertEquals("""{"approve":false}""", server.takeRequest().body.readUtf8())
+    }
+
+    @Test fun a_join_request_that_is_gone_is_not_found() = runTest {
+        server.enqueue(MockResponse().setResponseCode(404).setBody("""{"error":"join request not found","code":"NOT_FOUND"}"""))
+        val error = runCatching { client().decideTailscaleJoin("join-1", true) }.exceptionOrNull()
+        assertTrue(error.toString(), error is GatewayException.NotFound)
+    }
+
+    @Test fun no_waiting_join_requests_is_an_empty_list() = runTest {
+        server.enqueue(MockResponse().setBody("""{"requests":[]}"""))
+        assertTrue(client().tailscaleJoinRequests().isEmpty())
+    }
 
     private lateinit var server: MockWebServer
 
@@ -476,6 +539,38 @@ class AdminClientTest {
     }
 
     @Test
+    fun forget_device_reviews_current_sources_and_sends_explicit_data_choice_and_fence() = runTest {
+        server.enqueue(MockResponse().setBody("""{"sources":[{"id":"activity:local","type":"activity","multiDeviceMode":"partitioned","otherDeviceCount":1,"deleteScope":"partition"}],"fingerprint":"review-1"}"""))
+        val impact = client().forgetDeviceImpact("dev-old")
+        assertTrue(impact.hasSources)
+        assertEquals("partition", impact.sources.single().deleteScope)
+        assertEquals("/admin/devices/dev-old/forget-impact", server.takeRequest().path)
+        for (data in dev.omnesis.android.transport.dto.DeviceForgetData.entries) {
+            server.enqueue(MockResponse().setBody("""{"ok":true,"forgotten":true}"""))
+            client().forgetDevice("dev-old", data, impact.fingerprint)
+            assertEquals("/admin/devices/dev-old?forget=true&data=${data.wireValue}&impactFingerprint=review-1", server.takeRequest().path)
+        }
+    }
+
+    @Test
+    fun forget_device_keeps_changed_impact_refusal_for_another_review() = runTest {
+        server.enqueue(MockResponse().setResponseCode(409).setBody("""{"code":"DEVICE_FORGET_IMPACT_CHANGED","error":"Review the source impact again."}"""))
+        val error = runCatching { client().forgetDevice("dev-old", dev.omnesis.android.transport.dto.DeviceForgetData.Delete, "stale") }.exceptionOrNull() as GatewayException.ServerError
+        assertEquals("DEVICE_FORGET_IMPACT_CHANGED", error.code)
+        assertEquals(1, server.requestCount)
+    }
+
+    @Test
+    fun historical_source_keeps_provenance_without_an_active_host() = runTest {
+        server.enqueue(MockResponse().setBody("""{"items":[{"id":"activity:local","type":"activity","deviceId":"retired-phone","archived":true,"archivedDevices":[{"deviceId":"retired-phone","name":"Retired phone","kind":"android","forgottenAt":3}]}]}"""))
+        val source = client().sources().single()
+        assertTrue(source.archived)
+        assertTrue(source.hostDeviceIds().isEmpty())
+        assertFalse(source.hosts("retired-phone"))
+        assertEquals("Retired phone", source.archivedDevices.single().name)
+    }
+
+    @Test
     fun forget_device_surfaces_the_still_hosts_sources_refusal() = runTest {
         server.enqueue(
             MockResponse().setResponseCode(409).setBody(
@@ -538,6 +633,43 @@ class AdminClientTest {
         assertEquals("POST", req.method)
         assertEquals("/documents/delete-all/source/notes:local", req.path)
         assertEquals("{}", req.body.readUtf8())
+    }
+
+    @Test
+    fun resync_source_posts_the_mode_to_the_resync_route() = runTest {
+        for (mode in ResyncMode.entries) {
+            server.enqueue(MockResponse().setBody("""{"ok":true,"mode":"${mode.wire}","scope":"source"}"""))
+            client().resyncSource("gmail:maya.reeves@example.org", mode)
+            val req = server.takeRequest()
+            assertEquals("POST", req.method)
+            assertEquals("/admin/sources/gmail:maya.reeves@example.org/resync", req.path)
+            assertEquals("""{"mode":"${mode.wire}"}""", req.body.readUtf8())
+        }
+    }
+
+    @Test
+    fun resync_steps_for_a_gateway_with_modes_send_one_request() = runTest {
+        server.enqueue(MockResponse().setBody("""{"ok":true}"""))
+        client().runResync("notes:local", listOf(ResyncStep.Resync(ResyncMode.IN_PLACE)))
+        assertEquals(1, server.requestCount)
+        assertEquals("/admin/sources/notes:local/resync", server.takeRequest().path)
+    }
+
+    @Test
+    fun resync_steps_for_an_older_gateway_delete_then_sync() = runTest {
+        server.enqueue(MockResponse().setBody("""{"deleted":3}"""))
+        server.enqueue(MockResponse().setBody("""{"ok":true}"""))
+        client().runResync("notes:local", listOf(ResyncStep.DeleteAll, ResyncStep.Sync))
+        assertEquals("/documents/delete-all/source/notes:local", server.takeRequest().path)
+        assertEquals("/admin/sources/notes:local/sync", server.takeRequest().path)
+    }
+
+    @Test
+    fun a_failed_delete_sends_no_sync() = runTest {
+        server.enqueue(MockResponse().setResponseCode(500).setBody("""{"error":"boom"}"""))
+        val failure = runCatching { client().runResync("notes:local", listOf(ResyncStep.DeleteAll, ResyncStep.Sync)) }
+        assertTrue(failure.isFailure)
+        assertEquals(1, server.requestCount)
     }
 
     @Test
@@ -699,20 +831,38 @@ class AdminClientTest {
     }
 
     @Test
-    fun network_identities_decodes_page() = runTest {
+    fun pair_addresses_posts_the_code_and_decodes_the_gateways_plan() = runTest {
         server.enqueue(
             MockResponse().setBody(
-                """{"items":[{"address":"192.0.2.42","label":"LAN (en0)","kind":"lan","offLan":false},
-                  {"address":"198.51.100.7","label":"Tailscale","kind":"tailscale","offLan":true}],
-                  "pageInfo":{"hasMore":false,"limit":2}}""",
+                """{"platform":"ios","recommendedUrl":"https://gateway.tail1234.ts.net:7600","awayFromHome":null,"addresses":[
+                  {"gatewayUrl":"https://gateway.tail1234.ts.net:7600","host":"gateway.tail1234.ts.net","label":"Tailscale name","usable":true,"reach":"tailnet","systemTrust":true,"summary":"Works at home and away, as long as Tailscale is connected on the phone."},
+                  {"gatewayUrl":"https://g-7f3a91.relay.example.com","host":"g-7f3a91.relay.example.com","label":"Omnesis address","kind":"relay","usable":true,"reach":"anywhere","systemTrust":false,"summary":"Works from anywhere. Needs remote access to stay on.","futureField":1},
+                  {"gatewayUrl":"https://100.64.0.7:7600","host":"100.64.0.7","label":"Tailscale IP","usable":false,"reason":"iPhones can't use the gateway's Tailscale IP address."}]}""",
             ),
         )
-        val ids = client().networkIdentities()
+        server.enqueue(MockResponse().setBody("""{"platform":"android","addresses":[],"recommendedUrl":null,"awayFromHome":{"onTailnet":true,"tailscaleName":null}}"""))
+        val plan = client().pairAddresses("7K3M-9QX2")
         val req = server.takeRequest()
-        assertEquals("GET", req.method)
-        assertEquals("/admin/network-identities", req.path)
-        assertEquals(2, ids.size)
-        assertTrue(ids[1].offLan)
+        assertEquals("POST", req.method)
+        assertEquals("/admin/devices/pair-addresses", req.path)
+        assertEquals("""{"pairingCode":"7K3M-9QX2"}""", req.body.readUtf8())
+        assertEquals("ios", plan.platform)
+        assertEquals(listOf("Tailscale name", "Omnesis address"), plan.usable.map { it.label })
+        assertEquals("relay", plan.usable[1].kind)
+        assertEquals(null, plan.usable[0].kind)
+        assertTrue(plan.usable[0].systemTrust)
+        assertEquals(false, plan.usable[1].systemTrust)
+        assertEquals("Works from anywhere. Needs remote access to stay on.", plan.usable[1].summary)
+        assertEquals("iPhones can't use the gateway's Tailscale IP address.", plan.refused.single().reason)
+        assertEquals(null, plan.awayFromHome)
+        // The recommendation is what opens selected; a refused or unknown address never is.
+        assertEquals("gateway.tail1234.ts.net", plan.selected(plan.recommendedUrl)?.host)
+        assertEquals(null, plan.selected("https://100.64.0.7:7600"))
+        assertEquals(null, plan.selected(null))
+        val none = client().pairAddresses("7K3M-9QX2")
+        assertEquals(null, none.selected(none.recommendedUrl))
+        assertEquals(true, none.awayFromHome?.onTailnet)
+        assertEquals(null, none.awayFromHome?.tailscaleName)
     }
 
     @Test
@@ -1378,7 +1528,10 @@ class AdminClientTest {
     @Test
     fun add_http_backend_patches_typed_config() = runTest {
         server.enqueue(MockResponse().setBody("""{"ok":true}"""))
-        client().addHttpBackend("my-vllm", "https://backend.example/v1", "sk-example-secret", "/v1beta/openai")
+        client().saveBackend(
+            "my-vllm",
+            BackendConfig(type = "http", url = "https://backend.example/v1", apiKey = "sk-example-secret", apiPathPrefix = "/v1beta/openai"),
+        )
         val req = server.takeRequest()
         assertEquals("PATCH", req.method)
         assertEquals("/admin/config", req.path)
@@ -1393,7 +1546,7 @@ class AdminClientTest {
         // explicitNulls=false drops the null apiKey / apiPathPrefix; a keyless
         // local server sends just url + type.
         server.enqueue(MockResponse().setBody("""{"ok":true}"""))
-        client().addHttpBackend("local-srv", "http://192.0.2.5:8000/v1")
+        client().saveBackend("local-srv", BackendConfig(type = "http", url = "http://192.0.2.5:8000/v1", apiKey = " ", apiPathPrefix = ""))
         assertEquals(
             """{"inference":{"backends":{"local-srv":{"type":"http","url":"http://192.0.2.5:8000/v1"}}}}""",
             server.takeRequest().body.readUtf8(),
@@ -1405,7 +1558,7 @@ class AdminClientTest {
         // Like the capability clear, the backend key must be an explicit null
         // (a missing key is a no-op patch, not a removal).
         server.enqueue(MockResponse().setBody("""{"ok":true}"""))
-        client().removeHttpBackend("my-vllm")
+        client().removeBackend("my-vllm")
         val req = server.takeRequest()
         assertEquals("PATCH", req.method)
         assertEquals("/admin/config", req.path)
@@ -1545,7 +1698,7 @@ class AdminClientTest {
                     "fields":[{"name":"apiKey","label":"API Key","placeholder":"sk-ant-…",
                       "secret":true,"pattern":"^sk-ant-.+$","patternHint":"starts with sk-ant-"}],
                     "wizard":{"intro":"","why":"","estMinutes":1,"steps":[]}},
-                  "configured":true
+                  "configured":true,"environment":true
                 }],
                 "pageInfo":{"hasMore":false,"limit":1},"hostname":"gateway-host"}
                 """.trimIndent(),
@@ -1556,6 +1709,7 @@ class AdminClientTest {
         assertEquals("anthropic", entries[0].fileKey)
         assertEquals("Anthropic", entries[0].providerName)
         assertTrue(entries[0].configured)
+        assertTrue(entries[0].environment)
         assertEquals(1, entries[0].spec.fields.size)
         assertEquals("apiKey", entries[0].spec.fields[0].name)
         assertEquals(true, entries[0].spec.fields[0].secret)
@@ -1596,16 +1750,6 @@ class AdminClientTest {
         val err = runCatching { client().removeSource("s") }.exceptionOrNull()
         assertEquals(GatewayException.Unauthorized::class.java, err?.javaClass)
         assertNull((err as? GatewayException.ServerError)?.status)
-    }
-
-    @Test
-    fun gateway_origin_exposes_the_clients_scheme_host_and_port() {
-        // Pairing-QR URL building swaps a chosen host into this origin while
-        // preserving the gateway's real scheme + port (mirrors the portal).
-        val admin = AdminClient(GatewayHttp(OkHttpClient(), "https://mac.local:17600/", "tok"))
-        assertEquals("https", admin.gatewayOrigin.scheme)
-        assertEquals("mac.local", admin.gatewayOrigin.host)
-        assertEquals(17600, admin.gatewayOrigin.port)
     }
 
     @Test
@@ -1696,4 +1840,27 @@ class AdminClientTest {
         assertTrue(internal.isEmpty())
     }
 
+
+    @Test
+    fun watch_decision_gate_patch_sends_only_its_own_setting() = runTest {
+        server.enqueue(MockResponse().setBody("""{"ok":true}"""))
+        client().setWatchDecisionGate(false)
+        val request = server.takeRequest()
+        assertEquals("PATCH", request.method)
+        assertEquals("/admin/config", request.path)
+        assertEquals(
+            """{"inference":{"dictation":{"useDecisionGateForWatch":false}}}""",
+            request.body.readUtf8(),
+        )
+    }
+
+    @Test
+    fun gateway_dictation_patch_leaves_the_watch_setting_out() = runTest {
+        server.enqueue(MockResponse().setBody("""{"ok":true}"""))
+        client().setTranscribeOnGateway(true)
+        assertEquals(
+            """{"inference":{"dictation":{"transcribeOnGateway":true}}}""",
+            server.takeRequest().body.readUtf8(),
+        )
+    }
 }

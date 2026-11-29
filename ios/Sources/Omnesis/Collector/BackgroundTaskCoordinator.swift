@@ -34,12 +34,18 @@ public final class BackgroundTaskCoordinator {
         "\(appBundleIdentifier).photosBackfill"
     }
 
-    /// Apple Health history — the backlog a HealthKit wake's thirty seconds
-    /// only chips at. A `BGProcessingTask` like the Photos backfill, so it
-    /// reads with no time limit until it is done or iOS expires it.
-    public static var healthHistoryIdentifier: String {
-        "\(appBundleIdentifier).healthHistory"
+    /// Long-running catch-up for every source's history. A short wake
+    /// (an observer callback, the refresh task) spends its seconds on recent
+    /// data first; the deep backlog of a fresh pairing is what this
+    /// `BGProcessingTask` — minutes long, typically overnight — is for.
+    public static var backfillIdentifier: String {
+        "\(appBundleIdentifier).backfill"
     }
+
+    /// What iOS grants a `BGAppRefreshTask`: about thirty seconds. The
+    /// expiration handler is the hard stop; this keeps the work from
+    /// running into it.
+    static let refreshBudgetSeconds: TimeInterval = 25
 
     private static var appBundleIdentifier: String {
         guard let identifier = Bundle.main.bundleIdentifier else {
@@ -65,14 +71,6 @@ public final class BackgroundTaskCoordinator {
     /// before pairing" shape.
     public typealias PhotosBackfillHandler = @Sendable () async -> Void
 
-    /// Late-bound Apple Health history read, run by the processing task.
-    /// Returns where the history stands once it stops.
-    public typealias HealthHistoryHandler = @Sendable () async -> CollectorCore.HistoryStatus
-
-    /// Late-bound check for whether Apple Health has history pending.
-    /// `finished` before pairing and while Apple Health is off.
-    public typealias HealthHistoryProbe = @Sendable () async -> CollectorCore.HistoryStatus
-
     /// Refresh observable delivery-health state after background work mutates
     /// the buffer. This coordinator owns no UI state, so its caller supplies
     /// the hop back to the state owner.
@@ -82,24 +80,18 @@ public final class BackgroundTaskCoordinator {
     private let bufferAgeProvider: BufferAgeProvider
     private let refreshCompleted: RefreshCompletedHandler
     private let photosBackfillHandler: PhotosBackfillHandler
-    private let healthHistoryProbe: HealthHistoryProbe
-    private let healthHistoryHandler: HealthHistoryHandler
     private let log = AppLog.make(category: "collector.bg")
 
     public init(
         coreProvider: @escaping CoreProvider,
         bufferAgeProvider: @escaping BufferAgeProvider = { nil },
         refreshCompleted: @escaping RefreshCompletedHandler = {},
-        photosBackfillHandler: @escaping PhotosBackfillHandler = {},
-        healthHistoryProbe: @escaping HealthHistoryProbe = { .finished },
-        healthHistoryHandler: @escaping HealthHistoryHandler = { .finished }
+        photosBackfillHandler: @escaping PhotosBackfillHandler = {}
     ) {
         self.coreProvider = coreProvider
         self.bufferAgeProvider = bufferAgeProvider
         self.refreshCompleted = refreshCompleted
         self.photosBackfillHandler = photosBackfillHandler
-        self.healthHistoryProbe = healthHistoryProbe
-        self.healthHistoryHandler = healthHistoryHandler
     }
 
     /// Call once on app launch (from `App.swift`). Registers the BG
@@ -134,7 +126,7 @@ public final class BackgroundTaskCoordinator {
             self.handle(task: processingTask)
         }
         BGTaskScheduler.shared.register(
-            forTaskWithIdentifier: Self.healthHistoryIdentifier,
+            forTaskWithIdentifier: Self.backfillIdentifier,
             using: nil
         ) { [weak self] task in
             guard let self else { task.setTaskCompleted(success: false)
@@ -144,7 +136,7 @@ public final class BackgroundTaskCoordinator {
                 task.setTaskCompleted(success: false)
                 return
             }
-            self.handleHealthHistory(task: processingTask)
+            self.handleBackfill(task: processingTask)
         }
     }
 
@@ -205,24 +197,18 @@ public final class BackgroundTaskCoordinator {
         }
     }
 
-    /// Ask iOS for a run of the Apple Health history task, when there is
-    /// history left to read. Call on `scenePhase == .background`. iOS
-    /// prefers to run processing tasks while the phone charges; it is not
-    /// required, so a long unplugged stretch still gets its turn.
-    public func scheduleHealthHistoryIfPending() async {
-        guard await healthHistoryProbe().wantsHistoryRun else { return }
-        scheduleHealthHistory()
-    }
-
-    private func scheduleHealthHistory() {
-        let request = BGProcessingTaskRequest(identifier: Self.healthHistoryIdentifier)
+    /// Schedule the next history catch-up. Call on `scenePhase ==
+    /// .background`. Needs network, not power: a phone that never charges
+    /// overnight still gets its backlog read.
+    public func scheduleNextBackfill(after delay: TimeInterval = 15 * 60) {
+        let request = BGProcessingTaskRequest(identifier: Self.backfillIdentifier)
+        request.earliestBeginDate = Date(timeIntervalSinceNow: delay)
         request.requiresNetworkConnectivity = true
-        request.requiresExternalPower = false
         do {
             try BGTaskScheduler.shared.submit(request)
-            log.notice("Scheduled Apple Health history read")
+            log.notice("Scheduled history backfill in \(Int(delay), privacy: .public)s")
         } catch {
-            log.warning("Health history BGTask submit failed: \(String(describing: error), privacy: .private)")
+            log.warning("Backfill BGTask submit failed: \(String(describing: error), privacy: .private)")
         }
     }
 
@@ -230,10 +216,19 @@ public final class BackgroundTaskCoordinator {
 
     /// Execute the refresh body independently of `BGTask` so the buffer
     /// mutation and its observable-state refresh remain one operation.
-    func performRefresh() async {
+    func performRefresh(budget: SyncBudget = .seconds(BackgroundTaskCoordinator.refreshBudgetSeconds)) async {
         guard let core = await coreProvider() else { return }
-        _ = await core.drainPending()
-        _ = await core.syncAll()
+        _ = await core.drainPending(budget: budget)
+        _ = await core.syncAll(budget: budget)
+        await refreshCompleted()
+    }
+
+    /// Catch every source up for as long as iOS lets the processing task
+    /// run; its expiration handler cancels the pass, which stops between
+    /// pages with every finished page's cursor saved.
+    func performBackfill() async {
+        guard let core = await coreProvider() else { return }
+        _ = await core.syncAll(budget: .unbounded)
         await refreshCompleted()
     }
 
@@ -258,6 +253,21 @@ public final class BackgroundTaskCoordinator {
         }
     }
 
+    private func handleBackfill(task: BGProcessingTask) {
+        log.notice("History backfill BG task fired")
+        scheduleNextBackfill()
+
+        let work = Task { [weak self] in
+            await self?.performBackfill()
+        }
+        task.expirationHandler = { work.cancel() }
+
+        Task { [work] in
+            await work.value
+            task.setTaskCompleted(success: !work.isCancelled)
+        }
+    }
+
     private func handle(task: BGProcessingTask) {
         log.notice("Photos backfill BG task fired")
         // Re-schedule before any real work so iOS keeps routing wakes.
@@ -265,7 +275,7 @@ public final class BackgroundTaskCoordinator {
 
         let handler = photosBackfillHandler
         let work = Task {
-            await ProcessingTaskTime.run { await handler() }
+            await handler()
         }
         task.expirationHandler = { work.cancel() }
 
@@ -273,30 +283,6 @@ public final class BackgroundTaskCoordinator {
             await work.value
             // See the refresh-task handler above for why this reads
             // `work.isCancelled`, not the ambient `Task.isCancelled`.
-            task.setTaskCompleted(success: !work.isCancelled)
-        }
-    }
-
-    private func handleHealthHistory(task: BGProcessingTask) {
-        log.notice("Health history BG task fired")
-        // Re-schedule before any real work, so a run iOS kills outright
-        // still has a successor; withdrawn below only once the history is
-        // known to be finished — a cursor that couldn't be read is not.
-        scheduleHealthHistory()
-
-        let handler = healthHistoryHandler
-        // Its time is the task's: `expirationHandler` ends it, not the
-        // countdown short wakes go by.
-        let work = Task {
-            await ProcessingTaskTime.run { await handler() }
-        }
-        task.expirationHandler = { work.cancel() }
-
-        Task { [work] in
-            let status = await work.value
-            if !status.wantsHistoryRun, !work.isCancelled {
-                BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: Self.healthHistoryIdentifier)
-            }
             task.setTaskCompleted(success: !work.isCancelled)
         }
     }

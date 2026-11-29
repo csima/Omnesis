@@ -3,6 +3,7 @@
 
 import Foundation
 #if canImport(SwiftUI) && canImport(UIKit)
+import AuthenticationServices
 import SwiftUI
 
 /// Environment handler that opens Settings at Configure Models, where a
@@ -171,6 +172,7 @@ struct GatewayErrorView: View {
     /// Friendly buckets every thrown `Error` maps into. Keeps the view
     /// free of raw `NSURLError` / GatewayClient internals.
     enum Kind: Equatable {
+        case offline
         case gatewayUnreachable
         case certificate
         case unauthorized
@@ -179,9 +181,13 @@ struct GatewayErrorView: View {
         case server(status: Int, body: String)
         case unknown(String)
         case voice(RealtimeCallFailure)
+        /// The gateway wants the owner's passkey on its own page, or a security lock is on.
+        case stepUp(StepUpRefusal)
 
         var symbol: String {
             switch self {
+            case .stepUp(let refusal): refusal == .required ? "faceid" : "lock.shield"
+            case .offline: "wifi.slash"
             case .gatewayUnreachable: "wifi.exclamationmark"
             case .certificate: "lock.trianglebadge.exclamationmark"
             case .unauthorized, .forbidden: "lock.shield"
@@ -192,15 +198,16 @@ struct GatewayErrorView: View {
 
         var tint: Color {
             switch self {
-            case .gatewayUnreachable: Theme.textMuted
+            case .offline, .gatewayUnreachable: Theme.textMuted
             case .certificate: Theme.warning
             case .agentNotConfigured: Theme.accent
-            case .unauthorized, .forbidden, .server, .unknown, .voice: Theme.warning
+            case .unauthorized, .forbidden, .server, .unknown, .voice, .stepUp: Theme.warning
             }
         }
 
         var title: String {
             switch self {
+            case .offline: "This phone is offline"
             case .gatewayUnreachable: "Couldn't connect to gateway"
             case .certificate: "Couldn't verify gateway certificate"
             case .unauthorized: "Authentication failed"
@@ -209,11 +216,14 @@ struct GatewayErrorView: View {
             case .server: "Gateway error"
             case .unknown: "Something went wrong"
             case .voice(let failure): failure.title
+            case .stepUp(let refusal): refusal.title
             }
         }
 
         func detail(for context: String) -> String {
             switch self {
+            case .offline:
+                "Connect to Wi-Fi or mobile data, then retry. Your pairing is unchanged."
             case .gatewayUnreachable:
                 "Check that the gateway is running and this phone has internet. If you use Tailscale away from home, connect it on both devices and pair using the gateway's Tailscale hostname. A home-network address works only at home."
             case .certificate:
@@ -233,6 +243,8 @@ struct GatewayErrorView: View {
                     : message
             case .voice(let failure):
                 failure.errorDescription ?? "The voice conversation could not continue."
+            case .stepUp(let refusal):
+                refusal.message
             }
         }
 
@@ -265,24 +277,62 @@ struct GatewayErrorView: View {
         }
     }
 
+    private static func classify(_ error: URLError) -> Kind {
+        switch error.code {
+        case .serverCertificateUntrusted, .serverCertificateHasBadDate,
+             .serverCertificateNotYetValid, .serverCertificateHasUnknownRoot,
+             .secureConnectionFailed:
+            .certificate
+        case .notConnectedToInternet, .dataNotAllowed, .internationalRoamingOff:
+            .offline
+        default:
+            .gatewayUnreachable
+        }
+    }
+
+    private static func classifyPairingCode(_ error: CloudPairingError) -> Kind {
+        switch error {
+        case .httpStatus(401): .unauthorized
+        case .httpStatus(403), .refused: .forbidden
+        case .httpStatus(let status): .server(status: status, body: "")
+        case .codeMismatch: .certificate
+        case .cancelled: .unknown("Sign-in was cancelled. Try again or scan a QR code.")
+        case .expired: .unknown("The pairing request expired. Start again or scan a new QR code.")
+        case .confirmationRequired: .unknown("Compare the codes before pairing.")
+        case .configuration: .unknown("Google pairing is not configured on this device. Scan a QR code instead.")
+        case .response: .unknown("The gateway returned an invalid pairing response.")
+        }
+    }
+
+    /// A cancelled task reads as a cancelled sign-in on the sign-in screens only.
+    static func signInError(_ error: Error?) -> Error? {
+        error is CancellationError ? CloudPairingError.cancelled : error
+    }
+
+    private static func classifyPairing(_ error: Error) -> Kind? {
+        if let pairing = error as? CloudPairingError {
+            return classifyPairingCode(pairing)
+        }
+        if let identity = error as? CloudIdentityError { return identity == .gateway ? .certificate : .unauthorized }
+        let platformError = error as NSError
+        if platformError.domain == ASWebAuthenticationSessionErrorDomain {
+            return .unknown(platformError.code == ASWebAuthenticationSessionError.canceledLogin.rawValue
+                ? "Sign-in was cancelled. Try again or scan a QR code."
+                : "Couldn’t open Google sign-in. Try again or scan a QR code.")
+        }
+        return nil
+    }
+
     /// Map any `Error` into one of the friendly `Kind`s above. `nil`
     /// collapses to `gatewayUnreachable` so callers that just want to
     /// signal "we couldn't reach the gateway" without an exception can
     /// pass `nil`.
     static func classify(_ error: Error?) -> Kind {
         guard let error else { return .gatewayUnreachable }
+        if let pairingError = classifyPairing(error) { return pairingError }
         if let failure = error as? RealtimeCallFailure { return .voice(failure) }
-        if let urlError = error as? URLError {
-            switch urlError.code {
-            case .serverCertificateUntrusted, .serverCertificateHasBadDate,
-                 .serverCertificateNotYetValid, .serverCertificateHasUnknownRoot,
-                 .secureConnectionFailed:
-                return .certificate
-            default:
-                break
-            }
-            return .gatewayUnreachable
-        }
+        if let urlError = error as? URLError { return classify(urlError) }
+        if let refusal = StepUpRefusal(error) { return .stepUp(refusal) }
         if let gw = error as? GatewayClient.Error {
             switch gw {
             case .unauthorized: return .unauthorized

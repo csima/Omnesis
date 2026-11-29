@@ -1,16 +1,24 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 Adrien Conrath
 
-import { randomBytes } from "node:crypto";
+import { randomBytes, X509Certificate } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { createLogger } from "@omnesis/core";
 import { buildPage, clampLimit, scopeSatisfies, SCOPE_ADMIN, tryDeviceId } from "@omnesis/types";
+import { resolveRequestOAuthUrls } from "../oauth-request.js";
 
 import {
   createServedByGatewayCheck,
   type CertificateProbe,
   type ServedResource,
 } from "../../access/served-by-gateway.js";
-import { resolveOAuthOverviewUrls, resolveOAuthUrls } from "../../access/oauth-urls.js";
+import {
+  isLoopbackUrl,
+  narrowOAuthOverviewUrls,
+  resolveLocalOAuthUrls,
+  resolveOAuthOverviewUrls,
+  resolveOAuthResourceUrls,
+} from "../../access/oauth-urls.js";
 import { normalizeHostAudience } from "../../access/host-identity.js";
 import { ClientMetadataDocumentResolver } from "../../access/client-metadata-document.js";
 import { normalizeInteractiveOAuthScope } from "../../access/oauth-scopes.js";
@@ -44,6 +52,7 @@ import {
 } from "../schemas/oauth-access.js";
 import { scope } from "../scope.js";
 import { validateJson } from "../validate.js";
+import { requireStepUp } from "../step-up.js";
 import { clientIp } from "./admin/internals.js";
 import {
   applyConsentHeaders,
@@ -66,6 +75,8 @@ import {
 import type { Context, MiddlewareHandler } from "hono";
 import type { AppEnv, RouteApp } from "./types.js";
 import type { AgentCertificateTrust } from "../../tls-lifecycle/agent-trust.js";
+import type { LocalMcpState } from "../../local-mcp-listener.js";
+import type { McpAddresses } from "../../remote-access/mcp-addresses.js";
 import type { AccessService } from "../../access/service.js";
 import type { AccessAuthorizationNotifier } from "../../access/authorization-notifier.js";
 
@@ -79,10 +90,11 @@ export function mountOAuthAuthorizationRoutes(
   app: RouteApp,
   access: AccessService,
   options: {
-    publicBaseUrl?: string;
+    /** The gateway's public address, read on every request so a saved one applies at once. */
+    publicAddress?: import("../../public-address.js").PublicAddressSource;
     /** Actual same-machine gateway origin advertised for local-only setup. */
     loopbackBaseUrl?: string;
-    mcpResourceUrls?: readonly string[];
+    additionalOAuthIssuerUrls?: import("../../access/oauth-urls.js").OAuthIssuerSource;
     authorizationNotifier?: Pick<AccessAuthorizationNotifier, "targetDeviceIds" | "wakeQueued">;
     clientMetadataResolver?: Pick<ClientMetadataDocumentResolver, "resolve">;
     /**
@@ -105,6 +117,21 @@ export function mountOAuthAuthorizationRoutes(
     probeCertificate?: CertificateProbe;
     /** Who minted the served certificate and the file an agent on this machine trusts it by. */
     agentCertificateTrust?: () => AgentCertificateTrust;
+    /**
+     * Which addresses away from home answer MCP. The access overview lists only those,
+     * so a client is never pointed at an address that answers 404.
+     */
+    mcpAddresses?: Pick<
+      McpAddresses,
+      "answersAt" | "settle" | "hostReach" | "homeResource" | "homeNetwork"
+    >;
+    /** Where the plain-HTTP address for agents on this computer stands. */
+    localMcp?: () => LocalMcpState;
+    /**
+     * The origins whose publicly trusted certificate is still being issued,
+     * so the portal can say to wait rather than to set up another one.
+     */
+    pendingCertificateOrigins?: () => Promise<ReadonlySet<string>>;
   } = {},
 ): void {
   const authorizationLimiter = oauthAuthorizationRateLimiter();
@@ -133,9 +160,25 @@ export function mountOAuthAuthorizationRoutes(
     },
   );
 
+  // A completion follows the stored resource, never the request's URL: the portal that
+  // approves may be open on another of the gateway's addresses than the one the agent uses.
+  const completionUrls = (resource: string) =>
+    resolveOAuthResourceUrls(
+      resource,
+      options.publicAddress?.baseUrl(),
+      options.publicAddress?.mcpResourceUrls(),
+      options.additionalOAuthIssuerUrls,
+      { home: options.mcpAddresses?.homeResource(resource) ?? false },
+    );
+
   app.get("/oauth/authorize", noStore, scope.public(), async (c) => {
     if (authorizationLimiter.consume(clientIp(c))) return oauthRateLimitError(c);
-    const urls = resolveOAuthUrls(c.req.url, options.publicBaseUrl, options.mcpResourceUrls);
+    const urls = resolveRequestOAuthUrls(
+      c,
+      options.publicAddress?.baseUrl(),
+      options.publicAddress?.mcpResourceUrls(),
+      options.additionalOAuthIssuerUrls,
+    );
     if (!urls) return oauthConfigurationRequired(c);
     if (hasDuplicateQueryParameter(c.req.url, REPEATABLE_AUTHORIZATION_PARAMETERS)) {
       return oauthError(c, 400, "invalid_request", "OAuth parameters must occur exactly once.");
@@ -166,7 +209,7 @@ export function mountOAuthAuthorizationRoutes(
     const requestedResource = requestedResources[0];
     const requestedResourceIsValid =
       requestedResource !== undefined &&
-      urls.supportedResources.includes(requestedResource) &&
+      urls.issuerResources.includes(requestedResource) &&
       requestedResources.every((resource) => resource === requestedResource);
     if (!requestedResourceIsValid || !requestedScope) {
       if (access.isRegisteredRedirect(query.client_id, query.redirect_uri)) {
@@ -337,7 +380,7 @@ export function mountOAuthAuthorizationRoutes(
       }
       return oauthError(c, status, "invalid_request", result.error);
     }
-    const urls = resolveOAuthUrls(c.req.url, options.publicBaseUrl, options.mcpResourceUrls);
+    const urls = completionUrls(result.value.resource);
     if (!urls) return oauthConfigurationRequired(c);
     return c.redirect(authorizationCompletionTarget(result.value, urls.issuer), 303);
   });
@@ -362,30 +405,96 @@ export function mountOAuthAuthorizationRoutes(
     ...(options.listenPort !== undefined ? { listenPort: options.listenPort } : {}),
     ...(options.probeCertificate ? { probe: options.probeCertificate } : {}),
   });
-  const accessOverview = async (requestUrl: string) => {
-    const urls = resolveOAuthOverviewUrls(
-      requestUrl,
-      options.publicBaseUrl,
-      options.mcpResourceUrls,
-      options.loopbackBaseUrl,
+  // The overview lists only addresses that answer MCP. Tokens and every OAuth
+  // route keep resolving from the full configuration.
+  const answers = (resource: string) => options.mcpAddresses?.answersAt(resource) ?? true;
+  const overviewUrls = (requestUrl: string, publicBaseUrl: string | undefined) => {
+    const mcpResourceUrls = options.publicAddress?.mcpResourceUrls();
+    return narrowOAuthOverviewUrls(
+      resolveOAuthOverviewUrls(
+        requestUrl,
+        publicBaseUrl,
+        mcpResourceUrls,
+        options.loopbackBaseUrl,
+        options.additionalOAuthIssuerUrls,
+      ),
+      answers,
+      // No address away from home answers MCP: the gateway's own machine still does.
+      () =>
+        resolveLocalOAuthUrls(
+          options.loopbackBaseUrl,
+          publicBaseUrl,
+          mcpResourceUrls,
+          options.additionalOAuthIssuerUrls,
+        ),
     );
-    const served = urls
-      ? await servedByGateway(urls.supportedResources)
-      : new Map<string, ServedResource>();
+  };
+  /**
+   * Where agents on this computer connect: the plain-HTTP loopback address while it
+   * answers, with what stands in its way otherwise, and the gateway's HTTPS loopback
+   * address, which a managed integration pairs against and which serves MCP whatever
+   * becomes of the other.
+   */
+  const thisComputer = () => {
+    const local = options.localMcp?.() ?? { state: "off" as const };
+    return {
+      state: local.state,
+      resource: local.state === "listening" ? `${local.url}/mcp` : null,
+      ...("port" in local ? { port: local.port } : {}),
+      gatewayUrl: options.loopbackBaseUrl ?? null,
+    };
+  };
+  const accessOverview = async (requestUrl: string) => {
+    await options.mcpAddresses?.settle();
+    const publicBaseUrl = options.publicAddress?.baseUrl();
+    const urls = overviewUrls(requestUrl, publicBaseUrl);
+    const home = (await options.mcpAddresses?.homeNetwork()) ?? null;
+    const homeResources = home?.origins.map((origin) => `${origin}/mcp`) ?? [];
+    const [served, pending] = await Promise.all([
+      urls
+        ? servedByGateway([...urls.supportedResources, ...homeResources])
+        : new Map<string, ServedResource>(),
+      urls && options.pendingCertificateOrigins
+        ? options.pendingCertificateOrigins()
+        : new Set<string>(),
+    ]);
     return {
       ...access.overview(),
       oauth: urls
         ? {
             resource: urls.resource,
-            ...(!options.publicBaseUrl ? { loopbackOnly: true } : {}),
+            // Only software on the gateway's own machine can use the address it leads with.
+            ...(isLoopbackUrl(urls.resource) ? { loopbackOnly: true } : {}),
             resources: urls.supportedResources.map((resource) => ({
               resource,
               servedByGateway: served.get(resource)?.servedByGateway ?? false,
               direct: served.get(resource)?.direct ?? false,
               publiclyTrusted: served.get(resource)?.publiclyTrusted ?? false,
+              ...(pending.has(new URL(resource).origin) ? { certificatePending: true } : {}),
+              // This computer's Tailscale address, with whether MCP there is on the Internet.
+              ...(() => {
+                const reach = options.mcpAddresses?.hostReach(resource);
+                return reach ? { tailscaleHost: reach } : {};
+              })(),
             })),
             tlsFingerprintSha256: fingerprint() ?? null,
             certificate: options.agentCertificateTrust?.() ?? null,
+            thisComputer: thisComputer(),
+            // The gateway's addresses on the home network, whether agents there may sign in,
+            // and the certificate each presents, which decides what an agent must trust.
+            ...(home
+              ? {
+                  homeNetwork: {
+                    allowed: home.allowed,
+                    resources: homeResources.map((resource) => ({
+                      resource,
+                      servedByGateway: served.get(resource)?.servedByGateway ?? false,
+                      direct: served.get(resource)?.direct ?? false,
+                      publiclyTrusted: served.get(resource)?.publiclyTrusted ?? false,
+                    })),
+                  },
+                }
+              : {}),
           }
         : null,
     };
@@ -393,8 +502,31 @@ export function mountOAuthAuthorizationRoutes(
   app.get("/portal/api/access", noStore, scope.admin(), async (c) =>
     c.json(await accessOverview(c.req.url)),
   );
+  // The certificate an agent on another computer trusts this gateway's by, to save there:
+  // the file `agentCertificateTrust` names, already checked against the served certificate.
+  // Only the certificate itself is sent, re-encoded, so nothing else in the file can leave.
+  app.get("/portal/api/access/certificate", noStore, scope.admin(), (c) => {
+    const trust = options.agentCertificateTrust?.();
+    if (!trust?.trustFile)
+      throw new NotFoundError("This gateway has no certificate file to trust.");
+    let pem: string;
+    try {
+      pem = new X509Certificate(readFileSync(trust.trustFile)).toString();
+    } catch {
+      throw new NotFoundError("This gateway has no certificate file to trust.");
+    }
+    const name = trust.kind === "mkcert" ? "omnesis-gateway-ca.pem" : "omnesis-gateway.pem";
+    c.header("Content-Type", "application/x-pem-file");
+    c.header("Content-Disposition", `attachment; filename="${name}"`);
+    return c.body(pem);
+  });
   app.get("/admin/access", noStore, scope.admin(), async (c) =>
     c.json(await accessOverview(c.req.url)),
+  );
+  // Only what waits for the owner, which every portal page reads to mark Settings
+  // and Access: none of the overview's address checks.
+  app.get("/portal/api/access/pending", noStore, scope.admin(), (c) =>
+    c.json({ pendingRequests: access.pendingRequests() }),
   );
   app.post(
     "/portal/api/access/authorizations/lookup",
@@ -473,7 +605,7 @@ export function mountOAuthAuthorizationRoutes(
           result.error === "not-found" ? 404 : result.error === "expired" ? 410 : 409,
         );
       }
-      const urls = resolveOAuthUrls(c.req.url, options.publicBaseUrl, options.mcpResourceUrls);
+      const urls = completionUrls(result.value.resource);
       if (!urls) return c.json({ error: "oauth-not-configured" }, 503);
       return c.json({ redirectTo: authorizationCompletionTarget(result.value, urls.issuer) });
     },
@@ -656,9 +788,10 @@ export function mountOAuthAuthorizationRoutes(
       // the binding would be refused; a mistyped audience is caught here.
       const served = resolveOAuthOverviewUrls(
         c.req.url,
-        options.publicBaseUrl,
-        options.mcpResourceUrls,
+        options.publicAddress?.baseUrl(),
+        options.publicAddress?.mcpResourceUrls(),
         options.loopbackBaseUrl,
+        options.additionalOAuthIssuerUrls,
       )?.supportedResources.map(normalizeHostAudience);
       const audience = normalizeHostAudience(body.audience);
       if (!audience || !served?.includes(audience)) {
@@ -839,6 +972,7 @@ export function mountOAuthAuthorizationRoutes(
     "/admin/access/devices/:id/level",
     noStore,
     scope.portalAdmin(),
+    requireStepUp(),
     validateJson(accessDeviceLevelBody),
     async (c) => {
       const deviceId = tryDeviceId(c.req.param("id") ?? "");

@@ -76,16 +76,28 @@ public struct SourceRecord: Decodable, Hashable, Sendable, Identifiable {
     /// `handoff`, `replicated`, `partitioned`. Nil on a gateway that
     /// predates multi-device modes.
     public let multiDeviceMode: String?
+    /// The modes a resync of the whole source offers (`in-place`,
+    /// `from-scratch`): empty for a source that cannot be resynced. Nil on a
+    /// gateway that predates resync modes, where a resync always wipes.
+    public let resyncModes: [String]?
+    /// Hosts that cannot act under the source's multi-device contract: no
+    /// longer paired, or running an app too old for it. Their data stays and
+    /// they send nothing until re-paired or updated, so a new device need not
+    /// ask whether to keep using them. Empty on a gateway that predates it.
+    public let dormantHosts: [String]
+    public let archived: Bool
+    public let archivedDevices: [ArchivedSourceDevice]
 
     /// Whether `deviceId` contributes to this source, on gateways with and
     /// without membership.
     public func hosts(_ deviceId: String) -> Bool {
-        deviceId == self.deviceId || members.contains(deviceId)
+        !archived && (deviceId == self.deviceId || members.contains(deviceId))
     }
 
     /// Every device hosting this source, owner first. Older gateways omit
     /// `members`, so the source's owner remains the sole host in that case.
     public var hostDeviceIds: [String] {
+        guard !archived else { return [] }
         let advertised = members.isEmpty ? [deviceId] : members
         return advertised.reduce(into: [String]()) { result, id in
             guard !id.isEmpty, !result.contains(id) else { return }
@@ -103,7 +115,11 @@ public struct SourceRecord: Decodable, Hashable, Sendable, Identifiable {
         createdAt: Int64 = 0,
         updatedAt: Int64 = 0,
         members: [String] = [],
-        multiDeviceMode: String? = nil
+        multiDeviceMode: String? = nil,
+        resyncModes: [String]? = nil,
+        dormantHosts: [String] = [],
+        archived: Bool = false,
+        archivedDevices: [ArchivedSourceDevice] = []
     ) {
         self.id = id
         self.type = type
@@ -115,11 +131,15 @@ public struct SourceRecord: Decodable, Hashable, Sendable, Identifiable {
         self.updatedAt = updatedAt
         self.members = members
         self.multiDeviceMode = multiDeviceMode
+        self.resyncModes = resyncModes
+        self.dormantHosts = dormantHosts
+        self.archived = archived
+        self.archivedDevices = archivedDevices
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, type, accountId, deviceId, config, enabled, createdAt, updatedAt
-        case members, multiDeviceMode
+        case members, multiDeviceMode, resyncModes, dormantHosts, archived, archivedDevices
     }
 
     public init(from decoder: Decoder) throws {
@@ -134,7 +154,19 @@ public struct SourceRecord: Decodable, Hashable, Sendable, Identifiable {
         updatedAt = try container.decode(Int64.self, forKey: .updatedAt)
         members = try container.decodeIfPresent([String].self, forKey: .members) ?? []
         multiDeviceMode = try container.decodeIfPresent(String.self, forKey: .multiDeviceMode)
+        resyncModes = try container.decodeIfPresent([String].self, forKey: .resyncModes)
+        dormantHosts = try container.decodeIfPresent([String].self, forKey: .dormantHosts) ?? []
+        archived = try container.decodeIfPresent(Bool.self, forKey: .archived) ?? false
+        archivedDevices = try container.decodeIfPresent([ArchivedSourceDevice].self, forKey: .archivedDevices) ?? []
     }
+}
+
+/// Forgotten device provenance attached to retained historical source data.
+public struct ArchivedSourceDevice: Decodable, Hashable, Sendable {
+    public let deviceId: String
+    public let name: String
+    public let kind: String
+    public let forgottenAt: Int64
 }
 
 /// One gateway-internal source from `GET /admin/sources`' `internalSources`
@@ -182,6 +214,10 @@ public struct DeviceRecord: Decodable, Equatable, Sendable, Identifiable {
     /// Not part of the stored record — appended by `/admin/devices` based
     /// on current WS connection state.
     public let online: Bool?
+    /// Advisory live transport status; never a source of authentication.
+    public let connectionPath: String?
+    /// How this device joined, for a device that joined by signing in.
+    public let enrollment: DeviceEnrollmentInfo?
 
     /// Whether the gateway has revoked this device's access.
     public var isRevoked: Bool {
@@ -196,7 +232,9 @@ public struct DeviceRecord: Decodable, Equatable, Sendable, Identifiable {
         lastSeenAt: Int64? = nil,
         revokedAt: Int64? = nil,
         capabilities: DeviceCapabilities? = nil,
-        online: Bool? = nil
+        online: Bool? = nil,
+        connectionPath: String? = nil,
+        enrollment: DeviceEnrollmentInfo? = nil
     ) {
         self.id = id
         self.name = name
@@ -206,6 +244,42 @@ public struct DeviceRecord: Decodable, Equatable, Sendable, Identifiable {
         self.revokedAt = revokedAt
         self.capabilities = capabilities
         self.online = online
+        self.connectionPath = connectionPath
+        self.enrollment = enrollment
+    }
+}
+
+/// Reviewed source impact for permanently forgetting a device.
+public struct DeviceForgetImpact: Decodable, Equatable, Sendable {
+    public struct Source: Decodable, Equatable, Sendable {
+        public let id: String
+        public let type: String
+        public let multiDeviceMode: String
+        public let otherDeviceCount: Int
+        /// `source`, `partition`, or `none`; unknown future scopes stay display-only.
+        public let deleteScope: String
+    }
+
+    public let sources: [Source]
+    public let fingerprint: String
+    public var hasSources: Bool {
+        !sources.isEmpty
+    }
+
+    public var keepsSharedData: Bool {
+        sources.contains { $0.deleteScope == "none" }
+    }
+}
+
+/// Historical data is kept unless the owner explicitly chooses deletion.
+public enum DeviceForgetData: String, CaseIterable, Hashable, Sendable {
+    case keep, delete
+
+    public var title: String {
+        switch self {
+        case .keep: "Keep historical data"
+        case .delete: "Delete this device’s data"
+        }
     }
 }
 
@@ -284,28 +358,6 @@ public struct PendingPairing: Decodable, Equatable, Sendable {
     public init(pairingCode: String, expiresAt: Int64) {
         self.pairingCode = pairingCode
         self.expiresAt = expiresAt
-    }
-}
-
-/// One row of `/admin/network-identities`. Mirrors `NetworkIdentity` in
-/// `@omnesis/core/network-discovery.ts` — an address the gateway is
-/// reachable at, with a human label and an off-LAN flag the pairing UI
-/// flags as the recommended pick when the user is traveling.
-public struct NetworkIdentity: Decodable, Equatable, Sendable, Identifiable {
-    public var id: String {
-        address
-    }
-
-    public let address: String
-    public let label: String
-    public let kind: String
-    public let offLan: Bool
-
-    public init(address: String, label: String, kind: String, offLan: Bool) {
-        self.address = address
-        self.label = label
-        self.kind = kind
-        self.offLan = offLan
     }
 }
 

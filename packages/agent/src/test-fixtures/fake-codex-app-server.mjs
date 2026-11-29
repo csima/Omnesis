@@ -81,6 +81,8 @@ const pendingServerRequests = new Map();
 
 log("startup", {
   pid: process.pid,
+  // The Windows job host retains ownership until every member is joined.
+  ownerPid: process.platform === "win32" ? process.ppid : process.pid,
   argv: process.argv.slice(2),
   cwd: process.cwd(),
   codexHome: process.env.CODEX_HOME ?? null,
@@ -155,7 +157,9 @@ rl.on("line", (line) => {
       params: msg.params,
       dynamicToolNames: dynamicTools.map((tool) => tool.name),
     });
-    send({ id: msg.id, result: { thread: { id: threadId } } });
+    const threadStarted = { id: msg.id, result: { thread: { id: threadId } } };
+    if (scenario === "slow-thread-start") setTimeout(() => send(threadStarted), 150);
+    else send(threadStarted);
     return;
   }
 
@@ -173,6 +177,15 @@ rl.on("line", (line) => {
       return;
     }
     if (scenario === "pending-turn-start") return;
+    if (scenario === "slow-turn-start") {
+      // The turn is accepted late and then runs until something interrupts it.
+      setTimeout(
+        () =>
+          send({ id: msg.id, result: { turn: { id: turnId, status: "inProgress", items: [] } } }),
+        150,
+      );
+      return;
+    }
     const firstTurn = !turnStarted;
     turnStarted = true;
     // These scenarios pin the stream orders that race the client's read loop:
@@ -180,14 +193,21 @@ rl.on("line", (line) => {
     // after it or ahead of it, so they are all dispatched before the client
     // resumes from the response.
     const oneChunk = scenario === "early-events" || scenario.startsWith("stale-native-output");
+    // The backend arms its idle watchdog once it learns the turn id. A tool
+    // call written ahead of the response is held until then and admitted
+    // before the watchdog is armed, so a short idle timeout cannot end the
+    // turn before the tool runs, however long the client takes to read it.
+    const beforeResponse =
+      scenario === "stale-native-output-before-response" || scenario === "watchdog-after-tool";
     if (oneChunk) process.stdout.cork();
-    if (firstTurn && scenario === "stale-native-output-before-response") runScenario();
+    if (firstTurn && beforeResponse) runScenario();
     send({ id: msg.id, result: { turn: { id: turnId, status: "inProgress", items: [] } } });
     if (firstTurn && (scenario === "early-events" || scenario === "stale-native-output")) {
       runScenario();
     } else if (
       (firstTurn || scenario.startsWith("recovery") || scenario.startsWith("structured")) &&
-      !oneChunk
+      !oneChunk &&
+      !beforeResponse
     ) {
       setTimeout(runScenario, 0);
     }

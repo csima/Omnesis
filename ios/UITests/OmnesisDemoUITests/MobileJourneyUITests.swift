@@ -30,6 +30,9 @@ final class MobileJourneyUITests: XCTestCase {
         app = XCUIApplication()
         // Glass chrome never reports idle to XCTest; see `AutomationGlass`.
         app.launchEnvironment["DEMO_PLAIN_GLASS"] = "1"
+        // Logs where each tap lands and which menu actions ran; the journey
+        // script keeps that log when a journey fails. See `AutomationTouchLog`.
+        app.launchEnvironment["DEMO_TOUCH_LOG"] = "1"
         // The app asks for notification, speech and microphone access as its
         // screens appear. Answer whichever system alert shows up whenever it
         // blocks the next interaction.
@@ -48,6 +51,21 @@ final class MobileJourneyUITests: XCTestCase {
     /// Onboarding → pairing screen → paste the QR payload the gateway minted
     /// → confirm the host → the app lands on the "You're connected" page of
     /// phone setup, and the gateway lists the new iPhone.
+    func testPairingReminderOpensDeviceManagementBeforeGatewayStatusResolves() {
+        for mode in ["pairing-warm", "pairing-cold"] {
+            let notificationApp = XCUIApplication()
+            notificationApp.launchEnvironment["DEMO_RESET_PAIRING"] = "1"
+            notificationApp.launchEnvironment["DEMO_PLAIN_GLASS"] = "1"
+            notificationApp.launchEnvironment["DEMO_PUSH_TAP"] = mode
+            notificationApp.launch()
+            XCTAssertTrue(
+                notificationApp.navigationBars["Devices"].waitForExistence(timeout: 30),
+                "The pairing reminder did not open device management (\(mode))"
+            )
+            notificationApp.terminate()
+        }
+    }
+
     func testPairingWithTheGatewaysPayload() throws {
         let deviceName = "Journey iPhone \(UUID().uuidString.prefix(8))"
         let payload = try gateway.mintPairingPayload(deviceName: deviceName)
@@ -56,6 +74,8 @@ final class MobileJourneyUITests: XCTestCase {
         app.launch()
 
         tap(app.buttons["onboarding.pair"], "the onboarding Pair button")
+        // Pairing opens on its three ways in; the code is scanned from the gateway.
+        tap(app.buttons["pairing.entry.scan"], "the Scan the gateway's QR code row")
 
         // The simulator has no camera, so the scanner reports that first —
         // exactly what a person pairing a simulator sees.
@@ -101,6 +121,20 @@ final class MobileJourneyUITests: XCTestCase {
         )
     }
 
+    /// The same journey when the system takes the tap on the Search row away,
+    /// as its gesture gate sometimes does on a simulator: the row does not act
+    /// and the menu stays open. The journey notices and taps the row again.
+    func testSearchSurvivesACancelledRowTap() throws {
+        // Touch 1 opens the menu and touch 2 is the first tap on the row.
+        app.launchEnvironment["DEMO_CANCEL_TOUCHES"] = "2"
+        try launchPaired()
+        search(for: Self.documentTitle)
+        XCTAssertTrue(
+            searchResult(titled: Self.documentTitle).waitForExistence(timeout: 30),
+            "searching for \"\(Self.documentTitle)\" did not list the document"
+        )
+    }
+
     /// Search → tap a result → the document opens with its content.
     func testOpeningASearchResultShowsTheDocument() throws {
         try launchPaired()
@@ -123,28 +157,171 @@ final class MobileJourneyUITests: XCTestCase {
     /// The gateway's replay backend answers from a recorded scenario, so no
     /// model runs.
     func testAskingTheAgentShowsItsAnswer() throws {
-        try launchPaired()
-        let composer = app.textFields["agentComposer"]
-        tap(composer, "the Ask composer")
-        composer.typeText(Self.agentQuestion)
-        tap(app.buttons["agentSendButton"], "the Send button")
+        try ask()
+    }
+
+    /// The same journey when the system takes the first tap on Send away, as
+    /// its gesture gate sometimes does on a simulator: the button shows its
+    /// pressed state and never acts. The journey notices that the question is
+    /// still in the composer and taps Send again.
+    func testAskingTheAgentSurvivesACancelledSendTap() throws {
+        // Touch 1 is the tap on the composer and touch 2 the first tap on
+        // Send; typing sends key events, not touches.
+        app.launchEnvironment["DEMO_CANCEL_TOUCHES"] = "2"
+        try ask()
+    }
+
+    /// Settings → the gateway goes away → the row says it is retrying, without
+    /// asking to pair again → the gateway returns and the user comes back to the
+    /// app → connected on the same pairing. The forwarder stands in for the
+    /// network, because a simulator shares its host's and cannot lose it.
+    func testGatewayOutageRecoversWithoutPairingAgain() throws {
+        let host = try XCTUnwrap(gateway.url.host)
+        let forwarder = LoopbackForwarder(targetHost: host, targetPort: UInt16(gateway.url.port ?? 443))
+        defer { forwarder.stop() }
+        let port = try runAsync { try await forwarder.start() }
+        try launchPaired(pairedUrl: XCTUnwrap(URL(string: "https://127.0.0.1:\(port)")))
+
+        openSettings()
+        let connected = element(containing: "Connected")
+        // The Form only builds the rows on screen, and the health sections above
+        // the gateway's can push this one below the fold.
+        if !connected.waitForExistence(timeout: 30) { app.swipeUp() }
         XCTAssertTrue(
-            element(containing: Self.agentAnswer).waitForExistence(timeout: 60),
-            "the agent's answer did not mention \"\(Self.agentAnswer)\""
+            connected.waitForExistence(timeout: 60),
+            "Settings never showed the live connection"
+        )
+
+        forwarder.stop()
+        XCTAssertTrue(
+            element(containing: "Reconnecting to gateway").waitForExistence(timeout: 60),
+            "the outage did not read as a temporary state"
+        )
+        XCTAssertFalse(connected.exists, "the row still claims a connection during the outage")
+        XCTAssertFalse(element(containing: "Authentication failed").exists)
+        XCTAssertFalse(element(containing: "Couldn't verify gateway certificate").exists)
+        XCTAssertTrue(
+            element(containing: "Could not connect to the server").waitForExistence(timeout: 60),
+            "the row dropped the transport's diagnostic"
+        )
+        XCTAssertFalse(
+            element(containing: "re-pair using").exists,
+            "a brief outage must not suggest pairing again"
+        )
+
+        _ = try runAsync { try await forwarder.start(port: port) }
+        XCUIDevice.shared.press(.home)
+        app.activate()
+        XCTAssertTrue(
+            connected.waitForExistence(timeout: 60),
+            "the app did not reconnect on the same pairing"
         )
     }
 
     // MARK: - Steps
 
-    private func launchPaired() throws {
+    /// Asks the replayed question from a fresh Ask screen and waits for its
+    /// answer. The question is typed as soon as the composer takes the
+    /// keyboard, usually while the app is still opening its launch session,
+    /// and has to be sent word for word.
+    private func ask() throws {
+        try gateway.deleteAllConversations()
+        try launchPaired()
+        let composer = app.textFields["agentComposer"]
+        focus(composer)
+        composer.typeText(Self.agentQuestion)
+        send(from: composer)
+        XCTAssertTrue(
+            element(containing: Self.agentAnswer).waitForExistence(timeout: 60),
+            "the agent's answer did not mention \"\(Self.agentAnswer)\""
+        )
+        XCTAssertTrue(
+            app.staticTexts[Self.agentQuestion].exists,
+            "the conversation does not show the question exactly as it was typed"
+        )
+    }
+
+    /// Taps the composer until it holds the keyboard focus that typing needs.
+    private func focus(_ composer: XCUIElement) {
+        retap(until: composer, has: "hasKeyboardFocus == true", or: "the Ask composer never took the keyboard focus") {
+            tap(composer, "the Ask composer")
+        }
+    }
+
+    /// Taps Send until the composer gives up the keyboard focus, which the
+    /// Send action does first, before any request. A cancelled tap leaves the
+    /// question in the still-focused composer; that is the only case in which
+    /// Send is tapped again, so a question is never sent twice.
+    private func send(from composer: XCUIElement) {
+        retap(until: composer, has: "hasKeyboardFocus == false", or: "tapping Send never sent the question") {
+            tap(app.buttons["agentSendButton"], "the Send button")
+        }
+    }
+
+    private func launchPaired(pairedUrl: URL? = nil) throws {
         let deviceName = "Journey iPhone \(UUID().uuidString.prefix(8))"
-        app.launchEnvironment["DEMO_PAIRING_JSON"] = try gateway.automationPairingJSON(deviceName: deviceName)
+        app.launchEnvironment["DEMO_PAIRING_JSON"] = try gateway.automationPairingJSON(
+            deviceName: deviceName,
+            pairedUrl: pairedUrl
+        )
         app.launch()
     }
 
+    /// Runs async setup from a synchronous test, which XCUITest's main-thread
+    /// tapping needs to stay.
+    private func runAsync(_ work: @escaping @Sendable () async throws -> UInt16) throws -> UInt16 {
+        let done = expectation(description: "async step")
+        final class Box: @unchecked Sendable { var result: Result<UInt16, Error>? }
+        let box = Box()
+        Task {
+            do {
+                box.result = try await .success(work())
+            } catch {
+                box.result = .failure(error)
+            }
+            done.fulfill()
+        }
+        wait(for: [done], timeout: 30)
+        return try XCTUnwrap(box.result).get()
+    }
+
+    /// Opens Settings through the drawer. A row stays in the tree, disabled,
+    /// while the drawer is closed, so its existence proves nothing; and the menu
+    /// button can go unanswered over a just-resumed conversation, so the drawer's
+    /// arrival is what ends the wait. The tap is measured from the frame's corner
+    /// because the button sometimes reports the whole action bar as its frame,
+    /// whose centre is the empty space between the gear and Ask, and exposes no
+    /// child for the gear. 34 points in is the gear's centre in that frame, and
+    /// half the button's width clamps it to the centre when the frame is the gear.
+    /// Settings arriving is the tap's effect, so a cancelled tap is made again.
+    private func openSettings() {
+        let settings = app.buttons["menu.settings"]
+        openMenu(until: settings)
+        retap(until: app.navigationBars["Settings"], has: "exists == true", or: "tapping the gear never opened Settings") {
+            let frame = settings.frame
+            settings.coordinate(withNormalizedOffset: .zero)
+                .withOffset(CGVector(dx: min(frame.width / 2, 34), dy: frame.height / 2))
+                .tap()
+        }
+    }
+
+    /// Taps the menu button until `row` is usable. A drawer row stays in the
+    /// tree, disabled, while the drawer is closed, so its existence says nothing.
+    private func openMenu(until row: XCUIElement) {
+        retap(until: row, has: "exists == true AND enabled == true", or: "the menu did not open") {
+            tap(app.buttons["menu.toggle"], "the menu button")
+        }
+    }
+
+    /// Opens Search from the drawer and runs `query`. Choosing a row closes
+    /// the drawer, which disables every row in it, so a row still enabled after
+    /// the tap means the tap was cancelled and is made again.
     private func search(for query: String) {
-        tap(app.buttons["menu.toggle"], "the menu button")
-        tap(app.buttons["menu.search"], "the Search menu row")
+        let row = app.buttons["menu.search"]
+        openMenu(until: row)
+        retap(until: row, has: "enabled == false", or: "tapping Search never left the menu") {
+            row.tap()
+        }
         let field = app.textFields["search.field"]
         tap(field, "the search field")
         field.typeText(query + "\n")

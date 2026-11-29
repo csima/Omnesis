@@ -155,9 +155,9 @@
           the hosted relay, carry only a content-free wake; the phone then fetches the notification
           from the gateway itself. This page lists what sends a notification, explains that privacy
           boundary, and covers delivery setup and repair for operators. With the
-          <a href="apps#getting-the-apps">official iOS app</a>, installed through TestFlight, there
-          is nothing to set up beyond approving notifications on the phone. If you built and signed
-          the app yourself, see <a href="#setup">Configure direct delivery</a>.
+          <a href="apps#getting-the-apps">official iOS app</a>, installed through the App Store or
+          TestFlight, there is nothing to set up beyond approving notifications on the phone. If you
+          built and signed the app yourself, see <a href="#setup">Configure direct delivery</a>.
         </p>
 
         <h2 id="what-sends-a-notification">What sends a notification</h2>
@@ -216,6 +216,13 @@
             </tbody>
           </table>
         </div>
+        <p>
+          A phone with a paired watch also posts a few notifications of its own, without the gateway
+          or a notification service: the answer to a watch question the watch was not showing when
+          it arrived and that nothing else announces, a watch recording that is delayed or was
+          removed after a week, and a queued watch question that reached the phone too late to ask.
+          See <a href="apps#voice-and-quick-capture">Voice and quick capture</a>.
+        </p>
         <p>
           The two kinds of reminder repeat until the problem is fixed.
           <strong>Re-auth needed</strong> is sent once per account per device when its sign-in
@@ -322,7 +329,7 @@
             </thead>
             <tbody>
               <tr>
-                <td>Official iOS build (TestFlight)</td>
+                <td>Official iOS build (App Store or TestFlight)</td>
                 <td>Hosted <code>push.omnesis.app</code> relay</td>
                 <td>Approve relay notifications on that phone</td>
               </tr>
@@ -366,6 +373,10 @@
           Afterward, the gateway sends the relay an authenticated request with an empty body so APNs
           or FCM can deliver the fixed wake. The relay never receives notification text, the gateway
           address, an Omnesis account, or which notification fired.
+        </p>
+        <p>
+          Enrollment retries reuse the pending carrier challenge. A completed or failed attempt
+          briefly limits another attempt for that phone; existing notification delivery continues.
         </p>
         <p>
           Review each phone's transport under <strong>Settings → Devices</strong> in the portal.

@@ -410,6 +410,11 @@ export interface SourceDescriptor {
    * it. Read generically — no source name is hardcoded downstream.
    */
   gatewayHosted?: boolean;
+  /**
+   * Installation guide shown instead of collector setup in clients that
+   * support it. The source declares how its external ingestion is installed.
+   */
+  setupGuide?: "browser-extension";
   /** See `SourceDefinition.urlHub`. */
   urlHub?: boolean;
   /** See `SourceDefinition.urlTargetRole`. */
@@ -510,6 +515,9 @@ export interface SourceDescriptor {
    * code routes audio by this flag rather than branching on a source name.
    */
   conversational?: boolean;
+
+  /** See `SourceDefinition.documentPreviews`. */
+  documentPreviews?: boolean;
 
   /**
    * Self-identity hook — how this source's account id maps to the self LID
@@ -649,6 +657,8 @@ export interface SerializedDescriptor {
   primaryCount?: "documents" | "analytics";
   /** See `SourceDescriptor.gatewayHosted`. */
   gatewayHosted?: boolean;
+  /** See `SourceDescriptor.setupGuide`. */
+  setupGuide?: "browser-extension";
   /** See `SourceDescriptor.urlHub`. */
   urlHub?: boolean;
   /** See `SourceDescriptor.urlTargetRole`. */
@@ -680,6 +690,12 @@ export interface SerializedDescriptor {
    * attachment child-docs (document). See `SourceDescriptor.conversational`.
    */
   conversational: boolean;
+  /**
+   * Present and true only for a source that offers document previews. The
+   * gateway reads it to decide whether a collector's preview upload for a
+   * source of this type may be kept. See `SourceDefinition.documentPreviews`.
+   */
+  documentPreviews?: boolean;
   singleInstance: boolean;
   /** Multi-device contribution mode; see `SourceDescriptor.multiDevice`. */
   multiDeviceMode: "exclusive" | "handoff" | "replicated" | "partitioned";
@@ -755,6 +771,7 @@ export function serializeDescriptor(d: SourceDescriptor): SerializedDescriptor {
     unitName: d.unitName,
     primaryCount: d.primaryCount,
     gatewayHosted: d.gatewayHosted,
+    setupGuide: d.setupGuide,
     urlHub: d.urlHub,
     urlTargetRole: d.urlTargetRole,
     provider: { id: String(d.provider.id), name: d.provider.name },
@@ -763,6 +780,7 @@ export function serializeDescriptor(d: SourceDescriptor): SerializedDescriptor {
     experimental: d.experimental ?? false,
     widgetOrigins: d.widgetOrigins,
     conversational: d.conversational ?? false,
+    ...(d.documentPreviews === true ? { documentPreviews: true } : {}),
     singleInstance: d.singleInstance ?? false,
     multiDeviceMode: d.multiDevice?.mode ?? "exclusive",
     pushBased: d.pushBased ?? false,

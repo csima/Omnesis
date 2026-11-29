@@ -22,13 +22,28 @@ import {
   type SyncRemediation,
 } from "@omnesis/types";
 import {
+  reconcileStorageRetentionBindings,
+  bindStorageRetentionPolicy,
+  type ReconcileStorageRetentionBindingsInput,
+  type BindStorageRetentionPolicyInput,
+} from "../storage/retention-bindings.js";
+import {
+  startStorageTrimJob,
+  applyStorageTrimPage,
+  failStorageTrimJob,
+  type StartStorageTrimJob,
+  type ApplyStorageTrimPage,
+  type FailStorageTrimJob,
+} from "../storage/trim-job-store.js";
+import { initializeLabFlags, setLabFlag, type LabFeatureId, type LabFlags } from "../lab/store.js";
+
+import {
   reserveNoteHandoff,
   claimNoteHandoff,
   completeNoteHandoff,
   cancelNoteHandoff,
   type NoteHandoff,
 } from "../brain/note-agent/handoffs.js";
-import { finalizeSubscriptionCompletionEgress } from "../subscriptions/store-completion-egress.js";
 import { upsertConversationDocument } from "../sources/omnesis-chat/document-writer.js";
 import { clearMorningBriefMessageItems } from "../brain/storage/morning-brief-items.js";
 
@@ -86,6 +101,14 @@ function sliceDeadline(token: PreemptToken, sliceMs: number): () => boolean {
 const NEAR_DUP_APPLY_SLICE_MS = 100;
 
 import { type SourceSyncMeta, type SyncCursor } from "@omnesis/source-sdk";
+import {
+  startHistoryCleanupJob,
+  updateHistoryCleanupJob,
+  cancelHistoryCleanupJob,
+  type StartHistoryCleanupJob,
+  type UpdateHistoryCleanupJob,
+} from "../storage/history-cleanup-store.js";
+import { finalizeSubscriptionCompletionEgress } from "../subscriptions/store-completion-egress.js";
 import { recordLiveVoiceUsage, type LiveVoiceUsageSample } from "../realtime/live-voice-usage.js";
 import {
   applyBriefReaction,
@@ -254,6 +277,7 @@ import { applyExtractedDates } from "../enrichment/dates/storage.js";
 import {
   applyMentionJudgements,
   requeueStaleMentionJudgements,
+  resettleMentionJudgements,
   type MentionJudgementDeferral,
   type MentionJudgementRecord,
 } from "../enrichment/dates/mention-judgements.js";
@@ -369,7 +393,8 @@ import {
   beginSyncAttempt,
   revokeSyncAttempt,
   resetMemberCursor,
-  reserveReauthReminder,
+  resetSourceCursors,
+  reserveActiveReauthReminder,
   releaseReauthReminder,
   type SourceStatsAggregation,
   type UpsertWithCursorArgs,
@@ -430,6 +455,7 @@ import {
   createPairing,
   consumePairing,
   redeemDevicePairing,
+  rotateDeviceToken,
   revokePairing,
   redeemAgentIntegrationPairing,
   cleanupExpiredPairings,
@@ -522,6 +548,40 @@ import {
   type NewPendingVoiceNote,
 } from "../voice-notes/storage.js";
 import {
+  insertRecordingSession,
+  insertRecordingChunk,
+  finishRecordingSession,
+  abandonRecordingSession,
+  rescheduleRecordingChunk,
+  settleRecordingChunk,
+  purgeRecordingAudio,
+  setRecordingTitle,
+  dismissRecordingSuggestion,
+  type RecordingChunkSettling,
+  markRecordingSessionProjected,
+  assignRecordingVoices,
+  closeRecordingConversations,
+  setRecordingConversationTitle,
+  markRecordingConversationProjected,
+  type ClosedRecordingConversation,
+  setRecordingSpeaker,
+  setRecordingVoiceProfile,
+  deleteRecordingVoiceProfile,
+  type RecordingSpeakerMapping,
+  type RecordingVoiceProfile,
+  addRecordingParticipant,
+  removeRecordingParticipant,
+  type NewRecordingParticipant,
+  deleteRecordingSession,
+  insertRecordingMark,
+  type NewRecordingSession,
+  type NewRecordingChunk,
+  type RecordingMark,
+  type InsertRecordingChunkOutcome,
+  type RecordingChunkSettlement,
+  type FinishRecordingOutcome,
+} from "../recordings/storage.js";
+import {
   insertAgentMessage,
   type AgentMessageRow,
 } from "../sources/agent-conversations/storage.js";
@@ -535,6 +595,7 @@ import {
   pullForwardReadyCognitionRun,
   cancelScheduledRunsForLoop,
   setCognitionEngineState,
+  markAnnotationsRecheckQueued,
   createOpenLoop,
   updateOpenLoop,
   rewriteOpenLoopPeople,
@@ -636,6 +697,8 @@ import {
 } from "../data/pairing-generation-fence.js";
 import { applyTranscriptionVocabularyBatch } from "../transcribe/vocabulary/storage.js";
 import { advanceTranscriptionVocabularyRebuild } from "../transcribe/vocabulary/rebuild.js";
+import type { DeviceForgetOptions } from "../data/repositories/DeviceRetirementRepository.js";
+import type { VoiceWindow } from "../recordings/voices/voices.js";
 import type { WorthAnswer } from "../worth/answers.js";
 import type { SelfIdentitySource } from "../self-identity-sources.js";
 import type {
@@ -798,6 +861,19 @@ export const writerHandlers = {
     tombstone?: boolean,
   ) =>
     deleteDocumentForUser(db, providerId, sourceId, externalId, streamId ?? "", tombstone ?? true),
+  "storage.reconcileRetentionBindings": (db: Db, input: ReconcileStorageRetentionBindingsInput) =>
+    reconcileStorageRetentionBindings(db, input),
+  "storage.bindRetentionPolicy": (db: Db, input: BindStorageRetentionPolicyInput) =>
+    bindStorageRetentionPolicy(db, input),
+  "storage.startHistoryCleanup": (db: Db, input: StartHistoryCleanupJob) =>
+    startHistoryCleanupJob(db, input),
+  "storage.updateHistoryCleanup": (db: Db, input: UpdateHistoryCleanupJob) =>
+    updateHistoryCleanupJob(db, input),
+  "storage.cancelHistoryCleanup": (db: Db, input: { id: string; now: number }) =>
+    cancelHistoryCleanupJob(db, input),
+  "storage.startTrimJob": (db: Db, input: StartStorageTrimJob) => startStorageTrimJob(db, input),
+  "storage.applyTrimPage": (db: Db, input: ApplyStorageTrimPage) => applyStorageTrimPage(db, input),
+  "storage.failTrimJob": (db: Db, input: FailStorageTrimJob) => failStorageTrimJob(db, input),
   "db.deleteDocumentForRetention": (
     db: Db,
     providerId: string,
@@ -873,6 +949,9 @@ export const writerHandlers = {
   "db.resetMemberCursor": (db: Db, sourceId: string, deviceId: string): void => {
     resetMemberCursor(db, sourceId, deviceId);
   },
+  "db.resetSourceCursors": (db: Db, sourceId: string, memberRows: boolean): void => {
+    resetSourceCursors(db, sourceId, memberRows);
+  },
 
   "db.setSyncState": (
     db: Db,
@@ -908,8 +987,9 @@ export const writerHandlers = {
     errorMessage: string,
     deviceId?: string,
     remediation?: SyncRemediation,
+    reporterDeviceId?: string,
   ): void => {
-    setSyncError(db, sourceId, errorMessage, deviceId ?? "", remediation);
+    setSyncError(db, sourceId, errorMessage, deviceId ?? "", remediation, reporterDeviceId);
   },
 
   "db.recoverReauthReminder": (
@@ -931,9 +1011,16 @@ export const writerHandlers = {
     deviceId: string,
     now: number,
     cfg: ReauthBackoffConfig,
+    sourceId?: string,
   ) =>
-    reserveReauthReminder(db, principal, deviceId, now, cfg.reservationTtlMs, (existing) =>
-      isReminderDue(existing, now, cfg),
+    reserveActiveReauthReminder(
+      db,
+      principal,
+      deviceId,
+      now,
+      cfg.reservationTtlMs,
+      (existing) => isReminderDue(existing, now, cfg),
+      sourceId,
     ),
   "db.releaseReauthReminder": (db: Db, token: string) => releaseReauthReminder(db, token),
   "notifications.commitReauthReminder": (
@@ -1077,6 +1164,8 @@ export const writerHandlers = {
   ) => applyMentionJudgements(db, records, deferrals, answers, decisions),
   "db.requeueStaleMentionJudgements": (db: Db, rubricVersion: string, limit: number) =>
     requeueStaleMentionJudgements(db, rubricVersion, limit),
+  "db.resettleMentionJudgements": (db: Db, threshold: number, modelId: string, limit: number) =>
+    resettleMentionJudgements(db, threshold, modelId, limit),
   // Drain of source-declared forward-reference edges: resolve parked
   // edges whose target has since been ingested, promote them into
   // document_links, and TTL-drop ones whose target never arrived.
@@ -1173,8 +1262,8 @@ export const writerHandlers = {
       onlineDeviceIds?: readonly DeviceId[];
     },
   ) => createOrAdoptDevice(db, input),
-  "devices.deleteDevice": (db: Db, id: string) =>
-    forgetDeviceWithPermissionInvalidation(db, DeviceId(id)),
+  "devices.deleteDevice": (db: Db, id: string, options?: DeviceForgetOptions) =>
+    forgetDeviceWithPermissionInvalidation(db, DeviceId(id), options),
   "devices.revokeDevice": (
     db: Db,
     id: string,
@@ -1299,6 +1388,8 @@ export const writerHandlers = {
     },
   ) => redeemDevicePairing(db, input),
   "devices.revokePairing": (db: Db, pairingCode: string) => revokePairing(db, pairingCode),
+  "devices.rotateDeviceToken": (db: Db, input: Parameters<typeof rotateDeviceToken>[1]) =>
+    rotateDeviceToken(db, input),
   "devices.redeemAgentIntegrationPairing": (
     db: Db,
     input: Parameters<typeof redeemAgentIntegrationPairing>[1],
@@ -1490,6 +1581,7 @@ export const writerHandlers = {
     memberScopedParams: readonly string[],
     replicaVersionPolicy?: "source-updated-at",
     pairingFence?: PairingGenerationFence,
+    contractAuthorityDeviceId?: string,
   ) =>
     withPairingGenerationFence(db, pairingFence, () =>
       prepareSourceModeTransition(
@@ -1500,6 +1592,7 @@ export const writerHandlers = {
         undefined,
         memberScopedParams,
         replicaVersionPolicy,
+        contractAuthorityDeviceId === undefined ? undefined : DeviceId(contractAuthorityDeviceId),
       ),
     ),
   "sources.adoptModeTransitionBatch": (db: Db, id: string) =>
@@ -1532,7 +1625,7 @@ export const writerHandlers = {
     publishedAt: number,
   ) => upsertSourceDocumentProfiles(db, entries, publishedAt),
 
-  // ── briefs (the Cognition Steward run queue) ─────────────────────────────
+  // ── briefs (the Brain run queue) ─────────────────────────────
   "cognition.enqueue": (db: Db, input: EnqueueCognitionRunInput, now: number) =>
     enqueueCognitionRun(db, input, now),
   "cognition.claimDue": (db: Db, opts: Parameters<typeof claimDueCognitionRuns>[1]) =>
@@ -1585,6 +1678,12 @@ export const writerHandlers = {
     cancelScheduledRunsForLoop(db, loopId),
   "cognition.engineStateSet": (db: Db, key: string, value: string): void =>
     setCognitionEngineState(db, key, value),
+  "cognition.markAnnotationsRecheckQueued": (
+    db: Db,
+    store: "doc" | "person",
+    ids: string[],
+    now: number,
+  ): void => markAnnotationsRecheckQueued(db, store, ids, now),
   "live.recordVoiceUsage": (db: Db, input: LiveVoiceUsageSample): void =>
     recordLiveVoiceUsage(db, input),
   // Non-run spend accounting: fold one mechanism call's token usage into its
@@ -1600,7 +1699,7 @@ export const writerHandlers = {
     usage: CognitionRunUsage,
     opts?: { countRun?: boolean },
   ): void => recordCognitionSpend(db, day, mechanism, modelId, usage, opts),
-  // Open-loop / brief / notes mutations (the Cognition Steward's tool layer).
+  // Open-loop / brief / notes mutations (the Brain's tool layer).
   "cognition.openLoopCreate": (
     db: Db,
     input: CreateOpenLoopInput,
@@ -1725,6 +1824,8 @@ export const writerHandlers = {
   ): { openedEpisode: boolean } => recordAgentMessage(db, conversationId, now),
   "conversationReadState.forget": (db: Db, conversationIds: readonly string[]): void =>
     forgetConversationReadState(db, conversationIds),
+  "lab.initialize": (db: Db, flags: Partial<LabFlags>) => initializeLabFlags(db, flags),
+  "lab.set": (db: Db, id: LabFeatureId, enabled: boolean) => setLabFlag(db, id, enabled),
   "devAnnotations.create": (db: Db, input: CreateDevAnnotationInput, now: number) =>
     createDevAnnotation(db, input, now),
   "devAnnotations.resolve": (db: Db, id: string, now: number, resolvedNote?: string | null) =>
@@ -2023,6 +2124,90 @@ export const writerHandlers = {
   "voiceNotes.reschedule": (db: Db, noteId: string, attempts: number, nextAttemptAt: string) =>
     reschedulePendingVoiceNote(db, noteId, attempts, nextAttemptAt),
   "voiceNotes.delete": (db: Db, noteId: string) => deletePendingVoiceNote(db, noteId),
+  // Recorded conversations: a phone's session and its uploaded chunks, and
+  // the transcription queue's bookkeeping over them.
+  "recordings.createSession": (db: Db, session: NewRecordingSession): boolean =>
+    insertRecordingSession(db, session),
+  "recordings.insertChunk": (db: Db, chunk: NewRecordingChunk): InsertRecordingChunkOutcome =>
+    insertRecordingChunk(db, chunk),
+  "recordings.finishSession": (
+    db: Db,
+    id: string,
+    chunkCount: number,
+    endedAt: string,
+    now: string,
+  ): FinishRecordingOutcome => finishRecordingSession(db, id, chunkCount, endedAt, now),
+  "recordings.abandonSession": (db: Db, id: string, now: string): boolean =>
+    abandonRecordingSession(db, id, now),
+  "recordings.rescheduleChunk": (
+    db: Db,
+    sessionId: string,
+    seq: number,
+    attempts: number,
+    nextAttemptAt: string,
+  ) => rescheduleRecordingChunk(db, sessionId, seq, attempts, nextAttemptAt),
+  "recordings.settleChunk": (
+    db: Db,
+    sessionId: string,
+    seq: number,
+    outcome: RecordingChunkSettlement,
+    settling: RecordingChunkSettling,
+  ): boolean => settleRecordingChunk(db, sessionId, seq, outcome, settling),
+  "recordings.purgeAudio": (db: Db, settledBefore: string): number =>
+    purgeRecordingAudio(db, settledBefore),
+  "recordings.setTitle": (db: Db, id: string, title: string | null): boolean =>
+    setRecordingTitle(db, id, title),
+  "recordings.dismissSuggestion": (
+    db: Db,
+    sessionId: string,
+    key: string,
+    dismissedAt: string,
+  ): boolean => dismissRecordingSuggestion(db, sessionId, key, dismissedAt),
+  "recordings.markProjected": (db: Db, id: string, revision: number) =>
+    markRecordingSessionProjected(db, id, revision),
+  "recordings.assignVoices": (
+    db: Db,
+    sessionId: string,
+    chunks: Array<{ seq: number; windows: VoiceWindow[] }>,
+    selfSpeakers: number[] = [],
+  ) => assignRecordingVoices(db, sessionId, chunks, selfSpeakers),
+  "recordings.setVoiceProfile": (db: Db, profile: RecordingVoiceProfile) =>
+    setRecordingVoiceProfile(db, profile),
+  "recordings.deleteVoiceProfile": (db: Db): boolean => deleteRecordingVoiceProfile(db),
+  "recordings.closeConversations": (
+    db: Db,
+    sessionId: string,
+    spans: ClosedRecordingConversation[],
+    closedAt: string,
+  ): number => closeRecordingConversations(db, sessionId, spans, closedAt),
+  "recordings.setConversationTitle": (
+    db: Db,
+    sessionId: string,
+    n: number,
+    title: string | null,
+  ): boolean => setRecordingConversationTitle(db, sessionId, n, title),
+  "recordings.markConversationProjected": (
+    db: Db,
+    sessionId: string,
+    n: number,
+    contentHash: string | null,
+  ) => markRecordingConversationProjected(db, sessionId, n, contentHash),
+  "recordings.setSpeaker": (
+    db: Db,
+    sessionId: string,
+    speaker: number,
+    mapping: RecordingSpeakerMapping,
+  ): boolean => setRecordingSpeaker(db, sessionId, speaker, mapping),
+  "recordings.addParticipant": (
+    db: Db,
+    sessionId: string,
+    participant: NewRecordingParticipant,
+    addedAt: string,
+  ): boolean => addRecordingParticipant(db, sessionId, participant, addedAt),
+  "recordings.removeParticipant": (db: Db, sessionId: string, key: string): boolean =>
+    removeRecordingParticipant(db, sessionId, key),
+  "recordings.deleteSession": (db: Db, id: string): boolean => deleteRecordingSession(db, id),
+  "recordings.addMark": (db: Db, mark: RecordingMark): boolean => insertRecordingMark(db, mark),
   "notes.applyTranscript": (db: Db, id: string, expected: string, text: string, nowIso: string) =>
     applyNoteEntryTranscript(db, id, expected, text, nowIso),
 

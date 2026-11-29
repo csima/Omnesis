@@ -17,6 +17,7 @@ import {
   HARDENED_UNIT_PATH,
 } from "@omnesis/core";
 import { skillFilePath } from "../commands/connect.js";
+import { serviceUnitReferencesPath } from "../service/rebind.js";
 import { INTEGRATION_PLUGIN_ID, LEGACY_PLUGIN_ID } from "./harness-config.js";
 import { COMPONENT_LABELS, UNINSTALL_COMPONENTS } from "./types.js";
 import type {
@@ -287,7 +288,18 @@ export function planUninstall(inv: Inventory, request: UninstallRequest): Plan {
         `With an older launcher, run on the host:\n${dockerHostCommands(inv)}`,
     );
   }
-  if (inv.platform !== "linux" && inv.platform !== "darwin") {
+  const windowsHarnessRemoval =
+    inv.platform === "win32" &&
+    request.components.length > 0 &&
+    request.components.every((component) => component === "openclaw" || component === "hermes") &&
+    !request.purge;
+  if (inv.platform !== "linux" && inv.platform !== "darwin" && !windowsHarnessRemoval) {
+    if (inv.platform === "win32") {
+      refuse(
+        "On Windows, name openclaw or hermes to remove an integration without --purge. " +
+          "Uninstalling Omnesis services, the CLI, or its data is not supported yet.",
+      );
+    }
     refuse(`omnesis uninstall supports macOS and Linux, not ${inv.platform}.`);
   }
 
@@ -339,7 +351,7 @@ export function planUninstall(inv: Inventory, request: UninstallRequest): Plan {
       ...inv.packages.flatMap((pkg) => [pkg.prefix, pkg.packageDir]),
     ];
     const dependents = remainingUnits.filter((unit) =>
-      cliPaths.some((path) => unit.definition.includes(path)),
+      cliPaths.some((path) => serviceUnitReferencesPath(inv.platform, unit.definition, path)),
     );
     if (dependents.length > 0) {
       const names = dependents.map((unit) => unit.unitName).join(", ");
@@ -435,7 +447,7 @@ export function planUninstall(inv: Inventory, request: UninstallRequest): Plan {
         }
         if (!present.includes("gateway") || !selected("gateway")) {
           followUps.push(
-            "On the gateway host, move or detach this collector's sources, then remove its device: omnesis devices revoke <device> --forget",
+            "On the gateway host, forget this collector's device and choose whether to keep its source history: omnesis devices revoke <device> --forget",
           );
         }
         if (inv.platform === "darwin") {

@@ -10,11 +10,15 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { existsSync, unlinkSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, unlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { ensurePrivateDirSync } from "@omnesis/core";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import { SCOPE_ADMIN, SCOPE_READ, SCOPE_WRITE_ALL, type Scope } from "@omnesis/types";
-import { createDatabase } from "../../db.js";
+import { createFreshTestDatabase } from "../../testing/fresh-database.js";
 import { createServer } from "../../server.js";
+import { ConfigStore } from "../../config-store.js";
 import { createDevice } from "../../data/repositories/DeviceRepository.js";
 import { createToken } from "../../data/repositories/TokenRepository.js";
 import {
@@ -68,8 +72,8 @@ function insertDoc(id: string): void {
 
 beforeEach(() => {
   process.env.OMNESIS_EXPERIMENTAL = "0";
-  dbPath = `/tmp/omnesis-people-annotations-test-${randomUUID()}.db`;
-  db = createDatabase(dbPath);
+  dbPath = join(tmpdir(), `omnesis-people-annotations-test-${randomUUID()}.db`);
+  db = createFreshTestDatabase(dbPath);
   token = mintToken([SCOPE_ADMIN, SCOPE_READ, SCOPE_WRITE_ALL]);
   sourceRuntimes = [];
   app = createServer(db, dbPath, {
@@ -87,6 +91,7 @@ afterEach(async () => {
   }
   if (originalExperimental === undefined) delete process.env.OMNESIS_EXPERIMENTAL;
   else process.env.OMNESIS_EXPERIMENTAL = originalExperimental;
+  await app.close();
   db.close();
   cleanupDb(dbPath);
 });
@@ -352,6 +357,45 @@ describe("GET /people/:id/annotations", () => {
     expect(experimental.annotations[0].dependents).toEqual([
       expect.objectContaining({ id: "obs_dep" }),
     ]);
+  });
+
+  test("labels a fact resting on a source excluded from the Brain", async () => {
+    insertPerson("per_a");
+    insertDoc("doc_1");
+    createPersonAnnotation(
+      db,
+      {
+        id: "panno_excluded",
+        personId: "per_a",
+        claimType: "role",
+        claimText: "runs the weekly sync",
+        evidenceDocId: "doc_1",
+        evidenceQuote: "runs the weekly sync",
+        confidence: 0.8,
+        claimBasis: "quoted",
+        createdByRun: "run_1",
+      },
+      1000,
+    );
+    const configDir = mkdtempSync(join(tmpdir(), "omnesis-people-excluded-"));
+    ensurePrivateDirSync(configDir);
+    const configStore = new ConfigStore({ filePath: join(configDir, "omnesis.json") });
+    try {
+      await configStore.load();
+      await app.close();
+      app = createServer(db, dbPath, { configStore });
+      await configStore.put({ brain: { excludedSources: ["test"] } });
+      const res = await req("/people/per_a/annotations");
+      const body = (await res.json()) as { annotations: Array<Record<string, unknown>> };
+      expect(body.annotations[0]).toMatchObject({
+        id: "panno_excluded",
+        notRechecked: "source_excluded",
+      });
+    } finally {
+      await app.close();
+      configStore.stop();
+      rmSync(configDir, { recursive: true, force: true });
+    }
   });
 
   test("requires auth", async () => {

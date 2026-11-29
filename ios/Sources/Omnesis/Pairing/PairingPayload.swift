@@ -39,6 +39,11 @@ import Foundation
 /// { "v": 1, "url": "...", "token": "...", "accountId": "...", "name": "..." }
 /// ```
 ///
+/// V2, V3 and V4 may also carry `"tailnet": true`: the gateway URL is the
+/// gateway's own address on the owner's Tailscale network, so a phone that is
+/// not connected to that network cannot reach it. A reader that predates the
+/// key ignores it, as it ignores every key it does not know.
+///
 /// Must stay lock-step with the generator side — bump version numbers
 /// on incompatible changes and reject unknown versions loudly.
 public enum PairingPayload: Equatable, Sendable {
@@ -51,50 +56,19 @@ public enum PairingPayload: Equatable, Sendable {
     case v1(V1)
 
     public struct V4: Codable, Equatable, Sendable {
-        public enum TLS: Codable, Equatable, Sendable {
-            case system
-            case pinnedLeaf(fingerprint: String)
-
-            private enum CodingKeys: String, CodingKey { case mode, fingerprint }
-            private enum Mode: String, Codable {
-                case system
-                case pinnedLeaf = "pinned-leaf"
-            }
-
-            public init(from decoder: Decoder) throws {
-                let container = try decoder.container(keyedBy: CodingKeys.self)
-                switch try container.decode(Mode.self, forKey: .mode) {
-                case .system:
-                    self = .system
-                case .pinnedLeaf:
-                    self = try .pinnedLeaf(
-                        fingerprint: container.decode(String.self, forKey: .fingerprint)
-                    )
-                }
-            }
-
-            public func encode(to encoder: Encoder) throws {
-                var container = encoder.container(keyedBy: CodingKeys.self)
-                switch self {
-                case .system:
-                    try container.encode(Mode.system, forKey: .mode)
-                case .pinnedLeaf(let fingerprint):
-                    try container.encode(Mode.pinnedLeaf, forKey: .mode)
-                    try container.encode(fingerprint, forKey: .fingerprint)
-                }
-            }
-        }
-
         public let v: Int
         public let gatewayUrl: String
         public let pairingCode: String
         public let tls: TLS
+        /// The gateway URL is an address on the owner's Tailscale network.
+        public let tailnet: Bool?
 
-        public init(gatewayUrl: String, pairingCode: String, tls: TLS) {
+        public init(gatewayUrl: String, pairingCode: String, tls: TLS, tailnet: Bool? = nil) {
             self.v = 4
             self.gatewayUrl = gatewayUrl
             self.pairingCode = pairingCode
             self.tls = tls
+            self.tailnet = tailnet
         }
     }
 
@@ -106,12 +80,15 @@ public enum PairingPayload: Equatable, Sendable {
         public let gatewayUrl: String
         public let pairingCode: String
         public let fingerprint: String
+        /// The gateway URL is an address on the owner's Tailscale network.
+        public let tailnet: Bool?
 
-        public init(gatewayUrl: String, pairingCode: String, fingerprint: String) {
+        public init(gatewayUrl: String, pairingCode: String, fingerprint: String, tailnet: Bool? = nil) {
             self.v = 3
             self.gatewayUrl = gatewayUrl
             self.pairingCode = pairingCode
             self.fingerprint = fingerprint
+            self.tailnet = tailnet
         }
     }
 
@@ -120,11 +97,14 @@ public enum PairingPayload: Equatable, Sendable {
         public let v: Int
         public let gatewayUrl: String
         public let pairingCode: String
+        /// The gateway URL is an address on the owner's Tailscale network.
+        public let tailnet: Bool?
 
-        public init(gatewayUrl: String, pairingCode: String) {
+        public init(gatewayUrl: String, pairingCode: String, tailnet: Bool? = nil) {
             self.v = 2
             self.gatewayUrl = gatewayUrl
             self.pairingCode = pairingCode
+            self.tailnet = tailnet
         }
     }
 
@@ -148,6 +128,16 @@ public enum PairingPayload: Equatable, Sendable {
     /// The version of the highest-supported payload we emit. Readers
     /// should accept this OR any lower supported version.
     public static let currentVersion = 4
+
+    /// Whether the gateway URL is an address on the owner's Tailscale network.
+    public var isTailnetAddress: Bool {
+        switch self {
+        case .v4(let v4): v4.tailnet == true
+        case .v3(let v3): v3.tailnet == true
+        case .v2(let v2): v2.tailnet == true
+        case .v1: false
+        }
+    }
 }
 
 /// Error kinds surfaced during pairing-QR parsing.
@@ -200,6 +190,44 @@ extension PairingPayload {
             .replacingOccurrences(of: "\u{201D}", with: "\"")
     }
 
+    private static func decodeVersion<Value: Decodable>(_ type: Value.Type, from data: Data) throws -> Value {
+        do {
+            return try JSONDecoder().decode(type, from: data)
+        } catch {
+            throw PairingPayloadError.invalidShape("\(error)")
+        }
+    }
+
+    private static func decodeV3(from data: Data) throws -> V3 {
+        let v3 = try decodeVersion(V3.self, from: data)
+        if v3.gatewayUrl.isEmpty { throw PairingPayloadError.missingField("gatewayUrl") }
+        if v3.pairingCode.isEmpty { throw PairingPayloadError.missingField("pairingCode") }
+        if v3.fingerprint.isEmpty { throw PairingPayloadError.missingField("fingerprint") }
+        try validateGatewayOrigin(v3.gatewayUrl)
+        try validateFingerprint(v3.fingerprint)
+        return v3
+    }
+
+    private static func decodeV4(from data: Data) throws -> V4 {
+        let v4 = try decodeVersion(V4.self, from: data)
+        if v4.gatewayUrl.isEmpty { throw PairingPayloadError.missingField("gatewayUrl") }
+        if v4.pairingCode.isEmpty { throw PairingPayloadError.missingField("pairingCode") }
+        try validateGatewayOrigin(v4.gatewayUrl)
+        switch v4.tls {
+        case .system:
+            break
+        case .pinnedKeyStrict(let spkiFingerprint):
+            if spkiFingerprint.isEmpty { throw PairingPayloadError.missingField("tls.spkiFingerprint") }
+            try validateFingerprint(spkiFingerprint)
+        case .pinnedLeaf(let fingerprint), .pinnedLeafStrict(let fingerprint):
+            if fingerprint.isEmpty {
+                throw PairingPayloadError.missingField("tls.fingerprint")
+            }
+            try validateFingerprint(fingerprint)
+        }
+        return v4
+    }
+
     /// Decode a pairing payload from raw QR-decoded text. Trims whitespace,
     /// straightens typographic quotes, validates invariants, and returns a
     /// tagged case.
@@ -220,67 +248,20 @@ extension PairingPayload {
 
         switch peek.v {
         case 4:
-            let v4: V4
-            do {
-                v4 = try JSONDecoder().decode(V4.self, from: data)
-            } catch let error as DecodingError {
-                throw PairingPayloadError.invalidShape("\(error)")
-            } catch {
-                throw PairingPayloadError.invalidJSON
-            }
-            if v4.gatewayUrl.isEmpty { throw PairingPayloadError.missingField("gatewayUrl") }
-            if v4.pairingCode.isEmpty { throw PairingPayloadError.missingField("pairingCode") }
-            try validateGatewayOrigin(v4.gatewayUrl)
-            switch v4.tls {
-            case .system:
-                break
-            case .pinnedLeaf(let fingerprint):
-                if fingerprint.isEmpty {
-                    throw PairingPayloadError.missingField("tls.fingerprint")
-                }
-                try validateFingerprint(fingerprint)
-            }
-            return .v4(v4)
+            return try .v4(decodeV4(from: data))
 
         case 3:
-            let v3: V3
-            do {
-                v3 = try JSONDecoder().decode(V3.self, from: data)
-            } catch let e as DecodingError {
-                throw PairingPayloadError.invalidShape("\(e)")
-            } catch {
-                throw PairingPayloadError.invalidJSON
-            }
-            if v3.gatewayUrl.isEmpty { throw PairingPayloadError.missingField("gatewayUrl") }
-            if v3.pairingCode.isEmpty { throw PairingPayloadError.missingField("pairingCode") }
-            if v3.fingerprint.isEmpty { throw PairingPayloadError.missingField("fingerprint") }
-            try validateGatewayOrigin(v3.gatewayUrl)
-            try validateFingerprint(v3.fingerprint)
-            return .v3(v3)
+            return try .v3(decodeV3(from: data))
 
         case 2:
-            let v2: V2
-            do {
-                v2 = try JSONDecoder().decode(V2.self, from: data)
-            } catch let e as DecodingError {
-                throw PairingPayloadError.invalidShape("\(e)")
-            } catch {
-                throw PairingPayloadError.invalidJSON
-            }
+            let v2 = try decodeVersion(V2.self, from: data)
             if v2.gatewayUrl.isEmpty { throw PairingPayloadError.missingField("gatewayUrl") }
             if v2.pairingCode.isEmpty { throw PairingPayloadError.missingField("pairingCode") }
             try validateGatewayOrigin(v2.gatewayUrl)
             return .v2(v2)
 
         case 1:
-            let v1: V1
-            do {
-                v1 = try JSONDecoder().decode(V1.self, from: data)
-            } catch let e as DecodingError {
-                throw PairingPayloadError.invalidShape("\(e)")
-            } catch {
-                throw PairingPayloadError.invalidJSON
-            }
+            let v1 = try decodeVersion(V1.self, from: data)
             if v1.url.isEmpty { throw PairingPayloadError.missingField("url") }
             if v1.token.isEmpty { throw PairingPayloadError.missingField("token") }
             if v1.accountId.isEmpty { throw PairingPayloadError.missingField("accountId") }
@@ -338,4 +319,8 @@ extension PairingPayload {
             }
         }
     }
+}
+
+extension PairingPayload.V4 {
+    public typealias TLS = PairingV4TLS
 }

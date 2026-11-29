@@ -6,9 +6,9 @@ import XCTest
 
 @available(iOS 17.0, macOS 14.0, *)
 final class DeviceSocketTests: XCTestCase {
-    // DeviceSocket's actual WebSocket loop is hard to unit-test without a
-    // live server. We cover the URL derivation + initial disconnected state
-    // here; integration testing is left to the TestFlight manual plan.
+    // URL derivation, the hello frame and command replies. The connection
+    // lifecycle is in DeviceSocketReconnectTests, and GatewayLiveE2ETests runs
+    // it over the real transport against a live gateway.
 
     func testInitialStateIsDisconnected() async throws {
         let socket = try DeviceSocket(
@@ -107,6 +107,17 @@ final class DeviceSocketTests: XCTestCase {
     /// caller that supplies one must see exactly it — never the ambient
     /// bundle's — and the bundle read must yield something rather than
     /// crashing on a host that declares no version.
+    func testPairingRemindersAreAdvertisedAndOlderCapabilitiesRemainDecodable() throws {
+        let current = PairingCapabilities.ios()
+        XCTAssertEqual(current.jsonObject["pairingNotifications"], .bool(true))
+        let encoded = try JSONEncoder().encode(current)
+        var legacy = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        XCTAssertEqual(legacy.removeValue(forKey: "pairingNotifications") as? Bool, true)
+        let restored = try JSONDecoder().decode(PairingCapabilities.self, from: JSONSerialization.data(withJSONObject: legacy))
+        XCTAssertNil(restored.pairingNotifications)
+        XCTAssertNil(restored.jsonObject["pairingNotifications"])
+    }
+
     func testAppVersionIsCarriedByTheCapabilityStruct() {
         XCTAssertEqual(PairingCapabilities.ios(version: "1.2.3").version, "1.2.3")
         XCTAssertFalse(omnesisAppVersion().isEmpty)

@@ -23,8 +23,10 @@ import {
   portalCsrfToken,
   SESSION_COOKIE_BASE,
 } from "../cookies.js";
+import { isRelayedRequest } from "../client-ip.js";
 import { clientIp, isLoopbackRequest } from "./admin/internals.js";
-import type { AuthContext, RouteApp } from "./types.js";
+import type { Context } from "hono";
+import type { AppEnv, AuthContext, RouteApp } from "./types.js";
 import type { SourceService } from "../services/SourceService.js";
 import type { AuthService } from "../services/AuthService.js";
 import type Database from "better-sqlite3";
@@ -125,11 +127,11 @@ export function buildPortalCsp(scriptHashes: string[]): string {
  * Chrome blocks it under the strict (no 'unsafe-inline') CSP; external
  * scripts (`<script src=…>`) are already covered by 'self'. The hash must
  * match the element's text content EXACTLY (whitespace included), so the
- * inner capture is preserved verbatim. The importmap is required — its
- * absence breaks bare-specifier resolution and blanks the portal — so we
- * fail loudly if it's missing.
+ * inner capture follows HTML newline normalization (CRLF and CR become LF).
+ * The importmap is required: its absence breaks bare-specifier resolution
+ * and blanks the portal, so we fail loudly if it is missing.
  */
-function inlineScriptHashes(html: string): string[] {
+export function inlineScriptHashes(html: string): string[] {
   if (!/<script\s+type=["']importmap["']/i.test(html)) {
     throw new Error(
       'portal index.html missing <script type="importmap"> element — CSP cannot be built',
@@ -140,7 +142,9 @@ function inlineScriptHashes(html: string): string[] {
   let match: RegExpExecArray | null;
   while ((match = re.exec(html)) !== null) {
     if (/\bsrc\s*=/i.test(match[1])) continue; // external script — covered by 'self'
-    const hash = createHash("sha256").update(match[2], "utf8").digest("base64");
+    const hash = createHash("sha256")
+      .update(match[2].replace(/\r\n?/g, "\n"), "utf8")
+      .digest("base64");
     hashes.push(`'sha256-${hash}'`);
   }
   return hashes;
@@ -281,8 +285,16 @@ export function mountPortalRoutes(app: RouteApp, deps: PortalRoutesDeps): void {
     return c.redirect(`/portal/${query}`);
   });
 
-  app.get("/portal/source-meta.json", scope.public(), (c) => c.json(sourceService.getMeta()));
-  app.get("/portal/icons.json", scope.public(), (c) => c.json(sourceService.getMeta()));
+  // Public so a client can draw icons from its first paint. Per-source keys
+  // name accounts (`<type>:<address>`), so a caller that reached a relayed
+  // gateway from the open internet without signing in is shown only the
+  // families' own entries. The portal asks again once signed in.
+  const sourceMeta = (c: Context<AppEnv>) =>
+    c.get("auth") || !isRelayedRequest((name) => c.req.header(name), c.env)
+      ? sourceService.getMeta()
+      : sourceService.getFamilyMeta();
+  app.get("/portal/source-meta.json", scope.public(), (c) => c.json(sourceMeta(c)));
+  app.get("/portal/icons.json", scope.public(), (c) => c.json(sourceMeta(c)));
 
   app.get("/portal/widget-renderers.json", scope.public(), (c) => {
     const meta: Record<string, string> = {};
@@ -305,16 +317,20 @@ export function mountPortalRoutes(app: RouteApp, deps: PortalRoutesDeps): void {
   // `/devices/pair`. Loopback is exempt: a same-host caller can already read
   // the token file, so the limit buys no security against it (mirrors the
   // search / documents limiters) and would otherwise throttle local tooling.
+  // Each attempt is charged before the credential is checked and refunded on
+  // a successful login, so only failed credentials count against an address.
   const loginLimiter = portalLoginRateLimiter();
 
   app.post("/portal/api/login", scope.public(), validateJson(portalLoginBody), async (c) => {
-    if (!isLoopbackRequest(c) && loginLimiter.consume(clientIp(c))) {
+    const limitedIp = isLoopbackRequest(c) ? null : clientIp(c);
+    if (limitedIp !== null && loginLimiter.consume(limitedIp)) {
       return c.json({ error: "Too many login attempts — try again later" }, 429, {
         "Retry-After": "60",
       });
     }
     const { token, deviceName, installId } = c.req.valid("json");
     const result = await authService.login(token, { deviceName, installId });
+    if (result.ok && limitedIp !== null) loginLimiter.refund(limitedIp);
     if (!result.ok) {
       if (result.status === 401) throw new UnauthorizedError(result.error);
       if (result.status === 409) throw new ConflictError(result.error);

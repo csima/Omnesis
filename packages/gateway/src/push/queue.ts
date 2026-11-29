@@ -12,6 +12,8 @@ import {
   type NotificationRoute,
 } from "@omnesis/core/push";
 import { DeviceId } from "@omnesis/types";
+import { suppressUnsupportedPairingReminders } from "./pairing-delivery.js";
+import { suppressUnsupportedTailscaleJoinReminders } from "./tailscale-join-delivery.js";
 import type { Db } from "../data/types.js";
 
 export const DEFAULT_NOTIFICATION_LEASE_MS = 30_000;
@@ -118,6 +120,10 @@ export interface ClaimNotificationInput {
   deviceId: DeviceId;
   now: number;
   leaseMs?: number;
+  /** Negotiated on this claim, rather than inferred from a possibly older hello. */
+  supportsPairingNotifications?: boolean;
+  /** Negotiated on this claim, like pairing notifications. */
+  supportsTailscaleJoinNotifications?: boolean;
 }
 
 export interface ConfirmNotificationInput {
@@ -731,6 +737,18 @@ export function claimNotification(
 
   const transaction = db.transaction((): ClaimedNotificationDelivery | null => {
     expireNotificationsInTransaction(db, input.now, input.deviceId);
+    suppressUnsupportedPairingReminders(
+      db,
+      input.deviceId,
+      input.now,
+      input.supportsPairingNotifications === true,
+    );
+    suppressUnsupportedTailscaleJoinReminders(
+      db,
+      input.deviceId,
+      input.now,
+      input.supportsTailscaleJoinNotifications === true,
+    );
     const candidate = db
       .prepare<[string, number, number, number, number], { delivery_id: string }>(
         CLAIM_CANDIDATE_SQL,

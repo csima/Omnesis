@@ -30,7 +30,7 @@ public final class AdminClient: Sendable {
     private let pairingGeneration: String?
     private let session: URLSessionLike
     private let decoder: JSONDecoder
-    private let encoder: JSONEncoder
+    let encoder: JSONEncoder
 
     public init(
         baseURL: URL,
@@ -44,6 +44,20 @@ public final class AdminClient: Sendable {
         self.session = session
         decoder = JSONDecoder()
         encoder = JSONEncoder()
+    }
+
+    public func pairingApprovalRequests() async throws -> [GatewayPairingApprovalRequest] {
+        let (data, _) = try await dispatch(method: "GET", path: "/admin/cloud-pairing/requests", body: nil)
+        struct Envelope: Decodable { let items: [GatewayPairingApprovalRequest] }
+        return try decodeOrThrow(Envelope.self, from: data).items
+    }
+
+    public func decidePairingApproval(requestId: String, approve: Bool) async throws {
+        struct Decision: Encodable { let requestId: String
+            let approve: Bool
+        }
+        let body = try encoder.encode(Decision(requestId: requestId, approve: approve))
+        _ = try await dispatch(method: "POST", path: "/admin/cloud-pairing/decision", body: body)
     }
 
     // MARK: - Source registry
@@ -209,7 +223,8 @@ public final class AdminClient: Sendable {
     /// POST `/admin/devices/pair-qr` — encode the pairing payload server-side
     /// so every client shares the versioned pairing contract. Automatic policy
     /// uses system trust for configured public origins and leaf pinning elsewhere.
-    /// `gatewayUrl` is which network identity the new phone should reach.
+    /// `gatewayUrl` is which address the new phone should reach: one from
+    /// `pairAddresses`, passed back unchanged.
     /// Returns the JSON string ready for QR rendering.
     public func buildPairQr(pairingCode: String, gatewayUrl: String) async throws -> String {
         struct Body: Encodable {
@@ -241,13 +256,11 @@ public final class AdminClient: Sendable {
         }
     }
 
-    /// GET `/admin/network-identities` — the addresses this gateway is
-    /// reachable at (LAN, mDNS, Tailscale). The pairing flow lets the user
-    /// pick which one bakes into the QR's `gatewayUrl` so the new phone can
-    /// reach the gateway from whatever network it's on.
-    public func listNetworkIdentities() async throws -> [NetworkIdentity] {
-        let (data, _) = try await dispatch(method: "GET", path: "/admin/network-identities", body: nil)
-        return try decodeOrThrow(Page<NetworkIdentity>.self, from: data).items
+    /// POST `/admin/devices/pair-addresses`: every address the gateway could put in
+    /// this code's QR, judged for the device the code was minted for.
+    public func pairAddresses(pairingCode: String) async throws -> PairingAddressPlan {
+        let body = try encoder.encode(["pairingCode": pairingCode])
+        return try await decodeOrThrow(PairingAddressPlan.self, from: dispatch(method: "POST", path: PairingAddressPlan.path, body: body).0)
     }
 
     public func listSyncStatuses() async throws -> [SourceSyncStatus] {
@@ -339,22 +352,19 @@ public final class AdminClient: Sendable {
 
     /// `PATCH /admin/config` — add (or replace) a named HTTP inference backend,
     /// exactly like the portal's `addHttpBackend`. The body is
-    /// `{inference:{backends:{<key>:{type:"http",url,apiKey?,apiPathPrefix?}}}}`.
+    /// `{inference:{backends:{<key>:{type:"http",url,apiKey?,apiPathPrefix?,preset?,decision?}}}}`.
     /// `apiKey` is write-only: it's sent here but never read back (the gateway
     /// only ever surfaces a `hasApiKey` bool), so it's never rendered or logged.
     /// The caller validates the key against `ModelManagement.validateBackendName`
     /// first (reserved names / no slash); the gateway re-validates.
-    public func addHttpBackend(
-        key: String,
-        url: String,
-        apiKey: String? = nil,
-        apiPathPrefix: String? = nil
-    ) async throws {
+    public func addHttpBackend(_ backend: NewHttpBackend) async throws {
         struct Config: Encodable {
             let type = "http"
             let url: String
             let apiKey: String?
             let apiPathPrefix: String?
+            let preset: String?
+            let decision: DecisionConfigPatch.DecisionAPI?
         }
         // The backends map has a dynamic key (the backend name), so the
         // `inference.backends` object is encoded by hand the same way the
@@ -369,12 +379,15 @@ public final class AdminClient: Sendable {
                 try backends.encode(config, forKey: AnyKey(key))
             }
         }
+        let apiKey = backend.apiKey?.isEmpty == false ? backend.apiKey : nil
         let cfg = Config(
-            url: url,
-            apiKey: (apiKey?.isEmpty == false) ? apiKey : nil,
-            apiPathPrefix: (apiPathPrefix?.isEmpty == false) ? apiPathPrefix : nil
+            url: backend.url,
+            apiKey: apiKey,
+            apiPathPrefix: (backend.apiPathPrefix?.isEmpty == false) ? backend.apiPathPrefix : nil,
+            preset: backend.preset,
+            decision: backend.decision
         )
-        let body = try encoder.encode(Body(key: key, config: cfg))
+        let body = try encoder.encode(Body(key: backend.key, config: cfg))
         _ = try await dispatch(method: "PATCH", path: "/admin/config", body: body)
     }
 
@@ -674,9 +687,9 @@ public final class AdminClient: Sendable {
     }
 
     /// Delete all ingested documents (and analytics rows) for a source.
-    /// The first step of the mobile clients' two-step Resync — followed by
-    /// `syncSource(...)` to re-fetch from scratch. The portal and CLI resync
-    /// in one request through `POST /admin/sources/:id/resync` instead.
+    /// The first step of a resync from scratch on a gateway that predates
+    /// resync modes — followed by `syncSource(...)` to fetch everything
+    /// again. Newer gateways resync through `resyncSource(...)` instead.
     @discardableResult
     public func deleteAllForSource(sourceId: String) async throws -> DeleteAllResponse {
         let (data, _) = try await dispatch(
@@ -689,7 +702,7 @@ public final class AdminClient: Sendable {
 
     // MARK: - Core request machinery
 
-    private func dispatch(
+    func dispatch(
         method: String,
         path: String,
         body: Data?
@@ -722,7 +735,7 @@ public final class AdminClient: Sendable {
         case 401:
             throw GatewayClient.Error.unauthorized
         case 403:
-            throw GatewayClient.Error.forbidden
+            throw StepUpRefusal.forbidden(data)
         case 404:
             throw GatewayClient.Error.notFound
         default:
@@ -731,7 +744,7 @@ public final class AdminClient: Sendable {
         }
     }
 
-    private func decodeOrThrow<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
+    func decodeOrThrow<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
         do {
             return try decoder.decode(type, from: data)
         } catch {
@@ -778,20 +791,4 @@ extension AdminClient {
     }
 }
 
-/// A `CodingKey` whose value is supplied at runtime — for encoding maps with
-/// dynamic string keys (e.g. the `inference.assignments` capability patch).
-struct AnyKey: CodingKey {
-    let stringValue: String
-    let intValue: Int? = nil
-    init(_ stringValue: String) {
-        self.stringValue = stringValue
-    }
-
-    init?(stringValue: String) {
-        self.stringValue = stringValue
-    }
-
-    init?(intValue _: Int) {
-        nil
-    }
-}
+extension AdminClient: GatewayPairingApproving {}

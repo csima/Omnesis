@@ -24,7 +24,7 @@
  * and lint over the changed files named in `$CHANGED_FILES`.
  */
 import { spawnSync } from "node:child_process";
-import { appendFileSync, existsSync } from "node:fs";
+import { appendFileSync, lstatSync } from "node:fs";
 
 export const E2E_SHARDS = 8;
 /**
@@ -114,7 +114,7 @@ function iosSelected(bundles) {
 // dependency manifests and lockfile, the root toolchain configs, the workflows,
 // the core package everything imports, and the check runners and planner.
 const sharedInputs =
-  /^(?:package-lock\.json$|(?:.+\/)?package\.json$|nx\.json$|tsconfig[^/]*\.json$|vitest\.config\.ts$|eslint\.config\.js$|\.github\/workflows\/|packages\/core\/|scripts\/nx\/|scripts\/lib\/check-|scripts\/run-(?:check|e2e)\.mjs$|scripts\/test-env\.sh$)/;
+  /^(?:package-lock\.json$|(?:.+\/)?package\.json$|nx\.json$|tsconfig[^/]*\.json$|vitest\.config\.ts$|eslint\.config\.js$|\.github\/workflows\/|packages\/(?:core|platform)\/|scripts\/nx\/|scripts\/lib\/check-|scripts\/run-(?:check|e2e)\.mjs$|scripts\/test-env\.sh$)/;
 
 const any = (files, pattern) => files.some((file) => pattern.test(file));
 
@@ -270,9 +270,13 @@ function changedFiles() {
   return diff.stdout.split("\n").filter(Boolean);
 }
 
-/** Files the pull-request floor formats and lints: changed and still present. */
+/**
+ * Files the pull-request floor formats and lints: changed, still present and regular. Prettier
+ * rejects a symbolic link named on its command line, and a link's target is checked in its own
+ * right when it changes.
+ */
 export function staticTargets(files) {
-  const present = files.filter((file) => existsSync(file));
+  const present = files.filter((file) => lstatSync(file, { throwIfNoEntry: false })?.isFile());
   return { format: present, lint: present.filter((file) => sourceCode.test(file)) };
 }
 
@@ -324,7 +328,7 @@ async function main(mode = process.argv[2]) {
   return 0;
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (import.meta.main) {
   main().then(
     (code) => (process.exitCode = code),
     (error) => {

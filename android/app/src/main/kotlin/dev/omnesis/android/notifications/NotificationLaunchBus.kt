@@ -32,6 +32,29 @@ class NotificationLaunchBus @Inject constructor() {
     }
     fun consumeAccessAuthorization() { _accessAuthorization.value = null }
 
+    data class Devices(val deviceId: String?, val nonce: Long = System.nanoTime())
+    private val _devices = MutableStateFlow<Devices?>(null)
+    val devices = _devices.asStateFlow()
+    fun postDevices(deviceId: String?) {
+        _devices.value = Devices(deviceId?.takeIf(::validOpaqueNotificationValue))
+    }
+    fun consumeDevices() { _devices.value = null }
+
+    /** A tap on a pairing-request notification: open Pairing requests. Carries nothing from the payload. */
+    /** [requestId] is the request a notification named, listed first. */
+    data class PairingRequests(val requestId: String? = null, val nonce: Long = System.nanoTime())
+    private val _pairingRequests = MutableStateFlow<PairingRequests?>(null)
+    val pairingRequests = _pairingRequests.asStateFlow()
+    fun postPairingRequests(requestId: String? = null) { _pairingRequests.value = PairingRequests(requestId) }
+    fun consumePairingRequests() { _pairingRequests.value = null }
+
+    /** A tap on a Tailscale join notification: open the waiting requests. Carries nothing from the payload. */
+    data class TailscaleJoinRequests(val nonce: Long = System.nanoTime())
+    private val _tailscaleJoinRequests = MutableStateFlow<TailscaleJoinRequests?>(null)
+    val tailscaleJoinRequests = _tailscaleJoinRequests.asStateFlow()
+    fun postTailscaleJoinRequests() { _tailscaleJoinRequests.value = TailscaleJoinRequests() }
+    fun consumeTailscaleJoinRequests() { _tailscaleJoinRequests.value = null }
+
     data class SourcePermission(val sourceId: String, val nonce: Long = System.nanoTime())
     private val _sourcePermission = MutableStateFlow<SourcePermission?>(null)
     val sourcePermission = _sourcePermission.asStateFlow()

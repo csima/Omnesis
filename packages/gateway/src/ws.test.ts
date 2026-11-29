@@ -3,7 +3,7 @@
 
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { unlinkSync, existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -12,6 +12,7 @@ import { describe, test, expect, afterAll, afterEach, beforeAll, beforeEach, vi 
 import { serve } from "@hono/node-server";
 import { createNodeWebSocket } from "@hono/node-ws";
 import {
+  spawnWindowsJob,
   makeCommand,
   makeEvent,
   makeResponseOk,
@@ -36,6 +37,7 @@ import {
   type DeviceKind,
 } from "@omnesis/types";
 import { createDatabase } from "./db.js";
+import { createFreshTestDatabase } from "./testing/fresh-database.js";
 import { createServer } from "./server.js";
 import { DeviceWsServer } from "./ws.js";
 import { mountDeviceWsRoute } from "./device-ws-route.js";
@@ -220,8 +222,8 @@ async function waitForCondition(fn: () => boolean, timeoutMs = 3000, pollMs = 10
 }
 
 beforeAll(async () => {
-  dbPath = `/tmp/omnesis-ws-test-${randomUUID()}.db`;
-  db = createDatabase(dbPath);
+  dbPath = join(tmpdir(), `omnesis-ws-test-${randomUUID()}.db`);
+  db = createFreshTestDatabase(dbPath);
 
   const collector = createDevice(db, { name: "collector", kind: "collector" });
   COLLECTOR_ID = collector.id;
@@ -231,9 +233,14 @@ beforeAll(async () => {
   ADMIN_ID = admin.id;
   ADMIN_TOKEN = createToken(db, ADMIN_ID, [SCOPE_ADMIN, SCOPE_READ]).token;
 
+  // The heartbeat is never started on this shared server. Each tick drops a
+  // socket that has not answered the previous tick's ping, and the clients
+  // here share the server's process: a worker starved of CPU for one interval
+  // after a ping drops sockets whose peers are alive. The heartbeat has its own
+  // tests below ("DeviceWsServer socket liveness" and "DeviceWsServer heartbeat
+  // on the device route"), where no pong can arrive after the next tick.
   wsServer = new DeviceWsServer({
     authTimeoutMs: 1000,
-    heartbeatIntervalMs: 200,
     db,
     writeGate: directWriteGate(db),
   });
@@ -251,7 +258,6 @@ beforeAll(async () => {
   server = serve({ fetch: app.fetch, hostname: "127.0.0.1", port: 0 });
   injectWebSocket(server);
 
-  wsServer.start();
   const port = await listeningPort(server);
   httpUrl = `http://127.0.0.1:${port}`;
   wsUrl = `ws://127.0.0.1:${port}/device/ws`;
@@ -269,10 +275,9 @@ afterAll(async () => {
 
 describe("DeviceWsServer", () => {
   test("the production Hermes adapter completes an older wake's lifecycle on the real device route", async () => {
-    // Keep the production-adapter probe on its own server. The suite exercises
-    // the real WS authentication limiter elsewhere; sharing that limiter made
-    // this test order-dependent once enough hello attempts accumulated.
-    const localDbPath = `/tmp/omnesis-ws-hermes-${randomUUID()}.db`;
+    // Keep the production-adapter probe on its own server, isolated from the
+    // connections and authentication budget the rest of the suite shares.
+    const localDbPath = join(tmpdir(), `omnesis-ws-hermes-${randomUUID()}.db`);
     const localDb = createDatabase(localDbPath);
     const agent = createDevice(localDb, { name: "fictional-hermes-agent", kind: "agent" });
     const token = createToken(localDb, agent.id, [SCOPE_SUBSCRIPTIONS_RECEIVE]).token;
@@ -293,11 +298,11 @@ describe("DeviceWsServer", () => {
     const localPort = await listeningPort(localServer);
 
     const sourceDirectory = dirname(fileURLToPath(import.meta.url));
-    const probe = resolve(sourceDirectory, "../../agent-integration/test/hermes_gateway_probe.py");
+    const probe = resolve(sourceDirectory, "../../../scripts/test-hermes.mjs");
     const adapter = resolve(sourceDirectory, "../../agent-integration/hermes/adapter.py");
     const stateDirectory = mkdtempSync(join(tmpdir(), "omnesis-hermes-probe-"));
     const statePath = join(stateDirectory, "integration.sqlite");
-    const probeProcess = spawn("python3", ["-B", probe], {
+    const probeOptions = {
       env: {
         ...process.env,
         OMNESIS_HERMES_ADAPTER_PATH: adapter,
@@ -306,25 +311,130 @@ describe("DeviceWsServer", () => {
         OMNESIS_HERMES_STATE_PATH: statePath,
         OMNESIS_HERMES_EXPECT_RESPONSES: "7",
       },
-      stdio: ["ignore", "pipe", "pipe"],
-    });
+    };
+    const hasCleanupReceipt = (value: unknown): value is { cleanupFailure: unknown } =>
+      value !== null &&
+      (typeof value === "object" || typeof value === "function") &&
+      Object.hasOwn(value, "cleanupFailure");
+    const fixtureFailure = (errors: unknown[], message: string): AggregateError => {
+      const marked = errors.find(hasCleanupReceipt);
+      const aggregate = new AggregateError(errors, message, { cause: marked ?? errors[0] });
+      if (marked) Object.assign(aggregate, { cleanupFailure: marked.cleanupFailure });
+      return aggregate;
+    };
+    const closeProbeResources = async (removeFiles: boolean): Promise<void> => {
+      const errors: unknown[] = [];
+      try {
+        wss.stop();
+      } catch (error) {
+        errors.push(error);
+      }
+      try {
+        await new Promise<void>((resolve, reject) => {
+          localServer.closeAllConnections?.();
+          localServer.close((error) => (error ? reject(error) : resolve()));
+        });
+      } catch (error) {
+        errors.push(error);
+      }
+      try {
+        localDb.close();
+      } catch (error) {
+        errors.push(error);
+      }
+      if (removeFiles && errors.length === 0) {
+        try {
+          rmSync(stateDirectory, { recursive: true, force: true });
+          cleanupDb(localDbPath);
+        } catch (error) {
+          errors.push(error);
+        }
+      }
+      if (errors.length) throw fixtureFailure(errors, "Hermes probe resources did not close");
+    };
+    let ownedProbe: ReturnType<typeof spawnWindowsJob> | null = null;
+    let probeProcess: ChildProcess;
+    try {
+      ownedProbe =
+        process.platform === "win32"
+          ? spawnWindowsJob(process.execPath, [probe, "--gateway-probe"], probeOptions)
+          : null;
+      probeProcess =
+        ownedProbe ??
+        spawn(process.execPath, [probe, "--gateway-probe"], {
+          ...probeOptions,
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+    } catch (error) {
+      try {
+        await closeProbeResources(false);
+      } catch (cleanupError) {
+        throw fixtureFailure(
+          [error, cleanupError],
+          "Hermes bootstrap and independent cleanup failed",
+        );
+      }
+      throw error;
+    }
     let probeStdout = "";
     let probeStderr = "";
-    probeProcess.stdout.setEncoding("utf8");
-    probeProcess.stderr.setEncoding("utf8");
-    probeProcess.stdout.on("data", (chunk: string) => {
+    probeProcess.stdout!.setEncoding("utf8");
+    probeProcess.stderr!.setEncoding("utf8");
+    probeProcess.stdout!.on("data", (chunk: string) => {
       probeStdout += chunk;
     });
-    probeProcess.stderr.on("data", (chunk: string) => {
+    probeProcess.stderr!.on("data", (chunk: string) => {
       probeStderr += chunk;
     });
-    const probeExit = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
-      (resolveExit, rejectExit) => {
-        probeProcess.once("error", rejectExit);
-        probeProcess.once("exit", (code, signal) => resolveExit({ code, signal }));
+    const rawErrors: unknown[] = [];
+    const rawProbeExit = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
+      (resolveExit) => {
+        probeProcess.on("error", (error) => {
+          rawErrors.push(error);
+        });
+        probeProcess.once("close", (code, signal) => resolveExit({ code, signal }));
       },
     );
+    const probeClosed = (async () => {
+      const results = await Promise.allSettled([
+        rawProbeExit,
+        ...(ownedProbe ? [ownedProbe.jobClosed] : []),
+      ]);
+      const rejected = results.filter((result) => result.status === "rejected");
+      if (rejected.length) {
+        const reasons = rejected.map((result) => result.reason as unknown);
+        const error = fixtureFailure(reasons, "Hermes probe cleanup was not confirmed");
+        if (!hasCleanupReceipt(error)) Object.assign(error, { cleanupFailure: reasons[0] });
+        throw error;
+      }
+      const status = results[0]!;
+      if (status.status !== "fulfilled") throw new Error("Missing raw-close proof for bridge");
+      return status.value as { code: number | null; signal: NodeJS.Signals | null };
+    })();
+    const probeExit = probeClosed.then((status) => {
+      if (rawErrors.length) throw fixtureFailure(rawErrors, "Hermes probe process failed");
+      return status;
+    });
+    void probeExit.catch(() => {});
+    let primaryFailed = false,
+      primaryFailure: unknown;
+    ownedProbe?.stdin?.on("error", () => {});
+    ownedProbe?.stdin?.end();
     try {
+      if (ownedProbe) await ownedProbe.jobReady;
+      // Preparing a fresh canonical artifact precedes the existing protocol
+      // readiness budget; compiler time is not a WebSocket handshake.
+      await waitForCondition(() => {
+        const ready = probeStdout.includes('{"phase":"hermes-gateway-probe-ready"}');
+        if (!ready && rawErrors.length)
+          throw fixtureFailure(rawErrors, "Hermes probe process failed during preparation");
+        if (!ready && (probeProcess.exitCode !== null || probeProcess.signalCode !== null)) {
+          throw new Error(
+            `Hermes probe exited during preparation\nstderr:\n${probeStderr}\nstdout:\n${probeStdout}`,
+          );
+        }
+        return ready;
+      }, 30_000);
       // The probe's own output on the way in: without it a hello the gateway
       // refused looks identical to a probe that never started, and the failure
       // says only that a condition timed out.
@@ -432,14 +542,25 @@ describe("DeviceWsServer", () => {
         ),
       ).rejects.toMatchObject({ code: "cancelled" });
 
+      // After the last command the probe still asks one answer on a worker
+      // thread, which it allows 10 s (ANSWER_THREAD_HANG_SECONDS in the probe):
+      // on Windows that answer first runs a Node file bridge to secure its state
+      // directory. This hang guard covers that allowance and the exit after it.
       const exited = await Promise.race([
         probeExit,
         new Promise<never>((_, reject) => {
-          setTimeout(() => reject(new Error("Hermes protocol probe exit timeout")), 5_000);
+          setTimeout(() => reject(new Error("Hermes protocol probe exit timeout")), 15_000);
         }),
       ]);
       expect(exited, probeStderr).toEqual({ code: 0, signal: null });
-      expect(JSON.parse(probeStdout.trim())).toEqual({
+      expect(
+        JSON.parse(
+          probeStdout
+            .split(/\r?\n/u)
+            .filter((line) => line.trim() && line !== '{"phase":"hermes-gateway-probe-ready"}')
+            .join("\n"),
+        ),
+      ).toEqual({
         status: "PROTOCOL_OK",
         starts: 1,
         states: {
@@ -468,20 +589,40 @@ describe("DeviceWsServer", () => {
           maxConcurrentRuns: 1,
         },
       });
+    } catch (error) {
+      primaryFailed = true;
+      primaryFailure = error;
     } finally {
-      if (probeProcess.exitCode === null && probeProcess.signalCode === null) {
-        probeProcess.kill("SIGTERM");
-        await probeExit.catch(() => undefined);
+      const errors: unknown[] = [];
+      let joined = false;
+      try {
+        if (probeProcess.exitCode === null && probeProcess.signalCode === null)
+          probeProcess.kill("SIGTERM");
+      } catch (error) {
+        errors.push(error);
       }
-      rmSync(stateDirectory, { recursive: true, force: true });
-      wss.stop();
-      await new Promise<void>((resolve) => {
-        localServer.closeAllConnections?.();
-        localServer.close(() => resolve());
-      });
-      localDb.close();
-      cleanupDb(localDbPath);
+      try {
+        await probeClosed;
+        joined = true;
+      } catch (error) {
+        errors.push(error);
+      }
+      errors.push(...rawErrors);
+      const allErrors = [...(primaryFailed ? [primaryFailure] : []), ...errors];
+      try {
+        await closeProbeResources(joined && !allErrors.some(hasCleanupReceipt));
+      } catch (error) {
+        errors.push(error);
+      }
+      if (errors.length) {
+        primaryFailure = fixtureFailure(
+          [...(primaryFailed ? [primaryFailure] : []), ...errors],
+          "Hermes probe operation and cleanup failed",
+        );
+        primaryFailed = true;
+      }
     }
+    if (primaryFailed) throw primaryFailure;
   });
 
   test("upgrade token plus hello authenticates and returns deviceId + scopes", async () => {
@@ -603,7 +744,7 @@ describe("DeviceWsServer", () => {
   test("sendCommand round-trip via device echo", async () => {
     // Wire an onDeviceCommand that ignores; we set up a dedicated server here
     // to exercise sendCommand (gateway → device).
-    const localDbPath = `/tmp/omnesis-ws-rt-${randomUUID()}.db`;
+    const localDbPath = join(tmpdir(), `omnesis-ws-rt-${randomUUID()}.db`);
     const localDb = createDatabase(localDbPath);
     const device = createDevice(localDb, { name: "rt", kind: "collector" });
     const tok = createToken(localDb, device.id, [SCOPE_WRITE_ALL]).token;
@@ -669,7 +810,7 @@ describe("DeviceWsServer", () => {
   });
 
   test("sendCommand selects only a socket carrying the required receive scope", async () => {
-    const localDbPath = `/tmp/omnesis-ws-scoped-${randomUUID()}.db`;
+    const localDbPath = join(tmpdir(), `omnesis-ws-scoped-${randomUUID()}.db`);
     const localDb = createDatabase(localDbPath);
     const device = createDevice(localDb, { name: "fictional-agent", kind: "agent" });
     const managementToken = createToken(localDb, device.id, [SCOPE_ADMIN]).token;
@@ -816,7 +957,7 @@ describe("DeviceWsServer", () => {
   // it was dispatched on; `onClose` walks `pending` and rejects the
   // matching entries with "device disconnected".
   test("sendCommand rejects on device disconnect without waiting for timeout", async () => {
-    const localDbPath = `/tmp/omnesis-ws-disc-${randomUUID()}.db`;
+    const localDbPath = join(tmpdir(), `omnesis-ws-disc-${randomUUID()}.db`);
     const localDb = createDatabase(localDbPath);
     const device = createDevice(localDb, { name: "disc", kind: "collector" });
     const tok = createToken(localDb, device.id, [SCOPE_WRITE_ALL]).token;
@@ -912,8 +1053,7 @@ describe("DeviceWsServer", () => {
  * every other source's batches behind them and the whole device goes silently
  * stale. Re-deriving the grant on each handshake heals it without a re-pair.
  *
- * Driven against a dedicated server so these connections don't spend the
- * shared suite's per-IP hello budget.
+ * Driven against a dedicated server, apart from the shared suite's connections.
  */
 describe("DeviceWsServer scope reconciliation on handshake", () => {
   let scopeDbPath: string;
@@ -921,8 +1061,8 @@ describe("DeviceWsServer scope reconciliation on handshake", () => {
   let srv: DeviceWsServer;
 
   beforeEach(() => {
-    scopeDbPath = `/tmp/omnesis-ws-scope-${randomUUID()}.db`;
-    scopeDb = createDatabase(scopeDbPath);
+    scopeDbPath = join(tmpdir(), `omnesis-ws-scope-${randomUUID()}.db`);
+    scopeDb = createFreshTestDatabase(scopeDbPath);
     srv = new DeviceWsServer({
       db: scopeDb,
       writeGate: directWriteGate(scopeDb),
@@ -1008,7 +1148,7 @@ describe("DeviceWsServer scope reconciliation on handshake", () => {
 
 describe("DeviceWsServer collector presence lifecycle", () => {
   test("awaits connect publication and disconnects only after the last socket", async () => {
-    const localDbPath = `/tmp/omnesis-ws-presence-${randomUUID()}.db`;
+    const localDbPath = join(tmpdir(), `omnesis-ws-presence-${randomUUID()}.db`);
     const localDb = createDatabase(localDbPath);
     const collector = createDevice(localDb, { name: "presence-collector", kind: "collector" });
     const { id: tokenId } = createToken(localDb, collector.id, [SCOPE_WRITE_ALL]);
@@ -1065,11 +1205,78 @@ describe("DeviceWsServer collector presence lifecycle", () => {
     }
   });
 
+  // A collector that read as online while its hello was still settling could be
+  // sent an admin command before its connect-time snapshot; that snapshot,
+  // computed before the command's effect, then arrived after it.
+  test("a collector takes no command until its hello is acknowledged and its connect state is sent", async () => {
+    const localDbPath = join(tmpdir(), `omnesis-ws-ready-${randomUUID()}.db`);
+    const localDb = createDatabase(localDbPath);
+    const collector = createDevice(localDb, { name: "ready-collector", kind: "collector" });
+    const { id: tokenId } = createToken(localDb, collector.id, [SCOPE_WRITE_ALL]);
+    let releaseConnect: (() => void) | undefined;
+    const connectGate = new Promise<void>((resolve) => {
+      releaseConnect = resolve;
+    });
+    const srvRef: { current?: DeviceWsServer } = {};
+    const onlineWhenHooked: boolean[] = [];
+    const srv = new DeviceWsServer({
+      db: localDb,
+      writeGate: directWriteGate(localDb),
+      authTimeoutMs: 60_000,
+      onCollectorConnected: () => connectGate,
+      onDeviceConnected: (conn) => {
+        onlineWhenHooked.push(srvRef.current!.isConnected(conn.deviceId));
+        void srvRef
+          .current!.sendCommand(conn.deviceId, "sources.snapshot", { sources: [] }, 1_000)
+          .catch(() => {});
+      },
+    });
+    srvRef.current = srv;
+    const sent: string[] = [];
+    const ws = { send: (data: string) => sent.push(data), close: vi.fn() };
+
+    try {
+      srv.onOpen(ws, "fictional-ready-client", {
+        tokenId,
+        deviceId: collector.id,
+        scopes: [SCOPE_WRITE_ALL],
+      });
+      srv.onMessage(
+        ws,
+        JSON.stringify(makeCommand("hello", { protocolVersion: PROTOCOL_VERSION })),
+      );
+      await new Promise((resolve) => setImmediate(resolve));
+
+      // Authenticated, but the handshake has not finished.
+      expect(srv.isConnected(collector.id)).toBe(false);
+      await expect(srv.sendCommand(collector.id, "source.descriptors", {}, 1_000)).rejects.toThrow(
+        "not connected",
+      );
+      expect(sent).toEqual([]);
+
+      releaseConnect?.();
+      await vi.waitFor(() => expect(srv.isConnected(collector.id)).toBe(true));
+      expect(onlineWhenHooked).toEqual([true]);
+      void srv.sendCommand(collector.id, "source.descriptors", {}, 1_000).catch(() => {});
+
+      const frames = sent.map((data) => JSON.parse(data) as { kind: string; type?: string });
+      expect(frames.map((frame) => frame.type ?? frame.kind)).toEqual([
+        "response",
+        "sources.snapshot",
+        "source.descriptors",
+      ]);
+    } finally {
+      srv.stop();
+      localDb.close();
+      cleanupDb(localDbPath);
+    }
+  });
+
   // What a device reported over one connection is current only under that
   // connection's epoch (the collector descriptor cache relies on it), so every
   // change to the device's sockets must give a number never seen before.
   test("connectionEpoch changes with every socket a device opens or closes and is 0 offline", async () => {
-    const localDbPath = `/tmp/omnesis-ws-epoch-${randomUUID()}.db`;
+    const localDbPath = join(tmpdir(), `omnesis-ws-epoch-${randomUUID()}.db`);
     const localDb = createDatabase(localDbPath);
     const collector = createDevice(localDb, { name: "epoch-collector", kind: "collector" });
     const { id: tokenId } = createToken(localDb, collector.id, [SCOPE_WRITE_ALL]);
@@ -1145,8 +1352,8 @@ describe("DeviceWsServer socket liveness", () => {
   let srv: DeviceWsServer;
 
   beforeEach(() => {
-    livenessDbPath = `/tmp/omnesis-ws-liveness-${randomUUID()}.db`;
-    livenessDb = createDatabase(livenessDbPath);
+    livenessDbPath = join(tmpdir(), `omnesis-ws-liveness-${randomUUID()}.db`);
+    livenessDb = createFreshTestDatabase(livenessDbPath);
     srv = new DeviceWsServer({
       db: livenessDb,
       writeGate: directWriteGate(livenessDb),
@@ -1214,9 +1421,73 @@ describe("DeviceWsServer socket liveness", () => {
   });
 });
 
+/**
+ * The heartbeat against the real device route: `ws` sends the ping frame and
+ * the client's own WebSocket implementation answers it, so this proves the
+ * route wires both directions of the liveness channel. Only the heartbeat's
+ * interval is faked — each tick is fired explicitly and its pong awaited as an
+ * event — so a slow or CPU-starved worker cannot turn a live peer into a
+ * missed pong.
+ */
+describe("DeviceWsServer heartbeat on the device route", () => {
+  test("a connected client answers every tick's ping and keeps its socket", async () => {
+    const heartbeatIntervalMs = 1_000;
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    const localDbPath = join(tmpdir(), `omnesis-ws-heartbeat-${randomUUID()}.db`);
+    const localDb = createDatabase(localDbPath);
+    const device = createDevice(localDb, { name: "fictional-phone", kind: "ios" });
+    const token = createToken(localDb, device.id, [SCOPE_READ]).token;
+    const wss = new DeviceWsServer({
+      db: localDb,
+      writeGate: directWriteGate(localDb),
+      authTimeoutMs: 60_000,
+      heartbeatIntervalMs,
+    });
+    const pongs = vi.spyOn(wss, "onPong");
+    const app = createServer(localDb, localDbPath, { wsServer: wss });
+    const { injectWebSocket: injectLocal, upgradeWebSocket: upgradeLocal } = createNodeWebSocket({
+      app,
+    });
+    mountDeviceWsRoute(app, wss, upgradeLocal);
+    const localServer = serve({ fetch: app.fetch, hostname: "127.0.0.1", port: 0 });
+    injectLocal(localServer);
+    wss.start();
+    const ws = new WebSocket(
+      `ws://127.0.0.1:${await listeningPort(localServer)}/device/ws`,
+      websocketAuthProtocol(token),
+    );
+    try {
+      await waitForOpen(ws);
+      ws.send(JSON.stringify(makeCommand("hello", { protocolVersion: PROTOCOL_VERSION })));
+      expect((await waitForMessage<WsResponse>(ws)).ok).toBe(true);
+      await waitForCondition(() => wss.isConnected(device.id));
+
+      // From the second tick on, each one would drop the socket had the
+      // previous tick's ping gone unanswered.
+      for (let tick = 1; tick <= 3; tick++) {
+        vi.advanceTimersByTime(heartbeatIntervalMs);
+        await vi.waitFor(() => expect(pongs).toHaveBeenCalledTimes(tick), { timeout: 5_000 });
+        expect(wss.isConnected(device.id)).toBe(true);
+      }
+      expect(ws.readyState).toBe(WebSocket.OPEN);
+    } finally {
+      ws.close();
+      await waitForClose(ws);
+      wss.stop();
+      vi.useRealTimers();
+      await new Promise<void>((resolve) => {
+        localServer.closeAllConnections?.();
+        localServer.close(() => resolve());
+      });
+      localDb.close();
+      cleanupDb(localDbPath);
+    }
+  });
+});
+
 describe("DeviceWsServer connection cap", () => {
   test("refuses new connections past maxConnections, keeps existing ones", () => {
-    const capPath = `/tmp/omnesis-ws-cap-${randomUUID()}.db`;
+    const capPath = join(tmpdir(), `omnesis-ws-cap-${randomUUID()}.db`);
     const capDb = createDatabase(capPath);
     const srv = new DeviceWsServer({
       db: capDb,
@@ -1266,5 +1537,89 @@ describe("DeviceWsServer connection cap", () => {
     srv.onClose(readmitted.ws);
     capDb.close();
     if (existsSync(capPath)) unlinkSync(capPath);
+  });
+});
+
+describe("DeviceWsServer token-check rate limit", () => {
+  let limitDbPath: string;
+  let limitDb: ReturnType<typeof createDatabase>;
+  let srv: DeviceWsServer;
+  let validToken: string;
+  // Several of one owner's devices behind a single address: a household NAT,
+  // a container port proxy, a reverse proxy without trusted forwarding.
+  const sharedAddress = "203.0.113.7";
+
+  beforeEach(() => {
+    limitDbPath = join(tmpdir(), `omnesis-ws-limit-${randomUUID()}.db`);
+    limitDb = createFreshTestDatabase(limitDbPath);
+    srv = new DeviceWsServer({
+      db: limitDb,
+      writeGate: directWriteGate(limitDb),
+      authTimeoutMs: 60_000,
+    });
+    const device = createDevice(limitDb, { name: "limit-collector", kind: "collector" });
+    validToken = createToken(limitDb, device.id, [SCOPE_WRITE_ALL]).token;
+  });
+
+  afterEach(() => {
+    limitDb.close();
+    cleanupDb(limitDbPath);
+  });
+
+  const upgrade = (token: string) => srv.authenticateUpgradeToken(sharedAddress, token);
+  const failure = (token: string) => {
+    const result = upgrade(token);
+    return result.ok ? "ok" : result.code;
+  };
+
+  test("never refuses a valid token, however often one address reconnects", () => {
+    for (let i = 0; i < 50; i++) expect(upgrade(validToken).ok).toBe(true);
+    // Fifty valid upgrades spent none of the burst budget of ten failures.
+    for (let i = 0; i < 10; i++) expect(failure(`omn_bogus${i}`)).toBe("invalid_token");
+    expect(failure("omn_bogus-next")).toBe("rate_limited");
+  });
+
+  test("an address that spent its failure budget still connects a valid token", () => {
+    for (let i = 0; i < 10; i++) expect(failure(`omn_bogus${i}`)).toBe("invalid_token");
+    expect(failure("omn_bogus-next")).toBe("rate_limited");
+
+    const valid = upgrade(validToken);
+    expect(valid.ok).toBe(true);
+    // Invalid tokens from the address stay refused as rate-limited.
+    expect(failure("omn_bogus-after")).toBe("rate_limited");
+    // Another address keeps its own budget.
+    const elsewhere = srv.authenticateUpgradeToken("198.51.100.4", "omn_bogus-elsewhere");
+    expect(elsewhere.ok ? "ok" : elsewhere.code).toBe("invalid_token");
+  });
+
+  /** Drive one legacy hello (no upgrade auth) and return its response. */
+  async function legacyHello(token: string | undefined): Promise<WsResponse> {
+    const sent: string[] = [];
+    const ws = { send: (d: string) => sent.push(d), close: () => {} };
+    srv.onOpen(ws, sharedAddress);
+    srv.onMessage(
+      ws,
+      JSON.stringify(
+        makeCommand("hello", {
+          protocolVersion: PROTOCOL_VERSION,
+          ...(token === undefined ? {} : { token }),
+        }),
+      ),
+    );
+    await vi.waitFor(() => expect(sent.length).toBeGreaterThan(0));
+    srv.onClose(ws);
+    return JSON.parse(sent[0]!) as WsResponse;
+  }
+
+  const errorCode = (res: WsResponse) => (res.ok ? "ok" : res.error.code);
+
+  test("the legacy hello charges only failed tokens", async () => {
+    for (let i = 0; i < 20; i++) expect((await legacyHello(validToken)).ok).toBe(true);
+    expect(errorCode(await legacyHello(undefined))).toBe("invalid_token");
+    for (let i = 0; i < 9; i++) {
+      expect(errorCode(await legacyHello(`omn_bogus${i}`))).toBe("invalid_token");
+    }
+    expect(errorCode(await legacyHello("omn_bogus-next"))).toBe("rate_limited");
+    expect((await legacyHello(validToken)).ok).toBe(true);
   });
 });

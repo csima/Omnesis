@@ -30,13 +30,14 @@ import {
   type ResolvedAssignment,
   type CompleteCapability,
 } from "@omnesis/core";
-import Anthropic from "@anthropic-ai/sdk";
 import { resolveAnthropicApiKey } from "../model-credentials.js";
 import {
   AnthropicOneShot,
   AnthropicTemperature,
   applyShape,
   responseText,
+  samplingClient,
+  withTemperature,
   type OneShotCapabilities,
 } from "./anthropic-messages.js";
 import { prepareAnswerWitnessRequest, parseAnswerWitnessVerdict } from "./answer-entailment.js";
@@ -50,6 +51,7 @@ import {
 import { loadCompletionFromResolved, type LoadCompletionDeps } from "./completion-loader.js";
 import { LlamaCppCompleter } from "./llama-cpp-completer.js";
 import { AgentTurnCompleter } from "./agent-turn-completer.js";
+import { VERIFIER_CALL_LIMIT_MS } from "./verifier-limits.js";
 import { HttpCompleter, type HttpCompletion } from "./http-completer.js";
 
 import {
@@ -377,7 +379,7 @@ function anthropicEntailmentCompleter(
   apiKey: string,
   capabilities?: OneShotCapabilities,
 ): EntailmentCompleter {
-  const client = new Anthropic({ apiKey, timeout: 45_000, maxRetries: 1 });
+  const client = samplingClient({ apiKey, timeout: VERIFIER_CALL_LIMIT_MS, maxRetries: 1 });
   const sampling = new AnthropicTemperature();
   const oneShot = new AnthropicOneShot(capabilities);
   return {
@@ -389,13 +391,12 @@ function anthropicEntailmentCompleter(
         messages: [{ role: "user" as const, content: prompt }],
       };
       const response = await oneShot.send((shape) =>
-        sampling.send(opts?.temperature ?? 0, (temperature) => {
-          const shaped = applyShape(request, shape);
-          return client.messages.create(
-            temperature === undefined ? shaped : { ...shaped, temperature },
+        sampling.send(opts?.temperature ?? 0, (temperature) =>
+          client.messages.create(
+            withTemperature(applyShape(request, shape), temperature),
             opts?.signal ? { signal: opts.signal } : undefined,
-          );
-        }),
+          ),
+        ),
       );
       return {
         text: responseText(response),
@@ -508,6 +509,7 @@ async function loadVerifier(
         allowRemoteInference: resolved.allowRemoteInference,
         modelControls: resolved.modelControls,
         modelBehavior: resolved.modelBehavior,
+        timeoutMs: VERIFIER_CALL_LIMIT_MS,
       });
       log.info(
         `Entailment verifier configured (http): backend=${resolved.backendKey} model=${resolved.model}`,
@@ -527,7 +529,12 @@ async function loadVerifier(
 
     case "codex":
     case "claude-code": {
-      const completer = loadCompletionFromResolved(resolved, { ...deps, health: undefined });
+      const completer = loadCompletionFromResolved(resolved, {
+        ...deps,
+        health: undefined,
+        // The agent-turn default (45 s) would end a call the caller still allows.
+        timeoutMs: VERIFIER_CALL_LIMIT_MS,
+      });
       if (!(completer instanceof AgentTurnCompleter)) return null;
       return build({
         modelId: completer.modelId,
@@ -536,6 +543,7 @@ async function loadVerifier(
       });
     }
 
+    case "decision":
     case "typesafe":
       return null;
 

@@ -90,21 +90,6 @@ public final class OmnesisAppDelegate: NSObject, UIApplicationDelegate {
         return true
     }
 
-    /// iOS relaunched the app because background uploads finished. The
-    /// session reattaches and records their results; iOS may suspend the
-    /// app again once `completionHandler` is called.
-    public func application(
-        _: UIApplication,
-        handleEventsForBackgroundURLSession identifier: String,
-        completionHandler: @escaping () -> Void
-    ) {
-        guard identifier == BackgroundUploadSession.shared.identifier else {
-            completionHandler()
-            return
-        }
-        BackgroundUploadSession.shared.handleEvents(completion: completionHandler)
-    }
-
     public func application(
         _: UIApplication,
         didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data
@@ -170,12 +155,20 @@ extension OmnesisAppDelegate: UNUserNotificationCenterDelegate {
     /// Foreground presentation: when the app is in the foreground
     /// and APNs delivers a push, iOS would otherwise silently drop
     /// it. Request both immediate banner presentation and Notification Center
-    /// placement, matching the surfaces accepted by the claim policy.
+    /// placement, matching the surfaces accepted by the claim policy. A device waiting
+    /// for approval, however it asked, that arrives while the app is open also
+    /// refreshes the home banner.
     public func userNotificationCenter(
         _: UNUserNotificationCenter,
-        willPresent _: UNNotification,
+        willPresent notification: UNNotification,
         withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
     ) {
+        switch PushTarget.fromUserInfo(notification.request.content.userInfo) {
+        case .pairingRequests?, .tailscaleJoinRequests?:
+            Task { @MainActor in PendingPairingRequests.shared.requestRefresh() }
+        default:
+            break
+        }
         completionHandler(NotificationPresentationPolicy.foregroundOptions)
     }
 

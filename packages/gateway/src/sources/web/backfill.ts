@@ -27,7 +27,7 @@ export const WEB_VISITS_REDACTION_KEY = "web_redaction_visits";
 export const WEB_REDACTION_PAGE_SIZE = 50;
 
 /**
- * Migration 214: record that stored web data is due a redaction pass. The
+ * Migration 224: record that stored web data is due a redaction pass. The
  * pass itself runs in the background after boot ({@link WebRedactionBackfill},
  * {@link redactStoredWebVisits}), so the boot transaction stays short.
  */

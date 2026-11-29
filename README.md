@@ -70,7 +70,7 @@ On top sits a built-in **agent**, in the web portal and the iOS and Android apps
 
 ## Quick start
 
-Omnesis runs on **macOS** and **Linux**. Windows is not supported. Install it on the machine that will hold your data, usually an always-on computer:
+The installer supports **macOS** and **Linux**. The **Windows x64** runtime runs [manually from source](https://omnesis.dev/docs/install#windows-source); Windows installers and background-service management are outside that path, and Windows ARM support remains pending. Install Omnesis on the machine that will hold your data, usually an always-on computer:
 
 ```bash
 curl -fsSL https://omnesis.dev/install.sh | sh
@@ -88,7 +88,7 @@ omnesis devices pair --kind portal    # a code to paste into the portal's login
 omnesis status                        # what is syncing, and how far it has got
 ```
 
-The portal is at `https://<gateway-host>:7600/portal/`. Sources sync in the background from then on; Omnesis never updates itself, so run `omnesis update` when you choose to.
+The portal is at `https://<gateway-host>:7600/portal/`. During startup it shows progress and opens your requested page automatically when the gateway is ready. Sources sync in the background from then on; Omnesis never updates itself, so run `omnesis update` when you choose to.
 
 A second computer can collect for the same gateway — a Mac for the Apple sources while the gateway runs on Linux, for example. The gateway's install prints the exact command to run there. [Setup](https://omnesis.dev/docs/setup) covers that, certificates, remote access, phones and the browser extension.
 
@@ -98,11 +98,11 @@ Every source is opt-in, and once added it syncs by itself. The full catalogue, w
 
 | Category                | Sources                                                                                                                                       |
 | ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
-| Email & messaging       | Gmail, Outlook, IMAP, Maildir (mbsync, offlineimap, Thunderbird), WhatsApp, iMessage, Slack                                                   |
+| Email & messaging       | Gmail, Outlook, IMAP, Maildir (mbsync, offlineimap, Thunderbird), WhatsApp, Telegram, Discord, iMessage, Slack                                |
 | Notes, tasks & meetings | Apple Notes, Reminders, Notion pages and databases, Obsidian, Things 3, Granola                                                               |
 | Coding agents & code    | Claude Code, Codex and Pi sessions, GitHub                                                                                                    |
 | Calendar & contacts     | Google, Apple and Outlook calendars; Google and Apple contacts                                                                                |
-| Files & web             | Google Drive, OneDrive, local files, Chrome bookmarks, browser history, pages you read (browser extension)                                    |
+| Files & web             | Google Drive, OneDrive, local files, Paperless-ngx, Immich, Chrome bookmarks, browser history, pages you read (browser extension)             |
 | Phone & device          | Apple Health, Health Connect, photos and screenshots (on-device OCR), activity, location visits, call logs, voicemail, app usage, Screen Time |
 | Finance & fitness       | Bank accounts (Enable Banking, Lunch Flow, Plaid), Coinbase, Strava                                                                           |
 | Omnesis itself          | Your notes to Omnesis, agent conversations, OpenClaw and Hermes transcripts                                                                   |
@@ -126,14 +126,14 @@ omnesis sql "SELECT * FROM strava_activities LIMIT 5"
 
 **External agents** reach Omnesis through one MCP endpoint, `/mcp`, with OAuth. You approve each connection and choose its access level: **Answer**, where the Omnesis agent answers and a privacy reviewer checks the answer before it is released, **Direct**, raw read-only tools with no review, and **Notes**, which saves a note without granting any read access. Claude Code, Codex, Antigravity, OpenClaw and Hermes run on your machines and can use a private HTTPS address. This repository is also a plugin marketplace: the Claude Code plugin in `plugins/omnesis-claude` sets up the connection and teaches Claude how to use it, and the portable plugin in `plugins/omnesis` carries the same guidance for Codex and ChatGPT. ChatGPT and Claude's custom connectors connect from their providers' servers, so they need a public address, which [Tailscale Funnel](https://omnesis.dev/docs/connect#tailscale-funnel) provides without a domain of your own. See [Agents & MCP](https://omnesis.dev/docs/connect).
 
-**Mobile apps.** The iOS app is available through one external [TestFlight](https://testflight.apple.com/join/KpMV6HTy) group, which Apple limits to 10,000 testers. The Android app is in closed testing on Google Play: join the [tester group](https://groups.google.com/g/omnesis-alpha-testers), then [opt in](https://play.google.com/apps/testing/dev.omnesis.android) with the same Google account to install it. The Google Play app leaves out the Call Log source; build the app yourself from `android/` to include it. Both apps search, run the agent, capture notes by voice, and push on-device data such as health and photos to your gateway. See [Mobile apps](https://omnesis.dev/docs/apps).
+**Mobile apps.** Choose the stable iOS app from the [App Store](https://apps.apple.com/app/id6766870157) or the beta through [TestFlight](https://testflight.apple.com/join/KpMV6HTy) (limited to 10,000 testers). The Android app is in closed testing on Google Play: join the [tester group](https://groups.google.com/g/omnesis-alpha-testers), then [opt in](https://play.google.com/apps/testing/dev.omnesis.android) with the same Google account to install it. The Google Play app leaves out the Call Log source; build the app yourself from `android/` to include it. Both apps search, run the agent, capture notes by voice, and push on-device data such as health and photos to your gateway. See [Mobile apps](https://omnesis.dev/docs/apps).
 
 **The browser extension** captures the readable text of pages you read. Its token can add pages but never read your data. Install it from the [Chrome Web Store](https://chromewebstore.google.com/detail/omnesis-browser-capture/akojepkcdbncipjdonhnnfmjacknplmn); it needs a browser-trusted certificate for the gateway. See [Setup → Browser extension](https://omnesis.dev/docs/setup#browser-extension).
 
 ## Privacy
 
 - **Your data stays on machines you own.** Documents, the search index, analytics and agent conversations live in the gateway's config directory. Encryption at rest uses a root key held in your OS keyring or sealed by a passphrase. See [Security](https://omnesis.dev/docs/security).
-- **What leaves your machines is listed, and each item is your choice:** your sources' own services, a daily release check that carries no identifier (switch it off with `omnesis config set /releaseCheck false`), content-free phone wake-ups, and any remote model you choose. See [What leaves your machines](https://omnesis.dev/docs/#outbound-connections).
+- **What leaves your machines is listed, and each item is your choice:** your sources' own services, a daily release check that carries no identifier (switch it off with `omnesis config set /releaseCheck false`), minimal daily installation telemetry enabled by default, content-free phone wake-ups, and any remote model you choose. Installation telemetry shares only version, public commit, OS, CPU architecture and a monthly rotating identifier; disable it with `omnesis config set /telemetry/enabled false` or `OMNESIS_TELEMETRY=off`. See [Installation telemetry](TELEMETRY.md) and [What leaves your machines](https://omnesis.dev/docs/#outbound-connections).
 - **Every client is a device with its own scoped token**, and every external agent is a connection you approved with an access level you chose. Revoking either takes effect at once.
 
 **Use at your own risk.** You are responsible for securing the environment where you

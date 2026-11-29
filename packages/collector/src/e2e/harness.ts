@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 Adrien Conrath
 
+import { ownedProcessCleanupReceipt } from "@omnesis/core";
+
 /**
  * E2E test harness: starts a real gateway subprocess + collector in-process
  * with injected mock providers. Tests communicate via direct harness method
@@ -15,15 +17,22 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync } from "nod
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { createServer, type AddressInfo } from "node:net";
-import { spawn, type ChildProcess } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
 import { parseSourceKey, websocketAuthProtocol } from "@omnesis/core";
 import { SourceId } from "@omnesis/types";
 import { GatewayWsClient, HttpGatewayClient } from "@omnesis/gateway-client";
 import { SyncEngine } from "../sync-engine.js";
 import { SourceManager } from "../source-manager.js";
 import { e2eGatewayEnv, e2eTsxCommand, gatewayBootBudgetMs } from "./gateway-env.js";
-import { gatewayFetch, gatewayJson, type GatewayEndpoint } from "./gateway-request.js";
+import { handleHarnessCommand } from "./harness-commands.js";
+import {
+  gatewayFetch,
+  gatewayJson,
+  gatewayLogTail,
+  type GatewayEndpoint,
+} from "./gateway-request.js";
 import { killSubprocessGroup, registerSubprocessGroup } from "./subprocess-reaper.js";
+import { spawnE2ESubprocess, e2eApplicationStatus } from "./e2e-owned-process.js";
 import {
   MockSource,
   createMockProvider,
@@ -55,6 +64,10 @@ async function getFreePort(): Promise<number> {
 }
 
 export interface HarnessOptions {
+  /** Explicit environment for an isolated gateway under test. Fixed state paths win. */
+  extraGatewayEnv?: NodeJS.ProcessEnv;
+  /** Route collector and assertion traffic through a test transport after gateway boot. */
+  gatewayTransport?: (directUrl: string) => Promise<string>;
   /** Sync interval override (default: very high so tests control sync manually) */
   syncInterval?: string;
   /** Additional config to merge */
@@ -81,6 +94,8 @@ export class E2EHarness {
   private dbPath: string;
   private configPath: string;
   private gatewayProcess: ChildProcess | null = null;
+  private gatewayCleanupUnconfirmed = false;
+  private gatewayCleanupFailure: unknown;
   private engine: SyncEngine | null = null;
   private manager: SourceManager | null = null;
   private gateway: HttpGatewayClient | null = null;
@@ -151,6 +166,8 @@ export class E2EHarness {
 
     // 1. Start gateway subprocess
     await this.startGateway();
+    if (this.options.gatewayTransport)
+      this.gatewayUrl = await this.options.gatewayTransport(this.gatewayUrl);
 
     // 2. Pair the in-process collector and use its device token for collector
     // traffic. `apiKey` remains the bootstrap-admin credential used by test
@@ -209,10 +226,10 @@ export class E2EHarness {
         hostableSourceTypes: this.descriptors.map((descriptor) => descriptor.id),
       },
     });
-    this.collectorWs.onCommand(async (command) => {
-      if (command.type === "sources.snapshot") return { ok: true, applied: true };
-      throw new Error(`Unsupported synthetic harness command: ${command.type}`);
-    });
+    const commandEngine = this.engine;
+    this.collectorWs.onCommand((command) =>
+      Promise.resolve(handleHarnessCommand(commandEngine, command)),
+    );
     this.collectorWs.connect();
     await this.waitForDeviceOnline(collector.deviceId);
 
@@ -411,6 +428,20 @@ export class E2EHarness {
   }
 
   /**
+   * Stops the gateway process and starts it again on the same port, database and
+   * config directory, as a reboot or an update would. The in-process collector's
+   * WebSocket is closed and not reopened; HTTP calls work as before. `whileStopped`
+   * runs between the two, while nothing answers on the gateway's port.
+   */
+  async restartGateway(whileStopped?: () => Promise<void>): Promise<void> {
+    this.collectorWs?.disconnect();
+    this.collectorWs = null;
+    await this.killGatewaySubprocess();
+    await whileStopped?.();
+    await this.startGateway();
+  }
+
+  /**
    * Tear down: kill gateway, stop engine, clean up.
    */
   async destroy(): Promise<void> {
@@ -471,8 +502,10 @@ export class E2EHarness {
   }
 
   private async startGateway(): Promise<void> {
+    if (this.gatewayCleanupUnconfirmed) throw this.gatewayCleanupFailure;
     const env = {
       ...e2eGatewayEnv(),
+      ...this.options.extraGatewayEnv,
       OMNESIS_DB_PATH: this.dbPath,
       OMNESIS_GATEWAY_PORT: String(this.gatewayPort),
       OMNESIS_CONFIG_DIR: this.configDir,
@@ -495,26 +528,38 @@ export class E2EHarness {
     // to the port — the next fork's harness would then see
     // `/health` from the zombie and authenticate its freshly minted
     // bootstrap token against the wrong DB (→ 401 storm).
+    const startTime = Date.now();
+    const timeout = gatewayBootBudgetMs();
     const gatewayCommand = e2eTsxCommand("packages/gateway/src/index.ts");
-    this.gatewayProcess = spawn(gatewayCommand.command, gatewayCommand.args, {
-      env,
-      cwd: join(import.meta.dirname, "../../../.."), // monorepo root
-      stdio: ["ignore", "ignore", "ignore"],
-      detached: true,
-    });
+    try {
+      this.gatewayProcess = spawnE2ESubprocess(gatewayCommand.command, gatewayCommand.args, {
+        env,
+        cwd: join(import.meta.dirname, "../../../.."), // monorepo root
+        stdio: ["ignore", "ignore", "ignore"],
+        detached: true,
+      });
+    } catch (error) {
+      if (ownedProcessCleanupReceipt(error) !== undefined) {
+        this.gatewayCleanupUnconfirmed = true;
+        this.gatewayCleanupFailure = error;
+      }
+      throw error;
+    }
     // Reap this detached group even if the runner dies before stop() runs
     // (e.g. `timeout` SIGTERMs the e2e run) — otherwise the gateway orphans.
-    registerSubprocessGroup(this.gatewayProcess);
+    await registerSubprocessGroup(this.gatewayProcess);
 
     // Wait for gateway to be ready AND for the token we read to be
     // accepted by it. Just hitting `/health` isn't enough — a stale
     // gateway from a previous fork could be answering on the same port
     // with a different DB. The `/whoami` round-trip with our token
     // proves we're talking to the right one.
-    const startTime = Date.now();
-    const timeout = gatewayBootBudgetMs();
     const tokenPath = join(this.configDir, "token");
     while (Date.now() - startTime < timeout) {
+      if (this.gatewayProcess) {
+        const status = e2eApplicationStatus(this.gatewayProcess);
+        if (status.exitCode !== null || status.signalCode !== null) break;
+      }
       try {
         const health = await fetch(`${this.gatewayUrl}/health`);
         if (!health.ok) {
@@ -544,12 +589,23 @@ export class E2EHarness {
       }
       await new Promise((r) => setTimeout(r, 100));
     }
-    throw new Error(`Gateway did not start (or auth) within ${timeout}ms`);
+    throw new Error(
+      `Gateway did not start (or auth) within ${timeout}ms${gatewayLogTail(join(this.tempDir, "gateway.log"))}`,
+    );
   }
 
   private async killGatewaySubprocess(): Promise<void> {
+    if (this.gatewayCleanupUnconfirmed) throw this.gatewayCleanupFailure;
     const proc = this.gatewayProcess;
     if (!proc) return;
-    await killSubprocessGroup(proc);
+    try {
+      await killSubprocessGroup(proc);
+    } catch (error) {
+      if (ownedProcessCleanupReceipt(error) !== undefined) {
+        this.gatewayCleanupUnconfirmed = true;
+        this.gatewayCleanupFailure = error;
+      }
+      throw error;
+    }
   }
 }

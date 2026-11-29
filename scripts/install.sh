@@ -9,7 +9,8 @@
 # What it does, in order:
 #   1. Detect OS/arch (macOS + Linux; everything else gets an honest refusal).
 #   2. Ensure Node >= 24; source builds need >=24.16 <25 or >=26.1.
-#      Uses Homebrew on macOS or NodeSource via apt/dnf on Linux.
+#      Uses Homebrew on macOS, NodeSource via apt/dnf on Linux, or the
+#      distro's own Node 24 LTS package via pacman on Arch Linux.
 #   3. Install the `omnesis` CLI from the newest stable source tag. `--method
 #      package` installs the published npm package instead, and `--method auto`
 #      prefers the package when the registry serves it.
@@ -796,6 +797,13 @@ apt_get() {
   run_privileged env DEBIAN_FRONTEND=noninteractive apt-get "$@"
 }
 
+# Arch Linux and Arch Linux ARM. No -y: refreshing the package databases
+# without a full upgrade is a partial upgrade, which Arch does not support.
+# A stale database makes the install fail, and the message says to upgrade.
+pacman_install() {
+  run_privileged pacman -S --needed --noconfirm "$@"
+}
+
 configure_network_budget() {
   GIT_HTTP_LOW_SPEED_LIMIT="${GIT_HTTP_LOW_SPEED_LIMIT:-1}"
   GIT_HTTP_LOW_SPEED_TIME="${GIT_HTTP_LOW_SPEED_TIME:-$NETWORK_TIMEOUT_SECONDS}"
@@ -831,6 +839,9 @@ ensure_git() {
   elif command -v dnf >/dev/null 2>&1; then
     info "Installing git (dnf)..."
     set -x; run_privileged dnf install -y git; set +x
+  elif command -v pacman >/dev/null 2>&1; then
+    info "Installing git (pacman)..."
+    set -x; pacman_install git || { set +x; fail "Could not install git. Run 'sudo pacman -Syu git' and re-run."; }; set +x
   else
     fail "git is required. Install it for your distro and re-run."
   fi
@@ -858,6 +869,10 @@ ensure_source_build_tools() {
     info "Installing source build tools (dnf)..."
     run_privileged dnf install -y gcc-c++ make python3 || \
       fail "Could not install C/C++ compilers, make, and Python 3. Install them for your distro and re-run."
+  elif command -v pacman >/dev/null 2>&1; then
+    info "Installing source build tools (pacman)..."
+    pacman_install base-devel python || \
+      fail "Could not install base-devel and Python 3. Run 'sudo pacman -Syu base-devel python' and re-run."
   else
     fail "A source build needs make, C/C++ compilers, and Python 3. Install them for your distro and re-run."
   fi
@@ -946,6 +961,10 @@ ensure_node() {
       info "Installing Node 24 via NodeSource (dnf)... commands shown as they run"
       run_nodesource_setup https://rpm.nodesource.com/setup_24.x
       set -x; run_privileged dnf install -y nodejs; set +x
+    elif command -v pacman >/dev/null 2>&1; then
+      # Arch packages Node 24 LTS itself; NodeSource has no pacman repository.
+      info "Installing Node 24 LTS (pacman)... commands shown as they run"
+      set -x; pacman_install nodejs-lts-krypton npm || { set +x; fail "Could not install Node 24 (nodejs-lts-krypton). Run 'sudo pacman -Syu nodejs-lts-krypton npm' (it replaces an older nodejs package) and re-run."; }; set +x
     else
       fail "Node $NODE_INSTALL_RANGE is required. Install it for your distro (https://nodejs.org) and re-run. (Immutable/declarative distros: add nodejs_24 to your system config.)"
     fi
@@ -1023,9 +1042,8 @@ usable_memory_mb() {
 # memory it believes it has and settles near 2 GB on a small or containerized
 # host — not enough for `tsc --build` across every project reference, which
 # then dies with a heap OOM on a machine that had memory to spare. Claim half
-# of what this machine can really use instead, never less than the 3 GB the
-# build needs to finish, and never override a value the operator set
-# themselves.
+# of what this machine can really use instead, never less than 3 GB, and never
+# override a value the operator set themselves.
 #
 # This is the shell copy of the policy the managed updater applies to its own
 # builds (packages/cli/src/update/build-heap.ts); a test runs the arithmetic
@@ -1039,9 +1057,10 @@ build_node_options() {
   case "$BUILD_MEM_MB" in ''|*[!0-9]*) printf '%s' "${NODE_OPTIONS:-}"; return 0 ;; esac
   BUILD_HEAP_MB=$((BUILD_MEM_MB / 2))
   [ "$BUILD_HEAP_MB" -le 8192 ] || BUILD_HEAP_MB=8192
-  # The build does not finish with less, so a smaller machine still gets this
-  # much and lets the OS page; require_source_build_memory refuses a machine
-  # too small even for that before anything is installed.
+  # A smaller machine still gets this much and lets the OS page. With this heap
+  # the build compiles one project per process (scripts/build-projects.mjs),
+  # and the largest project peaks well inside it. require_source_build_memory
+  # refuses a machine too small even for that before anything is installed.
   [ "$BUILD_HEAP_MB" -ge 3072 ] || BUILD_HEAP_MB=3072
   printf '%s' "${NODE_OPTIONS:+$NODE_OPTIONS }--max-old-space-size=$BUILD_HEAP_MB"
 }
@@ -1374,6 +1393,16 @@ try {
 ' "$1"
 }
 
+# ffmpeg-static fetches its binary in an install script. It is an optional
+# dependency, so when that download fails npm removes it and exits 0, and every
+# voice note then fails to decode. The rest of the install is fine, so this says
+# so rather than stopping. $1 is the tree that was installed.
+warn_if_ffmpeg_missing() {
+  if [ "$CLIENT_ONLY" = 1 ] || [ "$COLLECTOR" = 1 ]; then return 0; fi
+  [ -n "$(find "$1" -type f -path '*/node_modules/ffmpeg-static/package.json' -print -quit 2>/dev/null)" ] && return 0
+  warn "ffmpeg's download failed during this install, so voice notes can't be transcribed on this machine yet. Everything else works. To fetch it, run the installer again: curl -fsSL https://omnesis.dev/install.sh | sh"
+}
+
 install_package() {
   ensure_writable_prefix
   PACKAGE_PREFIX="$(npm prefix -g)"
@@ -1436,6 +1465,7 @@ install_package() {
   PACKAGE_INSTALLED_VERSION="$("$OMNESIS_BIN" --version 2>/dev/null || true)"
   [ "$PACKAGE_INSTALLED_VERSION" = "$PACKAGE_EXPECTED_VERSION" ] || \
     fail "The package registry resolved $PACKAGE_EXPECTED_VERSION, but $OMNESIS_BIN reports ${PACKAGE_INSTALLED_VERSION:-(no version)}. The source launcher was left unchanged."
+  warn_if_ffmpeg_missing "$PACKAGE_PREFIX/lib/node_modules/$CLI_PKG"
   if [ "$SOURCE_WRAPPER_UNSAFE" = 1 ] && installed_package_wrapper_is_owned; then
     SOURCE_WRAPPER_UNSAFE=0
     PACKAGE_WRAPPER_MANAGED=1
@@ -1900,6 +1930,36 @@ NPM_TRUST_EOF
 EOF
 }
 
+# The current source launcher's way for a daemon to finish a rollback; kept
+# byte-identical to packages/cli/src/update/source-launcher.ts.
+render_source_daemon_recovery() {
+  cat <<'EOF'
+# A daemon its service manager starts cannot run 'omnesis update', and exiting
+# on every start leaves the machine down until someone does. When an update
+# left its record unfinished and nothing holds the update lock, such a daemon
+# finishes the rollback itself: the last completed commit, its dependencies and
+# its build, then the record, and it starts on the release it ran before. A
+# recovery that fails is tried again no sooner than 15 minutes later, so a
+# service that restarts every few seconds does not reinstall every few seconds.
+UPDATE_DAEMON_RECOVERY=0
+UPDATE_RECOVERY_MARKER="$RUNTIME_CONFIG_DIR/update-recovery-attempt"
+daemon_recovery() {
+  case "${1:-} ${2:-}" in
+    "gateway serve"|"collector run") ;;
+    *) return 1 ;;
+  esac
+  if [ "$UPDATE_PHASE" != "applying" ] && [ "$UPDATE_PHASE" != "rolling-back" ]; then return 1; fi
+  if [ -n "$(find "$UPDATE_RECOVERY_MARKER" -mmin -15 2>/dev/null)" ]; then
+    printf '%s\n' "Restoring the last completed release was attempted less than 15 minutes ago and did not finish. It is tried again when this service starts after that." >&2
+    return 1
+  fi
+  : > "$UPDATE_RECOVERY_MARKER" || return 1
+  UPDATE_DAEMON_RECOVERY=1
+  printf '%s\n' "A source update did not finish. Restoring the last completed release before starting..." >&2
+}
+EOF
+}
+
 render_source_wrapper() {
   SOURCE_ROOT="$1"
   SOURCE_DEPENDENCY_KIND=f
@@ -1910,6 +1970,14 @@ render_source_wrapper() {
   NPM_TRUST_RUN='with_npm_trust '
   NPM_TRUST_FUNCTION="$(render_source_npm_trust)
 "
+  # Only the current launcher lets a daemon finish a rollback; see daemon_recovery.
+  UPDATE_REFUSAL_GUARD='[ "${1:-}" != "update" ] && ! daemon_recovery "$@"'
+  DAEMON_RECOVERY_FUNCTION="$(render_source_daemon_recovery)
+"
+  SOURCE_RUNTIME_AUTHORITY='# Only an installed source launcher grants production runtime authority.
+OMNESIS_RUNTIME_MODE="${OMNESIS_RUNTIME_MODE-production}"
+export OMNESIS_RUNTIME_MODE
+'
   case "${2:-current}" in
     current) ;;
     legacy)
@@ -1918,6 +1986,9 @@ render_source_wrapper() {
       SOURCE_CLI_COMMAND='"$SOURCE_ROOT/node_modules/.bin/tsx"'
       NPM_TRUST_RUN=""
       NPM_TRUST_FUNCTION=""
+      UPDATE_REFUSAL_GUARD='[ "${1:-}" != "update" ]'
+      DAEMON_RECOVERY_FUNCTION=""
+      SOURCE_RUNTIME_AUTHORITY=""
       ;;
     *) return 1 ;;
   esac
@@ -1943,7 +2014,7 @@ case "\$(node --version 2>/dev/null)" in
     done
     ;;
 esac
-RUNTIME_CONFIG_DIR="\${OMNESIS_CONFIG_DIR:-\$DEFAULT_CONFIG_DIR}"
+${SOURCE_RUNTIME_AUTHORITY}RUNTIME_CONFIG_DIR="\${OMNESIS_CONFIG_DIR:-\$DEFAULT_CONFIG_DIR}"
 UPDATE_LOCK_ACQUIRED=0
 UPDATE_LOCK_HANDOFF=0
 UPDATE_LOCK_HEARTBEAT_PID=""
@@ -2075,9 +2146,9 @@ install_source_dependencies() {
   prepare_node_gyp_headers "\$SOURCE_ROOT"
   ( cd "\$SOURCE_ROOT" && ${NPM_TRUST_RUN}npm ci )
 }
-read_update_phase
+${DAEMON_RECOVERY_FUNCTION}read_update_phase
 if update_unfinished; then
-  if [ "\${1:-}" != "update" ]; then
+  if $UPDATE_REFUSAL_GUARD; then
     printf '%s\n' "A source update did not finish. Run 'omnesis update' before starting another command." >&2
     printf '%s\n' "If its build was killed for lack of memory, first stop the collector and gateway (systemctl --user stop omnesis-collector omnesis-gateway on Linux, launchctl bootout on macOS)." >&2
     exit 1
@@ -2116,6 +2187,13 @@ EOF
 # Import the loader in the daemon itself: the tsx CLI parent force-kills a
 # slow signal handler before the daemon's graceful shutdown can complete.
 SOURCE_LOADER_URL="$(node -e 'process.stdout.write(require("node:url").pathToFileURL(process.argv[1]).href)' "$SOURCE_ROOT/node_modules/tsx/dist/loader.mjs")" || exit 1
+if [ "$UPDATE_DAEMON_RECOVERY" = "1" ]; then
+  node --import "$SOURCE_LOADER_URL" "$SOURCE_ROOT/packages/cli/src/index.ts" update finish-rollback >&2 || {
+    printf '%s\n' "Could not restore the last completed release. Run 'omnesis update' on this machine; this service tries again in 15 minutes." >&2
+    exit 1
+  }
+  rm -f "$UPDATE_RECOVERY_MARKER"
+fi
 SOURCE_LOADER_EOF
   fi
   cat <<EOF
@@ -2918,6 +2996,7 @@ install_source() {
   fi
   [ "$BUILD_STATUS" = 0 ] || \
     source_step_failed "$BUILD_STATUS" "The build" "The build failed — its error is above. Its dependencies were reinstalled from scratch first, so this is the code or this machine, not a half-finished earlier run. Fix the error above and re-run; it continues from the checkout it already made."
+  warn_if_ffmpeg_missing "$SOURCE_DIR/node_modules"
   SOURCE_ROOT="$(cd "$SOURCE_DIR" && pwd -P)"
   SOURCE_COMMIT="$(git -C "$SOURCE_DIR" rev-parse HEAD)"
   write_source_wrapper "$SOURCE_ROOT" installed
@@ -5686,6 +5765,11 @@ DOCKER_COMPOSE_MIN="2.24.0"
 DOCKER_PULL_ATTEMPTS="${OMNESIS_DOCKER_PULL_ATTEMPTS:-3}"
 DOCKER_PULL_RETRY_SECONDS="${OMNESIS_DOCKER_PULL_RETRY_SECONDS:-5}"
 
+# The same for one read of the registry while choosing the release (5s, 10s,
+# then 15s by default).
+DOCKER_REGISTRY_ATTEMPTS="${OMNESIS_DOCKER_REGISTRY_ATTEMPTS:-4}"
+DOCKER_REGISTRY_RETRY_SECONDS="${OMNESIS_DOCKER_REGISTRY_RETRY_SECONDS:-5}"
+
 # Docker Desktop installed for one user, and OrbStack, leave the CLI off the
 # default PATH and add its directory from ~/.zprofile, which a terminal opened
 # before the install has not read; and a shell that is not a login shell (ssh
@@ -5800,6 +5884,12 @@ docker_validate_values() {
   esac
   case "$DOCKER_PULL_RETRY_SECONDS" in
     ''|*[!0-9]*) fail "OMNESIS_DOCKER_PULL_RETRY_SECONDS must be a whole number of seconds; this run has '$DOCKER_PULL_RETRY_SECONDS'." ;;
+  esac
+  case "$DOCKER_REGISTRY_ATTEMPTS" in
+    ''|*[!0-9]*|0*) fail "OMNESIS_DOCKER_REGISTRY_ATTEMPTS must be a whole number of at least 1; this run has '$DOCKER_REGISTRY_ATTEMPTS'." ;;
+  esac
+  case "$DOCKER_REGISTRY_RETRY_SECONDS" in
+    ''|*[!0-9]*) fail "OMNESIS_DOCKER_REGISTRY_RETRY_SECONDS must be a whole number of seconds; this run has '$DOCKER_REGISTRY_RETRY_SECONDS'." ;;
   esac
   case "$CONFIG_DIR" in
     /*) ;;
@@ -5952,7 +6042,38 @@ $REGISTRY_AUTH_RETRY"
 }
 
 docker_registry_failure() {
-  fail "Could not resolve the newest release from $IMAGE_REPO/$REGISTRY_IMAGE. Check the registry or network connection and confirm it lists a stable X.Y.Z tag, or skip discovery with --version X.Y.Z."
+  REGISTRY_FAILURE_REASON=""
+  [ -z "${REGISTRY_FAILURE_DETAIL:-}" ] || REGISTRY_FAILURE_REASON=" (last error: $REGISTRY_FAILURE_DETAIL)"
+  fail "Could not resolve the newest release from $IMAGE_REPO/$REGISTRY_IMAGE$REGISTRY_FAILURE_REASON. Check the registry or network connection and confirm it lists a stable X.Y.Z tag, or skip discovery with --version X.Y.Z."
+}
+
+# One read of the registry, with curl's arguments in "$@". No answer, or an
+# answer that only says the registry is busy or failing, is tried again: a single
+# network hiccup should not end an install. Any other answer is the caller's to
+# judge, and a size limit or a refused certificate would fail the same way next
+# time, so neither waits. The status lands in REGISTRY_CURL_STATUS.
+docker_registry_curl() {
+  REGISTRY_ATTEMPT=1
+  while :; do
+    REGISTRY_CURL_EXIT=0
+    REGISTRY_CURL_STATUS="$(curl -sS --max-time 10 "$@" -w '%{http_code}' 2>"$REGISTRY_TMP_DIR/curl-error")" || REGISTRY_CURL_EXIT=$?
+    if [ "$REGISTRY_CURL_EXIT" = 0 ]; then
+      case "$REGISTRY_CURL_STATUS" in
+        200) REGISTRY_FAILURE_DETAIL=""; return 0 ;;
+        408|425|429|5[0-9][0-9]) REGISTRY_FAILURE_DETAIL="HTTP $REGISTRY_CURL_STATUS" ;;
+        *) REGISTRY_FAILURE_DETAIL="HTTP $REGISTRY_CURL_STATUS"; return 0 ;;
+      esac
+    else
+      REGISTRY_FAILURE_DETAIL="$(tr -d '\r' < "$REGISTRY_TMP_DIR/curl-error" | tail -n 1)"
+      [ -n "$REGISTRY_FAILURE_DETAIL" ] || REGISTRY_FAILURE_DETAIL="curl exit code $REGISTRY_CURL_EXIT"
+      case "$REGISTRY_CURL_EXIT" in 60|63) docker_registry_failure ;; esac
+    fi
+    [ "$REGISTRY_ATTEMPT" -lt "$DOCKER_REGISTRY_ATTEMPTS" ] || docker_registry_failure
+    REGISTRY_RETRY_WAIT=$((REGISTRY_ATTEMPT * DOCKER_REGISTRY_RETRY_SECONDS))
+    warn "Reading the registry failed ($REGISTRY_FAILURE_DETAIL; attempt $REGISTRY_ATTEMPT of $DOCKER_REGISTRY_ATTEMPTS); retrying in ${REGISTRY_RETRY_WAIT}s."
+    sleep "$REGISTRY_RETRY_WAIT"
+    REGISTRY_ATTEMPT=$((REGISTRY_ATTEMPT + 1))
+  done
 }
 
 docker_registry_request() {
@@ -5961,10 +6082,11 @@ docker_registry_request() {
   : > "$REGISTRY_TMP_DIR/headers"
   : > "$REGISTRY_TMP_DIR/body"
   if [ -n "$REGISTRY_TOKEN" ]; then
-    if ! REGISTRY_STATUS="$(curl -sS --max-time 10 --max-filesize 1048576 --config "$REGISTRY_TMP_DIR/curl-auth" -D "$REGISTRY_TMP_DIR/headers" -o "$REGISTRY_TMP_DIR/body" -w '%{http_code}' "$REGISTRY_URL" 2>/dev/null)"; then docker_registry_failure; fi
-  elif ! REGISTRY_STATUS="$(curl -sS --max-time 10 --max-filesize 1048576 -D "$REGISTRY_TMP_DIR/headers" -o "$REGISTRY_TMP_DIR/body" -w '%{http_code}' "$REGISTRY_URL" 2>/dev/null)"; then
-    docker_registry_failure
+    docker_registry_curl --max-filesize 1048576 --config "$REGISTRY_TMP_DIR/curl-auth" -D "$REGISTRY_TMP_DIR/headers" -o "$REGISTRY_TMP_DIR/body" "$REGISTRY_URL"
+  else
+    docker_registry_curl --max-filesize 1048576 -D "$REGISTRY_TMP_DIR/headers" -o "$REGISTRY_TMP_DIR/body" "$REGISTRY_URL"
   fi
+  REGISTRY_STATUS="$REGISTRY_CURL_STATUS"
 }
 
 # Extract one quoted parameter from the leading Bearer challenge. Commas in a
@@ -6026,11 +6148,11 @@ docker_registry_token() {
   esac
   : > "$REGISTRY_TMP_DIR/token"
   if [ -n "$TOKEN_SERVICE" ]; then
-    if ! TOKEN_STATUS="$(curl -sS --max-time 10 --max-filesize 65536 --get --data-urlencode "service=$TOKEN_SERVICE" --data-urlencode "scope=repository:$REGISTRY_REPOSITORY:pull" -o "$REGISTRY_TMP_DIR/token" -w '%{http_code}' "$TOKEN_REALM" 2>/dev/null)"; then docker_registry_failure; fi
+    docker_registry_curl --max-filesize 65536 --get --data-urlencode "service=$TOKEN_SERVICE" --data-urlencode "scope=repository:$REGISTRY_REPOSITORY:pull" -o "$REGISTRY_TMP_DIR/token" "$TOKEN_REALM"
   else
-    if ! TOKEN_STATUS="$(curl -sS --max-time 10 --max-filesize 65536 --get --data-urlencode "scope=repository:$REGISTRY_REPOSITORY:pull" -o "$REGISTRY_TMP_DIR/token" -w '%{http_code}' "$TOKEN_REALM" 2>/dev/null)"; then docker_registry_failure; fi
+    docker_registry_curl --max-filesize 65536 --get --data-urlencode "scope=repository:$REGISTRY_REPOSITORY:pull" -o "$REGISTRY_TMP_DIR/token" "$TOKEN_REALM"
   fi
-  case "$TOKEN_STATUS" in 401|403) docker_registry_auth_failure ;; 200) ;; *) docker_registry_failure ;; esac
+  case "$REGISTRY_CURL_STATUS" in 401|403) docker_registry_auth_failure ;; 200) ;; *) docker_registry_failure ;; esac
   REGISTRY_TOKEN="$(tr -d '\r\n' < "$REGISTRY_TMP_DIR/token" | sed -n 's/.*"token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)"
   [ -n "$REGISTRY_TOKEN" ] || REGISTRY_TOKEN="$(tr -d '\r\n' < "$REGISTRY_TMP_DIR/token" | sed -n 's/.*"access_token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)"
   case "$REGISTRY_TOKEN" in ''|*[!A-Za-z0-9._~+/=-]*) docker_registry_failure ;; esac
@@ -6300,6 +6422,10 @@ docker_require_writable_dirs() {
 docker_prepare_dirs() {
   mkdir -p "$CONFIG_DIR"
   chmod 700 "$CONFIG_DIR" 2>/dev/null || true
+  if [ "$COLLECTOR" = 0 ]; then
+    record_telemetry_notice
+    docker_own_path "$CONFIG_DIR/telemetry-notice-v1"
+  fi
   if [ "$COLLECTOR" = 1 ]; then
     mkdir -p "$CONFIG_DIR/collector"
     chmod 700 "$CONFIG_DIR/collector" 2>/dev/null || true
@@ -6445,6 +6571,8 @@ docker_compose_gateway_service() {
   [ "$DOCKER_COMBINED" = 0 ] || docker_compose_shared_folders
   printf '    environment:\n'
   printf '      - OMNESIS_CONFIG_DIR=%s\n' "$CONFIG_DIR"
+  printf '      - OMNESIS_RUNTIME_MODE=${OMNESIS_RUNTIME_MODE:-production}\n'
+  printf '      - OMNESIS_TELEMETRY=${OMNESIS_TELEMETRY:-on}\n'
   printf '      - OMNESIS_LOG_LEVEL=%s\n' "$LOG_LEVEL"
   docker_compose_host_home
   [ "$DOCKER_NETWORK" != host ] || printf '      - OMNESIS_OAUTH_CALLBACK_HOST=127.0.0.1\n'
@@ -9665,6 +9793,35 @@ parse_args() {
   done
 }
 
+print_telemetry_notice() {
+  [ "$CLIENT_ONLY" = 0 ] || return 0
+  info "Omnesis includes minimal installation telemetry, enabled by default."
+  info "Once a day it shares the gateway version, public Git commit (or custom), OS,"
+  info "CPU architecture and a random identifier derived locally that rotates monthly."
+  info "No personal content, connected accounts or conversations are collected."
+  info "Disable at any time: omnesis config set /telemetry/enabled false"
+  info "or set OMNESIS_TELEMETRY=off in the gateway environment before starting it."
+  info "Details: https://github.com/omnesis-dev/Omnesis/blob/main/TELEMETRY.md"
+  echo ""
+}
+
+record_telemetry_notice() {
+  # This records installer disclosure, independently of the portal's acknowledgement.
+  # Failure leaves reporting waiting for the portal; installation still works.
+  [ "$CLIENT_ONLY" = 0 ] || return 0
+  ( umask 077; mkdir -p "$CONFIG_DIR" && touch "$CONFIG_DIR/telemetry-notice-v1" ) || \
+    warn "Telemetry notice could not be recorded; reporting will wait for the portal."
+  TELEMETRY_ENV_NORMALIZED=$(printf '%s' "${OMNESIS_TELEMETRY:-}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
+  case "$TELEMETRY_ENV_NORMALIZED" in
+    off|false|0|no) set_env OMNESIS_TELEMETRY off ;;
+  esac
+  # A fixture's service manager starts with a fresh environment. Retain its
+  # explicit isolation identity even if a test later enables the preference.
+  if [ "${OMNESIS_TEST_INSTANCE:-}" = 1 ]; then
+    set_env OMNESIS_TEST_INSTANCE 1
+  fi
+}
+
 main() {
   # Internal: the Docker launcher for a compose file and service, on stdout,
   # with nothing else done. The updater image runs this to refresh an older
@@ -9835,6 +9992,7 @@ main() {
   printf ''"$C_BOLD"'Omnesis installer'"$C_RESET"' — fully local, fully private.\n'
   echo ""
   detect_platform
+  print_telemetry_notice
   plan_beside_docker
   note_registered_services
   plan_existing_update
@@ -9861,6 +10019,7 @@ main() {
     return 0
   fi
   if [ "$UPDATE_EXISTING" = 1 ]; then
+    record_telemetry_notice
     update_existing_install
     return 0
   fi
@@ -9963,6 +10122,7 @@ main() {
   fi
   setup_keyring_init
   setup_keyring_migrate
+  record_telemetry_notice
   start_services
   PACKAGE_SERVICE_REBOUND=1
   if [ "$WANT_SERVICE" = 1 ] && { ! restart_package_service_for_wrapper gateway ||

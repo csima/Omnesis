@@ -326,7 +326,19 @@ export function missingHostedWriteScopes(granted: readonly Scope[], kind: Device
   )
     return [];
   if (held.has(SCOPE_WRITE_ALL)) return [];
-  return DEVICE_HOSTED_SOURCE_TYPES[kind].map(writeScope).filter((s) => !held.has(s));
+  const hosted = DEVICE_HOSTED_SOURCE_TYPES[kind].map(writeScope);
+  // A credential holding nothing but writes to sources another device kind
+  // hosts was issued for those alone, such as a phone's `write:web` for its
+  // browser extension. Repair restores the grant this kind's own table gives;
+  // it never widens a credential issued for another kind's sources.
+  const hostedElsewhere = new Set(
+    DEVICE_KINDS.filter((other) => other !== kind).flatMap((other) =>
+      DEVICE_HOSTED_SOURCE_TYPES[other].map(writeScope),
+    ),
+  );
+  if (granted.length > 0 && granted.every((s) => !hosted.includes(s) && hostedElsewhere.has(s)))
+    return [];
+  return hosted.filter((s) => !held.has(s));
 }
 
 /** Classification of a scope for permission checks. */
@@ -462,13 +474,36 @@ export function hasPerDeviceCursor(mode: MultiDeviceMode): boolean {
 }
 
 /**
+ * The two ways a source is resynced. `in-place` deletes nothing: the source
+ * is read again from the start and each item updates the record it already
+ * has, so record ids, the owner's individual deletions and search all carry
+ * on. `from-scratch` deletes what the source ingested, including the record
+ * of those individual deletions, and imports everything again.
+ */
+export const RESYNC_MODES = ["in-place", "from-scratch"] as const;
+export type ResyncMode = (typeof RESYNC_MODES)[number];
+
+/**
+ * The modes a resync scoped to one member of a source offers. A replicated
+ * member shares its documents with its siblings, so there is nothing of its
+ * own to delete and it can only read the source again; a partitioned member
+ * owns a stream that either mode applies to. Members that share one cursor
+ * have no resync of their own.
+ */
+export function memberResyncModes(mode: MultiDeviceMode): readonly ResyncMode[] {
+  if (mode === "partitioned") return RESYNC_MODES;
+  return mode === "replicated" ? ["in-place"] : [];
+}
+
+/**
  * How a device verifies the gateway's certificate; see `DeviceCapability.tls`.
  * `pinned-ca` pins a certificate that could also act as an issuer; an agent
  * integration reports it and still checks the exact leaf, so a renewal
  * replaces what it trusts as surely as under `pinned-leaf`. Readers treat any
  * other value as unreported.
  */
-export type DeviceTlsTrustMode = "system" | "pinned-leaf" | "pinned-ca" | "legacy";
+export type DeviceTlsTrustMode =
+  "system" | "pinned-leaf" | "pinned-leaf-strict" | "pinned-key-strict" | "pinned-ca" | "legacy";
 
 /**
  * Declared capabilities of a device. Sent in the `hello` message when
@@ -529,6 +564,10 @@ export interface DeviceCapability {
   platform?: string;
   /** Application identity used to select this phone's push transport. */
   pushAppId?: string;
+  /** Understands generic device-enrollment reminders; absent on older phones. */
+  pairingNotifications?: boolean;
+  /** Shows and decides Tailscale join requests; absent on older phones. */
+  tailscaleJoinNotifications?: boolean;
   /** BCP 47 locale captured from the operating system. */
   locale?: string;
   /** ISO 3166-1 alpha-2 default region for national-format phone numbers. */
@@ -616,7 +655,26 @@ export function isNotificationDeliveryHealth(value: string): value is Notificati
 }
 
 /** Record representing a device row. Dates serialized as numbers (unix ms). */
+export const DEVICE_ENROLLMENT_METHODS = ["automatic", "approved"] as const;
+export type DeviceEnrollmentMethod = (typeof DEVICE_ENROLLMENT_METHODS)[number];
+export type DeviceEnrollmentSignIn = "google" | "passkey";
+
+/** How a device joined by signing in. Absent for every other device. */
+export interface DeviceEnrollment {
+  method: DeviceEnrollmentMethod;
+  signIn: DeviceEnrollmentSignIn | null;
+  /**
+   * The trusted sign-in it joined with: the id `omnesis cloud trusted-sign-ins`
+   * lists for it (a passkey id, or a Google account's digest). Absent for a
+   * device that joined before it was recorded.
+   */
+  signInId?: string;
+  joinedAt: number;
+}
+
 export interface DeviceRecord {
+  /** Present only for a device that joined by signing in. */
+  enrollment?: DeviceEnrollment;
   id: DeviceId;
   name: string;
   kind: DeviceKind;

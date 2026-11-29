@@ -29,6 +29,9 @@
 
 set -euo pipefail
 
+export OMNESIS_RUNTIME_MODE=test
+export OMNESIS_TELEMETRY=off
+
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 # Preserve setup-node's selected binary (and caller tool shims).
@@ -38,6 +41,9 @@ fi
 export OMNESIS_CONFIG_DIR="${OMNESIS_CONFIG_DIR:-/tmp/omnesis-ios-e2e}"
 export OMNESIS_GATEWAY_PORT="${OMNESIS_GATEWAY_PORT:-17601}"
 export OMNESIS_SYNTH_UNIVERSE="${OMNESIS_SYNTH_UNIVERSE:-e2e-minimal}"
+# The live transport suite exercises the optional Tasks and Watches APIs.
+# Open the Lab explicitly; the synthetic-mode flag never opts into products.
+export OMNESIS_EXPERIMENTAL=1
 # Keep the gateway off the network, like every gateway the E2E suites spawn.
 # Synthetic sources inherit their real providers' hosted icons, and a descriptor
 # listing waits for each one, so third-party hosts would decide how long the
@@ -98,6 +104,14 @@ if [[ -z "$TOKEN" ]]; then
 fi
 echo "→ Gateway up. Token captured."
 
+# Opt into only the products this fixture exercises. Keep the Brain off so
+# autonomous background work cannot alter the live transport test's inputs.
+for feature in tasks watches; do
+  curl --fail --silent --show-error --cacert "$OMNESIS_CONFIG_DIR/tls/cert.pem" \
+    -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+    -X PUT --data '{"enabled":true}' "${URL}/admin/lab/$feature" >/dev/null
+done
+
 # Poll until Jane Doe resolves in the people graph. `synth-gateway.sh
 # seed_sources` returns when /admin/sources/add POSTs land, but
 # `resolveDocumentPeople` runs as a background writer-handler — the
@@ -124,7 +138,7 @@ echo "→ Running OmnesisTests/GatewayLiveE2ETests against the gateway…"
 # host-readable path. xcodebuild doesn't propagate env vars into the
 # simulator-side test runner, but the simulator inherits the macOS user's
 # filesystem access and CAN read `/tmp/*` paths. The test class
-# (GatewayLiveE2ETests.setUpWithError) reads this file and throws
+# (GatewayLiveE2ETests.setUp) reads this file and throws
 # XCTSkip if it's missing — so running xcodebuild test directly without
 # this wrapper script skips the suite cleanly.
 CONFIG_FILE=/tmp/omnesis-ios-e2e-config.json
@@ -137,9 +151,17 @@ json.dump({'gatewayURL': '$URL', 'apiToken': '$TOKEN'}, sys.stdout)
 RESULT_DIR="$(mktemp -d)"
 trap 'cleanup; rm -f "$CONFIG_FILE"; rm -rf "$RESULT_DIR"' EXIT
 
-XCODEBUILD_LOG="$RESULT_DIR/xcodebuild.log"
-live_tests() {
+# Every xcodebuild process discovers simulators afresh. On a loaded hosted
+# runner that discovery can give up with no simulators at all, even though the
+# readiness wait above saw the phone; xcodebuild then refuses the destination
+# (exit 70) before it builds or runs anything. Wait for the destination again
+# and retry that refusal once. Any other failure, or a second refusal, fails.
+LOST_DESTINATION="Unable to find a device matching the provided destination specifier"
+for attempt in 1 2; do
+  # A refused run may already have written its result bundle, and xcodebuild
+  # will not overwrite one.
   rm -rf "$RESULT_DIR/live.xcresult"
+  status=0
   xcodebuild test \
     -project Omnesis.xcodeproj \
     -scheme Omnesis \
@@ -148,26 +170,16 @@ live_tests() {
     -resultBundlePath "$RESULT_DIR/live.xcresult" \
     -only-testing:OmnesisTests/GatewayLiveE2ETests \
     -only-testing:OmnesisTests/RealtimeAudioCaptureDeviceTests \
-    2>&1 | tee "$XCODEBUILD_LOG"
-}
-
-# Xcode can drop a discovered phone from its destinations while the gateway
-# boots; xcodebuild then exits 70 before building anything. Check again right
-# before the run and, for that pre-build failure only, wait and start once more.
-# A run that built or tested is never repeated.
-node "$ROOT/scripts/ci/wait-ios-destination.mjs" "$DEST" "${PACKAGE_FLAGS[@]}"
-status=0
-live_tests || status=$?
-if [[ "$status" -eq 70 ]] &&
-  grep -q "Unable to find a device matching the provided destination specifier" "$XCODEBUILD_LOG"; then
-  echo "→ Xcode lost $DEST before building; waiting for it again…"
-  node "$ROOT/scripts/ci/wait-ios-destination.mjs" "$DEST" "${PACKAGE_FLAGS[@]}"
-  status=0
-  live_tests || status=$?
-fi
-if [[ "$status" -ne 0 ]]; then
-  exit "$status"
-fi
+    2>&1 | tee "$RESULT_DIR/xcodebuild.log" || status=$?
+  if [[ "$status" -eq 70 && "$attempt" -eq 1 ]] &&
+    grep -qF "$LOST_DESTINATION" "$RESULT_DIR/xcodebuild.log"; then
+    echo "→ Xcode lost $DEST before building; waiting for it again and retrying once…" >&2
+    node "$ROOT/scripts/ci/wait-ios-destination.mjs" "$DEST" "${PACKAGE_FLAGS[@]}"
+    continue
+  fi
+  if [[ "$status" -ne 0 ]]; then exit "$status"; fi
+  break
+done
 
 # Gateway coverage must never silently skip. Hardware probes must pass when
 # their explicit local fixture is enabled, and otherwise remain skipped.

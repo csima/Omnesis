@@ -3,9 +3,12 @@
 
 import { existsSync, unlinkSync } from "node:fs";
 import { randomUUID } from "node:crypto";
+import { join as fixtureJoin } from "node:path";
+import { tmpdir as fixtureTmpdir } from "node:os";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { serializeToolResultForModel } from "@omnesis/agent";
 import { createDatabase } from "../../db.js";
+import { createFreshTestDatabase } from "../../testing/fresh-database.js";
 import { upsertDocuments } from "../../data/repositories/DocumentRepository.js";
 import { replaceDocumentTemporalProjections } from "../temporal-projections/document-storage.js";
 import { applyExtractedDates, ensureMentionDayColumns } from "../dates/storage.js";
@@ -85,8 +88,8 @@ describe("temporal query — mention layer", () => {
   };
 
   beforeEach(() => {
-    path = `/tmp/omnesis-test-${randomUUID()}.db`;
-    db = createDatabase(path);
+    path = fixtureJoin(fixtureTmpdir(), `omnesis-test-${randomUUID()}.db`);
+    db = createFreshTestDatabase(path);
     service = new TemporalQueryService(db);
   });
 

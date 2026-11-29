@@ -3,8 +3,10 @@
 
 import { existsSync, unlinkSync } from "node:fs";
 import { randomUUID } from "node:crypto";
+import { join as fixtureJoin } from "node:path";
+import { tmpdir as fixtureTmpdir } from "node:os";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
-import { createDatabase } from "../../db.js";
+import { createFreshTestDatabase } from "../../testing/fresh-database.js";
 import {
   INTEREST_EMBED_BACKOFF_BASE_MS,
   INTEREST_EMBED_BACKOFF_MAX_MS,
@@ -48,8 +50,8 @@ let path: string;
 let db: Database.Database;
 
 beforeEach(() => {
-  path = `/tmp/omnesis-test-${randomUUID()}.db`;
-  db = createDatabase(path);
+  path = fixtureJoin(fixtureTmpdir(), `omnesis-test-${randomUUID()}.db`);
+  db = createFreshTestDatabase(path);
 });
 afterEach(() => {
   db.close();

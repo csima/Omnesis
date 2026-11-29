@@ -4,11 +4,13 @@
 package dev.omnesis.android.ui.pairing
 
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.BackHandler
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -16,6 +18,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
@@ -24,12 +27,14 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.QrCodeScanner
+import androidx.compose.material.icons.outlined.WifiOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -44,6 +49,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -71,9 +77,31 @@ fun PairingScreen(
     vm: PairingViewModel = hiltViewModel(),
 ) {
     val state by vm.state.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+    val signingIn = state.account?.phase?.let { it != AccountPairingPhase.Idle && it != AccountPairingPhase.Failed } == true
+    BackHandler(enabled = state.mode == PairingViewModel.Mode.Account && state.account?.phase == AccountPairingPhase.Pairing) { }
+    // A sign-in under way goes back to its choices, as the top bar's Cancel does.
+    BackHandler(enabled = state.mode == PairingViewModel.Mode.Account && signingIn && state.account?.phase != AccountPairingPhase.Pairing) { vm.cancelAccountSignIn() }
+    // Direct pairing and the sign-in choices both go back to the account entry.
+    BackHandler(enabled = state.account != null && !state.isPairing &&
+        (state.mode != PairingViewModel.Mode.Account || state.choosingSignIn && !signingIn)) { vm.showAccount() }
+    // The Tailscale state goes back to where the code was scanned.
+    BackHandler(enabled = state.tailnetUnreachable != null && !state.isPairing) { vm.dismissTailnetUnreachable() }
     PairingContent(
         state = state,
-        onBack = onBack,
+        onBack = {
+            val account = state.account
+            when {
+                state.tailnetUnreachable != null -> vm.dismissTailnetUnreachable()
+                account == null -> onBack()
+                // With an Omnesis account, the entry is the first step: direct pairing and the
+                // sign-in choices return to it, and a sign-in under way returns to its choices.
+                state.mode != PairingViewModel.Mode.Account -> vm.showAccount()
+                account.phase != AccountPairingPhase.Idle && account.phase != AccountPairingPhase.Failed -> vm.cancelAccountSignIn()
+                state.choosingSignIn -> vm.showAccount()
+                else -> onBack()
+            }
+        },
         onShowScanner = vm::showScanner,
         onShowManual = vm::showManualEntry,
         onQrCode = vm::pairFromQr,
@@ -84,6 +112,13 @@ fun PairingScreen(
         onPair = vm::pair,
         onCancelPending = vm::cancelPending,
         onConfirmPending = vm::confirmPending,
+        onShowSignInChoices = vm::showSignInChoices,
+        onGoogleSignIn = { vm.startGoogle(context) },
+        onPasskeySignIn = { vm.startPasskey(context) },
+        onChooseGateway = vm::chooseAccountGateway,
+        onAccountPair = vm::finishAccountPairing,
+        onOpenTailscale = { openTailscale(context) },
+        onRetryTailnet = vm::retryTailnetPairing,
     )
 }
 
@@ -102,14 +137,30 @@ fun PairingContent(
     onPair: () -> Unit,
     onCancelPending: () -> Unit = {},
     onConfirmPending: () -> Unit = {},
+    onShowSignInChoices: () -> Unit = {},
+    onGoogleSignIn: () -> Unit = {},
+    onAccountPair: () -> Unit = {},
+    onPasskeySignIn: () -> Unit = {},
+    onChooseGateway: (String) -> Unit = {},
+    onOpenTailscale: () -> Unit = {},
+    onRetryTailnet: () -> Unit = {},
 ) {
     val c = OmTheme.colors
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("Pair with your gateway", style = MaterialTheme.typography.titleMedium, color = c.textPrimary) },
+                title = {
+                    Text("Pair with your gateway", style = MaterialTheme.typography.titleMedium, color = c.textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                },
                 navigationIcon = {
-                    TextButton(onClick = onBack) { Text("Cancel", color = c.accent) }
+                    TextButton(onClick = onBack, enabled = state.account?.phase != AccountPairingPhase.Pairing &&
+                        !(state.tailnetUnreachable != null && state.isPairing)) {
+                        val account = state.account
+                        // Direct pairing and the sign-in choices go back to the account entry.
+                        val back = account != null && (state.mode != PairingViewModel.Mode.Account ||
+                            state.choosingSignIn && (account.phase == AccountPairingPhase.Idle || account.phase == AccountPairingPhase.Failed))
+                        Text(if (back) "Back" else "Cancel", color = c.accent)
+                    }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = c.bgPrimary),
             )
@@ -121,7 +172,16 @@ fun PairingContent(
                 .fillMaxSize()
                 .background(c.bgPrimary),
         ) {
-            when (state.mode) {
+            val tailnet = state.tailnetUnreachable
+            if (tailnet != null) {
+                TailnetUnreachablePane(
+                    host = tailnet.retry.hostAndPort,
+                    retryError = tailnet.retryError,
+                    retrying = state.isPairing,
+                    onOpenTailscale = onOpenTailscale,
+                    onTryAgain = onRetryTailnet,
+                )
+            } else when (state.mode) {
                 PairingViewModel.Mode.Scan -> ScannerPane(
                     state = state,
                     onQrCode = onQrCode,
@@ -138,6 +198,12 @@ fun PairingContent(
                     onPair = onPair,
                     onPairFromPayload = onQrCode,
                 )
+                PairingViewModel.Mode.Account -> state.account?.let { account ->
+                    AccountCloudPairingPane(
+                        account, state.googleAvailable, state.passkeyAvailable, onGoogleSignIn, onPasskeySignIn, onChooseGateway, onAccountPair,
+                        onShowScanner, onShowManual, onCancel = onBack, choosingSignIn = state.choosingSignIn, onSignIn = onShowSignInChoices,
+                    )
+                }
             }
         }
     }
@@ -333,6 +399,93 @@ private fun CameraDeniedPane(
     }
 }
 
+/**
+ * Shown in place of the pairing error when the code marked its gateway URL as an address on
+ * the owner's Tailscale network and this phone could not reach it: connecting this phone to
+ * Tailscale is the fix, so the pane offers to open Tailscale and to try the same code again.
+ */
+@Composable
+internal fun TailnetUnreachablePane(
+    host: String,
+    retryError: String?,
+    retrying: Boolean,
+    onOpenTailscale: () -> Unit,
+    onTryAgain: () -> Unit,
+) {
+    val c = OmTheme.colors
+    // Centred while it fits, scrolling once large text makes it taller than the screen.
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .heightIn(min = maxHeight)
+                .padding(OmSpacing.lg)
+                .testTag("pairing.tailnet"),
+            verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Icon(Icons.Outlined.WifiOff, contentDescription = null, tint = c.accent, modifier = Modifier.size(48.dp))
+            Spacer(Modifier.height(OmSpacing.lg))
+            Text(
+                "Connect to Tailscale",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = c.textPrimary,
+                textAlign = TextAlign.Center,
+            )
+            Spacer(Modifier.height(OmSpacing.sm))
+            Text(
+                PAIRING_TAILNET_MESSAGE,
+                style = MaterialTheme.typography.bodyMedium,
+                color = c.textSecondary,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.testTag("pairing.tailnet.explanation"),
+            )
+            Spacer(Modifier.height(OmSpacing.sm))
+            Text(
+                host,
+                style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                color = c.textMuted,
+                textAlign = TextAlign.Center,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (retryError != null) {
+                Spacer(Modifier.height(OmSpacing.md))
+                Text(
+                    retryError,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = c.danger,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.testTag("pairing.tailnet.retryError"),
+                )
+            }
+            Spacer(Modifier.height(OmSpacing.xl))
+            Button(
+                onClick = onOpenTailscale,
+                modifier = Modifier.fillMaxWidth().height(52.dp).testTag("pairing.tailnet.open"),
+                colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = Color.White),
+            ) {
+                Text("Open Tailscale", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+            }
+            Spacer(Modifier.height(OmSpacing.sm))
+            OutlinedButton(
+                onClick = onTryAgain,
+                enabled = !retrying,
+                modifier = Modifier.fillMaxWidth().height(52.dp).testTag("pairing.tailnet.retry"),
+            ) {
+                if (retrying) {
+                    OmSpinner(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = c.accent)
+                    Text("  Trying again…", color = c.textMuted)
+                } else {
+                    Text("Try again", color = c.accent, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+    }
+}
+
 /** Manual gateway-URL + code form. Always reachable as a fallback to the camera. */
 @Composable
 private fun ManualPane(
@@ -487,6 +640,8 @@ fun PairingConfirmationSheet(
         modifier = modifier
             .fillMaxWidth()
             .background(c.bgPrimary)
+            // A full key digest and its explanation need the scrolling layout.
+            .verticalScroll(rememberScrollState())
             .padding(OmSpacing.lg),
         verticalArrangement = Arrangement.spacedBy(OmSpacing.lg),
     ) {
@@ -514,7 +669,11 @@ fun PairingConfirmationSheet(
         OmnesisCard {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    if (trustKind == PairingViewModel.TrustKind.System) "TLS TRUST" else "FINGERPRINT",
+                    when (trustKind) {
+                        PairingViewModel.TrustKind.System -> "TLS TRUST"
+                        PairingViewModel.TrustKind.PinnedKey -> "PUBLIC KEY FINGERPRINT"
+                        else -> "FINGERPRINT"
+                    },
                     style = MaterialTheme.typography.labelSmall.copy(letterSpacing = 0.6.sp),
                     fontWeight = FontWeight.Bold,
                     color = c.textMuted,
@@ -546,8 +705,16 @@ fun PairingConfirmationSheet(
                     style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
                     fontWeight = FontWeight.Normal,
                     color = c.textPrimary,
-                    maxLines = 4,
                 )
+                if (trustKind == PairingViewModel.TrustKind.PinnedKey) {
+                    Spacer(Modifier.height(OmSpacing.xs))
+                    Text(
+                        "Android verifies the gateway public key, hostname, and certificate validity. " +
+                            "Certificate renewals using this key remain trusted.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = c.textSecondary,
+                    )
+                }
             } else {
                 Text("Not pinned (legacy payload)", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Bold, color = c.warning)
                 Spacer(Modifier.height(OmSpacing.xs))
@@ -561,7 +728,7 @@ fun PairingConfirmationSheet(
             }
         }
 
-        Spacer(Modifier.weight(1f))
+        Spacer(Modifier.height(OmSpacing.sm))
 
         Row(horizontalArrangement = Arrangement.spacedBy(OmSpacing.md)) {
             Button(

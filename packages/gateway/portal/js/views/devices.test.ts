@@ -11,6 +11,7 @@ const apiMocks = vi.hoisted(() => ({
   getPairAddresses: vi.fn(),
   fleetUpdateTarget: vi.fn(async () => ({ targetVersion: null })),
   forgetDevice: vi.fn(),
+  getDeviceForgetImpact: vi.fn(async () => ({ sources: [], fingerprint: "fictional-impact" })),
   getFleetDoctor: vi.fn(async () => ({ devices: [] })),
   getNetworkIdentities: vi.fn(async () => ({ items: [] })),
   getDoctorReport: vi.fn(),
@@ -29,6 +30,16 @@ const apiMocks = vi.hoisted(() => ({
 
 vi.mock("../api.js", () => apiMocks);
 
+const routerMocks = vi.hoisted(() => ({ replaceRoute: vi.fn() }));
+vi.mock("../lib/router.js", async (importOriginal) => ({
+  ...(await importOriginal<Record<string, unknown>>()),
+  replaceRoute: routerMocks.replaceRoute,
+}));
+
+// @ts-expect-error — portal is plain JS without sibling declarations.
+import { APP_STORE_URL, TESTFLIGHT_URL } from "../lib/ios-links.js";
+// @ts-expect-error — portal is plain JS without sibling declarations.
+import { ANDROID_OPT_IN_URL, ANDROID_TESTER_GROUP_URL } from "../lib/android-links.js";
 // @ts-expect-error — portal is plain JS without sibling declarations.
 import {
   agentConnectCommands,
@@ -76,11 +87,55 @@ describe("per-device health", () => {
   });
 
   afterEach(() => {
+    vi.unstubAllGlobals();
     render(null, host);
     if (originalDocument === undefined) delete (globalThis as { document?: unknown }).document;
     else globalThis.document = originalDocument;
     if (originalWindow === undefined) delete (globalThis as { window?: unknown }).window;
     else globalThis.window = originalWindow;
+  });
+
+  test("repair link generates one code for its device and survives rerenders", async () => {
+    vi.stubGlobal("location", { origin: "https://gateway.example.org" });
+    const device = { id: "device-retired", name: "Retired notebook", kind: "collector",
+      pairedAt: 1, lastSeenAt: 2, revokedAt: 3, online: false, capabilities: {} };
+    apiMocks.listDevices.mockResolvedValue({ items: [device] });
+    apiMocks.pairDevice.mockReset();
+    apiMocks.pairDevice.mockResolvedValue({ pairingCode: "FICTION-2486" });
+    const props = { focusDeviceId: device.id, deviceActionRequest: "repair" };
+    await act(async () => { render(h(DevicesView, props), host); });
+    await vi.waitFor(() => expect(host.textContent).toContain("FICTION-2486"));
+    expect(apiMocks.pairDevice).toHaveBeenCalledExactlyOnceWith({ kind: "collector", repairDeviceId: device.id });
+    expect(routerMocks.replaceRoute).toHaveBeenCalledWith("/portal/settings/devices?device=device-retired");
+    await act(async () => { render(h(DevicesView, { ...props }), host); });
+    expect(apiMocks.pairDevice).toHaveBeenCalledTimes(1);
+    const done = [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Done") as HTMLButtonElement;
+    await act(async () => done.click());
+    expect(host.textContent).not.toContain("FICTION-2486");
+    expect(apiMocks.pairDevice).toHaveBeenCalledTimes(1);
+  });
+
+  test("forget link opens the selected device's confirmation without deleting it", async () => {
+    apiMocks.listDevices.mockResolvedValue({ items: [
+      { id: "device-retired", name: "Retired notebook", kind: "collector", pairedAt: 1,
+        lastSeenAt: 2, revokedAt: 3, online: false, capabilities: {} },
+    ] });
+    apiMocks.forgetDevice.mockReset();
+    await act(async () => { render(h(DevicesView, { focusDeviceId: "device-retired", deviceActionRequest: "forget" }), host); });
+    await vi.waitFor(() => expect(host.querySelector(".confirm-modal")?.textContent).toContain('Forget device "Retired notebook"?'));
+    expect(apiMocks.forgetDevice).not.toHaveBeenCalled();
+    expect(host.querySelector("#device-device-retired")?.className).toContain("expanded");
+  });
+
+  test.each([
+    ["missing", []],
+    ["device-online", [{ id: "device-online", name: "Online notebook", kind: "collector", online: true, capabilities: {} }]],
+  ])("repair link refuses unavailable target %s", async (id, items) => {
+    apiMocks.listDevices.mockResolvedValue({ items });
+    apiMocks.pairDevice.mockReset();
+    await act(async () => { render(h(DevicesView, { focusDeviceId: id, deviceActionRequest: "repair" }), host); });
+    await vi.waitFor(() => expect(host.textContent).toContain(id === "missing" ? "no longer available" : "cannot be repaired"));
+    expect(apiMocks.pairDevice).not.toHaveBeenCalled();
   });
 
   async function renderHealth(health: Record<string, unknown>, onRun = vi.fn()) {
@@ -159,18 +214,93 @@ describe("fleet health action", () => {
     const parsed = parseHTML("<html><body><main id='root'></main></body></html>");
     Object.assign(globalThis, { document: parsed.document, window: parsed.window });
     host = parsed.document.querySelector("#root") as unknown as HTMLElement;
-    apiMocks.listDevices.mockResolvedValue({ items: [] });
-    apiMocks.getFleetDoctor.mockResolvedValue({ devices: [] });
+    apiMocks.listDevices.mockReset().mockResolvedValue({ items: [] });
+    apiMocks.getFleetDoctor.mockReset().mockResolvedValue({ devices: [] });
     apiMocks.requestFleetDoctor.mockReset();
     apiMocks.requestFleetDoctor.mockResolvedValue({ devices: [] });
   });
 
   afterEach(() => {
     render(null, host);
+    vi.useRealTimers();
     if (originalDocument === undefined) delete (globalThis as { document?: unknown }).document;
     else globalThis.document = originalDocument;
     if (originalWindow === undefined) delete (globalThis as { window?: unknown }).window;
     else globalThis.window = originalWindow;
+  });
+
+  async function openForgetDialog() {
+    const device = {
+      id: "device-retired", name: "Retired notebook", kind: "collector",
+      pairedAt: 1, lastSeenAt: 2, online: false, revokedAt: 3, capabilities: {},
+    };
+    apiMocks.listDevices.mockResolvedValue({ items: [device] });
+    await act(async () => {
+      render(h(DevicesView, {}), host);
+    });
+    await vi.waitFor(() => expect(host.querySelector(".devices-group-toggle")).not.toBeNull());
+    await act(async () => (host.querySelector(".devices-group-toggle") as HTMLButtonElement).click());
+    const trigger = host.querySelector(".source-action-trigger") as HTMLButtonElement;
+    trigger.getBoundingClientRect = () => ({ top: 100, bottom: 120, right: 400 }) as DOMRect;
+    await act(async () => trigger.click());
+    const forget = [...host.querySelectorAll('[role="menuitem"]')].find(
+      (item) => item.textContent?.trim() === "Forget device",
+    ) as HTMLButtonElement;
+    await act(async () => forget.click());
+    return host.querySelector(".confirm-modal .btn-primary") as HTMLButtonElement;
+  }
+
+  test("forget keeps a refusal visible through roster refreshes and permits retry", async () => {
+    vi.useFakeTimers();
+    try {
+      apiMocks.forgetDevice.mockReset();
+      apiMocks.forgetDevice.mockRejectedValueOnce(Object.assign(new Error("HTTP 409"), {
+        code: "DEVICE_STILL_HOSTS_SOURCES",
+        serverMessage: "The device still hosts sources: fictional-source:private-account.",
+      }));
+      const confirm = await openForgetDialog();
+      await act(async () => confirm.click());
+      await vi.waitFor(() => expect(host.querySelector('[role="alert"]')?.textContent).toContain("sources changed"));
+      expect(host.querySelector('[role="alert"]')?.textContent).toContain("Review them again");
+      expect(host.querySelector('[role="alert"]')?.textContent).not.toContain("private-account");
+      expect(host.querySelector(".confirm-modal")).not.toBeNull();
+      const refreshCount = apiMocks.listDevices.mock.calls.length;
+      await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+      expect(apiMocks.listDevices.mock.calls.length).toBeGreaterThan(refreshCount);
+      await vi.waitFor(() => expect(host.querySelector('[role="alert"]')?.textContent).toContain("sources changed"));
+      apiMocks.forgetDevice.mockResolvedValueOnce(true);
+      apiMocks.listDevices.mockResolvedValue({ items: [] });
+      await act(async () => confirm.click());
+      expect(apiMocks.forgetDevice).toHaveBeenCalledTimes(2);
+      expect(apiMocks.forgetDevice).toHaveBeenLastCalledWith("device-retired", { data: "keep", impactFingerprint: "fictional-impact" });
+      await vi.waitFor(() => expect(host.querySelector(".confirm-modal")).toBeNull());
+      await vi.waitFor(() => expect(host.querySelector(".devices-card")).toBeNull());
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("forget stays pending until completion and sends only one request", async () => {
+    let resolveForget: (value: boolean) => void = () => {};
+    apiMocks.forgetDevice.mockReset();
+    apiMocks.forgetDevice.mockImplementationOnce(
+      () => new Promise<boolean>((resolve) => { resolveForget = resolve; }),
+    );
+    const confirm = await openForgetDialog();
+    await act(async () => { confirm.click(); confirm.click(); });
+    expect(apiMocks.forgetDevice).toHaveBeenCalledTimes(1);
+    expect(confirm.disabled).toBe(true);
+    expect(confirm.textContent).toContain("Working");
+    const cancel = host.querySelector(".confirm-modal .btn-ghost") as HTMLButtonElement;
+    expect(cancel.disabled).toBe(true);
+    const escape = new window.Event("keydown");
+    Object.assign(escape, { key: "Escape" });
+    await act(async () => { window.dispatchEvent(escape); });
+    expect(host.querySelector(".confirm-modal")).not.toBeNull();
+    apiMocks.listDevices.mockResolvedValue({ items: [] });
+    await act(async () => resolveForget(true));
+    await vi.waitFor(() => expect(host.querySelector(".confirm-modal")).toBeNull());
+    await vi.waitFor(() => expect(host.querySelector(".devices-card")).toBeNull());
   });
 
   test("the global action requests all devices by omitting ids", async () => {
@@ -200,7 +330,7 @@ describe("fleet health action", () => {
     expect(host.querySelectorAll(".devices-card")).toHaveLength(0);
   });
 
-  test("a late repair response cannot cross into another device's modal", async () => {
+  test("a late repair response cannot cross into another device's pairing page", async () => {
     const rows = [
       { id: "device_a", name: "Fictional phone A", kind: "ios", online: false },
       { id: "device_b", name: "Fictional phone B", kind: "android", online: false },
@@ -247,15 +377,15 @@ describe("fleet health action", () => {
       );
     });
     await act(async () => {
-      const close = [...host.querySelectorAll("button")].find((button) =>
-        button.textContent?.trim() === "Close",
+      const back = [...host.querySelectorAll("button")].find((button) =>
+        button.textContent?.trim() === "← Back to devices",
       ) as HTMLButtonElement;
-      close.click();
+      back.click();
     });
     await openRepair("Fictional phone B");
     await act(async () => resolveFirst({ pairingCode: "ABCDEF0123", expiresAt: Date.now() + 60_000 }));
 
-    expect(host.querySelector("#pair-modal-title")?.textContent).toContain("Fictional phone B");
+    expect(host.querySelector("#pair-page-title")?.textContent).toContain("Fictional phone B");
     expect(host.querySelector(".devices-pair-result")).toBeNull();
   });
 
@@ -364,7 +494,8 @@ describe("fleet health action", () => {
     expect(host.textContent).toContain("Collector request failed");
   });
 
-  test("an older status poll cannot regress a newer completed report", async () => {
+  test("a timed-out older status poll cannot regress a newer completed report", async () => {
+    vi.useFakeTimers();
     apiMocks.listDevices.mockResolvedValue({
       items: [
         {
@@ -384,6 +515,7 @@ describe("fleet health action", () => {
     await act(async () => {
       render(h(DevicesView, {}), host);
     });
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
     await vi.waitFor(() => expect(host.querySelector(".devices-card-toggle")).not.toBeNull());
     await act(async () => {
       (host.querySelector(".devices-card-toggle") as HTMLButtonElement).click();
@@ -410,17 +542,18 @@ describe("fleet health action", () => {
       });
 
     await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
-    await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+    await act(async () => { await vi.advanceTimersByTimeAsync(12_000); });
     await vi.waitFor(() => expect(host.textContent).toContain("Completed just now"));
 
     await act(async () => {
       resolveOlder({
         devices: [{ deviceId: "device_sequence", state: "pending", online: true }],
       });
-      await new Promise((resolve) => setTimeout(resolve, 0));
+      await vi.advanceTimersByTimeAsync(0);
     });
     expect(host.textContent).toContain("Completed just now");
     expect(host.textContent).not.toContain("waiting for the collector to begin");
+    vi.useRealTimers();
   });
 });
 
@@ -506,16 +639,16 @@ describe("browser extension pairing", () => {
     });
   });
 
-  test("a pair deep link opens the modal with the browser kind preselected", async () => {
+  test("a pair deep link opens the pairing page with the browser kind preselected", async () => {
     apiMocks.pairDevice.mockResolvedValue({ pairingCode: "FICTION-2486", expiresAt: Date.now() + 60000 });
     await act(async () => {
       render(h(DevicesView, { pairKindRequest: "browser" }), host);
     });
-    // The modal title is specific to the open modal — the page button reads
+    // The title is specific to the pairing page — the list's button reads
     // "Pair device", without "a new".
     expect(host.textContent).toContain("Pair a new device");
     expect(host.querySelector('input[name="pair-kind"][value="browser"]').hasAttribute("checked")).toBe(true);
-    // Minting from the deep-linked modal carries the preselected kind.
+    // Minting from the deep-linked page carries the preselected kind.
     await act(async () => {
       (host.querySelector(".devices-pair-form") as HTMLFormElement).dispatchEvent(
         new window.Event("submit", { bubbles: true, cancelable: true }),
@@ -688,7 +821,7 @@ describe("browser extension pairing", () => {
       item.textContent?.includes("Repair device"),
     ) as HTMLButtonElement;
     await act(async () => repair.click());
-    expect(host.querySelector(".devices-modal")?.textContent).toContain(
+    expect(host.querySelector(".devices-pair-page")?.textContent).toContain(
       "Re-pairing keeps its device identity and its access level.",
     );
     await act(async () => {
@@ -702,7 +835,7 @@ describe("browser extension pairing", () => {
     apiMocks.getAccessOverview.mockResolvedValue({ levels: [] });
   });
 
-  test("a refused pairing is explained inside the modal, and stays until the request changes", async () => {
+  test("a refused pairing is explained on the pairing page, and stays until the request changes", async () => {
     apiMocks.getAccessOverview.mockResolvedValue(accessOverview());
     apiMocks.pairDevice.mockRejectedValue(
       Object.assign(new Error("POST /admin/devices/pair: 400"), {
@@ -718,7 +851,7 @@ describe("browser extension pairing", () => {
         new window.Event("submit", { bubbles: true, cancelable: true }),
       );
     });
-    expect(host.querySelector(".devices-modal [role=alert]")?.textContent).toBe(
+    expect(host.querySelector(".devices-pair-page [role=alert]")?.textContent).toBe(
       "Name the integration when pairing it.",
     );
     const nameInput = host.querySelector("#pair-name") as HTMLInputElement;
@@ -726,7 +859,7 @@ describe("browser extension pairing", () => {
     await act(async () => {
       nameInput.dispatchEvent(new window.Event("input", { bubbles: true }));
     });
-    expect(host.querySelector(".devices-modal [role=alert]")).toBeNull();
+    expect(host.querySelector(".devices-pair-page [role=alert]")).toBeNull();
     apiMocks.pairDevice.mockReset();
     apiMocks.getAccessOverview.mockResolvedValue({ levels: [] });
   });
@@ -739,7 +872,7 @@ describe("browser extension pairing", () => {
     expect(resolvePairKindRequest(undefined)).toBe(null);
   });
 
-  test("a pair request arriving without a remount still opens the modal", async () => {
+  test("a pair request arriving without a remount still opens the pairing page", async () => {
     await act(async () => {
       render(h(DevicesView, { pairKindRequest: null }), host);
     });
@@ -751,14 +884,111 @@ describe("browser extension pairing", () => {
     expect(host.textContent).toContain("Pair a new device");
   });
 
-  test("an unknown pair kind leaves the modal closed", async () => {
+  test("pairing replaces the device list in place, and Back to devices restores it", async () => {
+    apiMocks.listDevices.mockResolvedValue({
+      items: [{
+        id: "device_laptop", name: "Fictional laptop", kind: "cli",
+        pairedAt: 1, lastSeenAt: Date.now(), online: true, capabilities: {},
+      }],
+    });
+    await act(async () => {
+      render(h(DevicesView, {}), host);
+    });
+    await vi.waitFor(() => expect(host.textContent).toContain("Fictional laptop"));
+    await act(async () => {
+      const pair = [...host.querySelectorAll("button")].find((button) =>
+        button.textContent?.trim() === "Pair device",
+      ) as HTMLButtonElement;
+      pair.click();
+    });
+    // No dialog: the page takes the list's place inside the Devices tab.
+    expect(host.querySelector("[role=dialog]")).toBeNull();
+    expect(host.querySelector(".devices-header")).toBeNull();
+    expect(host.textContent).not.toContain("Fictional laptop");
+    const page = host.querySelector("section.devices-pair-page")!;
+    expect(page.getAttribute("aria-labelledby")).toBe("pair-page-title");
+    expect(page.querySelector("#pair-page-title")?.textContent?.trim()).toBe("Pair a new device");
+
+    await act(async () => {
+      (host.querySelector(".devices-pair-form") as HTMLFormElement).dispatchEvent(
+        new window.Event("submit", { bubbles: true, cancelable: true }),
+      );
+    });
+    await act(async () => {
+      const done = [...page.querySelectorAll("button")].find((button) =>
+        button.textContent?.trim() === "Done",
+      ) as HTMLButtonElement;
+      done.click();
+    });
+    expect(host.querySelector(".devices-pair-page")).toBeNull();
+    expect(host.textContent).toContain("Fictional laptop");
+    // A list opened without a deep link has no `?pair=` to drop.
+    expect(routerMocks.replaceRoute).not.toHaveBeenCalled();
+  });
+
+  test("leaving a deep-linked pairing page drops the request from the address bar", async () => {
+    routerMocks.replaceRoute.mockClear();
+    await act(async () => {
+      render(h(DevicesView, { pairKindRequest: "android" }), host);
+    });
+    await act(async () => {
+      const back = [...host.querySelectorAll("button")].find((button) =>
+        button.textContent?.trim() === "← Back to devices",
+      ) as HTMLButtonElement;
+      back.click();
+    });
+    expect(host.querySelector(".devices-pair-page")).toBeNull();
+    expect(host.querySelector(".devices-header")).not.toBeNull();
+    expect(routerMocks.replaceRoute).toHaveBeenCalledWith("/portal/settings/devices");
+  });
+
+  test("choosing a phone says how to install its app, from the same links as the Sources cards", async () => {
+    const install = () => host.querySelector(".devices-app-install");
+    const links = () =>
+      [...(install()?.querySelectorAll("a") ?? [])].map((a) => [a.textContent?.trim(), a.getAttribute("href")]);
+    await act(async () => {
+      render(h(DevicesView, { pairKindRequest: "ios" }), host);
+    });
+    expect(install()?.textContent).toContain("Don't have the Omnesis app yet?");
+    expect(links()).toEqual([
+      ["App Store (stable)", APP_STORE_URL],
+      ["TestFlight (beta)", TESTFLIGHT_URL],
+      ["Getting the apps in the docs", "https://omnesis.dev/docs/apps#getting-the-apps"],
+    ]);
+    // Said before the code is made, above the button that makes it.
+    expect(install()?.nextElementSibling?.matches(".devices-pair-actions, .devices-banner, .form-group")).toBe(true);
+    const choose = async (kind: string) =>
+      act(async () => {
+        const radio = host.querySelector(`input[name="pair-kind"][value="${kind}"]`) as HTMLInputElement;
+        radio.checked = true;
+        radio.dispatchEvent(new window.Event("change", { bubbles: true }));
+      });
+    await choose("android");
+    expect(links().map(([, href]) => href)).toEqual([
+      ANDROID_TESTER_GROUP_URL,
+      ANDROID_OPT_IN_URL,
+      "https://omnesis.dev/docs/apps#getting-the-apps",
+    ]);
+    expect(install()?.textContent?.replace(/\s+/g, " ")).toContain(
+      "Join the tester group, then opt in",
+    );
+    expect(install()?.textContent).toContain("with the same Google account.");
+    for (const a of install()!.querySelectorAll("a")) expect(a.getAttribute("rel")).toBe("noopener noreferrer");
+    // Anything but a phone has no app to install.
+    for (const kind of ["cli", "browser", "collector"]) {
+      await choose(kind);
+      expect(install()).toBeNull();
+    }
+  });
+
+  test("an unknown pair kind leaves the device list showing", async () => {
     await act(async () => {
       render(h(DevicesView, { pairKindRequest: "toaster" }), host);
     });
     expect(host.textContent).not.toContain("Pair a new device");
   });
 
-  test("no pair request leaves the modal closed", async () => {
+  test("no pair request leaves the device list showing", async () => {
     await act(async () => {
       render(h(DevicesView, {}), host);
     });
@@ -850,7 +1080,7 @@ describe("browser extension pairing", () => {
     expect(host.textContent).toContain("open Options");
   });
 
-  test("minting a browser code from the modal shows the gateway's warning with the code", async () => {
+  test("minting a browser code from the pairing page shows the gateway's warning with the code", async () => {
     apiMocks.pairDevice.mockResolvedValue({
       pairingCode: "FICTION-2486",
       expiresAt: Date.now() + 60000,
@@ -1080,6 +1310,76 @@ describe("browser extension pairing", () => {
       // A pinned address needs the fingerprint the JSON carries; typed entry can't supply it.
       expect(raw()).toContain(`fictional-qr-payload for ${local.gatewayUrl}`);
       expect(raw()).not.toContain("Manual entry");
+    });
+
+    const omnesisAddress = {
+      gatewayUrl: "https://g-fictional1.relay.example.test",
+      host: "g-fictional1.relay.example.test",
+      label: "Omnesis address",
+      kind: "relay",
+      usable: true,
+      reach: "anywhere",
+      systemTrust: false,
+      summary: "Works from anywhere. Needs remote access to stay on.",
+    };
+
+    test("offers the gateway's Omnesis address, recommended when nothing else reaches beyond home", async () => {
+      await renderPhone("ios", {
+        platform: "ios",
+        addresses: [omnesisAddress, local],
+        recommendedUrl: omnesisAddress.gatewayUrl,
+        awayFromHome: null,
+      });
+      expect(apiMocks.buildPairQrPayload).toHaveBeenLastCalledWith({
+        pairingCode: "FICTION-2486",
+        gatewayUrl: omnesisAddress.gatewayUrl,
+      });
+      expect(host.querySelector(".devices-phone-reach")?.getAttribute("data-reach")).toBe("anywhere");
+      expect(host.querySelector(".devices-phone-reach-summary")?.textContent).toBe(
+        "Works from anywhere. Needs remote access to stay on.",
+      );
+      expect(
+        host.querySelector(".devices-phone-reach-address")?.textContent?.replace(/\s+/g, " ").trim(),
+      ).toBe("Omnesis address · g-fictional1.relay.example.test");
+      expect(host.querySelector(".devices-phone-away")).toBeNull();
+      const names = [...host.querySelectorAll(".devices-phone-choice-name")].map((n) =>
+        n.textContent?.replace(/\s+/g, " ").trim(),
+      );
+      expect(names).toEqual([
+        "Omnesis address · g-fictional1.relay.example.test (recommended)",
+        "Local network · 192.0.2.42",
+      ]);
+      // Its QR code pins the gateway's key, so the address is never offered for typing by hand.
+      expect(host.querySelector(".devices-phone-qr-raw")?.textContent).not.toContain("Manual entry");
+    });
+
+    test("lists the Omnesis address after a Tailscale name, which stays recommended", async () => {
+      await renderPhone("ios", {
+        platform: "ios",
+        addresses: [trustedName, omnesisAddress, local],
+        recommendedUrl: trustedName.gatewayUrl,
+        awayFromHome: null,
+      });
+      expect(apiMocks.buildPairQrPayload).toHaveBeenLastCalledWith({
+        pairingCode: "FICTION-2486",
+        gatewayUrl: trustedName.gatewayUrl,
+      });
+      const choices = [...host.querySelectorAll(".devices-phone-choice")].map((n) =>
+        n.textContent?.replace(/\s+/g, " ").trim(),
+      );
+      expect(choices[0]).toContain("Tailscale name · gateway.tail-example.ts.net (recommended)");
+      expect(choices[1]).toBe(
+        "Omnesis address · g-fictional1.relay.example.testWorks from anywhere. Needs remote access to stay on.",
+      );
+      await act(async () => {
+        const radio = host.querySelectorAll(".devices-phone-choice input")[1] as HTMLInputElement;
+        radio.dispatchEvent(new window.Event("change", { bubbles: true }));
+      });
+      await settle();
+      expect(apiMocks.buildPairQrPayload).toHaveBeenLastCalledWith({
+        pairingCode: "FICTION-2486",
+        gatewayUrl: omnesisAddress.gatewayUrl,
+      });
     });
 
     test("marks the recommended address among the choices", async () => {
@@ -2397,6 +2697,21 @@ describe("devices view access level save", () => {
     expect(host.textContent).toContain("Studio voice");
   });
 
+  test("a save finishing after navigation starts no new roster or access reads", async () => {
+    let finish: (value: unknown) => void = () => {};
+    apiMocks.setDeviceAccessLevel.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    await openCard();
+    await pickInView("level-voice");
+    expect(apiMocks.setDeviceAccessLevel).toHaveBeenCalledTimes(1);
+    await act(async () => { render(h("p", null, "Another page"), host); });
+    const devicesBefore = apiMocks.listDevices.mock.calls.length;
+    const overviewsBefore = apiMocks.getAccessOverview.mock.calls.length;
+    await act(async () => { finish({ deviceId: "device-voice", level: null }); });
+    expect(apiMocks.listDevices).toHaveBeenCalledTimes(devicesBefore);
+    expect(apiMocks.getAccessOverview).toHaveBeenCalledTimes(overviewsBefore);
+    expect(host.textContent).toBe("Another page");
+  });
+
   test("picking a level saves it and refreshes both the devices and the levels", async () => {
     await act(async () => {
       render(h(DevicesView, {}), host);
@@ -2419,5 +2734,80 @@ describe("devices view access level save", () => {
     expect(apiMocks.setDeviceAccessLevel).toHaveBeenCalledWith("device-voice", "level-voice", 4);
     expect(apiMocks.listDevices.mock.calls.length).toBeGreaterThan(devicesBefore);
     expect(apiMocks.getAccessOverview.mock.calls.length).toBeGreaterThan(overviewsBefore);
+  });
+});
+
+describe("device roster read lifecycle", () => {
+  let host: HTMLElement;
+  beforeEach(() => {
+    vi.useFakeTimers();
+    const { document, window } = parseHTML("<html><body><main></main></body></html>");
+    vi.stubGlobal("document", document);
+    vi.stubGlobal("window", window);
+    host = document.querySelector("main") as unknown as HTMLElement;
+    apiMocks.listDevices.mockReset().mockResolvedValue({ items: [] });
+    apiMocks.listTokens.mockReset().mockResolvedValue({ items: [] });
+    apiMocks.getFleetDoctor.mockReset().mockResolvedValue({ devices: [] });
+  });
+  afterEach(() => {
+    render(null, host);
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  test("a stalled read expires, cancels sibling reads and allows the next poll", async () => {
+    let signal: AbortSignal | undefined;
+    apiMocks.listDevices.mockImplementationOnce((...args: unknown[]) => {
+      signal = args[0] as AbortSignal;
+      return new Promise((_resolve, reject) => signal!.addEventListener("abort", () => reject(new Error("aborted"))));
+    });
+    await act(async () => { render(h(DevicesView, {}), host); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(9000); });
+    expect(apiMocks.listDevices).toHaveBeenCalledTimes(1);
+    expect(host.querySelector(".devices-empty")?.textContent).toContain("Loading");
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    expect(signal?.aborted).toBe(true);
+    expect(apiMocks.listTokens.mock.calls[0]).toEqual([undefined, signal]);
+    expect(apiMocks.getFleetDoctor.mock.calls[0]).toEqual([signal]);
+    expect(host.textContent).toContain("The gateway didn't answer in time");
+    expect(host.querySelector(".devices-empty")?.textContent).not.toContain("Loading");
+    await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+    expect(apiMocks.listDevices).toHaveBeenCalledTimes(2);
+    expect(host.textContent).not.toContain("The gateway didn't answer in time");
+  });
+
+  test("a roster failure cancels sibling reads instead of leaving connections open", async () => {
+    let sibling: AbortSignal | undefined;
+    apiMocks.listDevices.mockRejectedValueOnce(new Error("Connection closed"));
+    apiMocks.listTokens.mockImplementationOnce((...args: unknown[]) => {
+      sibling = args[1] as AbortSignal;
+      return new Promise((_resolve, reject) => sibling!.addEventListener("abort", () => reject(new Error("aborted"))));
+    });
+    await act(async () => { render(h(DevicesView, {}), host); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(sibling?.aborted).toBe(true);
+    expect(host.textContent).toContain("Connection closed");
+    await act(async () => {
+      (host.querySelector('[role="alert"] button') as HTMLButtonElement).click();
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(host.textContent).not.toContain("Connection closed");
+    expect(apiMocks.listDevices).toHaveBeenCalledTimes(2);
+  });
+
+  test("navigation cancels a pending roster and ignores a late reply", async () => {
+    let signal: AbortSignal | undefined;
+    let finish: (value: { items: never[] }) => void = () => {};
+    apiMocks.listDevices.mockImplementationOnce((...args: unknown[]) => {
+      signal = args[0] as AbortSignal;
+      return new Promise((resolve) => { finish = resolve; });
+    });
+    await act(async () => { render(h(DevicesView, {}), host); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    await act(async () => { render(h("p", null, "Another page"), host); });
+    expect(signal?.aborted).toBe(true);
+    await act(async () => { finish({ items: [] }); });
+    expect(host.textContent).toBe("Another page");
   });
 });

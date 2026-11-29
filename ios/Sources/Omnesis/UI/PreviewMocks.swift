@@ -12,6 +12,19 @@ import SwiftUI
 /// Everything here is `#if DEBUG` only — never shipped in release.
 @available(iOS 17.0, *)
 enum PreviewMocks {
+    /// The gateway catalog copied for offline visual previews.
+    static let lab: LabSnapshot = try! JSONDecoder().decode(LabSnapshot.self, from: Data(#"""
+    {"experimental": true, "features": [{"id": "brain", "name": "Brain", "description": "Processes your data in the background to connect information, keep knowledge up to date, and surface useful insights.", "iconSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M12 5a3 3 0 0 0-5.8-1A3.5 3.5 0 0 0 3 8a4 4 0 0 0-1 7 3.5 3.5 0 0 0 4 5 3 3 0 0 0 6-1V5Zm0 0a3 3 0 0 1 5.8-1A3.5 3.5 0 0 1 21 8a4 4 0 0 1 1 7 3.5 3.5 0 0 1-4 5 3 3 0 0 1-6-1\"/><path d=\"M6 8c2 0 3 1 3 3m-6 4c2-1 4 0 4 2m11-9c-2 0-3 1-3 3m6 4c-2-1-4 0-4 2\"/></svg>", "enabled": false}, {"id": "tasks", "name": "Tasks", "description": "Keep a personal task journal. Add, schedule, and complete tasks yourself or ask Omnesis to help. Enable the Brain as well for background suggestions and updates.", "iconSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><rect x=\"4\" y=\"3\" width=\"16\" height=\"18\" rx=\"3\"/><path d=\"m7 8 1.5 1.5L11 7m2 2h4m-10 6 1.5 1.5L11 14m2 2h4\"/></svg>", "enabled": true}, {"id": "watches", "name": "Watches", "description": "Watch for changes in your data and receive a notification when your conditions are met.", "iconSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z\"/><circle cx=\"12\" cy=\"12\" r=\"3\"/><path d=\"M12 1v2m0 18v2\"/></svg>", "enabled": false}]}
+    """#.utf8))
+
+    static func labFeatures(enabled: Bool) -> LabSnapshot {
+        LabSnapshot(experimental: true, features: lab.features.map {
+            LabFeature(id: $0.id, name: $0.name, description: $0.description, enabled: enabled, iconSvg: $0.iconSvg)
+        })
+    }
+
+    static let googleCloudPairingConfiguration = GoogleCloudPairingConfiguration(clientId: "fictional-ios.apps.googleusercontent.com")
+
     static let copyableMarkdownInline = "Address: `42 Example Street, Exampleville`. Reference: `000042`. **Keep** this [link](https://example.com)."
     static let copyableMarkdownBlock = "42 Example Street\nExampleville\n"
     static let copyableMarkdownValueAndCode = """
@@ -511,6 +524,9 @@ enum PreviewMocks {
 
     // MARK: - Sources
 
+    /// What a gateway that resyncs in modes lists for a source it can read again.
+    static let resyncModesBoth = SourceResyncMode.allCases.map(\.rawValue)
+
     static let sourceGmail = SourceRecord(
         id: "gmail:user@example.com",
         type: "gmail",
@@ -519,8 +535,15 @@ enum PreviewMocks {
         config: [:],
         enabled: true,
         createdAt: 0,
-        updatedAt: 0
+        updatedAt: 0,
+        resyncModes: resyncModesBoth
     )
+    static let sourceHistorical = SourceRecord(
+        id: "activity:local", type: "activity", accountId: "local", deviceId: "retired-phone",
+        enabled: false, resyncModes: [], archived: true,
+        archivedDevices: [.init(deviceId: "retired-phone", name: "Retired phone", kind: "ios", forgottenAt: 3)]
+    )
+
     static let sourceAppleNotes = SourceRecord(
         id: "apple-notes:user@example.com",
         type: "apple-notes",
@@ -529,7 +552,8 @@ enum PreviewMocks {
         config: [:],
         enabled: true,
         createdAt: 0,
-        updatedAt: 0
+        updatedAt: 0,
+        resyncModes: resyncModesBoth
     )
     static let sourceAppleHealth = SourceRecord(
         id: "apple-health:user@example.com",
@@ -541,7 +565,8 @@ enum PreviewMocks {
         createdAt: 0,
         updatedAt: 0,
         members: ["dev_iphone", "dev_ipad"],
-        multiDeviceMode: "replicated"
+        multiDeviceMode: "replicated",
+        resyncModes: resyncModesBoth
     )
     static let sourceWhatsApp = SourceRecord(
         id: "whatsapp-messages:+15550100000",
@@ -551,7 +576,8 @@ enum PreviewMocks {
         config: [:],
         enabled: true,
         createdAt: 0,
-        updatedAt: 0
+        updatedAt: 0,
+        resyncModes: resyncModesBoth
     )
     static let sourceStrava = SourceRecord(
         id: "strava-activities:1234567",
@@ -561,7 +587,8 @@ enum PreviewMocks {
         config: [:],
         enabled: false,
         createdAt: 0,
-        updatedAt: 0
+        updatedAt: 0,
+        resyncModes: resyncModesBoth
     )
     /// A bank-aggregator source in the forward-looking `auth-expiring` state
     /// — still syncing, but its authorization expires soon. Fictional
@@ -574,7 +601,8 @@ enum PreviewMocks {
         config: [:],
         enabled: true,
         createdAt: 0,
-        updatedAt: 0
+        updatedAt: 0,
+        resyncModes: resyncModesBoth
     )
     /// A task source whose local database is maintained by a desktop app that
     /// isn't currently running, so it syncs successfully over frozen data.
@@ -587,7 +615,8 @@ enum PreviewMocks {
         config: [:],
         enabled: true,
         createdAt: 0,
-        updatedAt: 0
+        updatedAt: 0,
+        resyncModes: resyncModesBoth
     )
     /// A notes vault two Macs both index: one reaches only part of it, the
     /// other cannot read a folder and keeps notes its sibling deleted.
@@ -602,7 +631,8 @@ enum PreviewMocks {
         createdAt: 0,
         updatedAt: 0,
         members: ["dev_studio_mac", "dev_travel_macbook"],
-        multiDeviceMode: "replicated"
+        multiDeviceMode: "replicated",
+        resyncModes: resyncModesBoth
     )
     static let sources: [SourceRecord] = [
         sourceGmail, sourceAppleNotes, sourceAppleHealth,
@@ -695,6 +725,14 @@ enum PreviewMocks {
         ]
     }()
 
+    static let deviceForgetImpact = DeviceForgetImpact(
+        sources: [
+            .init(id: "activity:local", type: "activity", multiDeviceMode: "partitioned", otherDeviceCount: 1, deleteScope: "partition"),
+            .init(id: "notes:local", type: "notes", multiDeviceMode: "replicated", otherDeviceCount: 1, deleteScope: "none"),
+        ],
+        fingerprint: "preview-device-impact"
+    )
+
     static let devicesWithRevoked: [DeviceRecord] = devices + [deviceRevoked]
 
     static let deviceTokens: [String: [TokenRecord]] = [
@@ -735,12 +773,72 @@ enum PreviewMocks {
         expiresAt: Int64((Date().timeIntervalSince1970 + 540) * 1000)
     )
 
-    /// Fictional network identities for the pairing host picker.
-    static let networkIdentities: [NetworkIdentity] = [
-        NetworkIdentity(address: "192.0.2.42", label: "LAN (en0)", kind: "lan", offLan: false),
-        NetworkIdentity(address: "host.example", label: "mDNS (.local)", kind: "mdns", offLan: false),
-        NetworkIdentity(address: "198.51.100.7", label: "Tailscale (off-LAN)", kind: "tailscale", offLan: true),
-    ]
+    static let pairingQrPayload =
+        #"{"v":4,"gatewayUrl":"https://gateway.tail-fictional.ts.net:7600","pairingCode":"7K3M-9QX2","tls":{"mode":"system"}}"#
+
+    /// The gateway's address plan for an iPhone's pairing code: a Tailscale name, a home
+    /// address, the gateway's Omnesis address, and one address an iPhone cannot use.
+    static let pairingAddressPlan = PairingAddressPlan(
+        platform: "ios",
+        addresses: [
+            PairingAddressOption(
+                gatewayUrl: "https://gateway.tail-fictional.ts.net:7600",
+                host: "gateway.tail-fictional.ts.net",
+                label: "Tailscale name",
+                summary: "Works anywhere, while Tailscale is connected on the phone.",
+                reach: "tailnet",
+                systemTrust: true
+            ),
+            PairingAddressOption(
+                gatewayUrl: "https://192.0.2.42:7600",
+                host: "192.0.2.42",
+                label: "Local network",
+                summary: "Works on the gateway's own network, typically your home Wi-Fi.",
+                reach: "local-network",
+                systemTrust: false
+            ),
+            PairingAddressOption(
+                gatewayUrl: "https://g-fictional.relay.example.test",
+                host: "g-fictional.relay.example.test",
+                label: "Omnesis address",
+                summary: "Works from anywhere. Needs remote access to stay on.",
+                reach: "anywhere",
+                systemTrust: false,
+                kind: "relay"
+            ),
+            PairingAddressOption(
+                gatewayUrl: "https://198.51.100.7:7600",
+                host: "198.51.100.7",
+                label: "Tailscale IP",
+                usable: false,
+                reason: "An iPhone refuses this address. Pair with the Tailscale name instead."
+            ),
+        ],
+        recommendedUrl: "https://gateway.tail-fictional.ts.net:7600"
+    )
+
+    /// A gateway only reachable at home, with the hint on how to reach it from elsewhere.
+    static let pairingAddressPlanHomeOnly = PairingAddressPlan(
+        platform: "ios",
+        addresses: [pairingAddressPlan.addresses[1], pairingAddressPlan.addresses[3]],
+        recommendedUrl: "https://192.0.2.42:7600",
+        awayFromHome: PairingAwayFromHomeHint(onTailnet: true, tailscaleName: nil)
+    )
+
+    /// No address this phone can use.
+    static let pairingAddressPlanNoneUsable = PairingAddressPlan(
+        platform: "ios",
+        addresses: [pairingAddressPlan.addresses[3]],
+        recommendedUrl: nil,
+        awayFromHome: PairingAwayFromHomeHint(onTailnet: false)
+    )
+
+    /// Addresses for a device that is not a phone.
+    static let pairingAddressPlanAgent = PairingAddressPlan(
+        platform: nil,
+        addresses: Array(pairingAddressPlan.addresses.prefix(2)),
+        recommendedUrl: "https://gateway.tail-fictional.ts.net:7600"
+    )
 
     // MARK: - Sync statuses
 
@@ -1145,7 +1243,9 @@ enum PreviewMocks {
         ),
         dbSizeBytes: 4_000_000_000,
         latestActivityBySource: nil,
-        experimental: true
+        experimental: true,
+        lab: LabFlags(brain: true, tasks: true, watches: true),
+        labAvailable: true
     )
 
     /// Experimental mode on a gateway that also serves Tasks — every
@@ -1155,6 +1255,8 @@ enum PreviewMocks {
         dbSizeBytes: statusSnapshotExperimental.dbSizeBytes,
         latestActivityBySource: nil,
         experimental: true,
+        lab: LabFlags(brain: true, tasks: true, watches: true),
+        labAvailable: true,
         tasks: TasksStatus(available: true)
     )
 
@@ -3141,6 +3243,36 @@ enum PreviewMocks {
         ),
     ]
 
+    /// Source-link variants for citation actions: web, native, absent and invalid.
+    static let citationSourceLinks: AgentTrailAnnotations = {
+        let refs = [
+            AgentDocRef(
+                documentId: "source-link-web", sourceType: "google-drive", sourceId: "google-drive:demo",
+                documentType: "document", title: "Observatory project plan", ts: 1_783_069_800_000,
+                url: "https://docs.example.org/document/observatory-plan"
+            ),
+            AgentDocRef(
+                documentId: "source-link-native", sourceType: "apple-notes", sourceId: "apple-notes:demo",
+                documentType: "note", title: "Workshop ideas", ts: 1_783_070_400_000,
+                appUrl: "mobilenotes://showNote?identifier=fictional-workshop-note"
+            ),
+            AgentDocRef(
+                documentId: "source-link-absent", sourceType: "session-transcripts", sourceId: "session-transcripts:demo",
+                documentType: "conversation", title: "Design discussion", ts: 1_783_071_000_000
+            ),
+            AgentDocRef(
+                documentId: "source-link-invalid", sourceType: "web", sourceId: "web",
+                documentType: "webpage", title: "Archived reference without a valid link", ts: 1_783_071_600_000,
+                url: "https:"
+            ),
+        ]
+        var annotations = AgentTrailAnnotations()
+        for ref in refs {
+            annotations.byDoc[ref.documentId] = AgentDocAnnotations(ref: ref, note: nil, quotes: [])
+        }
+        return annotations
+    }()
+
     /// A transcript cites a structured change request while a browser capture
     /// remains as a second representation. Exercises the `same-resource`
     /// related row with deliberately long titles at a narrow snapshot width.
@@ -3158,6 +3290,22 @@ enum PreviewMocks {
                 documentType: "conversation",
                 mimeType: nil
             ),
+            attachments: [
+                AgentTrailEvent(
+                    eventId: "evt-observatory-attachment",
+                    at: "2026-07-03T09:10:00Z",
+                    kind: "document",
+                    doc: AgentTrailEventDoc(
+                        documentId: "doc-observatory-attachment",
+                        title: "Observatory workshop agenda and reference materials.pdf",
+                        sourceId: "google-drive:demo",
+                        sourceUrl: "https://docs.example.org/file/observatory-workshop",
+                        appUrl: nil,
+                        documentType: "attachment",
+                        mimeType: "application/pdf"
+                    )
+                ),
+            ],
             related: [
                 AgentTrailEventRelated(
                     documentId: "doc-change-request-42",
@@ -4289,7 +4437,7 @@ enum PreviewMocks {
 
     //
     // Fully fictional loop scenario — invented names + example venues only.
-    // The chat agent reads the background Cognition Steward's tracked obligations
+    // The chat agent reads the background Brain's tracked obligations
     // around planning a team offsite.
 
     /// A document that two tracked loops rest on — drives the inline
@@ -7740,10 +7888,62 @@ extension PreviewMocks {
         capturedAt: ISO8601DateFormatter().string(from: Date().addingTimeInterval(-86400 * 6))
     )
 
+    // Attachment previews: small generated images, drawn in code, of
+    // invented subjects.
+
+    /// A landscape photo's thumbnail.
+    static let harbourPhotoPreview = DocumentPreview(
+        url: "/documents/att-harbour/preview",
+        contentType: "image/jpeg",
+        width: 320,
+        height: 240,
+        capturedAt: "2026-11-18T09:12:00Z"
+    )
+
+    /// A portrait photo's thumbnail.
+    static let ferrisPhotoPreview = DocumentPreview(
+        url: "/documents/att-ferris/preview",
+        contentType: "image/jpeg",
+        width: 240,
+        height: 320,
+        capturedAt: "2026-11-18T09:14:00Z"
+    )
+
+    /// A video's poster frame.
+    static let kiteVideoPreview = DocumentPreview(
+        url: "/documents/att-kite/preview",
+        contentType: "image/jpeg",
+        width: 320,
+        height: 180,
+        capturedAt: "2026-11-18T09:20:00Z"
+    )
+
+    /// A PDF's first page.
+    static let menuPDFPreview = DocumentPreview(
+        url: "/documents/att-menu/preview",
+        contentType: "image/jpeg",
+        width: 204,
+        height: 264,
+        capturedAt: "2026-11-18T09:25:00Z"
+    )
+
+    /// An attachment preview the gateway describes but no longer serves.
+    static let missingAttachmentPreview = DocumentPreview(
+        url: "/documents/att-gone/preview",
+        contentType: "image/jpeg",
+        width: 320,
+        height: 240,
+        capturedAt: "2026-11-18T09:30:00Z"
+    )
+
     /// Encoded placeholder images for the fixtures above, drawn in code.
     static let documentPreviewImageData: [String: Data] = [
         webPagePreview.url: PreviewPageArt.landscape.jpeg(width: webPagePreview.width, height: webPagePreview.height),
         tallPagePreview.url: PreviewPageArt.tall.jpeg(width: tallPagePreview.width, height: tallPagePreview.height),
+        harbourPhotoPreview.url: PreviewAttachmentArt.harbour.jpeg(size: harbourPhotoPreview),
+        ferrisPhotoPreview.url: PreviewAttachmentArt.ferrisWheel.jpeg(size: ferrisPhotoPreview),
+        kiteVideoPreview.url: PreviewAttachmentArt.kite.jpeg(size: kiteVideoPreview),
+        menuPDFPreview.url: PreviewAttachmentArt.menuPage.jpeg(size: menuPDFPreview),
     ]
 
     /// Serves `documentPreviewImageData` and answers 404 for anything else.
@@ -7753,7 +7953,10 @@ extension PreviewMocks {
     /// surface's size, so a synchronous snapshot render shows them on its
     /// first frame.
     static func primeDocumentPreviewImages() {
-        for preview in [webPagePreview, tallPagePreview] {
+        for preview in [
+            webPagePreview, tallPagePreview,
+            harbourPhotoPreview, ferrisPhotoPreview, kiteVideoPreview, menuPDFPreview,
+        ] {
             guard let data = documentPreviewImageData[preview.url] else { continue }
             for size in [
                 DocumentPreviewPixelSize.thumbnail,
@@ -7856,6 +8059,96 @@ extension PreviewMocks {
         ),
     ]
 
+    /// Attachments whose sources captured a preview for each: two photos,
+    /// a video and a PDF.
+    static let attachmentsWithPreviews: [DocumentAttachment] = [
+        attachment("att-harbour", "harbour-morning.jpg", mime: "image/jpeg", bytes: 2_400_000, preview: harbourPhotoPreview),
+        attachment("att-ferris", "pier-wheel.heic", mime: "image/heic", bytes: 1_850_000, preview: ferrisPhotoPreview),
+        attachment("att-kite", "kite-launch.mov", mime: "video/quicktime", bytes: 18_200_000, preview: kiteVideoPreview),
+        attachment("att-menu", "harvest-supper-menu.pdf", mime: "application/pdf", pages: 2, preview: menuPDFPreview),
+    ]
+
+    /// A photo and a video with previews, a PDF and an audio note without,
+    /// and a photo whose preview the gateway no longer serves.
+    static let attachmentsMixed: [DocumentAttachment] = [
+        attachment("att-harbour", "harbour-morning.jpg", mime: "image/jpeg", bytes: 2_400_000, preview: harbourPhotoPreview),
+        attachment("att-tickets", "ferry-tickets.pdf", mime: "application/pdf", pages: 1),
+        attachment("att-kite", "kite-launch.mov", mime: "video/quicktime", bytes: 18_200_000, preview: kiteVideoPreview),
+        attachment("att-gone", "IMG_0412.jpg", mime: "image/jpeg", bytes: 3_100_000, preview: missingAttachmentPreview),
+        attachment("att-voice", "voice-note.m4a", mime: "audio/mp4", bytes: 412_000),
+    ]
+
+    /// Attachments with no previews, so every tile is its type's placeholder.
+    static let attachmentsWithoutPreviews: [DocumentAttachment] = [
+        attachment("att-p1", "IMG_0398.heic", mime: "image/heic", bytes: 2_050_000),
+        attachment("att-p2", "boat-ride.mp4", mime: "video/mp4", bytes: 9_600_000),
+        attachment("att-p3", "rental-agreement.pdf", mime: "application/pdf", pages: 6),
+        attachment("att-p4", "packing-list.docx", mime: nil, bytes: 24000),
+    ]
+
+    /// Filenames far wider than a tile, with and without a preview.
+    static let attachmentsLongFilename: [DocumentAttachment] = [
+        attachment(
+            "att-long-1",
+            "community-garden-planting-day-group-photo-final-edit-v3.jpg",
+            mime: "image/jpeg",
+            bytes: 4_700_000,
+            preview: harbourPhotoPreview
+        ),
+        attachment(
+            "att-long-2",
+            "neighbourhood-association-autumn-meeting-minutes-and-budget.pdf",
+            mime: "application/pdf",
+            pages: 12
+        ),
+        attachment("att-short", "map.png", mime: "image/png", bytes: 88000),
+    ]
+
+    private static func attachment(
+        _ id: String,
+        _ title: String,
+        mime: String?,
+        bytes: Int64? = nil,
+        pages: Int? = nil,
+        preview: DocumentPreview? = nil
+    )
+        -> DocumentAttachment {
+        DocumentAttachment(
+            id: id,
+            externalId: "chat-thread-0042/att/\(id)",
+            title: title,
+            attachmentId: id,
+            mimeType: mime,
+            sizeBytes: bytes,
+            pages: pages,
+            truncated: false,
+            sourceUrl: "https://files.example.com/open/\(id)",
+            appUrl: nil,
+            preview: preview
+        )
+    }
+
+    /// A conversation with attachments, decoded from the wire shape.
+    static let documentDetailWithAttachments: DocumentDetail = {
+        let json = """
+        {
+          "id": "chat-thread-0042",
+          "provider_id": "chat",
+          "source_id": "\(sourceWhatsApp.id)",
+          "external_id": "chat-thread-0042",
+          "title": "Maya Reeves",
+          "content": "**Maya Reeves:** Made it to the harbour — photos attached!\\n\\n**Me:** The kite video is great. Is that the menu for Saturday?\\n\\n**Maya Reeves:** Yes, and the ferry tickets too.",
+          "content_hash": "sha256:preview-chat",
+          "metadata": "{\\"documentType\\":\\"conversation\\"}",
+          "source_created_at": "2026-11-18T09:30:00Z",
+          "source_updated_at": "2026-11-18T09:30:00Z",
+          "ingested_at": "2026-11-18T09:30:05Z",
+          "updated_at": "2026-11-18T09:30:05Z"
+        }
+        """
+        return try! JSONDecoder().decode(DocumentDetail.self, from: Data(json.utf8))
+    }()
+
     /// A captured web page decoded from the wire shape, `preview` block included.
     static let documentDetailWithPreview: DocumentDetail = {
         let json = """
@@ -7892,6 +8185,119 @@ private struct PreviewDocumentPreviewSource: DocumentPreviewImageSource {
             throw GatewayClient.Error.notFound
         }
         return data
+    }
+}
+
+/// Placeholder attachment art for preview fixtures: simple invented
+/// scenes and a page, drawn with plain shapes at thumbnail size.
+enum PreviewAttachmentArt {
+    case harbour
+    case ferrisWheel
+    case kite
+    case menuPage
+
+    func jpeg(size preview: DocumentPreview) -> Data {
+        let size = CGSize(width: preview.width, height: preview.height)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        let image = UIGraphicsImageRenderer(size: size, format: format).image { context in
+            draw(in: context.cgContext, size: size)
+        }
+        return image.jpegData(compressionQuality: 0.85) ?? Data()
+    }
+
+    private func draw(in cg: CGContext, size: CGSize) {
+        let w = size.width
+        let h = size.height
+        switch self {
+        case .harbour:
+            sky(
+                cg,
+                size: size,
+                top: UIColor(red: 0.98, green: 0.72, blue: 0.5, alpha: 1),
+                bottom: UIColor(red: 0.99, green: 0.88, blue: 0.7, alpha: 1)
+            )
+            UIColor(red: 1, green: 0.95, blue: 0.75, alpha: 1).setFill()
+            cg.fillEllipse(in: CGRect(x: w * 0.62, y: h * 0.22, width: w * 0.16, height: w * 0.16))
+            UIColor(red: 0.2, green: 0.38, blue: 0.55, alpha: 1).setFill()
+            cg.fill(CGRect(x: 0, y: h * 0.6, width: w, height: h * 0.4))
+            UIColor(red: 0.15, green: 0.18, blue: 0.24, alpha: 1).setFill()
+            cg.fill(CGRect(x: w * 0.18, y: h * 0.55, width: w * 0.22, height: h * 0.07))
+            cg.fill(CGRect(x: w * 0.28, y: h * 0.3, width: w * 0.012, height: h * 0.25))
+            UIColor.white.setFill()
+            cg.move(to: CGPoint(x: w * 0.295, y: h * 0.32))
+            cg.addLine(to: CGPoint(x: w * 0.4, y: h * 0.52))
+            cg.addLine(to: CGPoint(x: w * 0.295, y: h * 0.52))
+            cg.fillPath()
+        case .ferrisWheel:
+            sky(
+                cg,
+                size: size,
+                top: UIColor(red: 0.36, green: 0.55, blue: 0.85, alpha: 1),
+                bottom: UIColor(red: 0.75, green: 0.86, blue: 0.97, alpha: 1)
+            )
+            let center = CGPoint(x: w * 0.5, y: h * 0.42)
+            let radius = w * 0.32
+            cg.setStrokeColor(UIColor(red: 0.95, green: 0.95, blue: 0.97, alpha: 1).cgColor)
+            cg.setLineWidth(w * 0.02)
+            cg.strokeEllipse(in: CGRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2))
+            for spoke in 0 ..< 8 {
+                let angle = CGFloat(spoke) * .pi / 4
+                let end = CGPoint(x: center.x + cos(angle) * radius, y: center.y + sin(angle) * radius)
+                cg.move(to: center)
+                cg.addLine(to: end)
+                cg.strokePath()
+                UIColor(red: 0.93, green: 0.36, blue: 0.36, alpha: 1).setFill()
+                cg.fillEllipse(in: CGRect(x: end.x - w * 0.035, y: end.y - w * 0.035, width: w * 0.07, height: w * 0.07))
+            }
+            UIColor(red: 0.42, green: 0.3, blue: 0.22, alpha: 1).setFill()
+            cg.fill(CGRect(x: 0, y: h * 0.82, width: w, height: h * 0.18))
+        case .kite:
+            sky(
+                cg,
+                size: size,
+                top: UIColor(red: 0.3, green: 0.62, blue: 0.86, alpha: 1),
+                bottom: UIColor(red: 0.68, green: 0.85, blue: 0.95, alpha: 1)
+            )
+            UIColor(red: 0.45, green: 0.7, blue: 0.35, alpha: 1).setFill()
+            cg.fill(CGRect(x: 0, y: h * 0.75, width: w, height: h * 0.25))
+            UIColor(red: 0.98, green: 0.78, blue: 0.2, alpha: 1).setFill()
+            cg.move(to: CGPoint(x: w * 0.62, y: h * 0.12))
+            cg.addLine(to: CGPoint(x: w * 0.7, y: h * 0.3))
+            cg.addLine(to: CGPoint(x: w * 0.62, y: h * 0.52))
+            cg.addLine(to: CGPoint(x: w * 0.54, y: h * 0.3))
+            cg.fillPath()
+            cg.setStrokeColor(UIColor(white: 1, alpha: 0.9).cgColor)
+            cg.setLineWidth(1.5)
+            cg.move(to: CGPoint(x: w * 0.62, y: h * 0.52))
+            cg.addQuadCurve(to: CGPoint(x: w * 0.3, y: h * 0.8), control: CGPoint(x: w * 0.5, y: h * 0.75))
+            cg.strokePath()
+        case .menuPage:
+            UIColor(red: 0.99, green: 0.98, blue: 0.95, alpha: 1).setFill()
+            cg.fill(CGRect(origin: .zero, size: size))
+            let ink = UIColor(red: 0.25, green: 0.2, blue: 0.18, alpha: 1)
+            let rule = UIColor(red: 0.8, green: 0.76, blue: 0.7, alpha: 1)
+            ink.setFill()
+            cg.fill(CGRect(x: w * 0.22, y: h * 0.08, width: w * 0.56, height: h * 0.05))
+            UIColor(red: 0.7, green: 0.42, blue: 0.22, alpha: 1).setFill()
+            cg.fill(CGRect(x: w * 0.4, y: h * 0.16, width: w * 0.2, height: h * 0.008))
+            for row in 0 ..< 6 {
+                let y = h * (0.24 + CGFloat(row) * 0.11)
+                ink.withAlphaComponent(0.8).setFill()
+                cg.fill(CGRect(x: w * 0.12, y: y, width: w * 0.45, height: h * 0.022))
+                rule.setFill()
+                cg.fill(CGRect(x: w * 0.12, y: y + h * 0.04, width: w * 0.7, height: h * 0.014))
+                ink.withAlphaComponent(0.6).setFill()
+                cg.fill(CGRect(x: w * 0.78, y: y, width: w * 0.1, height: h * 0.022))
+            }
+        }
+    }
+
+    private func sky(_ cg: CGContext, size: CGSize, top: UIColor, bottom: UIColor) {
+        let colors = [top.cgColor, bottom.cgColor] as CFArray
+        guard let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors, locations: [0, 1]) else { return }
+        cg.drawLinearGradient(gradient, start: .zero, end: CGPoint(x: 0, y: size.height), options: [])
     }
 }
 

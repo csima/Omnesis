@@ -3,14 +3,23 @@
 
 package dev.omnesis.android.ui.devices
 
+import dev.omnesis.android.ui.common.stepUpRefusal
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
+import dev.omnesis.android.access.PairingPendingRequests
+import dev.omnesis.android.transport.dto.GatewayPairingApprovalRequest
 import dev.omnesis.android.session.SessionManager
+import dev.omnesis.android.sources.SourceCatalog
+import dev.omnesis.android.designsystem.components.SourceIconModel
+import dev.omnesis.android.transport.dto.GatewayPairingApproving
 import dev.omnesis.android.transport.GatewayException
+import dev.omnesis.android.transport.dto.DeviceForgetImpact
+import dev.omnesis.android.transport.dto.DeviceForgetData
 import dev.omnesis.android.transport.dto.DeviceRecord
-import dev.omnesis.android.transport.dto.NetworkIdentity
+import dev.omnesis.android.transport.dto.PairingAddressPlan
 import dev.omnesis.android.transport.dto.PendingPairing
+import dev.omnesis.android.transport.dto.TailscaleJoinRequest
 import dev.omnesis.android.transport.dto.TokenRecord
 import dev.omnesis.android.ui.common.Loadable
 import dev.omnesis.android.ui.common.reloading
@@ -49,6 +58,8 @@ internal class DevicesPairRequestGate {
 @HiltViewModel
 class DevicesViewModel @Inject constructor(
     private val session: SessionManager,
+    private val pairingPendingRequests: PairingPendingRequests,
+    private val catalog: SourceCatalog = SourceCatalog(),
 ) : ViewModel() {
 
     private val _devices = MutableStateFlow<Loadable<List<DeviceRecord>>>(Loadable.Loading)
@@ -67,6 +78,17 @@ class DevicesViewModel @Inject constructor(
     val notice = _notice.asStateFlow()
 
     /** Pair sheet state. */
+    data class ForgetState(
+        val device: DeviceRecord,
+        val impact: DeviceForgetImpact? = null,
+        val loading: Boolean = true,
+        val submitting: Boolean = false,
+        val error: String? = null,
+    )
+    private val _forget = MutableStateFlow<ForgetState?>(null)
+    val forget = _forget.asStateFlow()
+    private var forgetGeneration = 0L
+
     private val _pair = MutableStateFlow<PairState?>(null)
     val pair = _pair.asStateFlow()
     private val pairRequests = DevicesPairRequestGate()
@@ -83,10 +105,16 @@ class DevicesViewModel @Inject constructor(
 
     /** State for the pair-a-device sheet. */
     data class PairState(
-        /** Origin passed verbatim to the supported agent-harness connect commands. */
-        val gatewayUrl: String? = null,
-        val identities: List<NetworkIdentity> = emptyList(),
-        val selectedHostIdx: Int = 0,
+        /** The gateway's judgement of each address for the phone or agent the pending code is for. */
+        val addressPlan: PairingAddressPlan? = null,
+        val planError: String? = null,
+        /**
+         * The plan's usable address in the QR or the agent setup commands: its `gatewayUrl`,
+         * exactly as the gateway gave it. The app never builds one from its own origin: a phone
+         * that reaches the gateway through its Omnesis address knows neither the gateway's home
+         * addresses nor the port it listens on there.
+         */
+        val selectedUrl: String? = null,
         val submitting: Boolean = false,
         val error: String? = null,
         val pending: PendingPairing? = null,
@@ -117,6 +145,19 @@ class DevicesViewModel @Inject constructor(
                 )
         }
     }
+
+    fun pairingApprovalClient(): GatewayPairingApproving? = runCatching {
+        val current = session.requireSession()
+        current.admin.takeIf { "admin" in current.pairing.scopes }
+    }.getOrNull()
+
+    /** What the approvals sheet last listed is what the main screen's banner counts. */
+    fun pairingRequestsListed(requests: List<GatewayPairingApprovalRequest>) = pairingPendingRequests.replace(requests)
+
+    fun tailscaleRequestsListed(requests: List<TailscaleJoinRequest>) = pairingPendingRequests.tailscaleListed(requests)
+
+    /** The gateway advertises Tailscale joins; the screen reads them only then. */
+    val tailscaleEmbed = session.tailscaleEmbed
 
     fun dismissNotice() = _notice.update { null }
 
@@ -156,7 +197,7 @@ class DevicesViewModel @Inject constructor(
                         _notice.update { Notice(true, "Token revoked.") }
                     },
                     onFailure = { e ->
-                        _notice.update { Notice(false, "Revoke failed: ${gatewayMessage(e)}", deviceId) }
+                        _notice.update { Notice(false, failureText("Revoke failed", e), deviceId) }
                     },
                 )
         }
@@ -172,65 +213,80 @@ class DevicesViewModel @Inject constructor(
                         _notice.update { Notice(true, "Revoked ${device.name}.") }
                     },
                     onFailure = { e ->
-                        _notice.update { Notice(false, "Revoke failed: ${gatewayMessage(e)}", device.id) }
+                        _notice.update { Notice(false, failureText("Revoke failed", e), device.id) }
                     },
                 )
         }
     }
 
-    /**
-     * Delete a revoked device's row for good. The gateway refuses while the
-     * device still hosts sources; that refusal is rewritten for a phone by
-     * [forgetFailure] and lands on the device's own card.
-     */
-    fun forgetDevice(device: DeviceRecord) {
-        _notice.update { null }
+    fun sourceLabel(sourceId: String): String = catalog.label(sourceId)
+    fun sourceIcon(sourceId: String): SourceIconModel = catalog.iconModel(sourceId)
+
+    fun openForget(device: DeviceRecord, message: String? = null) {
+        if (_forget.value?.submitting == true) return
+        val generation = ++forgetGeneration
+        _forget.value = ForgetState(device, error = message)
         viewModelScope.launch {
-            runCatching { session.requireSession().admin.forgetDevice(device.id) }
-                .fold(
-                    onSuccess = {
+            runCatching {
+                val admin = session.requireSession().admin
+                catalog.ensureLoaded(admin)
+                admin.forgetDeviceImpact(device.id)
+            }.fold(
+                onSuccess = { impact ->
+                    if (forgetGeneration == generation) _forget.value = ForgetState(device, impact, loading = false, error = message)
+                },
+                onFailure = { error ->
+                    if (forgetGeneration == generation) _forget.value = ForgetState(device, loading = false, error = failureText("Cannot review device sources", error))
+                },
+            )
+        }
+    }
+
+    fun closeForget() {
+        if (_forget.value?.submitting == true) return
+        forgetGeneration += 1
+        _forget.value = null
+    }
+
+    fun forgetDevice(data: DeviceForgetData) {
+        val current = _forget.value ?: return
+        val impact = current.impact ?: return
+        if (current.submitting) return
+        val generation = forgetGeneration
+        _forget.value = current.copy(submitting = true, error = null)
+        viewModelScope.launch {
+            runCatching { session.requireSession().admin.forgetDevice(current.device.id, data, impact.fingerprint) }.fold(
+                onSuccess = {
+                    if (forgetGeneration == generation) {
+                        _forget.value = null
                         load()
-                        _notice.update { Notice(true, "Forgot ${device.name}.") }
-                    },
-                    onFailure = { e -> _notice.update { Notice(false, forgetFailure(e), device.id) } },
-                )
+                        _notice.update { Notice(true, "Forgot ${current.device.name}.") }
+                    }
+                },
+                onFailure = { error ->
+                    if (forgetGeneration == generation) {
+                        if (error is GatewayException.ServerError && error.code == "DEVICE_FORGET_IMPACT_CHANGED") {
+                            _forget.value = current.copy(submitting = false)
+                            openForget(current.device, "This device’s sources changed. Review the data choice and confirm again.")
+                        } else {
+                            _forget.value = current.copy(submitting = false, error = forgetFailure(error))
+                        }
+                    }
+                },
+            )
         }
     }
 
     // --- Pair ---------------------------------------------------------------
 
     fun openPair() {
-        val generation = pairRequests.beginSheet()
-        val gatewayUrl = runCatching {
-            session.requireSession().admin.gatewayOrigin.toString().trimEnd('/')
-        }.getOrNull()
-        _pair.update { PairState(gatewayUrl = gatewayUrl) }
-        viewModelScope.launch {
-            runCatching { session.requireSession().admin.networkIdentities() }
-                .onSuccess { ids ->
-                    if (pairRequests.ownsSheet(generation)) {
-                        _pair.update { it?.copy(identities = ids) }
-                        if (_pair.value?.pending != null) refreshQr(generation)
-                    }
-                }
-        }
+        pairRequests.beginSheet()
+        _pair.update { PairState() }
     }
 
     fun openRepair(device: DeviceRecord) {
-        val generation = pairRequests.beginSheet()
-        val gatewayUrl = runCatching {
-            session.requireSession().admin.gatewayOrigin.toString().trimEnd('/')
-        }.getOrNull()
-        _pair.update { PairState(gatewayUrl = gatewayUrl, repairTarget = device) }
-        viewModelScope.launch {
-            runCatching { session.requireSession().admin.networkIdentities() }
-                .onSuccess { ids ->
-                    if (pairRequests.ownsSheet(generation)) {
-                        _pair.update { it?.copy(identities = ids) }
-                        if (_pair.value?.pending != null) refreshQr(generation)
-                    }
-                }
-        }
+        pairRequests.beginSheet()
+        _pair.update { PairState(repairTarget = device) }
     }
 
     fun closePair() {
@@ -254,69 +310,66 @@ class DevicesViewModel @Inject constructor(
                     onSuccess = { pending ->
                         if (!pairRequests.ownsSheet(generation)) return@fold
                         _pair.update { it?.copy(submitting = false, pending = pending, kind = kind) }
-                        // Only the mobile apps consume the QR payload; a CLI/portal/
-                        // collector pairs by exchanging the raw code, so don't encode one.
-                        if (DeviceKindMeta.usesQr(kind)) refreshQr(generation)
+                        // Only a phone or an agent is told which address to use; a CLI, portal
+                        // or collector pairs by exchanging the raw code.
+                        if (pairingChoosesAddress(kind)) loadPairAddresses(generation)
                     },
                     onFailure = { e ->
                         if (!pairRequests.ownsSheet(generation)) return@fold
                         val action = if (repairTarget == null) "Pairing" else "Repair"
-                        _pair.update { it?.copy(submitting = false, error = "$action failed: ${gatewayMessage(e)}") }
+                        _pair.update { it?.copy(submitting = false, error = failureText("$action failed", e)) }
                     },
                 )
         }
     }
 
-    fun selectPairHost(idx: Int) {
-        _pair.update { it?.copy(selectedHostIdx = idx, qrPayload = null, qrError = null) }
+    /** One of the plan's usable addresses, for the QR or the agent commands. A refused or unknown address changes nothing. */
+    fun selectPairAddress(gatewayUrl: String) {
         val state = _pair.value ?: return
-        // A host change is within the same sheet and only invalidates QR work.
-        refreshQrForState(state, pairRequests.currentSheet())
+        if (state.addressPlan?.selected(gatewayUrl) == null || state.selectedUrl == gatewayUrl) return
+        _pair.update { it?.copy(selectedUrl = gatewayUrl, qrPayload = null, qrError = null) }
+        // An address change is within the same sheet and only invalidates QR work.
+        refreshQr(pairRequests.currentSheet())
     }
 
-    /** Re-encode the QR payload for the current code + chosen host. */
+    /**
+     * Ask the gateway which addresses the device behind the pending code can use, open on
+     * its recommendation and, for a phone, encode that one.
+     */
+    private fun loadPairAddresses(expectedPairGeneration: Long) {
+        val pairingCode = _pair.value?.pending?.pairingCode ?: return
+        fun current() = pairRequests.ownsSheet(expectedPairGeneration) && _pair.value?.pending?.pairingCode == pairingCode
+        viewModelScope.launch {
+            runCatching { session.requireSession().admin.pairAddresses(pairingCode) }
+                .fold(
+                    onSuccess = { plan ->
+                        if (!current()) return@fold
+                        _pair.update { it?.copy(addressPlan = plan, planError = null, selectedUrl = plan.selected(plan.recommendedUrl)?.gatewayUrl) }
+                        refreshQr(expectedPairGeneration)
+                    },
+                    onFailure = { e -> if (current()) _pair.update { it?.copy(planError = gatewayMessage(e)) } },
+                )
+        }
+    }
+
+    /** Encode the QR payload for the current code and the chosen address. */
     private fun refreshQr(expectedPairGeneration: Long) {
-        refreshQrForState(_pair.value ?: return, expectedPairGeneration)
-    }
-
-    private fun refreshQrForState(
-        state: PairState,
-        expectedPairGeneration: Long,
-    ) {
+        val state = _pair.value ?: return
         val pending = state.pending ?: return
+        // Only the mobile apps consume the QR payload.
+        if (!DeviceKindMeta.usesQr(state.kind)) return
+        val chosen = state.addressPlan?.selected(state.selectedUrl) ?: return
         val sheetGeneration = expectedPairGeneration
         val requestGeneration = pairRequests.beginQr()
         val pairingCode = pending.pairingCode
-        val selectedHostIdx = state.selectedHostIdx
-        val identities = state.identities
-        val chosen = identities.getOrNull(state.selectedHostIdx.coerceIn(0, (identities.size - 1).coerceAtLeast(0)))
-        if (chosen == null || chosen.address.isBlank()) {
-            _pair.update { it?.copy(qrError = "no reachable address") }
-            return
-        }
+        fun current() = pairRequests.ownsQr(sheetGeneration, requestGeneration) &&
+            _pair.value?.pending?.pairingCode == pairingCode &&
+            _pair.value?.selectedUrl == chosen.gatewayUrl
         viewModelScope.launch {
-            runCatching {
-                val admin = session.requireSession().admin
-                val gatewayUrl = swapHost(admin.gatewayOrigin, chosen.address)
-                admin.buildPairQr(pairingCode, gatewayUrl)
-            }
+            runCatching { session.requireSession().admin.pairQrFor(pairingCode, chosen) }
                 .fold(
-                    onSuccess = { payload ->
-                        if (pairRequests.ownsQr(sheetGeneration, requestGeneration) &&
-                            _pair.value?.pending?.pairingCode == pairingCode &&
-                            _pair.value?.selectedHostIdx == selectedHostIdx
-                        ) {
-                            _pair.update { it?.copy(qrPayload = payload, qrError = null) }
-                        }
-                    },
-                    onFailure = { e ->
-                        if (pairRequests.ownsQr(sheetGeneration, requestGeneration) &&
-                            _pair.value?.pending?.pairingCode == pairingCode &&
-                            _pair.value?.selectedHostIdx == selectedHostIdx
-                        ) {
-                            _pair.update { it?.copy(qrError = gatewayMessage(e)) }
-                        }
-                    },
+                    onSuccess = { payload -> if (current()) _pair.update { it?.copy(qrPayload = payload, qrError = null) } },
+                    onFailure = { e -> if (current()) _pair.update { it?.copy(qrError = gatewayMessage(e)) } },
                 )
         }
     }
@@ -331,10 +384,13 @@ class DevicesViewModel @Inject constructor(
         if (e is GatewayException.ServerError && e.code == CODE_DEVICE_STILL_HOSTS_SOURCES) {
             "This device still hosts sources. Remove them from the Sources screen first, then forget it."
         } else {
-            "Forget failed: ${gatewayMessage(e)}"
+            failureText("Forget failed", e)
         }
 
-    private fun gatewayMessage(e: Throwable): String = when (e) {
+    private fun failureText(action: String, e: Throwable): String = "$action: ${gatewayMessage(e)}"
+
+    // A phone the gateway asks to confirm it's the owner: say what to do, not what went wrong.
+    private fun gatewayMessage(e: Throwable): String = stepUpRefusal(e)?.let { "${it.title}. ${it.message}" } ?: when (e) {
         is GatewayException.Unauthorized -> "not authorized"
         is GatewayException.Forbidden -> "this device lacks admin scope"
         is GatewayException.NotFound -> "no longer exists"

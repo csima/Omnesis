@@ -59,6 +59,10 @@ struct DeviceCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             header
+            if let enrollment = device.enrollment {
+                DeviceJoinRow(enrollment: enrollment)
+                    .padding(.top, Theme.Spacing.sm)
+            }
             if let failure {
                 failureBanner(failure)
                     .padding(.top, Theme.Spacing.sm)
@@ -163,30 +167,23 @@ struct DeviceCard: View {
         .buttonStyle(.plain)
     }
 
-    /// Non-portal devices can be repaired while offline. A paired device can
-    /// be revoked; a revoked device can be repaired or forgotten.
+    /// Named for VoiceOver, which would otherwise read the ellipsis symbol.
     private var deviceMenu: some View {
+        deviceActionsMenu
+            .accessibilityLabel("Device actions")
+            .accessibilityIdentifier("devices.actions")
+    }
+
+    /// Every action on the device, from the one list `DeviceActions.menu` gives.
+    private var deviceActionsMenu: some View {
         Menu {
-            if device.kind != "portal" {
-                Button {
-                    onRepairDevice()
+            ForEach(DeviceActions.menu(for: device, isThis: isThis)) { item in
+                Button(role: item.action.destructive ? .destructive : nil) {
+                    perform(item.action)
                 } label: {
-                    Label("Repair device", systemImage: "arrow.triangle.2.circlepath")
+                    Label(item.action.title, systemImage: item.action.symbol)
                 }
-                .disabled(isThis || device.online == true)
-            }
-            if device.isRevoked {
-                Button(role: .destructive) {
-                    onForgetDevice()
-                } label: {
-                    Label("Forget device", systemImage: "trash")
-                }
-            } else {
-                Button(role: .destructive) {
-                    onRevokeDevice()
-                } label: {
-                    Label("Revoke device", systemImage: "trash")
-                }
+                .disabled(!item.enabled)
             }
         } label: {
             Image(systemName: "ellipsis")
@@ -196,6 +193,14 @@ struct DeviceCard: View {
                 .contentShape(Rectangle())
         }
         .disabled(mutationsDisabled)
+    }
+
+    private func perform(_ action: DeviceAction) {
+        switch action {
+        case .repair: onRepairDevice()
+        case .revoke: onRevokeDevice()
+        case .forget: onForgetDevice()
+        }
     }
 
     private var thisDeviceBadge: some View {
@@ -232,10 +237,14 @@ struct DeviceCard: View {
             Circle()
                 .fill(activeNow ? Theme.success : Theme.textMuted)
                 .frame(width: 6, height: 6)
-            Text(DeviceGrouping.statusLine(device, isCurrent: isThis))
-                .scaledFont(size: 11, weight: .medium)
-                .foregroundStyle(activeNow ? Theme.success : Theme.textMuted)
-                .lineLimit(1)
+            if !device.isRevoked, let value = device.connectionPath, let path = GatewayConnectionPath(rawValue: value) {
+                GatewayConnectionPill(path: path)
+            } else {
+                Text(DeviceGrouping.statusLine(device, isCurrent: isThis))
+                    .scaledFont(size: 11, weight: .medium)
+                    .foregroundStyle(activeNow ? Theme.success : Theme.textMuted)
+                    .lineLimit(1)
+            }
         }
         .fixedSize()
     }
@@ -362,6 +371,16 @@ private struct DeviceCardPreview: View {
 @available(iOS 17.0, *)
 #Preview("Device card — revoked") {
     DeviceCardPreview(device: PreviewMocks.deviceRevoked, tokens: [])
+}
+
+@available(iOS 17.0, *)
+#Preview("Device card — joined with Omnesis account") {
+    ScrollView {
+        DeviceCard(device: PreviewMocks.deviceJoinedWithGoogle, tokens: [])
+            .padding(Theme.Spacing.lg)
+    }
+    .background(Theme.bgPrimary.ignoresSafeArea())
+    .environment(AppStore.preview())
 }
 #endif
 #endif

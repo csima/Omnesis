@@ -29,6 +29,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.WarningAmber
+import androidx.compose.material.icons.outlined.WifiOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CenterAlignedTopAppBar
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -85,6 +86,7 @@ import dev.omnesis.android.transport.PermissionHealthEntry
 import dev.omnesis.android.transport.PushHealth
 import dev.omnesis.android.transport.ws.DeviceSocket
 import dev.omnesis.android.transport.ws.DeviceSocket.ConnectionState
+import dev.omnesis.android.transport.ws.GatewayConnectionStatus
 import dev.omnesis.android.ui.common.NotificationHealthBanner
 import dev.omnesis.android.ui.common.NotificationSetupBanner
 import dev.omnesis.android.ui.common.NotificationSetupIssue
@@ -106,14 +108,17 @@ fun SettingsScreen(
     onUnpaired: () -> Unit,
     focusedSourceId: String? = null,
     onRepair: () -> Unit = {},
+    onOpenLab: () -> Unit = {},
     onOpenModels: () -> Unit = {},
     onOpenDevices: () -> Unit = {},
     onOpenPolicies: () -> Unit = {},
+    onOpenOmnesisAccount: () -> Unit = {},
     onOpenAccessAuthorization: () -> Unit = {},
     onOpenPhoneSetup: () -> Unit = {},
     onOpenPhoneSetupStep: (String) -> Unit = {},
     vm: SettingsViewModel = hiltViewModel(),
 ) {
+    val labAvailable by vm.labAvailable.collectAsStateWithLifecycle()
     val mode by vm.appearanceMode.collectAsStateWithLifecycle()
     val gateway by vm.gateway.collectAsStateWithLifecycle()
     val connection by vm.connection.collectAsStateWithLifecycle()
@@ -127,6 +132,7 @@ fun SettingsScreen(
     val pushRegistrationFailed by vm.pushRegistrationFailed.collectAsStateWithLifecycle()
     val voice by vm.voice.collectAsStateWithLifecycle()
     val modelHealth by vm.modelHealth.collectAsStateWithLifecycle()
+    val omnesisAccountOffered by vm.omnesisAccountOffered.collectAsStateWithLifecycle()
     val notificationIssue = notificationSetupIssue(vm.pushConfigured, pushPlan, notificationHealth, pushRegistrationFailed)
     val context = LocalContext.current
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { vm.refreshPermissions() }
@@ -151,6 +157,8 @@ fun SettingsScreen(
             // repair() wipes the token and flips SessionManager to Unpaired; RootScreen then swaps
             // the pairing surface forward. onRepair lets the host dismiss any settings overlay.
             onRepair = { vm.repair(); onRepair() },
+            labAvailable = labAvailable,
+            onOpenLab = onOpenLab,
             onOpenModels = onOpenModels,
             modelsNeedAttention = modelHealth.needsAttention,
             onOpenDevices = onOpenDevices,
@@ -159,6 +167,8 @@ fun SettingsScreen(
             onOpenPrivacyPolicy = { openMobilePrivacyPolicy(context) },
             voice = voice,
             onSetTranscribeOnGateway = vm::setTranscribeOnGateway,
+            omnesisAccountOffered = omnesisAccountOffered,
+            onOpenOmnesisAccount = onOpenOmnesisAccount,
             // Undelivered data from this phone's own sources. The section is drawn
             // here rather than by the banner so a healthy phone shows no chrome at
             // all — no heading over an empty card.
@@ -233,6 +243,7 @@ fun SettingsScreen(
                 )
             },
             // All health specifics live in :feature-health; the app just mounts the section.
+            watchSection = { WatchSettingsSection() },
             healthSection = { HealthSettingsSection() },
             // Distribution-specific sources are supplied only by the artifact that ships them.
             distributionSection = { DistributionSettingsSection() },
@@ -270,6 +281,8 @@ fun SettingsContent(
     onSaveUrl: (String) -> String?,
     onUnpair: () -> Unit,
     onRepair: () -> Unit = {},
+    labAvailable: Boolean = false,
+    onOpenLab: () -> Unit = {},
     onOpenModels: () -> Unit = {},
     modelsNeedAttention: Boolean = false,
     onOpenDevices: () -> Unit = {},
@@ -279,6 +292,9 @@ fun SettingsContent(
     /** The gateway-dictation switch; null hides the Voice section. */
     voice: VoiceSettingsState? = null,
     onSetTranscribeOnGateway: (Boolean) -> Unit = {},
+    /** The gateway has Omnesis account settings; shows the row that opens them. */
+    omnesisAccountOffered: Boolean = false,
+    onOpenOmnesisAccount: () -> Unit = {},
     /**
      * Undelivered data from this phone's own sources. A slot rather than a set
      * of fields, so this screen carries no knowledge of what "undelivered" means.
@@ -286,6 +302,8 @@ fun SettingsContent(
     deliveryBanner: @Composable () -> Unit = {},
     /** The top of the phone-source area: reopening phone setup, and background syncing. */
     phoneSection: @Composable () -> Unit = {},
+    /** A paired Wear OS watch, drawn under Voice because its recordings follow the same gateway dictation. */
+    watchSection: @Composable () -> Unit = {},
     healthSection: @Composable () -> Unit = {},
     distributionSection: @Composable () -> Unit = {},
     appUsageSection: @Composable () -> Unit = {},
@@ -364,8 +382,12 @@ fun SettingsContent(
                     KeyValue("Name", gateway.name)
                     UrlEditor(gateway.url, onSaveUrl)
                     Spacer(Modifier.height(OmSpacing.sm))
-                    ConnectionRowLabel(connection)
+                    ConnectionRowLabel(connection, gateway?.usesDirectRouting == true)
                     RowDivider()
+                    if (labAvailable) {
+                        NavigationRow("Omnesis Lab", onOpenLab)
+                        HorizontalDivider(color = c.border)
+                    }
                     NavigationRow("Configure Models", onOpenModels, warning = modelsNeedAttention)
                     RowDivider()
                     NavigationRow("Configure Devices", onOpenDevices)
@@ -373,6 +395,10 @@ fun SettingsContent(
                     // The rules an answer is judged by sit beside the grants that name them.
                     NavigationRow("Policies", onOpenPolicies)
                     RowDivider()
+                    if (omnesisAccountOffered) {
+                        NavigationRow("Omnesis account", onOpenOmnesisAccount)
+                        RowDivider()
+                    }
                     NavigationRow("Authorize an MCP connection", onOpenAccessAuthorization)
                     RowDivider()
                     ActionRow("Re-pair with gateway", c.accent) { showRepairConfirm = true }
@@ -398,6 +424,7 @@ fun SettingsContent(
                 VoiceSection(voice, onSetTranscribeOnGateway, onOpenModels)
             }
 
+            watchSection()
             phoneSection()
             healthSection()
             distributionSection()
@@ -629,7 +656,7 @@ internal fun AboutSection(appVersion: AppVersionInfo) {
  * 12sp semibold, 0.5sp tracking. Ports the iOS grouped-Form section header.
  */
 @Composable
-private fun SectionLabel(text: String) {
+internal fun SectionLabel(text: String) {
     Text(
         text.uppercase(),
         style = MaterialTheme.typography.labelMedium.copy(letterSpacing = 0.5.sp),
@@ -651,7 +678,7 @@ private fun KeyValue(key: String, value: String) {
 
 /** Hairline separator between grouped card rows, echoing an iOS Form row divider. */
 @Composable
-private fun RowDivider() {
+internal fun RowDivider() {
     HorizontalDivider(
         modifier = Modifier.padding(vertical = OmSpacing.xs),
         thickness = 1.dp,
@@ -709,38 +736,49 @@ private fun NavigationRow(label: String, onClick: () -> Unit, warning: Boolean =
 }
 
 /**
- * Connection state as an icon + word label, ported from the iOS `connectionRow`. Connected →
- * green check; Connecting/Authenticating → spinner + grey; Failed → amber triangle + reason.
+ * Live device-socket state as an icon + title, ported from the iOS `GatewayConnectionRow`. A
+ * temporary state says recovery is automatic; the wording comes from [GatewayConnectionStatus].
  */
 @Composable
-private fun ConnectionRowLabel(connection: ConnectionState) {
+private fun ConnectionRowLabel(connection: ConnectionState, routed: Boolean) {
     val c = OmTheme.colors
-    Row(
+    val status = GatewayConnectionStatus.of(connection)
+    val titleColor = when (status.tone) {
+        GatewayConnectionStatus.Tone.SUCCESS -> c.success
+        GatewayConnectionStatus.Tone.WARNING -> c.warning
+        GatewayConnectionStatus.Tone.PROGRESS, GatewayConnectionStatus.Tone.WAITING -> c.textSecondary
+    }
+    Column(
         Modifier.fillMaxWidth().padding(vertical = OmSpacing.xs),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(OmSpacing.sm),
+        verticalArrangement = Arrangement.spacedBy(OmSpacing.xs),
     ) {
-        when (connection) {
-            is ConnectionState.Connected -> {
-                Icon(Icons.Outlined.CheckCircle, contentDescription = null, tint = c.success, modifier = Modifier.size(18.dp))
-                Text("Connected", style = MaterialTheme.typography.bodyMedium, color = c.success)
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(OmSpacing.sm),
+        ) {
+            when (status.tone) {
+                GatewayConnectionStatus.Tone.SUCCESS ->
+                    Icon(Icons.Outlined.CheckCircle, contentDescription = null, tint = titleColor, modifier = Modifier.size(18.dp))
+                GatewayConnectionStatus.Tone.PROGRESS ->
+                    OmSpinner(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = titleColor)
+                GatewayConnectionStatus.Tone.WAITING ->
+                    Icon(Icons.Outlined.WifiOff, contentDescription = null, tint = titleColor, modifier = Modifier.size(18.dp))
+                GatewayConnectionStatus.Tone.WARNING ->
+                    Icon(Icons.Outlined.WarningAmber, contentDescription = null, tint = titleColor, modifier = Modifier.size(18.dp))
             }
-            // iOS folds disconnected/connecting/authenticating into one "Connecting…" arm — match
-            // it so there's no settled grey "Disconnected" state the iOS shell never shows.
-            ConnectionState.Disconnected, ConnectionState.Connecting, ConnectionState.Authenticating -> {
-                OmSpinner(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = c.textSecondary)
-                Text("Connecting…", style = MaterialTheme.typography.bodyMedium, color = c.textSecondary)
+            Text(status.title, style = MaterialTheme.typography.bodyMedium, color = titleColor)
+            if (connection is ConnectionState.Connected) {
+                connection.connectionPath?.let { dev.omnesis.android.ui.common.GatewayConnectionPill(it) }
+            } else if (routed && (connection is ConnectionState.Reconnecting ||
+                    connection == ConnectionState.Connecting || connection == ConnectionState.Authenticating)) {
+                dev.omnesis.android.ui.common.GatewayConnectionPill(dev.omnesis.android.transport.routing.GatewayConnectionPath.RECONNECTING)
             }
-            is ConnectionState.Failed -> {
-                Icon(Icons.Outlined.WarningAmber, contentDescription = null, tint = c.warning, modifier = Modifier.size(18.dp))
-                Text(
-                    "Can't reach gateway: ${connection.message}",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = c.warning,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
+        }
+        status.explanation?.let {
+            Text(it, style = MaterialTheme.typography.bodySmall, color = c.textMuted)
+        }
+        status.diagnostic?.let {
+            Text(it, style = MaterialTheme.typography.bodySmall, color = c.textMuted)
         }
     }
 }
@@ -783,7 +821,11 @@ private fun SettingsPreviewDark() {
     OmnesisTheme(darkTheme = true) {
         SettingsContent(
             gateway = sampleGateway().copy(url = "https://gateway.tailnet.ts.net:7600"),
-            connection = ConnectionState.Failed("timeout after 5s"),
+            connection = ConnectionState.Reconnecting(
+                DeviceSocket.NetworkAvailability.AVAILABLE,
+                lastError = "timeout after 5s",
+                failedAttemptsOnNetwork = GatewayConnectionStatus.SUSTAINED_FAILURE_ATTEMPTS,
+            ),
             mode = AppearanceMode.DARK,
             appVersion = sampleAppVersion(),
             onClose = {}, onSetAppearance = {}, onSaveUrl = { null }, onUnpair = {},

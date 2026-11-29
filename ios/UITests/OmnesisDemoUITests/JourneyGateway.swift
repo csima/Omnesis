@@ -49,8 +49,10 @@ struct JourneyGateway {
     /// (`DEMO_PAIRING_JSON`), for journeys that start from a paired app. The
     /// credential is a real iPhone device's: the journey mints a pairing code
     /// and redeems it the way the app's pairing exchange does, so the app runs
-    /// as a paired phone rather than with the gateway's admin token.
-    func automationPairingJSON(deviceName: String) throws -> String {
+    /// as a paired phone rather than with the gateway's admin token. A journey
+    /// that needs to control the network between app and gateway passes the
+    /// address to pair with in `pairedUrl`.
+    func automationPairingJSON(deviceName: String, pairedUrl: URL? = nil) throws -> String {
         let pending = try post("/admin/devices/pair", body: ["kind": "ios", "name": deviceName])
         guard let code = pending["pairingCode"] as? String else {
             throw JourneyGatewayError.unexpectedResponse("/admin/devices/pair")
@@ -63,7 +65,7 @@ struct JourneyGateway {
             throw JourneyGatewayError.unexpectedResponse("/devices/pair")
         }
         let object: [String: String] = [
-            "url": url.absoluteString,
+            "url": (pairedUrl ?? url).absoluteString,
             "token": deviceToken,
             "deviceId": deviceId,
             "fingerprint": fingerprint,
@@ -98,6 +100,22 @@ struct JourneyGateway {
         return items.contains { item in
             item["name"] as? String == name && item["kind"] as? String == kind
         }
+    }
+
+    /// Deletes every agent conversation, so the app opens on the empty Ask
+    /// screen instead of resuming one an earlier journey or attempt left on
+    /// this gateway, whose transcript could already hold the answer a journey
+    /// is waiting for.
+    func deleteAllConversations() throws {
+        for _ in 0 ..< 10 {
+            let page = try request("GET", "/agent/conversations", body: nil)
+            let ids = (page["conversations"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
+            if ids.isEmpty { return }
+            for id in ids {
+                _ = try request("DELETE", "/agent/conversations/\(id)", body: nil)
+            }
+        }
+        throw JourneyGatewayError.unexpectedResponse("/agent/conversations")
     }
 
     private func post(_ path: String, body: [String: String]) throws -> [String: Any] {

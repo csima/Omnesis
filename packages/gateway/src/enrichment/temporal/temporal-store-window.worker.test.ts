@@ -10,9 +10,11 @@
 
 import { randomUUID } from "node:crypto";
 import { existsSync, unlinkSync } from "node:fs";
+import { join as fixtureJoin } from "node:path";
+import { tmpdir as fixtureTmpdir } from "node:os";
 import { afterAll, beforeAll, expect, it } from "vitest";
 import { TEMPORAL_STATUSES } from "@omnesis/types";
-import { createDatabase } from "../../db.js";
+import { createFreshTestDatabase } from "../../testing/fresh-database.js";
 import { Scheduler } from "../../scheduler/scheduler.js";
 import { IoTaskRunner } from "../../scheduler/runners/io.js";
 import { ioGateFromScheduler } from "../../scheduler/io-ops.js";
@@ -44,8 +46,8 @@ let direct: TemporalStoreReads;
 let ids: FixtureIds;
 
 beforeAll(async () => {
-  dbPath = `/tmp/omnesis-test-${randomUUID()}.db`;
-  db = createDatabase(dbPath) as unknown as Database.Database;
+  dbPath = fixtureJoin(fixtureTmpdir(), `omnesis-test-${randomUUID()}.db`);
+  db = createFreshTestDatabase(dbPath) as unknown as Database.Database;
   ids = seedTemporalFixture(db);
   direct = directTemporalStoreReads(db);
   scheduler = new Scheduler({ enablePreemption: false });

@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Adrien Conrath
 
 import { mkdtemp, mkdir, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { ProviderId, SourceId } from "@omnesis/types";
@@ -208,6 +208,7 @@ const current: Record<string, unknown> = {
   "claude-code": agentCursor,
   codex: agentCursor,
   pi: agentCursor,
+  antigravity: agentCursor,
   coinbase: { phase: "orders", pageCursor: "page-2", ledgerWatermarks: { account: timestamp } },
   github: githubCursor,
   "github-commits": githubCursor,
@@ -245,7 +246,32 @@ const current: Record<string, unknown> = {
     lastSnapshotAt: timestamp,
     snapshot: { ids: { documents: ["3", "7", "9"] } },
   },
+  kondo: {
+    v: 1,
+    watermark: 700,
+    pass: {
+      floor: 700,
+      target: 900,
+      inbox: "archive",
+      before: 800,
+      boundary: ["thread-2"],
+      pending: [{ profileUrn: "100", threadKey: "thread-1", activityAt: 850, archived: false }],
+      labels: { "label-1": "Label" },
+    },
+  },
+  "omatel-calls": { render: 1, groups: { "2026-01-02": "0a1b2c3d4e5f6a7b" } },
+  "omatel-messages": {
+    render: 1,
+    groups: { "+12025550141:2026-01-02": "0a1b2c3d4e5f6a7b" },
+    dirty: true,
+  },
   plaid: { phase: "transactions", transactionsCursor: "page-2", lastSnapshotDate: "2026-01-02" },
+  "plaud-recordings": {
+    known: { "rec-1": "0a1b2c3d4e5f6a7b" },
+    pending: [{ id: "rec-2", filename: "Weekly planning", start_time: 1_790_000_000_000 }],
+    lastSnapshotAt: timestamp,
+    snapshot: { ids: { recordings: ["rec-1", "rec-2"] } },
+  },
   "quo-messages": { ...quoCursor, v: 2 },
   slack: slackCursor,
   "slack-session": slackCursor,
@@ -273,6 +299,15 @@ const historical: Record<string, unknown> = {
 // Other cursors an install could hold besides the current fixture. Each must
 // resume as itself, whether stored bare or in the envelope the host writes.
 const installed: Record<string, Record<string, Record<string, unknown>>> = {
+  kondo: {
+    // Between cycles: only the watermark.
+    settled: { v: 1, watermark: 700 },
+    // A first cycle partway through its listing, before any watermark exists.
+    bootstrap: {
+      v: 1,
+      pass: { floor: 600, target: 650, inbox: "all", before: 640, pending: [] },
+    },
+  },
   immich: {
     // Between sweeps: no page in progress, no ledger.
     settled: { phase: "incremental", syncedUpTo: timestamp, lastSnapshotAt: timestamp },
@@ -386,9 +421,15 @@ const incompatible: Record<string, unknown> = {
   "claude-code": { ...agentCursor, version: 999 },
   codex: { ...agentCursor, version: 999 },
   pi: { ...agentCursor, version: 999 },
+  antigravity: { ...agentCursor, version: 999 },
   // A sweep in progress without what it has listed would end by vouching for
   // an empty archive.
   "paperless-documents": { phase: "snapshot", watermark: timestamp, pending: [7, 3] },
+  // A presence ledger without the sweep it belongs to would vouch for a stale listing.
+  "plaud-recordings": { known: {}, snapshot: { ids: { recordings: ["rec-1"] } } },
+  // A fingerprint that is not a string cannot be compared with a rendered group.
+  "omatel-calls": { render: 1, groups: { "2026-01-02": 7 } },
+  "omatel-messages": { render: 1, groups: { "+12025550141:2026-01-02": 7 } },
 };
 
 function options(id: string, version?: number): SourceConformanceOptions {
@@ -410,45 +451,56 @@ function options(id: string, version?: number): SourceConformanceOptions {
 describe("registered provider contract conformance", () => {
   // Factory checks deliberately use explicit temporary roots. Discovery and
   // default local paths must never inspect the test operator's real stores.
-  it.each(["local-files", "obsidian-notes", "chrome-bookmarks", "claude-code", "codex", "pi"])(
-    "%s: declaration matches its actual isolated factory",
-    async (id) => {
-      const definition = allDefinitions.find(
-        (candidate) => candidate.type === "source" && candidate.id === id,
-      );
-      if (!definition || definition.type !== "source" || !definition.create)
-        throw new Error(`Missing factory for ${id}`);
-      const root = await mkdtemp(join(tmpdir(), "omnesis-conformance-"));
-      let instance: SourceInstance | undefined;
-      try {
-        const configs: Record<string, Record<string, unknown>> = {
-          "local-files": { roots: [root], exclude: [] },
-          "obsidian-notes": { vaultPath: root, exclude: [] },
-          "chrome-bookmarks": { basePath: root, profileDir: "Default" },
-          "claude-code": { sessionsPath: root },
-          codex: { codexHome: root },
-          pi: { sessionsPath: root },
-        };
-        if (id === "obsidian-notes") await mkdir(join(root, ".obsidian"));
-        const report = await runSourceConformance(definition, {
-          ...options(id, definition.contract?.state?.version),
-          instantiate: async () => {
-            instance = await definition.create!({
-              sourceId: SourceId(`${id}:fixture`),
-              providerId: ProviderId(`${id}:fixture`),
-              accountId: "fixture",
-              config: configs[id],
-            });
-            return instance;
-          },
-        });
-        expect(report.findings, formatConformanceReport(report)).toEqual([]);
-      } finally {
-        await instance?.dispose?.();
-        await rm(root, { recursive: true, force: true });
-      }
-    },
-  );
+  it.each([
+    "local-files",
+    "obsidian-notes",
+    "chrome-bookmarks",
+    "claude-code",
+    "codex",
+    "pi",
+    "antigravity",
+  ])("%s: declaration matches its actual isolated factory", async (id) => {
+    const definition = allDefinitions.find(
+      (candidate) => candidate.type === "source" && candidate.id === id,
+    );
+    if (!definition || definition.type !== "source" || !definition.create)
+      throw new Error(`Missing factory for ${id}`);
+    // Windows' OS temp directory is inside protected AppData. Use a fresh
+    // home child, as the provider's security fixtures do, without reading any
+    // existing operator directory or weakening the production boundary.
+    const root = await mkdtemp(
+      join(process.platform === "win32" ? homedir() : tmpdir(), "omnesis-conformance-"),
+    );
+    let instance: SourceInstance | undefined;
+    try {
+      const configs: Record<string, Record<string, unknown>> = {
+        "local-files": { roots: [root], exclude: [] },
+        "obsidian-notes": { vaultPath: root, exclude: [] },
+        "chrome-bookmarks": { basePath: root, profileDir: "Default" },
+        "claude-code": { sessionsPath: root },
+        codex: { codexHome: root },
+        pi: { sessionsPath: root },
+        antigravity: { antigravityHome: root },
+      };
+      if (id === "obsidian-notes") await mkdir(join(root, ".obsidian"));
+      const report = await runSourceConformance(definition, {
+        ...options(id, definition.contract?.state?.version),
+        instantiate: async () => {
+          instance = await definition.create!({
+            sourceId: SourceId(`${id}:fixture`),
+            providerId: ProviderId(`${id}:fixture`),
+            accountId: "fixture",
+            config: configs[id],
+          });
+          return instance;
+        },
+      });
+      expect(report.findings, formatConformanceReport(report)).toEqual([]);
+    } finally {
+      await instance?.dispose?.();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 
   it.each(
     Object.entries(installed).flatMap(([id, states]) =>

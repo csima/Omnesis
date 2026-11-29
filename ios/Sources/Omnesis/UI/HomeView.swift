@@ -200,11 +200,18 @@ extension HomeView {
         }
     }
 
-    /// Send a pending push target to its destination.
     private func routePendingTarget() -> Bool {
         guard let target = router.pendingTarget else { return false }
         menuOpen = false
-        if case .accessAuthorization = target {
+        if target.opensDevices {
+            _ = router.consume()
+            // A device waiting for approval, however it asked, lands on Waiting for your OK,
+            // over the devices it adds to.
+            if case .pairingRequests(let requestId) = target { PendingPairingRequests.shared.requestOpen(focus: requestId) }
+            if target == .tailscaleJoinRequests { PendingPairingRequests.shared.requestOpen(tailscale: true) }
+            settingsDestination = .devices
+            return true
+        } else if case .accessAuthorization = target {
             _ = router.consume()
             accessAuthorizationPresentation = AccessAuthorizationPresentation(initialCode: nil)
             return true
@@ -276,8 +283,6 @@ struct HomeView: View {
     /// presents the code-gated owner flow; details remain hidden until the
     /// paired phone submits the short code shown by the MCP client.
     @State private var accessAuthorizationPresentation: AccessAuthorizationPresentation?
-    /// Which waiting access requests the home banner was dismissed for.
-    @State private var accessBannerState = AccessPendingRequestBannerState()
     /// A privacy decision that was already waiting when the app became active.
     /// `PrivacyApprovalAutoOpenPolicy` decides whether it may be offered.
     @State private var privacyApprovalPresentation: PrivacyApprovalPresentation?
@@ -361,11 +366,7 @@ struct HomeView: View {
                 // them. With no banner the section still meets the top edge
                 // and keeps its safe area.
                 VStack(spacing: 0) {
-                    HomeTopBanners(
-                        accessBannerState: $accessBannerState,
-                        onReviewAccessRequest: reviewPendingAccessRequest,
-                        onOpenPermissions: { settingsDestination = .permissions(sourceId: nil) }
-                    )
+                    HomeTopBanners(onReviewAccess: reviewPendingAccessRequest) { settingsDestination = $0 }
                     sectionContent
                 }
 

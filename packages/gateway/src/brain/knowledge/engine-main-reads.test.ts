@@ -28,13 +28,15 @@ import { KnowledgeEngine } from "./engine.js";
 import { directKnowledgeSelectionReads } from "./selection-reads.js";
 import { ledgerScans, recordStatements } from "./test-utils.js";
 import type Database from "better-sqlite3";
+import { join as fixtureJoin } from "node:path";
+import { tmpdir as fixtureTmpdir } from "node:os";
 
 const log = createLogger("test:knowledge-main-reads");
 let dbPath: string;
 let handles: Database.Database[];
 
 beforeEach(() => {
-  dbPath = `/tmp/omnesis-test-${randomUUID()}.db`;
+  dbPath = fixtureJoin(fixtureTmpdir(), `omnesis-test-${randomUUID()}.db`);
   handles = [];
 });
 afterEach(() => {
@@ -82,6 +84,7 @@ it("reads the knowledge ledgers on the main handle only through index seeks", as
   const writeGate = directKnowledgeGate(writer);
   const clock = () => now;
   const service = new KnowledgeService({
+    tasksEnabled: () => true,
     db: main,
     writeGate,
     getSettings: () => settings,

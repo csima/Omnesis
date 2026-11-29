@@ -19,8 +19,28 @@ import {
   writeFileSync,
 } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
+
+// Source checkouts and compiled package consumers use the same native ACL contract.
+const windowsPrivacy =
+  process.platform === "win32"
+    ? await (async () => {
+        const bootstrap = new URL("../lib/bootstrap-platform.mjs", import.meta.url);
+        return existsSync(bootstrap)
+          ? (await import(bootstrap.href)).bootstrapWindowsPlatform("windows-private-file.ts")
+          : import("@omnesis/platform/windows-private-file");
+      })()
+    : undefined;
+
+/** Allocate private destination bytes before copying, using bounded memory. */
+function copyPrivateSeedFile(source, target) {
+  if (!windowsPrivacy) {
+    copyFileSync(source, target);
+    chmodSync(target, 0o600);
+    return;
+  }
+  windowsPrivacy.copyWindowsPrivateFileSync(source, target);
+}
 
 export const SEEDED_STATE_FORMAT = 1;
 export const SEEDED_STATE_MANIFEST = "seeded-state-manifest.json";
@@ -48,12 +68,32 @@ const REBUILT_TABLES = new Set([
   "chunks_fts_docsize",
   "chunks_fts_idx",
   "chunks_fts_vocab",
+  // A keyword-index rebuild in progress: its index, the one it replaced, and
+  // its bookkeeping, all derived from `chunks` like the active index.
+  "chunks_fts_next",
+  "chunks_fts_next_config",
+  "chunks_fts_next_data",
+  "chunks_fts_next_docsize",
+  "chunks_fts_next_idx",
+  "chunks_fts_retired",
+  "chunks_fts_retired_config",
+  "chunks_fts_retired_data",
+  "chunks_fts_retired_docsize",
+  "chunks_fts_retired_idx",
+  "lexical_index_state",
   "vector_changes",
 ]);
 
 // These tables contain bearer material or active delivery claims and may never
 // cross the seeded-state boundary, even when a caller mistakenly allowlists one.
 const FORBIDDEN_TABLES = new Set([
+  // Deletion authority and unfinished reclamation belong to one installation.
+  // Clones create fresh source identities when the gateway opens their database.
+  "storage_retention_bindings",
+  "storage_source_incarnations",
+  "storage_trim_job_cascades",
+  "storage_trim_jobs",
+  "storage_cleanup_jobs",
   // A queued conversation handoff is active delivery work, not seed data.
   "note_agent_handoffs",
   // Exact unfinished source output is live write authority, never a seed.
@@ -62,6 +102,21 @@ const FORBIDDEN_TABLES = new Set([
   // Voice notes waiting on the transcriber hold the raw recordings; a clone
   // gets the notes' text, never the audio or the unfinished work.
   "voice_note_transcriptions",
+  // A recorded conversation's ledger holds its chunks' audio and the queue's
+  // unfinished work; a clone gets the finished transcripts as documents.
+  // The moments marked in a recording, the conversations it was split into,
+  // its speakers, the people present without a turn and the suggestions the
+  // owner dismissed all point into those sessions.
+  "recording_chunks",
+  "recording_conversations",
+  "recording_marks",
+  "recording_participants",
+  "recording_sessions",
+  "recording_speakers",
+  "recording_suggestion_dismissals",
+  // The owner's enrolled voice is biometric and belongs to this installation;
+  // a clone recognises nobody until its owner enrols there.
+  "recording_voice_profile",
   "access_audit_events",
   "access_grant_capabilities",
   "access_grants",
@@ -88,6 +143,9 @@ const FORBIDDEN_TABLES = new Set([
   "tokens",
   "sessions",
   "device_pairings",
+  // Device keys this installation's owner revoked: like `devices.enrollment_public_key`,
+  // they belong to this installation's devices, and a clone starts with none.
+  "revoked_device_keys",
   "notifications",
   "notification_deliveries",
   "mobile_permission_health",
@@ -156,6 +214,8 @@ const SAFE_TABLES = new Set([
   "dev_annotations",
   "device_doctor_runs",
   "devices",
+  // Forgotten identities and retained source origins are canonical history, not credentials.
+  "forgotten_devices",
   "doc_annotation_evidence",
   "doc_annotations",
   "date_mention_judgements",
@@ -173,6 +233,8 @@ const SAFE_TABLES = new Set([
   "index_versions",
   "indexed_documents",
   "indexing_errors",
+  // Lab opt-ins contain feature preferences; the target still requires experimental mode.
+  "lab_features",
   "live_voice_usage",
   // The owner's reactions to morning-brief items and the interest examples
   // the Brain's decision gates read: feedback, with nothing to redeem.
@@ -273,6 +335,7 @@ const SAFE_TABLES = new Set([
   "schema_migrations",
   "source_document_profiles",
   "source_devices",
+  "source_device_archives",
   "source_inventories",
   "source_inventory_documents",
   // A source family's declared name and glyph: product strings the
@@ -320,6 +383,9 @@ const SENSITIVE_COLUMNS = new Map([
       "relay_url",
       "relay_credential",
       "notification_delivery_health",
+      // Binds a device's own key to this installation's row: it lets a reinstall
+      // reclaim the row and the device rotate its token. A clone holds no such bond.
+      "enrollment_public_key",
     ]),
   ],
   // Member-local source parameters may contain absolute filesystem paths.
@@ -750,7 +816,8 @@ export function installSeededStateArtifact(artifactDirectory, stateDirectory, op
   }
   const digest = options.expectedManifestSha256;
   mkdirSync(stateDirectory, { recursive: true, mode: 0o700 });
-  chmodSync(stateDirectory, 0o700);
+  if (windowsPrivacy) windowsPrivacy.secureWindowsPrivatePathSync(stateDirectory, "directory");
+  else chmodSync(stateDirectory, 0o700);
   const lockPath = join(stateDirectory, INSTALL_LOCK);
   let lock;
   try {
@@ -769,6 +836,11 @@ export function installSeededStateArtifact(artifactDirectory, stateDirectory, op
     if (existsSync(markerPath)) {
       const installed = readFileSync(markerPath, "utf8").trim();
       if (installed !== digest) throw new Error("state was initialized from a different artifact");
+      if (windowsPrivacy) {
+        for (const database of manifest.databases)
+          windowsPrivacy.secureWindowsPrivatePathSync(join(stateDirectory, database.name), "file");
+        windowsPrivacy.secureWindowsPrivatePathSync(markerPath, "file");
+      }
       return { installed: false, digest };
     }
     const existing = readdirSync(stateDirectory).filter((entry) => entry !== INSTALL_LOCK);
@@ -778,18 +850,19 @@ export function installSeededStateArtifact(artifactDirectory, stateDirectory, op
 
     for (const database of manifest.databases) {
       const temporary = join(stateDirectory, `.${database.name}.seed-tmp`);
-      copyFileSync(join(artifactDirectory, database.name), temporary);
-      chmodSync(temporary, 0o600);
+      temporaryFiles.push({ temporary, final: join(stateDirectory, database.name) });
+      copyPrivateSeedFile(join(artifactDirectory, database.name), temporary);
       if (sha256File(temporary) !== database.sha256) {
         throw new Error(`seeded-state copy verification failed: ${database.name}`);
       }
-      temporaryFiles.push({ temporary, final: join(stateDirectory, database.name) });
     }
     for (const file of temporaryFiles) {
       renameSync(file.temporary, file.final);
       finalFiles.push(file.final);
     }
-    writeFileSync(markerPath, `${digest}\n`, { mode: 0o600, flag: "wx" });
+    if (windowsPrivacy)
+      windowsPrivacy.createWindowsPrivateFileSync(markerPath, Buffer.from(`${digest}\n`));
+    else writeFileSync(markerPath, `${digest}\n`, { mode: 0o600, flag: "wx" });
     return { installed: true, digest };
   } catch (error) {
     for (const path of [...temporaryFiles.map((file) => file.temporary), ...finalFiles]) {
@@ -802,7 +875,7 @@ export function installSeededStateArtifact(artifactDirectory, stateDirectory, op
   }
 }
 
-const isEntrypoint = process.argv[1] === fileURLToPath(import.meta.url);
+const isEntrypoint = import.meta.main;
 if (isEntrypoint) {
   const [command, first, second] = process.argv.slice(2);
   if (command === "create") {

@@ -10,12 +10,13 @@ something on screen.
 
 ## What they cover
 
-| Journey         | What the test does                                                                                                                                                                                                                                                                                                                                                                   |
-| --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Pairing         | Starts unpaired, taps _Pair with your gateway_, gets past the camera (no camera on a simulator; the Android test declines the permission), pastes the QR payload the gateway minted, checks the confirmation names the gateway, confirms. It passes when phone setup shows _Connection verified_ and the gateway lists the new device, then skips setup and lands on the Ask screen. |
-| Search          | Opens the menu, picks Search, types `Acme Q3 Planning` and waits for that document in the results.                                                                                                                                                                                                                                                                                   |
-| Open a document | The search above, then a tap on the result; passes when the document's text (`Draft the migration plan by Friday`) is on screen.                                                                                                                                                                                                                                                     |
-| Ask the agent   | Types `Where was I on September 2?` on the Ask screen and sends it; passes when the answer names `Studio Northstar`.                                                                                                                                                                                                                                                                 |
+| Journey          | What the test does                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Pairing          | Starts unpaired, taps _Pair with your gateway_, gets past the camera (no camera on a simulator; the Android test declines the permission), pastes the QR payload the gateway minted, checks the confirmation names the gateway, confirms. It passes when phone setup shows _Connection verified_ and the gateway lists the new device, then skips setup and lands on the Ask screen.                                                                                                              |
+| Search           | Opens the menu, picks Search, types `Acme Q3 Planning` and waits for that document in the results. On iOS a second run cancels the first tap on the Search row and passes only if the journey notices and taps it again.                                                                                                                                                                                                                                                                          |
+| Open a document  | The search above, then a tap on the result; passes when the document's text (`Draft the migration plan by Friday`) is on screen.                                                                                                                                                                                                                                                                                                                                                                  |
+| Ask the agent    | Deletes the gateway's conversations so the app opens on an empty Ask screen, types `Where was I on September 2?` as soon as the composer takes the keyboard, while the app may still be opening its session, and sends it; passes when the answer names `Studio Northstar` (on iOS, also when the conversation shows exactly that question). On iOS a second run cancels the first tap on Send, the way the system can take a touch away, and passes only if the journey notices and sends again. |
+| Lose the network | Opens Settings and takes the network away, then brings it back. Android toggles airplane mode, so the system's network callback fires; a simulator shares its host's network, so iOS stops a local forwarder between app and gateway and returns to the app instead. Passes when the row reads as a temporary state without asking to pair again, then reads _Connected_ on the same pairing.                                                                                                     |
 
 The gateway serves the `e2e-minimal` universe (`evals/universes/e2e-minimal/`,
 see `docs/universes.md`), a corpus small enough for a hosted runner to embed in
@@ -29,7 +30,9 @@ Each journey is independent. Pairing starts from an app with no stored
 credentials. The others start paired with a device credential of their own:
 the test mints a pairing code and hands it to a DEBUG launch seam — on iOS it
 redeems the code itself and passes the credential in `DEMO_PAIRING_JSON`, on
-Android the `seed_*` launch extras make the app run the real pairing exchange. Android runs
+Android the test, which runs inside the app's process, offers the code to
+`DebugPairingSeed` and the app runs the real pairing exchange (never from launch
+extras, which any other app could send to the exported activity). Android runs
 each test in its own instrumentation with the app's data cleared (the test
 orchestrator), so a failed journey leaves nothing behind for the next.
 
@@ -98,11 +101,58 @@ embedding model (about 150 MB) into `~/.cache/omnesis-journeys/` and checks its
 SHA-256.
 
 A failed journey is retried once (`OMNESIS_JOURNEY_RETRIES=0` turns that off).
+In CI, an emulator whose process dies counts as that retry: the lane relaunches
+it with `OMNESIS_JOURNEY_EMULATOR_OPTIONS` and runs the same journeys again.
+Locally, restart your own AVD.
 After a failure, `/tmp/omnesis-mobile-journeys/artifacts/` holds a screen
 recording of the whole run, the failure screenshots (inside the `.xcresult`
 bundle and exported to `failure-attachments/` on iOS; `failure-screenshots/`
 on Android, with the Compose semantics tree in `logcat.txt` under the
-`OmnesisJourney` tag), the test reports and the gateway's logs.
+`OmnesisJourney` tag), the test reports and the gateway's logs, with any stall
+profiles the gateway kept in `gateway-logs/stall-profiles/` (see
+`docs/stall-investigation.md`). On iOS, `app-touch.log` adds where each tap
+landed, the views it hit, the state every gesture recogniser on it reached,
+and which menu actions ran: the journeys launch the app with
+`DEMO_TOUCH_LOG=1`, which only a DEBUG build reads. `network-stalls/` holds,
+for each of the first three failures, a stack sample of the simulator's
+trustd and securityd, the app and the test runner, taken as the failure is
+reported, with the simulator's security and network log for the minutes
+before, and `network-stalls/trust-service.log` holds trustd's log since the
+simulator booted.
+
+Every TLS handshake in the simulator, the app's and the test runner's, waits
+for the simulator's trust service (trustd) to evaluate the gateway's
+certificate. A freshly booted
+simulator's trustd fetches newer trust data from Apple's MobileAsset servers
+when it starts and again whenever a new catalog is announced, several times
+during a run. Installing it stops every evaluation: new pinning rules are
+written into trustd's pinning database in one exclusive transaction, which
+every evaluation reads, and a new trust store makes trustd exit so that a new
+trustd can load it. On a hosted runner either has stopped every handshake for
+minutes, at any point in the run. So before the simulator boots, the CI job
+runs `scripts/ci/ios-trust-asset-block.sh block`, which makes those servers
+unresolvable on the runner (the simulator resolves names through the host),
+and trustd keeps the trust data the simulator runtime ships with. The job's
+`report` step lists the questions it refused and warns if trustd updated its
+trust data anyway.
+
+Before the first journey `scripts/ci/wait-ios-trust-service.mjs` also waits
+until the newest trustd has loaded its trust store without announcing an exit,
+which covers a run without the block, such as a local one. A trustd that has
+announced its exit is asked to leave at once, and the lane fails, naming
+trustd, if it has not settled within ten minutes
+(`OMNESIS_JOURNEY_TRUST_TIMEOUT`, in seconds).
+
+A touch that ends `cancelled` with `_UISystemGestureGateGestureRecognizer`
+recognised was taken by the system for one of its own gestures: the control
+under it may show its pressed state, but its action never runs. It happens now
+and then on a simulator, so each iOS journey step that taps the menu button, a
+menu row, the Settings gear, the composer or Send checks the one thing that
+tap's action changes, and taps again when it did not change. `DEMO_CANCEL_TOUCHES=2`
+(touch ordinals, counting from 1) makes a DEBUG build cancel those touches the
+same way, to prove that a step does. The cloud pairing interaction tests'
+connection-status steps use the same helper, `retap` in
+`ios/UITests/OmnesisDemoUITests/Retap.swift`.
 
 ## In CI
 
@@ -111,11 +161,25 @@ on Android, with the Compose semantics tree in `logcat.txt` under the
 selects either or both platforms. Pull requests run the corresponding platform
 when they change its app or the shared machinery (the journey script,
 `synth-gateway.sh`, the `e2e-minimal` universe, the replay scenarios, the
-workflow). The iOS lane uses one `macos-26` runner. The Android lane boots an
+workflow). The iOS lane uses two `macos-26` runners at once: one job builds
+the app, boots the gateway and runs the journeys, and a second runs the cloud
+pairing interaction UI tests (`CloudPairingInteractionUITests`), which drive
+the Demo app's fixture scenes and need no gateway. Each job has its own time
+limit, so neither waits for the other. The Android lane boots an
 API 34 emulator with KVM on `ubuntu-latest`, rendering through ANGLE
 (`-gpu swangle_indirect`): with SwiftShader's own GL or guest rendering, the
 emulator process dies while the app draws its Ask screen. Neither lane needs a
 secret.
+
+The iOS journeys run through `scripts/ci/macos-interactive-job.sh`, which
+starts the lane as an Interactive launchd job in the runner's logged-in
+session. Every process a hosted macOS runner's step starts inherits the runner
+agent's utility scheduling class (base priority 20), while the simulator's
+processes run at 31 and above. On the 3-core runner, with the simulator busy,
+a gateway in that class is runnable but gets a few percent of a core, and its
+event loop stalls for up to a minute: long enough for the app's request to time
+out. As an Interactive job, the lane, the gateway and the collector run at the
+default priority, level with the simulator.
 
 A manual run picks its platforms:
 `gh workflow run mobile-journeys.yml --ref <branch> -f platforms=android`
@@ -126,4 +190,13 @@ test fails it.
 
 The lanes are not part of `full-validation`, so the README badge keeps
 reporting the full suite alone. On failure, the job uploads everything listed
-above as the `ios-journeys` or `android-journeys` artifact.
+above as the `ios-journeys` or `android-journeys` artifact; the cloud pairing
+job uploads its xcresult bundle and xcodebuild log as `ios-cloud-pairing`.
+Both iOS jobs run `xcodebuild` through `scripts/ci/xcodebuild-ui-tests.mjs`,
+which runs it once more only when XCTest's UI test runner failed to initialize
+before any test started (on a loaded simulator it can time out waiting for
+accessibility); the first attempt's result bundle is kept beside the second
+as `ios-journeys-runner-not-initialized.xcresult` or
+`cloud-pairing-runner-not-initialized.xcresult`. The wrapper never retries a
+test failure: a failed journey gets the one retry described above, from
+xcodebuild itself, and a failed cloud pairing test none.

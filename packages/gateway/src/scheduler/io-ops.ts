@@ -18,6 +18,7 @@
  * via `runWithPriority`.
  */
 
+import { STORAGE_INDEX_READS } from "../storage/reads.js";
 import { IO_READS } from "./io-read-ports.js";
 import { ioReadOpNames, ioReadPort, type ReadPort } from "./read-port.js";
 import type { KnowledgeSelectionReads } from "../brain/knowledge/selection-reads.js";
@@ -49,7 +50,11 @@ import type {
 } from "../data/repositories/AbsenceRepository.js";
 import type { LinkReconcileBatch, LinkStatsAggregation } from "../links.js";
 import type { LinkStats } from "../data/repositories/LinkStatsRepository.js";
-import type { SqliteTableStatsRow } from "../sqlite-catalog.js";
+import type {
+  SqliteQueryRead,
+  SqliteQueryRequest,
+  SqliteTableStatsRow,
+} from "../sqlite-catalog.js";
 import type { Scheduler } from "./scheduler.js";
 import type { PeopleDirectoryReader } from "../watch/people-directory.js";
 import type { JournalHistoryReader } from "../watch/journal-document.js";
@@ -69,6 +74,7 @@ import type {
   MergeCandidateVisibility,
   TokenClassificationCandidate,
 } from "../merge-candidates.js";
+import type { MergeRuleGroupsOptions, MergeRuleGroupsPage } from "../domain/merge/rule-groups.js";
 import type { LinkExtractionDocRow } from "../domain/LinkExtraction-cpu.js";
 import type { ExtractedLinkBatchEntry } from "../domain/LinkExtraction.js";
 import type { DateExtractionDocRow } from "../enrichment/dates/extractor.js";
@@ -76,6 +82,8 @@ import type { LikeSearchArgs, LikeSearchRow } from "../search/like-search.js";
 import type { TemporalStoreReads } from "../enrichment/temporal/temporal-store-window.js";
 import type { KnowledgeReadabilityReads } from "../brain/knowledge/retrieval-fence.js";
 import type { AgentProvenanceReads } from "../search/agent-provenance.js";
+import type { SearchResultLinkReads } from "../search/result-links.js";
+import type { PrivacyExchangeReads } from "../privacy/exchange-reads.js";
 import type {
   PersonSummary as LookupPersonSummary,
   UrlCanonicalizerSpec,
@@ -83,6 +91,7 @@ import type {
   TranscriptionVocabulary,
 } from "@omnesis/core";
 import type {
+  ConversationCleanupInspection,
   ConversationRetentionCandidate,
   ConversationRetentionFile,
 } from "../agent/conversation-retention.js";
@@ -95,7 +104,8 @@ import type { WebRedactionCursor, WebRedactionPlan } from "../sources/web/backfi
 
 import type { VocabularySettings, VocabularyDocument } from "../transcribe/vocabulary/types.js";
 
-export interface IoGate extends ReadPort<typeof IO_READS>, KnowledgeSelectionReads {
+export interface IoGate
+  extends ReadPort<typeof IO_READS>, ReadPort<typeof STORAGE_INDEX_READS>, KnowledgeSelectionReads {
   fetchTranscriptionVocabularyBatch(settings: VocabularySettings): Promise<VocabularyDocument[]>;
   getTranscriptionVocabulary(
     context: TranscriptionContext,
@@ -127,6 +137,8 @@ export interface IoGate extends ReadPort<typeof IO_READS>, KnowledgeSelectionRea
   watchDocumentHistories: JournalHistoryReader;
   /** One catalog table's statistics, or null when it does not exist; see `computeSqliteTableStats`. */
   sqliteTableStats(tableName: string): Promise<SqliteTableStatsRow | null>;
+  /** The operator's SQL (`POST /sql`), on the worker's user-SQL handle; see `readSqliteQuery`. */
+  sqliteQuery(request: SqliteQueryRequest): Promise<SqliteQueryRead>;
   bootstrapCorpusByMonth(
     recencyFloor: string,
     todayIso: string,
@@ -154,6 +166,10 @@ export interface IoGate extends ReadPort<typeof IO_READS>, KnowledgeSelectionRea
     corpusTotal: number;
   }>;
   /** Parse a bounded transcript-file batch off the main event loop. */
+  conversationCleanupCandidates(
+    files: readonly ConversationRetentionFile[],
+    cutoffMs: number,
+  ): Promise<ConversationCleanupInspection[]>;
   conversationRetentionCandidates(
     files: readonly ConversationRetentionFile[],
     cutoffMs: number,
@@ -218,6 +234,12 @@ export interface IoGate extends ReadPort<typeof IO_READS>, KnowledgeSelectionRea
     status: "pending" | "accepted" | "denied";
   }): Promise<MergeCandidateVisibility[]>;
   /**
+   * One page of the People → Rules page for GET /people/merge-rule-groups.
+   * Grouping resolves the winner of every active rule, so the read grows with
+   * the rule table. Read-only.
+   */
+  mergeRuleGroups(opts: MergeRuleGroupsOptions): Promise<MergeRuleGroupsPage>;
+  /**
    * Legacy `content LIKE '%q%'` document search (GET /documents/search) — an
    * unindexed leading-wildcard full-table scan. Low-traffic legacy path.
    */
@@ -230,6 +252,12 @@ export interface IoGate extends ReadPort<typeof IO_READS>, KnowledgeSelectionRea
   agentSearchProvenance: AgentProvenanceReads["agentSearchProvenance"];
   /** Graph context for search's top hits, each on its own; see `enrichGraphContextHits`. */
   graphContextProvenance: AgentProvenanceReads["graphContextProvenance"];
+  /** The links of the results a search returns; see `readSearchResultLinks`. */
+  searchResultLinks: SearchResultLinkReads["searchResultLinks"];
+  /** One page of the Privacy page's exchange feed; see `listPrivacyExchangeFeed`. */
+  privacyExchangeFeed: PrivacyExchangeReads["privacyExchangeFeed"];
+  /** One page of a privacy conversation's exchanges; see `listPrivacyExchangePresentations`. */
+  privacyConversationExchanges: PrivacyExchangeReads["privacyConversationExchanges"];
   /**
    * One page of `(personId, docCount, aliasCount)` for the sweep-accumulate
    * refresh. A full scan of `document_people` is too long for this pool: a
@@ -497,7 +525,7 @@ const COMPUTE_OP_DEFS: readonly IoOpDef[] = [
   // Every read port in `io-read-ports.ts`: the status cache's refresh, the
   // knowledge engine's planning window, batch recovery and payload capture,
   // and an analytics page's replica ledger reads.
-  ...ioReadOpNames(IO_READS).map((name): IoOpDef => ({
+  ...ioReadOpNames({ ...IO_READS, ...STORAGE_INDEX_READS }).map((name): IoOpDef => ({
     name,
     priority: "background",
     latencyBudgetMs: HEAVY_BUDGET_MS,
@@ -534,6 +562,11 @@ const COMPUTE_OP_DEFS: readonly IoOpDef[] = [
     priority: "background",
     latencyBudgetMs: HEAVY_BUDGET_MS,
   },
+  {
+    name: "io.knowledgeHasRewrittenHistoryWork",
+    priority: "background",
+    latencyBudgetMs: HEAVY_BUDGET_MS,
+  },
   { name: "io.knowledgeArcs", priority: "background", latencyBudgetMs: HEAVY_BUDGET_MS },
   {
     name: "io.knowledgeDiscoveryBacklog",
@@ -545,12 +578,16 @@ const COMPUTE_OP_DEFS: readonly IoOpDef[] = [
   { name: "io.watchDocumentHistories", priority: "background" },
   // A catalog table's row count and MIN/MAX: one table walk per call.
   { name: "io.sqliteTableStats", priority: "background", latencyBudgetMs: HEAVY_BUDGET_MS },
+  // The operator's own SQL: someone is waiting on it, and it can be any
+  // query, so the alarm fires past the operator-tooling target of 5 s.
+  { name: "io.sqliteQuery", priority: "user", latencyBudgetMs: 5_000 },
   { name: "io.bootstrapBacklog", priority: "background", latencyBudgetMs: HEAVY_BUDGET_MS },
   {
     name: "io.bootstrapCorpusByMonth",
     priority: "background",
     latencyBudgetMs: HEAVY_BUDGET_MS,
   },
+  { name: "io.conversationCleanupCandidates", priority: "background" },
   { name: "io.conversationRetentionCandidates", priority: "background" },
   { name: "io.browsePeople", priority: "user" },
   { name: "io.personDocuments", priority: "user" },
@@ -562,6 +599,7 @@ const COMPUTE_OP_DEFS: readonly IoOpDef[] = [
   { name: "io.messageCounts", priority: "user", latencyBudgetMs: HEAVY_BUDGET_MS },
   { name: "io.enrichedMergeCandidates", priority: "user", latencyBudgetMs: HEAVY_BUDGET_MS },
   { name: "io.mergeCandidateVisibility", priority: "user", latencyBudgetMs: HEAVY_BUDGET_MS },
+  { name: "io.mergeRuleGroups", priority: "user", latencyBudgetMs: HEAVY_BUDGET_MS },
   { name: "io.likeSearchDocuments", priority: "user", latencyBudgetMs: HEAVY_BUDGET_MS },
   // User by default for search and the interactive agent; background runs
   // enqueue it under their own priority.
@@ -569,6 +607,11 @@ const COMPUTE_OP_DEFS: readonly IoOpDef[] = [
   { name: "io.knowledgeDocumentsReadable", priority: "user", latencyBudgetMs: HEAVY_BUDGET_MS },
   { name: "io.agentSearchProvenance", priority: "user", latencyBudgetMs: HEAVY_BUDGET_MS },
   { name: "io.graphContextProvenance", priority: "user", latencyBudgetMs: HEAVY_BUDGET_MS },
+  // A few pages per result: past the default budget, the disk is what it waited on.
+  { name: "io.searchResultLinks", priority: "user" },
+  // The Privacy page's exchange pages: a person is waiting on each.
+  { name: "io.privacyExchangeFeed", priority: "user" },
+  { name: "io.privacyConversationExchanges", priority: "user" },
   { name: "io.peopleCountsChunk", priority: "background" },
   { name: "io.mergeCandidates", priority: "background", latencyBudgetMs: HEAVY_BUDGET_MS },
   { name: "io.resolvePairWinner", priority: "background" },
@@ -674,6 +717,7 @@ export function ioGateFromScheduler(scheduler: Scheduler): IoGate {
   };
   return {
     ...ioReadPort(IO_READS, call),
+    ...ioReadPort(STORAGE_INDEX_READS, call),
     echo: (value) => call("io.echo", [value]),
     fetchTranscriptionVocabularyBatch: (settings) =>
       call("io.fetchTranscriptionVocabularyBatch", [settings]),
@@ -694,13 +738,18 @@ export function ioGateFromScheduler(scheduler: Scheduler): IoGate {
     knowledgeStaleWork: (limit) => call("io.knowledgeStaleWork", [limit]),
     knowledgeHasExcludedWork: (excludedSources) =>
       call("io.knowledgeHasExcludedWork", [[...excludedSources]]),
+    knowledgeHasRewrittenHistoryWork: (now, recentWindowMs) =>
+      call("io.knowledgeHasRewrittenHistoryWork", [now, recentWindowMs]),
     knowledgeArcs: (inputs, bound) => call("io.knowledgeArcs", [[...inputs], bound]),
     knowledgeDiscoveryBacklog: (options) => call("io.knowledgeDiscoveryBacklog", [options]),
     watchPeopleDirectory: (knownHash) => call("io.watchPeopleDirectory", [knownHash]),
     watchDocumentHistories: (requests) => call("io.watchDocumentHistories", [[...requests]]),
     sqliteTableStats: (tableName) => call("io.sqliteTableStats", [tableName]),
+    sqliteQuery: (request) => call("io.sqliteQuery", [request]),
     bootstrapCorpusByMonth: (recencyFloor, todayIso) =>
       call("io.bootstrapCorpusByMonth", [recencyFloor, todayIso]),
+    conversationCleanupCandidates: (files, cutoffMs) =>
+      call("io.conversationCleanupCandidates", [files, cutoffMs]),
     conversationRetentionCandidates: (files, cutoffMs) =>
       call("io.conversationRetentionCandidates", [files, cutoffMs]),
     browsePeople: (query, limit, options) => call("io.browsePeople", [query, limit, options]),
@@ -710,6 +759,7 @@ export function ioGateFromScheduler(scheduler: Scheduler): IoGate {
     messageCounts: (query) => call("io.messageCounts", [query]),
     enrichedMergeCandidates: (opts) => call("io.enrichedMergeCandidates", [opts]),
     mergeCandidateVisibility: (opts) => call("io.mergeCandidateVisibility", [opts]),
+    mergeRuleGroups: (opts) => call("io.mergeRuleGroups", [opts]),
     likeSearchDocuments: (args) => call("io.likeSearchDocuments", [args]),
     temporalStoreWindow: (request) => call("io.temporalStoreWindow", [request]),
     knowledgeDocumentsReadable: (refs) => call("io.knowledgeDocumentsReadable", [[...refs]]),
@@ -717,6 +767,10 @@ export function ioGateFromScheduler(scheduler: Scheduler): IoGate {
       call("io.agentSearchProvenance", [[...results], options]),
     graphContextProvenance: (hits, options) =>
       call("io.graphContextProvenance", [[...hits], options]),
+    searchResultLinks: (documentIds) => call("io.searchResultLinks", [[...documentIds]]),
+    privacyExchangeFeed: (request, now) => call("io.privacyExchangeFeed", [request, now]),
+    privacyConversationExchanges: (request, now) =>
+      call("io.privacyConversationExchanges", [request, now]),
     peopleCountsChunk: (cursor, batchSize) => call("io.peopleCountsChunk", [cursor, batchSize]),
     mergeCandidates: (perStepLimit) => call("io.mergeCandidates", [perStepLimit]),
     resolvePairWinner: (a, b) => call("io.resolvePairWinner", [a, b]),

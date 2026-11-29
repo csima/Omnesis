@@ -12,8 +12,10 @@
 
 import { existsSync, unlinkSync } from "node:fs";
 import { randomUUID } from "node:crypto";
+import { join as fixtureJoin } from "node:path";
+import { tmpdir as fixtureTmpdir } from "node:os";
 import { describe, test, expect, beforeEach, afterEach, vi } from "vitest";
-import { createDatabase } from "../db.js";
+import { createFreshTestDatabase } from "../testing/fresh-database.js";
 import { EventBus, type DocumentProjection, type DocumentUpsertedEvent } from "../events.js";
 import {
   insertTemporalAnnotation,
@@ -106,8 +108,8 @@ function wire(over: Partial<Parameters<typeof subscribeTemporalAnnotationInvalid
 }
 
 beforeEach(() => {
-  dbPath = `/tmp/omnesis-test-${randomUUID()}.db`;
-  db = createDatabase(dbPath);
+  dbPath = fixtureJoin(fixtureTmpdir(), `omnesis-test-${randomUUID()}.db`);
+  db = createFreshTestDatabase(dbPath);
   seedDoc("doc_cited");
   seedDoc("doc_uncited");
   insertTemporalAnnotation(

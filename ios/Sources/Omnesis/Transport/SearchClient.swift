@@ -1330,6 +1330,57 @@ public struct DocumentAttachment: Decodable, Identifiable, Hashable, Sendable {
     public let sourceUrl: String?
     /// Native-app deep link preferred on mobile clients.
     public let appUrl: String?
+    /// The child's preview image (a photo's or video's frame, a PDF's first
+    /// page), when its source captured one. Read leniently: absent on older
+    /// gateways and on children without one.
+    public let preview: DocumentPreview?
+
+    public init(
+        id: String,
+        externalId: String,
+        title: String,
+        attachmentId: String,
+        mimeType: String?,
+        sizeBytes: Int64?,
+        pages: Int?,
+        truncated: Bool?,
+        sourceUrl: String?,
+        appUrl: String?,
+        preview: DocumentPreview? = nil
+    ) {
+        self.id = id
+        self.externalId = externalId
+        self.title = title
+        self.attachmentId = attachmentId
+        self.mimeType = mimeType
+        self.sizeBytes = sizeBytes
+        self.pages = pages
+        self.truncated = truncated
+        self.sourceUrl = sourceUrl
+        self.appUrl = appUrl
+        self.preview = preview
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, externalId, title, attachmentId, mimeType, sizeBytes, pages, truncated, sourceUrl, appUrl, preview
+    }
+
+    /// A `preview` block this build cannot read decodes as nil for that
+    /// child instead of failing the whole attachment list.
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        externalId = try container.decode(String.self, forKey: .externalId)
+        title = try container.decode(String.self, forKey: .title)
+        attachmentId = try container.decode(String.self, forKey: .attachmentId)
+        mimeType = try container.decodeIfPresent(String.self, forKey: .mimeType)
+        sizeBytes = try container.decodeIfPresent(Int64.self, forKey: .sizeBytes)
+        pages = try container.decodeIfPresent(Int.self, forKey: .pages)
+        truncated = try container.decodeIfPresent(Bool.self, forKey: .truncated)
+        sourceUrl = try container.decodeIfPresent(String.self, forKey: .sourceUrl)
+        appUrl = try container.decodeIfPresent(String.self, forKey: .appUrl)
+        preview = container.decodeDocumentPreview(forKey: .preview)
+    }
 }
 
 /// Wire shape of `GET /documents/:id/trail` — the `EventTrail` the
@@ -1380,11 +1431,17 @@ public struct StatusSnapshot: Decodable, Sendable {
     /// gateway that omits the field reads as `false`, so the experimental UI
     /// stays hidden rather than crashing the decode.
     public let experimental: Bool
+    public let lab: LabFlags?
+    public let labAvailable: Bool
     /// Whether the gateway runs in developer mode (`OMNESIS_DEV_MODE`). Separate
     /// from experimental; gates the developer-annotation capture affordance
     /// (shake-to-annotate). Decoded leniently — an older gateway that omits the
     /// field reads as `false`, so the affordance stays hidden.
     public let developer: Bool
+    /// Whether the gateway has its own Tailscale device, so devices on the owner's tailnet
+    /// can ask to join. Absent, as from a gateway installed without the device's helper
+    /// program, reads as `false`.
+    public let tailscaleEmbed: Bool
     /// The Tasks surface. `nil` from a gateway that predates `/tasks`, which
     /// keeps the Tasks entry hidden.
     public let tasks: TasksStatus?
@@ -1405,7 +1462,10 @@ public struct StatusSnapshot: Decodable, Sendable {
         diskUsage: DiskUsage? = nil,
         latestActivityBySource: [String: LatestActivity]?,
         experimental: Bool = false,
+        lab: LabFlags? = nil,
+        labAvailable: Bool = false,
         developer: Bool = false,
+        tailscaleEmbed: Bool = false,
         tasks: TasksStatus? = nil,
         noteAgent: NoteAgentStatus? = nil,
         dictation: DictationStatus? = nil,
@@ -1420,7 +1480,10 @@ public struct StatusSnapshot: Decodable, Sendable {
         self.diskUsage = diskUsage
         self.latestActivityBySource = latestActivityBySource
         self.experimental = experimental
+        self.lab = lab
+        self.labAvailable = labAvailable
         self.developer = developer
+        self.tailscaleEmbed = tailscaleEmbed
         self.tasks = tasks
         self.noteAgent = noteAgent
         self.watchCapture = watchCapture
@@ -1438,7 +1501,10 @@ public struct StatusSnapshot: Decodable, Sendable {
         case diskUsage
         case latestActivityBySource
         case experimental
+        case lab
+        case labAvailable
         case developer
+        case tailscaleEmbed
         case tasks
         case noteAgent
         case dictation
@@ -1458,7 +1524,10 @@ public struct StatusSnapshot: Decodable, Sendable {
             [String: LatestActivity].self, forKey: .latestActivityBySource
         )
         experimental = try c.decodeIfPresent(Bool.self, forKey: .experimental) ?? false
+        lab = c.contains(.lab) ? ((try? c.decode(LabFlags.self, forKey: .lab)) ?? LabFlags()) : nil
+        labAvailable = try c.decodeIfPresent(Bool.self, forKey: .labAvailable) ?? false
         developer = try c.decodeIfPresent(Bool.self, forKey: .developer) ?? false
+        tailscaleEmbed = (try? c.decodeIfPresent(Bool.self, forKey: .tailscaleEmbed)) == true
         // A shape this app cannot read reads as absent rather than failing
         // the whole snapshot.
         tasks = try? c.decodeIfPresent(TasksStatus.self, forKey: .tasks)

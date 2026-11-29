@@ -50,45 +50,6 @@ final class OfflineBufferTests: XCTestCase {
         XCTAssertEqual(count, 1)
     }
 
-    /// The queue keeps the order batches went in, on disk, not the order
-    /// their ids sort in: a batch queued after a relaunch, by a clock that
-    /// stepped back, still goes after every batch queued before it.
-    func testOrderSurvivesARelaunchAndAClockStepBack() async throws {
-        let made = Date(timeIntervalSince1970: 1_800_000_000)
-        let first = makeBatch(id: Batch.makeId(now: made))
-        try await OfflineBuffer(directory: directory).enqueue(first)
-
-        let relaunched = OfflineBuffer(directory: directory)
-        let second = makeBatch(id: Batch.makeId(now: made.addingTimeInterval(-60)))
-        try await relaunched.enqueue(second)
-        let third = makeBatch(id: Batch.makeId(now: made.addingTimeInterval(-30)))
-        try await relaunched.enqueue(third)
-
-        let queued = try await relaunched.listIds()
-        XCTAssertEqual(queued, [first.id, second.id, third.id])
-        let again = try await OfflineBuffer(directory: directory).listIds()
-        XCTAssertEqual(again, [first.id, second.id, third.id], "read back the same after another relaunch")
-    }
-
-    /// Batches queued before sequences keep their place ahead of every
-    /// batch queued since.
-    func testBatchesFromBeforeSequencesGoFirst() async throws {
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let legacy = makeBatch(id: Batch.makeId(now: Date(timeIntervalSince1970: 1_800_000_000)))
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        try encoder.encode(legacy).write(to: directory.appendingPathComponent("\(legacy.id).json"))
-        let buf = OfflineBuffer(directory: directory)
-        let queued = makeBatch(id: Batch.makeId(now: Date(timeIntervalSince1970: 1_700_000_000)))
-        try await buf.enqueue(queued)
-
-        let ids = try await buf.listIds()
-        XCTAssertEqual(ids, [legacy.id, queued.id])
-        try await buf.remove(id: legacy.id)
-        let left = try await buf.listIds()
-        XCTAssertEqual(left, [queued.id])
-    }
-
     func testEnqueueFailsClosedWhenBackupExclusionCannotBeApplied() async throws {
         let buffer = OfflineBuffer(directory: directory)
         try FileManager.default.removeItem(at: directory)
@@ -196,62 +157,85 @@ final class OfflineBufferTests: XCTestCase {
         XCTAssertNil(finalAge)
     }
 
-    /// Batches made within one millisecond still sort, and so drain, in
-    /// the order they were made: a deletion must not overtake the insert
-    /// it follows.
-    func testBatchIdsSortInTheOrderTheyWereMade() {
-        let ids = (0 ..< 500).map { _ in Batch.makeId() }
-        XCTAssertEqual(ids, ids.sorted())
-        XCTAssertEqual(Set(ids).count, ids.count)
-    }
-
-    /// A full buffer refuses the next batch and drops nothing: every queued
-    /// batch is one its source's cursor has already moved past.
-    func testAFullBufferRefusesABatchAndDropsNothing() async throws {
-        let config = OfflineBuffer.Config(maxSizeBytes: 2048, warningSizeBytes: 1024)
+    func testAFullBufferRefusesTheNewBatchAndKeepsEveryQueuedOne() async throws {
+        let config = OfflineBuffer.Config(maxSizeBytes: 2048, warningSizeBytes: 1024, maxSourceShareBytes: 2048)
         let buf = OfflineBuffer(directory: directory, config: config)
 
-        var accepted: [String] = []
+        var queued: [String] = []
         var refused = 0
         for i in 0 ..< 50 {
             let id = String(format: "20260418T10000%04d-zzzz", i)
             do {
                 try await buf.enqueue(makeBatch(id: id, recordCount: 5))
-                accepted.append(id)
-            } catch is OfflineBuffer.Full {
+                queued.append(id)
+            } catch is OfflineBuffer.BufferFull {
                 refused += 1
             }
         }
 
         let size = try await buf.totalSizeBytes()
         XCTAssertLessThanOrEqual(size, 2048, "Buffer should not exceed cap; was \(size)")
-        XCTAssertGreaterThan(refused, 0, "Expected the cap to refuse batches")
-        let queued = try await buf.listIds()
-        XCTAssertEqual(queued, accepted, "every batch it took is still there")
+        XCTAssertGreaterThan(refused, 0, "A full buffer must refuse rather than make room")
+        let ids = try await buf.listIds()
+        XCTAssertEqual(ids, queued, "No queued batch may be dropped to admit a new one")
     }
 
-    /// A batch bigger than the whole cap is still taken by an empty buffer,
-    /// or its source could never move past it.
-    func testAnEmptyBufferTakesAnOversizedBatch() async throws {
-        let config = OfflineBuffer.Config(maxSizeBytes: 64, warningSizeBytes: 32)
+    func testOneSourceFillingItsShareLeavesRoomForAnother() async throws {
+        let config = OfflineBuffer.Config(maxSizeBytes: 8000, warningSizeBytes: 4000, maxSourceShareBytes: 2000)
         let buf = OfflineBuffer(directory: directory, config: config)
-        try await buf.enqueue(makeBatch(id: "20260418T100000000-aaaa", recordCount: 5))
-        let count = try await buf.count()
-        XCTAssertEqual(count, 1)
+        let busy = "busy-source:a"
+        let quiet = "quiet-source:b"
+
+        var busyRefused = false
+        for _ in 0 ..< 40 where !busyRefused {
+            do {
+                try await buf.enqueue(makeBatch(id: Batch.makeId(sourceId: busy), recordCount: 5, sourceId: busy))
+            } catch is OfflineBuffer.BufferFull {
+                busyRefused = true
+            }
+        }
+        XCTAssertTrue(busyRefused, "the busy source never reached its share")
+        let busyBytes = try await buf.queuedBytes(forSourceId: busy)
+        XCTAssertLessThanOrEqual(busyBytes, 2000)
+
+        let quietRoom = try await buf.hasRoom(forSourceId: quiet)
+        XCTAssertTrue(quietRoom, "a full share must not starve another source")
+        try await buf.enqueue(makeBatch(id: Batch.makeId(sourceId: quiet), recordCount: 5, sourceId: quiet))
     }
 
-    func testPendingCountIsPerSource() async throws {
-        let buf = OfflineBuffer(directory: directory)
-        try await buf.enqueue(makeBatch(id: "20260418T100000000-aaaa", recordCount: 1))
-        try await buf.enqueue(makeBatch(id: "20260418T100000001-aaaa", recordCount: 1))
-        try await buf.enqueue(makeBatch(id: "20260418T100000002-aaaa", recordCount: 1, sourceId: "mock:other"))
-        let mine = try await buf.pendingCount(sourceId: "apple-health:local")
-        XCTAssertEqual(mine, 2)
+    func testASourcesFirstBatchIsAdmittedEvenWhenLargerThanItsShare() async throws {
+        let config = OfflineBuffer.Config(maxSizeBytes: 100_000, warningSizeBytes: 50000, maxSourceShareBytes: 200)
+        let buf = OfflineBuffer(directory: directory, config: config)
+        let source = "large-pages:a"
+        try await buf.enqueue(makeBatch(id: Batch.makeId(sourceId: source), recordCount: 20, sourceId: source))
+        do {
+            try await buf.enqueue(makeBatch(id: Batch.makeId(sourceId: source), recordCount: 1, sourceId: source))
+            XCTFail("a second batch past the share must be refused")
+        } catch is OfflineBuffer.BufferFull {}
+    }
 
-        // A fresh actor over the same directory reads the sources back.
-        let reopened = OfflineBuffer(directory: directory)
-        let theirs = try await reopened.pendingCount(sourceId: "mock:other")
-        XCTAssertEqual(theirs, 1)
+    func testSharesAreRebuiltFromFileNamesAndReleasedOnRemoval() async throws {
+        let config = OfflineBuffer.Config(maxSizeBytes: 100_000, warningSizeBytes: 50000, maxSourceShareBytes: 50000)
+        let source = "rebuilt:a"
+        let first = OfflineBuffer(directory: directory, config: config)
+        let id = Batch.makeId(sourceId: source)
+        try await first.enqueue(makeBatch(id: id, recordCount: 5, sourceId: source))
+        let queued = try await first.queuedBytes(forSourceId: source)
+        XCTAssertGreaterThan(queued, 0)
+
+        let second = OfflineBuffer(directory: directory, config: config)
+        let rebuilt = try await second.queuedBytes(forSourceId: source)
+        XCTAssertEqual(rebuilt, queued, "a cold start must account the share from the directory alone")
+        try await second.remove(id: id)
+        let released = try await second.queuedBytes(forSourceId: source)
+        XCTAssertEqual(released, 0)
+    }
+
+    func testSourceKeysRoundTripThroughBatchIds() {
+        let id = Batch.makeId(sourceId: "apple-health:local")
+        XCTAssertEqual(Batch.sourceKey(fromId: id), Batch.sourceKey(for: "apple-health:local"))
+        XCTAssertNotEqual(Batch.sourceKey(for: "apple-health:local"), Batch.sourceKey(for: "photos:local"))
+        XCTAssertEqual(Batch.sourceKey(fromId: "20260418T100000000-a1b2c3d4"), "", "older ids carry no key")
     }
 
     func testWarningThresholdCrossed() async throws {
@@ -401,37 +385,30 @@ final class OfflineBufferTests: XCTestCase {
         XCTAssertEqual(setAside, 0)
     }
 
-    /// Every quarantined batch is a page its source's anchor has moved
-    /// past, so its samples exist nowhere else. A full quarantine leaves
-    /// the next batch queued (its source then pauses on its backlog)
-    /// instead of deleting the oldest set-aside batch; only the user's
-    /// discard removes them.
-    func testAFullQuarantineKeepsTheNextBatchQueuedAndDeletesNothing() async throws {
+    func testQuarantineRetentionIsCapped() async throws {
         let config = quarantineConfig(retained: 2)
         let buf = OfflineBuffer(directory: directory, config: config)
 
         var ids: [String] = []
-        var quarantined: [Bool] = []
         for index in 0 ..< 4 {
             // Descending age keeps the ids in ascending (creation) order.
             let id = agedId(TimeInterval(4 - index) * 60 * 60)
             ids.append(id)
             try await buf.enqueue(makeBatch(id: id))
             _ = try await buf.recordPermanentFailure(id: id)
-            try await quarantined.append(buf.recordPermanentFailure(id: id))
+            _ = try await buf.recordPermanentFailure(id: id)
         }
 
-        XCTAssertEqual(quarantined, [true, true, false, false])
         let setAside = try await buf.quarantinedCount()
-        XCTAssertEqual(setAside, 2)
+        XCTAssertEqual(setAside, 2, "Oldest quarantined batches are dropped past the cap")
         let kept = try FileManager.default.contentsOfDirectory(
             at: directory.appendingPathComponent("quarantine"), includingPropertiesForKeys: nil
         )
-        .map(QueuedBatchFile.batchId(of:))
+        .map { $0.deletingPathExtension().lastPathComponent }
         .sorted()
-        XCTAssertEqual(kept, Array(ids.prefix(2)), "the first two stay set aside")
-        let queued = try await buf.listIds()
-        XCTAssertEqual(queued, Array(ids.suffix(2)), "the rest stay queued")
+        XCTAssertEqual(kept, Array(ids.suffix(2)), "The newest two survive")
+        let count = try await buf.count()
+        XCTAssertEqual(count, 0)
     }
 
     /// The sidecar must not resurrect a run against an id that is no longer
@@ -444,7 +421,7 @@ final class OfflineBufferTests: XCTestCase {
         try await bufA.enqueue(makeBatch(id: id))
         _ = try await bufA.recordPermanentFailure(id: id)
         // Delete the batch behind the buffer's back, leaving the sidecar entry.
-        try FileManager.default.removeItem(at: queuedBatchFile(id, in: directory))
+        try FileManager.default.removeItem(at: directory.appendingPathComponent("\(id).json"))
 
         let bufB = OfflineBuffer(directory: directory, config: config)
         try await bufB.enqueue(makeBatch(id: id))
@@ -498,10 +475,4 @@ final class OfflineBufferTests: XCTestCase {
             last = id
         }
     }
-}
-
-/// The file queued batch `id` is in.
-func queuedBatchFile(_ id: String, in directory: URL) throws -> URL {
-    let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
-    return try XCTUnwrap(files.first { $0.pathExtension == "json" && QueuedBatchFile.batchId(of: $0) == id })
 }

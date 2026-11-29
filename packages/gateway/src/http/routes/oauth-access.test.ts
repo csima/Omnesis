@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 Adrien Conrath
 
-import { createHash, generateKeyPairSync, randomUUID, sign } from "node:crypto";
+import { createHash, generateKeyPairSync, randomUUID, sign, X509Certificate } from "node:crypto";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import Database from "better-sqlite3";
 import { Hono } from "hono";
 import { DeviceId, Scope, TokenId, type DeviceRecord } from "@omnesis/types";
 import { DEFAULT_PRIVACY_POLICY_FAMILY_ID } from "@omnesis/types/privacy";
-import { beforeEach, describe, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { ClientAssertionVerifier } from "../../access/client-assertion.js";
 import { AccessService } from "../../access/service.js";
@@ -21,6 +24,8 @@ import { HttpError, errorResponse } from "../errors.js";
 import { commitPrivacyPolicy } from "../../privacy/policy-history.js";
 import { AccessAuthorizationNotifier } from "../../access/authorization-notifier.js";
 import { PushBroadcaster } from "../../push/broadcast.js";
+import { fixedPublicAddress } from "../../public-address.js";
+import { generateSelfSigned } from "../../tls.js";
 import { mountOAuthAccessRoutes } from "./oauth-access.js";
 import type { OAuthClientMetadataDocument } from "../../access/types.js";
 import type { Db } from "../../data/types.js";
@@ -48,6 +53,8 @@ const DIRECT_AND_ANSWER_RULES = [...DIRECT_RULES, ...ANSWER_RULES];
 let db: Db;
 let app: Hono<AppEnv>;
 
+afterEach(() => vi.unstubAllEnvs());
+
 beforeEach(() => {
   db = new Database(":memory:") as unknown as Db;
   db.pragma("foreign_keys = ON");
@@ -64,7 +71,21 @@ beforeEach(() => {
   app = createTestApp();
 });
 
-function createTestApp(options: Parameters<typeof mountOAuthAccessRoutes>[2] = {}): Hono<AppEnv> {
+/** The route options, with the public address given as plain values (`ORIGIN` unless named). */
+type TestAppOptions = Omit<
+  NonNullable<Parameters<typeof mountOAuthAccessRoutes>[2]>,
+  "publicAddress"
+> & {
+  publicBaseUrl?: string;
+  mcpResourceUrls?: readonly string[];
+};
+
+function createTestApp(options: TestAppOptions = {}): Hono<AppEnv> {
+  const { publicBaseUrl, mcpResourceUrls, ...routeOptions } = options;
+  const publicAddress = fixedPublicAddress(
+    "publicBaseUrl" in options ? publicBaseUrl : ORIGIN,
+    mcpResourceUrls,
+  );
   const testApp = new Hono<AppEnv>();
   testApp.onError((error, c) => {
     if (error instanceof HttpError) return errorResponse(c, error);
@@ -91,8 +112,8 @@ function createTestApp(options: Parameters<typeof mountOAuthAccessRoutes>[2] = {
     await next();
   });
   mountOAuthAccessRoutes(testApp, new AccessService(db, directWriteGate(db)), {
-    publicBaseUrl: ORIGIN,
-    ...options,
+    publicAddress,
+    ...routeOptions,
   });
   return testApp;
 }
@@ -155,6 +176,70 @@ describe("MCP OAuth access routes", () => {
     expect((await localDiscovery.json()).issuer).toBe("https://localhost:17600");
   });
 
+  test("lists only the addresses that answer MCP, so the portal never offers one turned off", async () => {
+    const relay = "https://gw-fictional.relay.example.net";
+    let relayOn = true;
+    let domainOn = true;
+    const answersAt = (url: string) =>
+      new URL(url).origin === relay ? relayOn : new URL(url).origin === ORIGIN ? domainOn : true;
+    const overview = async (testApp: Hono<AppEnv>, at = ORIGIN) =>
+      (
+        (await (
+          await testApp.request(`${at}/admin/access`, { headers: { "X-Test-Portal": "yes" } })
+        ).json()) as {
+          oauth: { resource: string; loopbackOnly?: true; resources: Array<{ resource: string }> };
+        }
+      ).oauth;
+    const listed = (oauth: Awaited<ReturnType<typeof overview>>) =>
+      oauth && { ...oauth, resources: oauth.resources.map((entry) => entry.resource) };
+    const switched = createTestApp({
+      additionalOAuthIssuerUrls: [relay],
+      mcpAddresses: {
+        answersAt,
+        settle: async () => {},
+        hostReach: () => null,
+        homeResource: () => false,
+        homeNetwork: () => Promise.resolve(null),
+      },
+    });
+    const plain = createTestApp({ additionalOAuthIssuerUrls: [relay] });
+    // Every address on: exactly the overview of a gateway without the switches.
+    expect(await overview(switched)).toEqual(await overview(plain));
+    expect(listed(await overview(switched))).toMatchObject({
+      resource: RESOURCE,
+      resources: [RESOURCE, `${relay}/mcp`],
+    });
+    domainOn = false;
+    expect(listed(await overview(switched))).toMatchObject({
+      resource: `${relay}/mcp`,
+      resources: [`${relay}/mcp`],
+    });
+    relayOn = false;
+    // Nothing public answers on a gateway with its own domain: no address to offer.
+    expect(await overview(switched)).toBeNull();
+    // Without a domain the gateway's own machine is what is left.
+    const local = createTestApp({
+      publicBaseUrl: undefined,
+      loopbackBaseUrl: "https://localhost:17600",
+      additionalOAuthIssuerUrls: [relay],
+      mcpAddresses: {
+        answersAt,
+        settle: async () => {},
+        hostReach: () => null,
+        homeResource: () => false,
+        homeNetwork: () => Promise.resolve(null),
+      },
+    });
+    expect(listed(await overview(local, "https://192.0.2.10:17600"))).toMatchObject({
+      resource: "https://localhost:17600/mcp",
+      loopbackOnly: true,
+      resources: ["https://localhost:17600/mcp"],
+    });
+    // Tokens and discovery on the relay itself are not the overview's business.
+    const metadata = await switched.request(`${relay}/.well-known/oauth-protected-resource/mcp`);
+    expect(metadata.status).toBe(200);
+  });
+
   test("tells the portal which MCP resources present the gateway's own certificate", async () => {
     const fingerprint = "ab".repeat(32);
     const presented: Record<string, { fingerprint: string; publiclyTrusted: boolean } | null> = {
@@ -193,6 +278,7 @@ describe("MCP OAuth access routes", () => {
       ],
       tlsFingerprintSha256: fingerprint,
       certificate: { kind: "mkcert", trustFile: "/srv/mkcert/rootCA.pem" },
+      thisComputer: { state: "off", resource: null, gatewayUrl: null },
     });
 
     // A proxy that presents the same certificate on another port — Tailscale
@@ -217,6 +303,27 @@ describe("MCP OAuth access routes", () => {
       },
     ]);
 
+    // An address whose trusted certificate is still being issued says so, by origin.
+    const arriving = createTestApp({
+      mcpResourceUrls: ["https://tailnet.example.net/mcp"],
+      tlsFingerprintSha256: () => fingerprint,
+      probeCertificate: async () => null,
+      pendingCertificateOrigins: async () => new Set(["https://tailnet.example.net"]),
+    });
+    const arrivingOverview = await arriving.request(`${ORIGIN}/admin/access`, {
+      headers: { "X-Test-Portal": "yes" },
+    });
+    expect((await arrivingOverview.json()).oauth.resources).toEqual([
+      { resource: RESOURCE, servedByGateway: false, direct: false, publiclyTrusted: false },
+      {
+        resource: "https://tailnet.example.net/mcp",
+        servedByGateway: false,
+        direct: false,
+        publiclyTrusted: false,
+        certificatePending: true,
+      },
+    ]);
+
     const withoutCertificate = await app.request(`${ORIGIN}/portal/api/access`, {
       headers: { "X-Test-Portal": "yes" },
     });
@@ -227,6 +334,7 @@ describe("MCP OAuth access routes", () => {
       ],
       tlsFingerprintSha256: null,
       certificate: null,
+      thisComputer: { state: "off", resource: null, gatewayUrl: null },
     });
   });
 
@@ -345,7 +453,7 @@ describe("MCP OAuth access routes", () => {
     const prefixedBase = `${ORIGIN}/omnesis`;
     const prefixedApp = new Hono<AppEnv>();
     mountOAuthAccessRoutes(prefixedApp, new AccessService(db, directWriteGate(db)), {
-      publicBaseUrl: prefixedBase,
+      publicAddress: fixedPublicAddress(prefixedBase),
     });
 
     const protectedResource = await prefixedApp.request(
@@ -368,6 +476,41 @@ describe("MCP OAuth access routes", () => {
       registration_endpoint: `${prefixedBase}/oauth/register`,
       revocation_endpoint: `${prefixedBase}/oauth/revoke`,
     });
+  });
+
+  test("discovery follows a public address saved while the gateway runs", async () => {
+    let address: string | undefined;
+    const liveApp = new Hono<AppEnv>();
+    mountOAuthAccessRoutes(liveApp, new AccessService(db, directWriteGate(db)), {
+      publicAddress: {
+        baseUrl: () => address,
+        mcpResourceUrls: () => (address ? [`${address}/mcp`] : []),
+        setByEnvironment: () => false,
+      },
+    });
+    const get = (path: string) => liveApp.request(`${ORIGIN}${path}`);
+
+    // No public address: remote discovery says OAuth needs one.
+    expect((await get("/.well-known/oauth-authorization-server")).status).toBe(503);
+
+    address = ORIGIN;
+    const server = await get("/.well-known/oauth-authorization-server");
+    expect(server.status).toBe(200);
+    expect((await server.json()).issuer).toBe(ORIGIN);
+    expect((await (await get("/.well-known/oauth-protected-resource/mcp")).json()).resource).toBe(
+      RESOURCE,
+    );
+
+    // Moved under a path: its discovery documents move with it, at once.
+    address = `${ORIGIN}/omnesis`;
+    const prefixed = await get("/.well-known/oauth-authorization-server/omnesis");
+    expect(prefixed.status).toBe(200);
+    expect((await prefixed.json()).issuer).toBe(address);
+    const openId = await get("/omnesis/.well-known/openid-configuration");
+    expect(openId.status).toBe(200);
+    expect((await openId.json()).issuer).toBe(address);
+    expect((await get("/.well-known/oauth-protected-resource/omnesis/mcp")).status).toBe(200);
+    expect((await get("/.well-known/oauth-protected-resource/mcp")).status).toBe(404);
   });
 
   test("publishes exact metadata for every configured MCP resource", async () => {
@@ -1923,6 +2066,7 @@ describe("a metadata-document client authenticating with private_key_jwt", () =>
   }
 
   let jwksFetches: number;
+  let assertionConfiguration: Parameters<typeof createTestApp>[0];
 
   beforeEach(() => {
     jwksFetches = 0;
@@ -1962,7 +2106,8 @@ describe("a metadata-document client authenticating with private_key_jwt", () =>
         };
       },
     });
-    app = createTestApp({ clientMetadataResolver: { resolve }, clientAssertionVerifier });
+    assertionConfiguration = { clientMetadataResolver: { resolve }, clientAssertionVerifier };
+    app = createTestApp(assertionConfiguration);
   });
 
   async function authorizationCode(state: string): Promise<string> {
@@ -2135,6 +2280,62 @@ describe("a metadata-document client authenticating with private_key_jwt", () =>
     expect(jwksFetches).toBe(0);
   });
 
+  test("existing private-key clients keep their direct issuer audience when independent relay OAuth is enabled", async () => {
+    const relay = "https://opaque-relay.example.net";
+    const code = await authorizationCode("before-relay");
+    const original = await post("/oauth/token", {
+      ...codeExchange(code),
+      client_id: CLIENT_ID,
+      ...assertionFields(),
+    });
+    expect(original.status).toBe(200);
+    const tokens = (await original.json()) as { refresh_token: string };
+    app = createTestApp({ ...assertionConfiguration, additionalOAuthIssuerUrls: [relay] });
+    const direct = await post("/oauth/token", {
+      grant_type: "refresh_token",
+      refresh_token: tokens.refresh_token,
+      client_id: CLIENT_ID,
+      ...assertionFields(),
+    });
+    expect(direct.status).toBe(200);
+    const renewed = (await direct.json()) as { refresh_token: string };
+    const relayPost = (assertion: string) =>
+      app.request(`${relay}/oauth/token`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "refresh_token",
+          refresh_token: renewed.refresh_token,
+          client_id: CLIENT_ID,
+          ...assertionFields(assertion),
+        }),
+      });
+    expect((await relayPost(signedAssertion())).status).toBe(401);
+    const wrongResource = await relayPost(signedAssertion({ aud: `${relay}/oauth/token` }));
+    expect(wrongResource.status).toBe(400);
+    expect(await wrongResource.json()).toMatchObject({ error: "invalid_target" });
+    expect(
+      (
+        await post("/oauth/token", {
+          grant_type: "refresh_token",
+          refresh_token: renewed.refresh_token,
+          client_id: CLIENT_ID,
+          ...assertionFields(),
+        })
+      ).status,
+    ).toBe(200);
+    const fresh = await authorizationCode("direct-with-relay-enabled");
+    expect(
+      (
+        await post("/oauth/token", {
+          ...codeExchange(fresh),
+          client_id: CLIENT_ID,
+          ...assertionFields(),
+        })
+      ).status,
+    ).toBe(200);
+  });
+
   test("dynamic registration still refuses private_key_jwt", async () => {
     const response = await app.request(`${ORIGIN}/oauth/register`, {
       method: "POST",
@@ -2147,5 +2348,334 @@ describe("a metadata-document client authenticating with private_key_jwt", () =>
     });
     expect(response.status).toBe(400);
     expect(await response.json()).toMatchObject({ error: "invalid_client_metadata" });
+  });
+});
+
+test("a completion follows the stored resource, whichever of the gateway's addresses completes it", async () => {
+  const local = "http://127.0.0.1:17600";
+  const client = await registerClient();
+  app = createTestApp({ publicBaseUrl: undefined });
+  const access = new AccessService(db, directWriteGate(db));
+  // One approved loopback request, completed from another host with no public base URL.
+  async function approved(index: number): Promise<{ handle: string; approvalId: string }> {
+    const authorize = new URL(`${local}/oauth/authorize`);
+    authorize.search = new URLSearchParams({
+      response_type: "code",
+      client_id: client.client_id,
+      redirect_uri: REDIRECT,
+      state: `stored-resource-${index}`,
+      code_challenge: createHash("sha256").update(VERIFIER).digest("base64url"),
+      code_challenge_method: "S256",
+      resource: `${local}/mcp`,
+      scope: "omnesis:access",
+    }).toString();
+    const started = await app.request(authorize);
+    expect(started.status).toBe(303);
+    const handle = new URL(started.headers.get("location")!, local).searchParams.get("request")!;
+    const lookup = await portalJson("/portal/api/access/authorizations/lookup", {
+      code: access.getAuthorizationByBrowserHandle(handle)!.userCode,
+    });
+    const approvalId = (lookup.body as { request: { approvalId: string } }).request.approvalId;
+    const decision = await portalJson(`/portal/api/access/authorizations/${approvalId}/decision`, {
+      decision: "approve",
+      selection: {
+        kind: "new-principal",
+        principalName: `Stored resource ${index}`,
+        grantName: "Selected direct access",
+        rules: DIRECT_RULES,
+        credentialLabel: "Synthetic local MCP",
+        expiresAt: null,
+      },
+    });
+    expect(decision.response.status).toBe(200);
+    return { handle, approvalId };
+  }
+  const complete = (handle: string) =>
+    app.request(
+      `https://unconfigured.example.org/oauth/authorize/complete?request=${encodeURIComponent(handle)}`,
+    );
+  // The portal that approves may be open on another address than the agent's.
+  const followed = await complete((await approved(0)).handle);
+  expect(followed.status).toBe(303);
+  expect(new URL(followed.headers.get("location")!).searchParams.get("iss")).toBe(local);
+  const viaPortal = await portalJson(
+    `/portal/api/access/authorizations/${(await approved(1)).approvalId}/complete`,
+    {},
+  );
+  expect(viaPortal.response.status).toBe(200);
+});
+
+test.each([
+  ["cloud relay", "https://opaque-relay.example.net"],
+  ["Tailscale device", "https://omnesis.example-net.ts.net"],
+])(
+  "direct and %s issuers authorize and refresh independently, with issuer-bound resources and Host-independent completion",
+  async (_name, relay) => {
+    app = createTestApp({ additionalOAuthIssuerUrls: [relay] });
+    const access = new AccessService(db, directWriteGate(db));
+    const client = await registerClient();
+    for (const [index, origin] of [ORIGIN, relay].entries()) {
+      const other = origin === ORIGIN ? relay : ORIGIN;
+      const metadata = await app.request(`${origin}/.well-known/oauth-authorization-server`);
+      expect(await metadata.json()).toMatchObject({
+        issuer: origin,
+        token_endpoint: `${origin}/oauth/token`,
+      });
+      const protectedMetadata = await app.request(
+        `${origin}/.well-known/oauth-protected-resource/mcp`,
+      );
+      expect(await protectedMetadata.json()).toMatchObject({
+        resource: `${origin}/mcp`,
+        authorization_servers: [origin],
+      });
+      const authorize = new URL(`${origin}/oauth/authorize`);
+      authorize.search = new URLSearchParams({
+        response_type: "code",
+        client_id: client.client_id,
+        redirect_uri: REDIRECT,
+        state: `mixed-${index}`,
+        code_challenge: createHash("sha256").update(VERIFIER).digest("base64url"),
+        code_challenge_method: "S256",
+        resource: `${origin}/mcp`,
+        scope: "omnesis:access",
+      }).toString();
+      const countBefore = db
+        .prepare("SELECT count(*) AS n FROM oauth_authorization_requests")
+        .get();
+      const cross = new URL(authorize);
+      cross.searchParams.set("resource", `${other}/mcp`);
+      const refused = await app.request(cross);
+      expect(new URL(refused.headers.get("location")!).searchParams.get("error")).toBe(
+        "invalid_target",
+      );
+      expect(db.prepare("SELECT count(*) AS n FROM oauth_authorization_requests").get()).toEqual(
+        countBefore,
+      );
+      const started = await app.request(authorize);
+      expect(started.status).toBe(303);
+      const handle = new URL(started.headers.get("location")!, origin).searchParams.get("request")!;
+      const pending = access.getAuthorizationByBrowserHandle(handle)!;
+      const lookup = await portalJson("/portal/api/access/authorizations/lookup", {
+        code: pending.userCode,
+      });
+      const approvalId = (lookup.body as { request: { approvalId: string } }).request.approvalId;
+      expect(
+        (
+          await portalJson(`/portal/api/access/authorizations/${approvalId}/decision`, {
+            decision: "approve",
+            selection: {
+              kind: "new-principal",
+              principalName: `Mixed issuer ${index}`,
+              grantName: "Selected direct access",
+              rules: DIRECT_RULES,
+              credentialLabel: "Synthetic mixed MCP",
+              expiresAt: null,
+            },
+          })
+        ).response.status,
+      ).toBe(200);
+      const callback =
+        index === 0
+          ? new URL(
+              (
+                await app.request(
+                  `https://unconfigured.example.org/oauth/authorize/complete?request=${encodeURIComponent(handle)}`,
+                )
+              ).headers.get("location")!,
+            )
+          : new URL(
+              (await portalJson(`/portal/api/access/authorizations/${approvalId}/complete`, {}))
+                .body.redirectTo as string,
+            );
+      expect(callback.origin + callback.pathname).toBe(REDIRECT);
+      expect(callback.searchParams.get("iss")).toBe(origin);
+      const fields = {
+        grant_type: "authorization_code",
+        code: callback.searchParams.get("code")!,
+        client_id: client.client_id,
+        redirect_uri: REDIRECT,
+        code_verifier: VERIFIER,
+        resource: `${origin}/mcp`,
+      };
+      const post = (target: string, body: Record<string, string>) =>
+        app.request(`${target}/oauth/token`, {
+          method: "POST",
+          headers: { "content-type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams(body),
+        });
+      const crossToken = await post(other, fields);
+      expect(crossToken.status).toBe(400);
+      expect(await crossToken.json()).toMatchObject({ error: "invalid_target" });
+      const tokens = (await (await post(origin, fields)).json()) as {
+        access_token: string;
+        refresh_token: string;
+      };
+      expect(tokens.access_token).toMatch(/^omn_oat_/);
+      expect(access.lookupAccessToken(tokens.access_token, `${other}/mcp`)).toBeNull();
+      const refresh = {
+        grant_type: "refresh_token",
+        client_id: client.client_id,
+        refresh_token: tokens.refresh_token,
+      };
+      expect((await post(other, refresh)).status).toBe(400);
+      const network = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("relay offline"));
+      try {
+        expect((await post(origin, refresh)).status).toBe(200);
+        expect(network).not.toHaveBeenCalled();
+      } finally {
+        network.mockRestore();
+      }
+    }
+    expect(
+      (
+        await app.request(
+          "https://unconfigured.example.org/.well-known/oauth-protected-resource/mcp",
+        )
+      ).status,
+    ).toBe(404);
+  },
+);
+
+test("management-configured cloud issuer becomes available without restarting the direct OAuth service", async () => {
+  let issuers: readonly string[] = [];
+  app = createTestApp({ additionalOAuthIssuerUrls: () => issuers });
+  const cloud = "https://configured-cloud.example.test";
+  const before = await app.request(`${cloud}/.well-known/oauth-authorization-server`);
+  expect((await before.json()).issuer).toBe("https://gateway.example.org");
+  issuers = [cloud];
+  const after = await app.request(`${cloud}/.well-known/oauth-authorization-server`);
+  expect((await after.json()).issuer).toBe(cloud);
+  const direct = await app.request(
+    "https://gateway.example.org/.well-known/oauth-authorization-server",
+  );
+  expect((await direct.json()).issuer).toBe("https://gateway.example.org");
+  const attacker = await app.request(
+    "https://unconfigured.example.test/.well-known/oauth-authorization-server",
+  );
+  expect((await attacker.json()).issuer).toBe("https://gateway.example.org");
+});
+
+describe("agents on this computer and on the home network", () => {
+  const HOME = "https://omnesis.local:7600";
+  const portal = { headers: { "X-Test-Portal": "yes" } };
+  const homeAddresses = (allowed: boolean) => ({
+    answersAt: () => true,
+    settle: async () => {},
+    hostReach: () => null,
+    homeResource: () => allowed,
+    homeNetwork: () => Promise.resolve({ allowed, origins: [HOME, "https://192.168.0.20:7600"] }),
+  });
+
+  test("the overview says where agents on this computer connect, and never an address that does not answer", async () => {
+    const listening = createTestApp({
+      loopbackBaseUrl: "https://localhost:7600",
+      localMcp: () => ({ state: "listening", port: 7601, url: "http://localhost:7601" }),
+    });
+    expect(
+      (await (await listening.request(`${ORIGIN}/admin/access`, portal)).json()).oauth.thisComputer,
+    ).toEqual({
+      state: "listening",
+      resource: "http://localhost:7601/mcp",
+      port: 7601,
+      gatewayUrl: "https://localhost:7600",
+    });
+    const busy = createTestApp({
+      loopbackBaseUrl: "https://localhost:7600",
+      localMcp: () => ({ state: "port-in-use", port: 7601 }),
+    });
+    expect(
+      (await (await busy.request(`${ORIGIN}/admin/access`, portal)).json()).oauth.thisComputer,
+    ).toEqual({
+      state: "port-in-use",
+      resource: null,
+      port: 7601,
+      gatewayUrl: "https://localhost:7600",
+    });
+  });
+
+  test("the overview lists the home network's addresses and whether agents there may sign in", async () => {
+    for (const allowed of [false, true]) {
+      const testApp = createTestApp({
+        mcpAddresses: homeAddresses(allowed),
+        tlsFingerprintSha256: () => "ab".repeat(32),
+        listenPort: 7600,
+        probeCertificate: async (resource) =>
+          resource.toString() === `${HOME}/mcp`
+            ? { fingerprint: "ab".repeat(32), publiclyTrusted: false }
+            : null,
+      });
+      const { oauth } = await (await testApp.request(`${ORIGIN}/admin/access`, portal)).json();
+      expect(oauth.homeNetwork).toEqual({
+        allowed,
+        resources: [
+          // The probe found the gateway's own self-signed certificate on its .local name.
+          { resource: `${HOME}/mcp`, servedByGateway: true, direct: true, publiclyTrusted: false },
+          {
+            resource: "https://192.168.0.20:7600/mcp",
+            servedByGateway: false,
+            direct: false,
+            publiclyTrusted: false,
+          },
+        ],
+      });
+      // The addresses away from home are unchanged by it.
+      expect(oauth.resources.map((entry: { resource: string }) => entry.resource)).toEqual([
+        RESOURCE,
+      ]);
+    }
+  });
+
+  test("discovery on a home-network address names it as its own issuer only for a request allowed to sign in there", async () => {
+    const testApp = new Hono<AppEnv>();
+    testApp.use("*", async (c, next) => {
+      c.set("homeSignIn", c.req.header("X-Test-Home") === "yes");
+      await next();
+    });
+    mountOAuthAccessRoutes(testApp, new AccessService(db, directWriteGate(db)), {
+      publicAddress: fixedPublicAddress(ORIGIN),
+    });
+    const metadata = (headers: Record<string, string>) =>
+      testApp.request(`${HOME}/.well-known/oauth-protected-resource/mcp`, { headers });
+    expect(await (await metadata({ "X-Test-Home": "yes" })).json()).toMatchObject({
+      resource: `${HOME}/mcp`,
+      authorization_servers: [HOME],
+    });
+    // Not allowed: the public address answers for it, as before.
+    const before = await metadata({});
+    expect(before.status === 404 || (await before.json()).resource !== `${HOME}/mcp`).toBe(true);
+  });
+
+  test("the certificate an agent on another computer trusts downloads as the certificate alone", async () => {
+    const generated = await generateSelfSigned();
+    const dir = mkdtempSync(join(tmpdir(), "omnesis-trust-"));
+    try {
+      const file = join(dir, "cert.pem");
+      // Anything else in the file — here the key — never leaves.
+      writeFileSync(file, `${generated.cert}\n${generated.key}`);
+      const testApp = createTestApp({
+        agentCertificateTrust: () => ({ kind: "self-signed", trustFile: file }),
+      });
+      const response = await testApp.request(`${ORIGIN}/portal/api/access/certificate`, portal);
+      expect(response.status).toBe(200);
+      expect(response.headers.get("content-disposition")).toBe(
+        'attachment; filename="omnesis-gateway.pem"',
+      );
+      const body = await response.text();
+      expect(body).toContain("BEGIN CERTIFICATE");
+      expect(body).not.toContain("PRIVATE KEY");
+      expect(new X509Certificate(body).fingerprint256).toBe(
+        new X509Certificate(generated.cert).fingerprint256,
+      );
+      // Only the owner downloads it, and a gateway with nothing to trust has nothing to give.
+      expect((await testApp.request(`${ORIGIN}/portal/api/access/certificate`)).status).toBe(401);
+      const none = createTestApp({
+        agentCertificateTrust: () => ({ kind: "tailscale", trustFile: null }),
+      });
+      expect((await none.request(`${ORIGIN}/portal/api/access/certificate`, portal)).status).toBe(
+        404,
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

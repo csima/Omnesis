@@ -23,7 +23,7 @@ import {
   markSecretFileEncryptionRequiredSync,
 } from "@omnesis/core";
 import { GATEWAY_VERSION } from "../../version.js";
-import { createDatabase } from "../../db.js";
+import { createFreshTestDatabase } from "../../testing/fresh-database.js";
 import { AnalyticsDb } from "../../analytics-db.js";
 import { ConflictError, ServiceUnavailableError } from "../errors.js";
 import { DocumentPreviewStore } from "../../previews/store.js";
@@ -74,7 +74,7 @@ function insertDoc(doc: DocFixture, createdAt: string): void {
 beforeEach(() => {
   configDir = mkdtempSync(join(tmpdir(), "omnesis-export-svc-"));
   gatewayDbPath = join(configDir, "omnesis.db");
-  db = createDatabase(gatewayDbPath);
+  db = createFreshTestDatabase(gatewayDbPath);
 
   insertDoc(
     {
@@ -406,6 +406,7 @@ describe("ExportService", () => {
   });
 
   test("a missing gateway database fails fast with a 503", () => {
+    db.close();
     rmSync(gatewayDbPath, { force: true });
     const service = makeService();
     let thrown: unknown;

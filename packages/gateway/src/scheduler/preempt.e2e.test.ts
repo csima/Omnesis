@@ -23,12 +23,15 @@
  * a few chunks.
  */
 
+import { join } from "node:path";
+import { tmpdir } from "node:os";
 import { randomUUID } from "node:crypto";
 import { existsSync, unlinkSync } from "node:fs";
 import Database from "better-sqlite3";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import { runWithPriority } from "../priority.js";
 import { createDatabase } from "../db.js";
+import { createFreshTestDatabase } from "../testing/fresh-database.js";
 import { Scheduler } from "./scheduler.js";
 import { WriterTaskRunner } from "./runners/writer.js";
 import { writeGateFromScheduler } from "./write-ops.js";
@@ -39,7 +42,7 @@ const WORKER_URL = new URL("../workers/writer-worker.ts", import.meta.url);
 const LOADER_URL = new URL("../workers/register-tsx.mjs", import.meta.url).href;
 
 function testDbPath(): string {
-  return `/tmp/omnesis-preempt-${randomUUID()}.db`;
+  return join(tmpdir(), `omnesis-preempt-${randomUUID()}.db`);
 }
 
 function cleanupDb(path: string): void {
@@ -73,7 +76,7 @@ describe("Cooperative preemption e2e", () => {
 
   beforeEach(async () => {
     dbPath = testDbPath();
-    const db = createDatabase(dbPath);
+    const db = createFreshTestDatabase(dbPath);
     db.close();
     scheduler = new Scheduler({ enablePreemption: true });
     scheduler.registerRunner(

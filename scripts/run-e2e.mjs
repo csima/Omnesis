@@ -28,13 +28,13 @@ import { createRequire } from "node:module";
 import { availableParallelism, tmpdir, totalmem } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { spawn } from "node:child_process";
 import { setTimeout as sleep } from "node:timers/promises";
 import { parseCLI } from "vitest/node";
-import { waitForChild } from "./lib/check-process.mjs";
+import { runCheckCommand } from "./lib/check-process.mjs";
 export { waitForChild, childGroupIsAlive } from "./lib/check-process.mjs";
 
 import { progressArgs, progressEnvironment } from "./lib/check-progress.mjs";
+import { isEntryScript } from "./lib/is-entry-script.mjs";
 
 const GIB = 1024 ** 3;
 const AUTO_PARALLEL_MIN_TOTAL_BYTES = 32 * GIB;
@@ -443,13 +443,10 @@ export function buildE2EPhases(vitestEntry, args, workerArgs) {
 }
 
 async function runVitest(vitestArgs, env) {
-  const child = spawn(process.execPath, vitestArgs, {
+  return await runCheckCommand(process.execPath, vitestArgs, {
     cwd: join(dirname(fileURLToPath(import.meta.url)), ".."),
     env,
-    stdio: "inherit",
-    detached: process.platform !== "win32",
   });
-  return await waitForChild(child);
 }
 
 /** Read-only inspection: never starts a test or removes another process's ticket. */
@@ -629,7 +626,7 @@ export async function runE2E(args = process.argv.slice(2), env = process.env) {
   }
 }
 
-const invokedPath = process.argv[1] ? fileURLToPath(import.meta.url) === process.argv[1] : false;
+const invokedPath = isEntryScript(import.meta.url);
 if (invokedPath) {
   try {
     process.exitCode = await runE2E();

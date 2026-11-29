@@ -44,8 +44,11 @@ export {
   fakeProviderHost,
   fakeSourceHost,
   fakeAnalytics,
+  fakePreviewSink,
   recordingLogger,
   type FakeAnalytics,
+  type FakePreviewSink,
+  type RecordedPreviewOffer,
   type FakeHostOptions,
   type RecordingLogger,
 } from "./fake-host.js";
@@ -58,3 +61,9 @@ export {
   writesFor,
   emittedRows,
 } from "./page-writes.js";
+
+export {
+  canDenyFixtureReads,
+  setFixtureMode,
+  setFixtureDirectoryWritable,
+} from "./file-permissions.js";

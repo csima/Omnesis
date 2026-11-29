@@ -25,6 +25,9 @@ import dev.omnesis.android.designsystem.components.NoticeGroup
 import dev.omnesis.android.designsystem.components.NoticeSeverity
 import dev.omnesis.android.designsystem.components.NoticeSheetBody
 import dev.omnesis.android.designsystem.components.NoticeUi
+import dev.omnesis.android.transport.ResyncOffer
+import dev.omnesis.android.transport.dto.ResyncMode
+import dev.omnesis.android.ui.sources.ResyncSheetBody
 import dev.omnesis.android.ui.sources.SourceDetailContent
 import dev.omnesis.android.ui.sources.SourceDetailUi
 import dev.omnesis.android.ui.sources.SourceHostDeviceUi
@@ -272,6 +275,31 @@ class SourcesParityScreenshotTest {
 
     // --- Detail states (03 / 04 / 05) ---
 
+    @Test fun sources_historical_dark() = capture("sources_historical_dark", dark = true) {
+        SourcesContent(Loadable.Content(populated().copy(sources = listOf(populated().sources.first().copy(
+            syncState = "historical", paused = false, hostDevice = "Retired phone", noticeGroups = emptyList(),
+        )))), connected, onOpenMenu = {}, onRetry = {}, onOpenSource = {})
+    }
+
+    @Test fun sources_historical_light() = capture("sources_historical_light", dark = false) {
+        SourcesContent(Loadable.Content(populated().copy(sources = listOf(populated().sources.first().copy(
+            syncState = "historical", paused = false, hostDevice = "Retired phone", noticeGroups = emptyList(),
+        )))), connected, onOpenMenu = {}, onRetry = {}, onOpenSource = {})
+    }
+
+    private fun detailHistorical() = detailSynced().copy(
+        archived = true, syncState = "historical", resync = ResyncOffer.Unavailable,
+        hostDevices = listOf(SourceHostDeviceUi("retired-phone", "Retired phone (forgotten)")),
+    )
+
+    @Test fun source_detail_historical_dark() = capture("source_detail_historical_dark", dark = true) {
+        SourceDetailContent(Loadable.Content(detailHistorical()), onBack = {}, onRetry = {}, onOpenRecent = {})
+    }
+
+    @Test fun source_detail_historical_light() = capture("source_detail_historical_light", dark = false) {
+        SourceDetailContent(Loadable.Content(detailHistorical()), onBack = {}, onRetry = {}, onOpenRecent = {})
+    }
+
     private fun detailSynced() = SourceDetailUi(
         sourceId = "apple-notes:user@example.com", label = "Apple Notes", accountId = "user@example.com",
         icon = SourceIconModel(fallbackInitial = "N"), type = "apple-notes",
@@ -369,6 +397,36 @@ class SourcesParityScreenshotTest {
         Surface(color = OmTheme.colors.bgPrimary) {
             Box(Modifier.fillMaxWidth().padding(top = 24.dp)) { content() }
         }
+    }
+
+    /** The Resync sheet on one selection, for a source the catalog labels Gmail. */
+    @Composable
+    private fun ResyncSheetShot(initial: ResyncMode, brainNote: Boolean = false) {
+        SheetSurface {
+            ResyncSheetBody(
+                "Gmail", ResyncOffer.Choice(ResyncMode.entries), brainNote,
+                onConfirm = {}, onCancel = {}, initialMode = initial,
+            )
+        }
+    }
+
+    @Test fun source_resync_in_place_dark() = capture("source_resync_in_place_dark", dark = true) {
+        ResyncSheetShot(ResyncMode.IN_PLACE)
+    }
+    @Test fun source_resync_in_place_light() = capture("source_resync_in_place_light", dark = false) {
+        ResyncSheetShot(ResyncMode.IN_PLACE)
+    }
+    @Test fun source_resync_from_scratch_dark() = capture("source_resync_from_scratch_dark", dark = true) {
+        ResyncSheetShot(ResyncMode.FROM_SCRATCH)
+    }
+    @Test fun source_resync_from_scratch_light() = capture("source_resync_from_scratch_light", dark = false) {
+        ResyncSheetShot(ResyncMode.FROM_SCRATCH)
+    }
+    @Test fun source_resync_from_scratch_brain_dark() = capture("source_resync_from_scratch_brain_dark", dark = true) {
+        ResyncSheetShot(ResyncMode.FROM_SCRATCH, brainNote = true)
+    }
+    @Test fun source_resync_from_scratch_brain_light() = capture("source_resync_from_scratch_brain_light", dark = false) {
+        ResyncSheetShot(ResyncMode.FROM_SCRATCH, brainNote = true)
     }
 
     @Test

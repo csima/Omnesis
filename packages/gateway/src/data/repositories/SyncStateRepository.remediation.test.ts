@@ -9,9 +9,11 @@
 
 import { randomUUID } from "node:crypto";
 import { unlinkSync, existsSync } from "node:fs";
+import { join as fixtureJoin } from "node:path";
+import { tmpdir as fixtureTmpdir } from "node:os";
 import { describe, test, expect, beforeEach, afterEach } from "vitest";
 import { SourceId, parseSourceId } from "@omnesis/types";
-import { createDatabase } from "../../db.js";
+import { createFreshTestDatabase } from "../../testing/fresh-database.js";
 import {
   clearSyncError,
   getSyncState,
@@ -23,6 +25,7 @@ import {
 } from "./SyncStateRepository.js";
 import { createDevice } from "./DeviceRepository.js";
 import { addSourceMember, createSource } from "./SourceRepository.js";
+import type { createDatabase } from "../../db.js";
 
 let dbPath: string;
 let db: ReturnType<typeof createDatabase>;
@@ -35,8 +38,8 @@ const REMEDY = {
 };
 
 beforeEach(() => {
-  dbPath = `/tmp/omnesis-syncstate-remediation-test-${randomUUID()}.db`;
-  db = createDatabase(dbPath);
+  dbPath = fixtureJoin(fixtureTmpdir(), `omnesis-syncstate-remediation-test-${randomUUID()}.db`);
+  db = createFreshTestDatabase(dbPath);
 });
 
 afterEach(() => {

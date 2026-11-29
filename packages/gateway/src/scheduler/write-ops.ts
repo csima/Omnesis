@@ -73,6 +73,7 @@ const WRITE_OP_DEFS: readonly WriteOpDef[] = [
   { name: "knowledge.checkpoint", priority: "background" },
   { name: "knowledge.retireBeyondHorizon", priority: "background" },
   { name: "knowledge.retireExcludedSources", priority: "background" },
+  { name: "knowledge.retireRewrittenHistory", priority: "background" },
   { name: "knowledge.admitOrganization", priority: "background" },
   { name: "knowledge.gateOrganizationSources", priority: "background" },
   { name: "knowledge.reconsiderRetrieval", priority: "background" },
@@ -112,6 +113,14 @@ const WRITE_OP_DEFS: readonly WriteOpDef[] = [
   // User-initiated single-document privacy delete — interactive,
   // so "user" priority like the other user-driven deletes below.
   { name: "db.deleteDocumentForUser", priority: "user" },
+  { name: "storage.reconcileRetentionBindings", priority: "user" },
+  { name: "storage.bindRetentionPolicy", priority: "user" },
+  { name: "storage.startHistoryCleanup", priority: "user" },
+  { name: "storage.updateHistoryCleanup", priority: "background" },
+  { name: "storage.cancelHistoryCleanup", priority: "user" },
+  { name: "storage.startTrimJob", priority: "user" },
+  { name: "storage.applyTrimPage", priority: "background" },
+  { name: "storage.failTrimJob", priority: "background" },
   { name: "db.deleteDocumentForRetention", priority: "background" },
   { name: "db.completeDocumentRetention", priority: "background" },
   // The page-embedded marks ride inside `db.upsertWithCursor`; this op serves
@@ -148,8 +157,9 @@ const WRITE_OP_DEFS: readonly WriteOpDef[] = [
   { name: "db.acknowledgePendingSourcePage", priority: "realtime" },
   { name: "db.abandonPendingSourcePage", priority: "realtime" },
   { name: "db.revokeSyncAttempt", priority: "realtime" },
-  // A per-device resync: the operator waits on it, like the wipes above.
+  // A resync that deletes nothing: the operator waits on it, like the wipes above.
   { name: "db.resetMemberCursor", priority: "user" },
+  { name: "db.resetSourceCursors", priority: "user" },
   { name: "db.setSyncState", priority: "realtime" },
   { name: "db.setSourceMeta", priority: "realtime" },
   // Atomic per-page sync write — bundles up to upsertDocuments +
@@ -308,6 +318,7 @@ const WRITE_OP_DEFS: readonly WriteOpDef[] = [
   // document, a few dozen per call; the rubric requeue is batched by its caller.
   { name: "db.applyMentionJudgements", priority: "background" },
   { name: "db.requeueStaleMentionJudgements", priority: "background" },
+  { name: "db.resettleMentionJudgements", priority: "background" },
   { name: "edges.drainPending", priority: "background", latencyBudgetMs: HEAVY_BUDGET_MS },
   {
     name: "links.upsertExtractedLinksBatch",
@@ -382,6 +393,7 @@ const WRITE_OP_DEFS: readonly WriteOpDef[] = [
   { name: "devices.createPairing", priority: "user" },
   { name: "devices.consumePairing", priority: "user" },
   { name: "devices.redeemDevicePairing", priority: "user" },
+  { name: "devices.rotateDeviceToken", priority: "user" },
   { name: "devices.revokePairing", priority: "user" },
   { name: "devices.redeemAgentIntegrationPairing", priority: "user" },
   { name: "devices.cleanupExpiredPairings", priority: "background" },
@@ -446,7 +458,7 @@ const WRITE_OP_DEFS: readonly WriteOpDef[] = [
   // small transaction over a table with one row per installed source type.
   { name: "sources.upsertDocumentProfiles", priority: "realtime" },
 
-  // ── the Cognition Steward run queue ───────────────────────────────────────
+  // ── the Brain run queue ───────────────────────────────────────
   // Agent runs are asynchronous background work that must never contend
   // with ingest or interactive writes.
   { name: "cognition.enqueue", priority: "background" },
@@ -461,10 +473,11 @@ const WRITE_OP_DEFS: readonly WriteOpDef[] = [
   { name: "cognition.retractUnclaimed", priority: "background" },
   { name: "cognition.cancelScheduledForLoop", priority: "background" },
   { name: "cognition.engineStateSet", priority: "background" },
+  { name: "cognition.markAnnotationsRecheckQueued", priority: "background" },
   { name: "live.recordVoiceUsage", priority: "background" },
   { name: "cognition.recordCognitionSpend", priority: "background" },
   { name: "cognition.recordDecision", priority: "background" },
-  // Loop/observation/notes mutations issued by the Cognition Steward's tools mid-run —
+  // Loop/observation/notes mutations issued by the Brain's tools mid-run —
   // background like the rest: agent runs never contend with ingest.
   { name: "cognition.openLoopCreate", priority: "background" },
   { name: "cognition.openLoopUpdate", priority: "background" },
@@ -475,7 +488,7 @@ const WRITE_OP_DEFS: readonly WriteOpDef[] = [
   // and queue them for review. Background: it trails a deletion the operator
   // has already been told completed; an HTTP delete raises it to user.
   { name: "cognition.sourceDeletionReview", priority: "background" },
-  // Durable doc-annotation ops: ordinary background steward writes.
+  // Durable doc-annotation ops: ordinary background Brain writes.
   { name: "cognition.annotationCreate", priority: "background" },
   { name: "cognition.annotationCreateSuperseding", priority: "background" },
   { name: "cognition.annotationSupersede", priority: "background" },
@@ -483,7 +496,7 @@ const WRITE_OP_DEFS: readonly WriteOpDef[] = [
   { name: "cognition.annotationDelete", priority: "background" },
   { name: "cognition.annotationInvalidate", priority: "background" },
   // Durable person-annotation ops — the person-keyed sibling of the doc ones.
-  // create/revise/retract/invalidate are ordinary background steward writes.
+  // create/revise/retract/invalidate are ordinary background Brain writes.
   { name: "cognition.personAnnotationCreate", priority: "background" },
   { name: "cognition.personAnnotationCreateSuperseding", priority: "background" },
   { name: "cognition.personAnnotationSupersede", priority: "background" },
@@ -500,6 +513,8 @@ const WRITE_OP_DEFS: readonly WriteOpDef[] = [
   { name: "conversationReadState.markSeen", priority: "user" },
   { name: "conversationReadState.agentContentArrived", priority: "user" },
   { name: "conversationReadState.forget", priority: "user" },
+  { name: "lab.initialize", priority: "user" },
+  { name: "lab.set", priority: "user" },
   { name: "devAnnotations.create", priority: "user" },
   { name: "devAnnotations.resolve", priority: "user" },
   { name: "devAnnotations.delete", priority: "user" },
@@ -558,7 +573,7 @@ const WRITE_OP_DEFS: readonly WriteOpDef[] = [
   // Carries annotation links across projection ids an analytics table rekey
   // changed; replayed from the analytics move ledger, so never on a page path.
   { name: "temporalAnnotations.relinkProjections", priority: "background" },
-  // Observations and the morning brief: background steward writes.
+  // Observations and the morning brief: background Brain writes.
   { name: "cognition.observationCreate", priority: "background" },
   { name: "cognition.observationTransition", priority: "background" },
   { name: "cognition.observationScores", priority: "background" },
@@ -631,6 +646,39 @@ const WRITE_OP_DEFS: readonly WriteOpDef[] = [
   { name: "voiceNotes.enqueue", priority: "user", latencyBudgetMs: 2_000 },
   { name: "voiceNotes.reschedule", priority: "background" },
   { name: "voiceNotes.delete", priority: "background" },
+
+  // ── recorded conversations (experimental) ─────────────────────────
+  // Session and chunk writes ride a phone's upload requests; a chunk carries
+  // up to a minute or two of compressed audio, so it gets the longer budget
+  // the voice-note enqueue has. The transcription queue's bookkeeping runs in
+  // the background.
+  { name: "recordings.createSession", priority: "user" },
+  { name: "recordings.insertChunk", priority: "user", latencyBudgetMs: 2_000 },
+  { name: "recordings.finishSession", priority: "user" },
+  { name: "recordings.abandonSession", priority: "background" },
+  // A delete cascades over every chunk of the session (at most the seq cap,
+  // most already without audio), so it gets the same longer budget.
+  { name: "recordings.deleteSession", priority: "user", latencyBudgetMs: 2_000 },
+  { name: "recordings.addMark", priority: "user" },
+  { name: "recordings.rescheduleChunk", priority: "background" },
+  { name: "recordings.settleChunk", priority: "background" },
+  // Drops kept audio past the operator's retention; one UPDATE over an index.
+  { name: "recordings.purgeAudio", priority: "background" },
+  { name: "recordings.markProjected", priority: "background" },
+  // Bounded by one session's chunks: a four-hour recording has 240.
+  { name: "recordings.assignVoices", priority: "background" },
+  // A few rows per all-day session as its conversations close.
+  { name: "recordings.closeConversations", priority: "background" },
+  { name: "recordings.markConversationProjected", priority: "background" },
+  { name: "recordings.setConversationTitle", priority: "user" },
+  { name: "recordings.setSpeaker", priority: "user" },
+  // The owner's enrolled voice: one row, one vector.
+  { name: "recordings.setVoiceProfile", priority: "user" },
+  { name: "recordings.deleteVoiceProfile", priority: "user" },
+  { name: "recordings.setTitle", priority: "user" },
+  { name: "recordings.dismissSuggestion", priority: "user" },
+  { name: "recordings.addParticipant", priority: "user" },
+  { name: "recordings.removeParticipant", priority: "user" },
 
   // Pushed agent-conversation turns (experimental). Small single-row writes;
   // a plugin's live push must not sit behind a bulk backfill.

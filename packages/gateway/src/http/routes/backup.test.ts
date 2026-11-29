@@ -15,7 +15,7 @@ import Database from "better-sqlite3";
 import { describe, expect, test, beforeEach, afterEach } from "vitest";
 
 import { SCOPE_ADMIN, SCOPE_READ, type Scope } from "@omnesis/types";
-import { createDatabase } from "../../db.js";
+import { createFreshTestDatabase } from "../../testing/fresh-database.js";
 import { createServer } from "../../server.js";
 import { createToken } from "../../data/repositories/TokenRepository.js";
 import { createDevice } from "../../data/repositories/DeviceRepository.js";
@@ -60,8 +60,8 @@ let analyticsGate: Promise<void> | null = null;
 let releaseAnalytics: () => void = () => {};
 
 beforeEach(() => {
-  dbPath = `/tmp/omnesis-backup-http-${randomUUID()}.db`;
-  db = createDatabase(dbPath);
+  dbPath = join(tmpdir(), `omnesis-backup-http-${randomUUID()}.db`);
+  db = createFreshTestDatabase(dbPath);
   configDir = mkdtempSync(join(tmpdir(), "omnesis-backup-http-"));
   ADMIN_TOKEN = mintToken([SCOPE_ADMIN, SCOPE_READ]);
   READ_TOKEN = mintToken([SCOPE_READ]);
@@ -102,6 +102,7 @@ afterEach(async () => {
   releaseAnalytics();
   analyticsGate = null;
   await service.whenIdle();
+  await app.close();
   db.close();
   cleanupDb(dbPath);
   rmSync(configDir, { recursive: true, force: true });

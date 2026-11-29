@@ -23,7 +23,10 @@ struct MenuToolbarButton: View {
 
     var body: some View {
         if presentation.isSidebar, let toggleSidebar {
-            Button(action: toggleSidebar) {
+            Button {
+                AutomationTouchLog.menuAction("menu.toggle")
+                toggleSidebar()
+            } label: {
                 Image(systemName: "sidebar.leading")
                     .foregroundStyle(Theme.textPrimary)
             }
@@ -32,6 +35,7 @@ struct MenuToolbarButton: View {
             .keyboardShortcut("s", modifiers: [.command, .control])
         } else {
             Button {
+                AutomationTouchLog.menuAction("menu.toggle")
                 withAnimation(MenuReveal.openCloseAnimation) {
                     isOpen.toggle()
                 }

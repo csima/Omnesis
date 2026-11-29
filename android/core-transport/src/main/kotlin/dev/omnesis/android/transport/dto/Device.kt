@@ -22,9 +22,21 @@ data class DeviceRecord(
     val capabilities: DeviceCapabilities? = null,
     val online: Boolean? = null,
     val revokedAt: Long? = null,
+    /** Advisory transport status, never authentication evidence. */
+    val connectionPath: String? = null,
+    /** How a sign-in enrollment joined this device; absent for every other pairing. */
+    val enrollment: DeviceEnrollmentRecord? = null,
 ) {
     val revoked: Boolean get() = revokedAt != null
 }
+
+/** `method` is `automatic` or `approved`, `signIn` is `google` or `passkey`. See docs/device-enrollment.md. */
+@Serializable
+data class DeviceEnrollmentRecord(
+    val method: String = "",
+    val signIn: String? = null,
+    val joinedAt: Long? = null,
+)
 
 /**
  * Subset of a device's `capabilities` blob the device list surfaces: the
@@ -44,3 +56,28 @@ data class AgentIntegrationCapability(
     val deliveryProtocolMax: Int = 2,
     val maxConcurrentRuns: Int = 1,
 )
+
+/** Reviewed `GET /admin/devices/:id/forget-impact` source impact. */
+@Serializable
+data class DeviceForgetImpact(
+    val sources: List<DeviceForgetSourceImpact> = emptyList(),
+    val fingerprint: String,
+) {
+    val hasSources: Boolean get() = sources.isNotEmpty()
+    val keepsSharedData: Boolean get() = sources.any { it.deleteScope == "none" }
+}
+
+@Serializable
+data class DeviceForgetSourceImpact(
+    val id: String,
+    val type: String,
+    val multiDeviceMode: String,
+    val otherDeviceCount: Int,
+    val deleteScope: String,
+)
+
+/** Historical data is kept unless the owner explicitly chooses deletion. */
+enum class DeviceForgetData(val wireValue: String, val title: String) {
+    Keep("keep", "Keep historical data"),
+    Delete("delete", "Delete this device’s data"),
+}

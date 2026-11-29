@@ -48,7 +48,7 @@ import { BadRequestError, NotFoundError } from "../errors.js";
 import { decodePageCursor, encodePageCursor } from "../pagination-cursor.js";
 import { documentsRateLimiter } from "../../rate-limit.js";
 import { assertCanonicalWebSourceIds } from "../../sources/web/ingest.js";
-import { clientIp, isLoopbackRequest } from "./admin/internals.js";
+import { credentialRateLimitKey, isLoopbackRequest } from "./admin/internals.js";
 import type { RouteApp } from "./types.js";
 import type { DocumentService } from "../services/DocumentService.js";
 import type { DocumentPreviewService } from "../../previews/service.js";
@@ -211,12 +211,12 @@ export function mountDocumentCoreRoutes(app: RouteApp, deps: DocumentRoutesDeps)
     ingestBodyLimit(DOCUMENTS_BODY_LIMIT_BYTES),
     validateJson(ingestDocumentsBody),
     async (c) => {
-      // Per-IP rate limit. The ceiling is generous (the collector is a
+      // Per-credential rate limit. The ceiling is generous (the collector is a
       // legitimate high-volume ingest client) — it only catches a pathological
       // write loop, not normal batched bootstrap ingestion. Loopback is exempt
       // (a same-host ingest client already has full local access); the check
       // reads the raw socket so a forwarded IP can't spoof it.
-      if (!isLoopbackRequest(c) && ingestLimiter.consume(clientIp(c))) {
+      if (!isLoopbackRequest(c) && ingestLimiter.consume(credentialRateLimitKey(c))) {
         return c.json({ error: "Too many ingest requests — try again later" }, 429, {
           "Retry-After": "60",
         });
@@ -451,13 +451,13 @@ export function mountDocumentCoreRoutes(app: RouteApp, deps: DocumentRoutesDeps)
     scope.writeAny(),
     validateJson(upsertWithCursorBody),
     async (c) => {
-      // Per-IP rate limit. This is the collector's PRIMARY ingest path
+      // Per-credential rate limit. This is the collector's PRIMARY ingest path
       // (it supersedes the split `POST /documents` flow), so it shares the same
       // generous ingest ceiling — catches a pathological write loop on an
       // exposed gateway without throttling legitimate batched bootstrap.
       // Loopback is exempt (a same-host ingest client already has full local
       // access); the check reads the raw socket so a forwarded IP can't spoof it.
-      if (!isLoopbackRequest(c) && ingestLimiter.consume(clientIp(c))) {
+      if (!isLoopbackRequest(c) && ingestLimiter.consume(credentialRateLimitKey(c))) {
         return c.json({ error: "Too many ingest requests — try again later" }, 429, {
           "Retry-After": "60",
         });
@@ -844,9 +844,9 @@ export function mountDocumentCoreRoutes(app: RouteApp, deps: DocumentRoutesDeps)
  */
 export function mountDocumentRefsRoute(
   app: RouteApp,
-  deps: { db: Db; documentService: DocumentService },
+  deps: { db: Db; documentService: DocumentService; previews?: DocumentPreviewService },
 ): void {
-  const { db, documentService } = deps;
+  const { db, documentService, previews } = deps;
 
   app.get("/documents/:id/refs", scope.read(), (c) => {
     const id = c.req.param("id");
@@ -1021,7 +1021,8 @@ export function mountDocumentRefsRoute(
    * follow the externalId convention `<parent.externalId>/att/<attachmentId>`
    * set by `buildAttachmentDocument` in `@omnesis/core/attachments.ts`.
    * Used by the portal's attachments panel to deep-link the parent's
-   * attachment list to each child doc view.
+   * attachment list to each child doc view. A child with a stored preview
+   * carries its `preview` reference, as it does on `GET /documents/:id`.
    *
    * Both reads seek through an index (see `like-prefix-seek.ts`) while
    * keeping the `LIKE` semantics they have always had: the child match is
@@ -1106,7 +1107,7 @@ export function mountDocumentRefsRoute(
       };
     });
 
-    return c.json({ attachments: children });
+    return c.json({ attachments: withPreviews(children, previews) });
   });
 
   app.get("/links/stats", scope.read(), (c) => {
@@ -1146,12 +1147,13 @@ export function mountDocumentByIdRoute(
   app.get("/documents/:id", scope.read(), (c) => {
     const id = c.req.param("id");
     const columns = `document.id, document.provider_id, document.source_id,
-                     document.external_id, document.stream_id, origin_device.name AS device_name,
+                     document.external_id, document.stream_id, COALESCE(archived_origin.name, origin_device.name) AS device_name,
                      document.title, document.content, document.content_hash, document.metadata,
                      document.source_created_at, document.source_updated_at,
                      document.ingested_at, document.updated_at`;
     const from = `FROM documents AS document
-                  LEFT JOIN devices AS origin_device ON origin_device.id = document.stream_id`;
+                  LEFT JOIN devices AS origin_device ON origin_device.id = document.stream_id
+       LEFT JOIN forgotten_devices AS archived_origin ON archived_origin.device_id = document.stream_id`;
 
     // Flags gateway-internal sources (a dataset the gateway hosts itself) so clients
     // collapse the delete prompt to a single action: no sync exists that

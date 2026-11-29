@@ -9,6 +9,8 @@
 
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, unlinkSync } from "node:fs";
+import { join as fixtureJoin } from "node:path";
+import { tmpdir as fixtureTmpdir } from "node:os";
 import { afterEach, beforeEach, describe, expect, test, vi, type Mock } from "vitest";
 import {
   createLogger,
@@ -17,7 +19,8 @@ import {
   type DecisionResult,
 } from "@omnesis/core";
 import { ProviderId, SourceId } from "@omnesis/types";
-import { createDatabase, upsertDocuments } from "../../db.js";
+import { upsertDocuments } from "../../db.js";
+import { createFreshTestDatabase } from "../../testing/fresh-database.js";
 import { createObservationScorer, type ObservationScorerDeps } from "./noting.js";
 import { DEFAULT_SALIENCE_THRESHOLDS } from "./salience.js";
 import type { CognitionDecisionRecord } from "../storage/decisions.js";
@@ -83,8 +86,8 @@ describe("createObservationScorer", () => {
   });
 
   beforeEach(() => {
-    path = `/tmp/omnesis-test-${randomUUID()}.db`;
-    db = createDatabase(path);
+    path = fixtureJoin(fixtureTmpdir(), `omnesis-test-${randomUUID()}.db`);
+    db = createFreshTestDatabase(path);
     decisions = [];
     recordSpend = vi.fn(async () => {});
     nextBriefAt = vi.fn(() => NEXT_BRIEF);

@@ -11,26 +11,25 @@ public let appleHealthHostedSourceContract = HostedSourceContract(
 
 #if canImport(HealthKit)
 import HealthKit
-#if canImport(UIKit)
-import UIKit
-#endif
 
 /// `OmnesisSource` implementation for Apple Health.
 ///
-/// One `sync(cursor:)` call returns one page: the first read the
-/// `AppleHealthSchedule` asks for that has something to upload, up to
-/// `pageLimit` samples of one type. A pass sweeps every type for recent
-/// samples first and then continues the history backfill; `hasMore` stays
-/// true until both are done. The next pass (an HKObserverQuery wake, a
-/// BG refresh, a foreground sync) starts a new sweep.
+/// A pass reads every enabled type newest-first: each `sync(cursor:)`
+/// call reads one page of one recency lane (see `HealthRecency` and
+/// `AppleHealthCursor`) — the last day of every type, round-robin, then
+/// the week before, the month before, and finally older history — and
+/// returns `hasMore = true` until every lane of every type is caught up.
+/// `beginPass(cursor:)` restarts that order at each collector pass, so a
+/// background wake always spends its first seconds on recent data and only
+/// what is left on backfill.
 ///
-/// Why one type per page (instead of all-in-one mega-sync):
-///   - Keeps each sync() call short enough to finish inside one
-///     `HKObserverQuery` background callback (~30 s budget).
+/// Why one page per call (instead of all-in-one mega-sync):
+///   - The collector checks the wake's remaining time between pages and
+///     delivers each page before reading the next.
 ///   - Each batch → `/analytics/ingest` POST is a single DuckDB
 ///     table's worth of rows (matches gateway API shape).
-///   - Progress is persisted per-page so a crash mid-cycle only loses
-///     the in-flight type's current page, not the whole cycle.
+///   - Progress is persisted per page, so an interrupted pass loses at
+///     most the page in flight.
 @available(iOS 17.0, *)
 public struct AppleHealthSource: OmnesisSource {
     public let id: String
@@ -42,41 +41,34 @@ public struct AppleHealthSource: OmnesisSource {
     /// in the per-record `account_id` analytics column.
     private static let accountId = "local"
 
-    private let client: HealthKitClient
+    private let reader: any HealthSampleReading
     private let catalog: [TypeEntry]
     private let pageLimit: Int
+    private let now: @Sendable () -> Date
 
     public init(
-        client: HealthKitClient = HealthKitClient(),
+        client: any HealthSampleReading = HealthKitClient(),
         catalog: [TypeEntry] = TypeCatalog.v1,
-        pageLimit: Int = 500
+        pageLimit: Int = 500,
+        now: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.id = "apple-health:\(Self.accountId)"
         self.displayName = "Apple Health"
         self.analyticsSchemas = HealthSchemas.all
-        self.client = client
+        self.reader = client
         self.catalog = catalog
         self.pageLimit = pageLimit
+        self.now = now
     }
 
-    private var schedule: AppleHealthSchedule {
-        AppleHealthSchedule(catalog: catalog.map(\.identifier), pageLimit: pageLimit)
-    }
-
-    public func cursorForNewPass(_ cursor: SyncCursor?) -> SyncCursor? {
-        schedule.beginningPass(AppleHealthCursor.decode(from: cursor), now: Date()).encode()
-    }
-
-    public func hasHistoryPending(cursor: SyncCursor?) -> Bool {
-        schedule.hasHistoryPending(AppleHealthCursor.decode(from: cursor))
+    public func beginPass(cursor: SyncCursor?) -> SyncCursor? {
+        var typed = AppleHealthCursor.decode(from: cursor)
+        typed.beginPass(identifiers: catalog.map(\.identifier), now: now())
+        return typed.encode()
     }
 
     public func sync(cursor: SyncCursor?) async throws -> SyncResult {
         var typed = AppleHealthCursor.decode(from: cursor)
-        if typed.caughtUp == nil {
-            // A cursor that never went through `cursorForNewPass`.
-            typed = schedule.beginningPass(typed, now: Date())
-        }
 
         // Protected-data gate. HealthKit samples are file-protection-class
         // encrypted — queries against a locked phone fail with
@@ -88,114 +80,120 @@ public struct AppleHealthSource: OmnesisSource {
         // the phone is idle + locked. End the sync cycle cleanly and
         // wait for `UIApplication.protectedDataDidBecomeAvailable` to
         // fire another sync (wired in AppStore).
-        #if canImport(UIKit)
-        let protectedAvailable = await MainActor.run { UIApplication.shared.isProtectedDataAvailable }
-        if !protectedAvailable {
-            return emptyResult(cursor: typed)
+        guard await reader.isProtectedDataAvailable() else {
+            return emptyPage(typed, hasMore: false)
         }
-        #endif
 
-        // Second defence: even when isProtectedDataAvailable was true at
-        // the top, a race is possible (user locks mid-query). Catch the
-        // specific HK "protected data inaccessible" error and bail out
-        // gracefully — same semantics as the gate above. The reads this
-        // page made before it found nothing, so the next pass redoing them
-        // costs no data.
-        do {
-            let next = try await schedule.nextPage(from: typed, now: Date()) { read in
-                try await self.read(read)
+        if !typed.isPassOpen {
+            typed.beginPass(identifiers: catalog.map(\.identifier), now: now())
+        }
+        let entries = Dictionary(catalog.map { ($0.identifier, $0) }, uniquingKeysWith: { first, _ in first })
+
+        // Most lanes are caught up on most passes, and a read that finds
+        // nothing is a few milliseconds on the phone. Returning each of them
+        // as its own page would cost a cursor save on the gateway apiece —
+        // hundreds a pass — so they are folded into the next page that has
+        // something to deliver, up to a bound that keeps one call short.
+        var emptyReads = 0
+        while true {
+            // Reads this OS cannot make (a type it does not know, a type no
+            // longer enabled) are dropped from the pass without a query.
+            var next = typed.nextRead()
+            while let read = next, entries[read.identifier]?.sampleType == nil || typed.lane(for: read) == nil {
+                typed.skip(read)
+                next = typed.nextRead()
             }
-            guard let page = next.page else {
-                return emptyResult(cursor: next.cursor, hasMore: next.hasMore)
+            guard let read = next,
+                  let entry = entries[read.identifier],
+                  let sampleType = entry.sampleType,
+                  let lane = typed.lane(for: read) else {
+                typed.closePass(at: now())
+                return emptyPage(typed, hasMore: false)
             }
-            return SyncResult(
-                records: page.records,
-                tableName: page.entry.category.tableName,
-                schema: HealthSchemas.schema(for: page.entry.category),
-                cursor: next.cursor.encode(),
-                hasMore: next.hasMore,
-                deletedIds: page.deletedIds,
-                documents: page.documents
-            )
-        } catch let err as NSError where err.domain == HKErrorDomain && err.code == HKError.errorDatabaseInaccessible.rawValue {
-            return emptyResult(cursor: typed)
+
+            // Second defence: even when isProtectedDataAvailable was true at
+            // the top, a race is possible (user locks mid-query). Catch the
+            // specific HK "protected data inaccessible" error and bail out
+            // gracefully — same semantics as the gate above.
+            let page: HealthAnchoredPage
+            do {
+                page = try await reader.anchoredPage(
+                    type: sampleType,
+                    window: lane.window,
+                    anchor: lane.anchor,
+                    limit: pageLimit
+                )
+            } catch let err as NSError where err.domain == HKErrorDomain && err.code == HKError.errorDatabaseInaccessible.rawValue {
+                return emptyPage(typed, hasMore: false)
+            }
+
+            // HealthKit counts deleted objects toward the limit, so a page can
+            // be full of tombstones with few or no samples; it is the objects,
+            // not the samples, that say whether the lane has more.
+            let pageWasFull = page.samples.count + page.deletedIds.count >= pageLimit
+            typed.complete(read, anchor: page.anchor, hasMore: pageWasFull)
+
+            if page.samples.isEmpty, page.deletedIds.isEmpty {
+                emptyReads += 1
+                if emptyReads >= Self.maxEmptyReadsPerPage {
+                    let hasMore = typed.nextRead() != nil
+                    if !hasMore { typed.closePass(at: now()) }
+                    return emptyPage(typed, hasMore: hasMore)
+                }
+                continue
+            }
+            return await result(for: page, entry: entry, sampleType: sampleType, cursor: typed)
         }
     }
 
-    private func emptyResult(cursor: AppleHealthCursor, hasMore: Bool = false) -> SyncResult {
-        SyncResult(
-            records: [],
-            tableName: "health_body",
-            schema: nil,
-            cursor: cursor.encode(),
-            hasMore: hasMore
-        )
-    }
+    /// Lane reads that find nothing, folded into one call before it returns
+    /// an empty page anyway, so the collector can still check the wake's
+    /// remaining time between them.
+    static let maxEmptyReadsPerPage = 64
 
-    /// What one read produced for upload.
-    private struct ReadPage {
-        let entry: TypeEntry
-        let records: [[String: JSONValue]]
-        let documents: [DocumentInput]
-        let deletedIds: [String]
-    }
-
-    /// Runs one read the schedule asked for and builds its page.
-    private func read(_ read: AppleHealthRead) async throws -> (page: ReadPage, outcome: AppleHealthReadOutcome) {
-        guard let entry = catalog.first(where: { $0.identifier == read.identifier }),
-              let sampleType = entry.sampleType
-        else {
-            // Unknown identifier: nothing to read, so it is at its end.
-            let entry = catalog.first { $0.identifier == read.identifier } ?? catalog[0]
-            return (
-                ReadPage(entry: entry, records: [], documents: [], deletedIds: []),
-                AppleHealthReadOutcome(returned: 0, isEmpty: true, newAnchor: nil)
-            )
-        }
-
-        let anchor: String?
-        let predicate: NSPredicate?
-        switch read {
-        case .complete(_, let encoded):
-            anchor = encoded
-            predicate = nil
-        case .recent(_, let encoded, let since):
-            anchor = encoded
-            predicate = HKQuery.predicateForSamples(withStart: since, end: nil, options: [])
-        }
-        let queryResult = try await client.runAnchoredQuery(
-            type: sampleType,
-            anchor: anchor.flatMap(AnchorCoder.decode),
-            predicate: predicate,
-            limit: pageLimit
-        )
-        let samples = queryResult.samples
-        let page = buildRecordsAndDocuments(from: samples, entry: entry)
-        var documents = page.documents
+    /// Turn a page with samples or deletions into the result for its table.
+    private func result(
+        for page: HealthAnchoredPage,
+        entry: TypeEntry,
+        sampleType: HKSampleType,
+        cursor: AppleHealthCursor
+    ) async
+        -> SyncResult {
+        var typed = cursor
+        let built = buildRecordsAndDocuments(from: page.samples, entry: entry)
+        var documents = built.documents
 
         // Rebuild the full per-night document for every night this
         // page's sleep samples touched (see `SleepNightBucketer`). This
         // sits alongside the unchanged per-stage analytics rows above —
         // `health_sleep` itself gets no new columns or bound document.
-        if entry.category == .sleep, !page.normalizedSamples.isEmpty {
+        if entry.category == .sleep, !built.normalizedSamples.isEmpty {
             let nightDocuments = await rebuildTouchedSleepNights(
                 entry: entry,
                 sampleType: sampleType,
-                pageSamples: page.normalizedSamples
+                pageSamples: built.normalizedSamples
             )
             documents.append(contentsOf: nightDocuments)
         }
 
-        let deletedIds = queryResult.deletions.map(\.uuid.uuidString)
-        let readPage = ReadPage(entry: entry, records: page.records, documents: documents, deletedIds: deletedIds)
-        return (
-            readPage,
-            AppleHealthReadOutcome(
-                returned: samples.count + queryResult.deletions.count,
-                isEmpty: page.records.isEmpty && documents.isEmpty && deletedIds.isEmpty,
-                newAnchor: queryResult.newAnchor.flatMap(AnchorCoder.encode)
-            )
+        let hasMore = typed.nextRead() != nil
+        if !hasMore {
+            typed.closePass(at: now())
+        }
+
+        return SyncResult(
+            records: built.records,
+            tableName: entry.category.tableName,
+            schema: HealthSchemas.schema(for: entry.category),
+            cursor: typed.encode(),
+            hasMore: hasMore,
+            deletedIds: page.deletedIds,
+            documents: documents
         )
+    }
+
+    private func emptyPage(_ cursor: AppleHealthCursor, hasMore: Bool) -> SyncResult {
+        SyncResult(records: [], tableName: "health_body", schema: nil, cursor: cursor.encode(), hasMore: hasMore)
     }
 
     /// One page's raw `HKSample`s converted into analytics rows +
@@ -268,10 +266,10 @@ public struct AppleHealthSource: OmnesisSource {
             // next sync that touches this night retries the rebuild.
             do {
                 guard let window = SleepNightBucketer.window(forBucket: bucket, calendar: calendar) else { continue }
-                let predicate = HKQuery.predicateForSamples(
-                    withStart: window.start, end: window.end, options: .strictStartDate
+                let rawSamples = try await reader.samples(
+                    type: sampleType,
+                    window: HealthSampleWindow(start: window.start, end: window.end)
                 )
-                let rawSamples = try await client.runSampleQuery(type: sampleType, predicate: predicate)
                 let nightSamples = rawSamples.compactMap { HKSampleExtractor.extract($0, entry: entry) }
                 guard let summary = SleepNightBucketer.summarize(bucketDate: bucket, samples: nightSamples) else {
                     continue

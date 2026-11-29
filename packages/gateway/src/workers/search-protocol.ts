@@ -29,6 +29,7 @@
 
 import type { CandidateGenRequest, CandidateGenResult } from "../search/candidate-gen.js";
 import type { LexicalIndexData } from "../search/lexical-index-data.js";
+import type { LexicalIndexAlert } from "../search/lexical-index.js";
 import type { TemporalIntent, TemporalIntentOptions } from "../search/temporal-intent.js";
 import type { WorkerLogMessage } from "./protocol.js";
 
@@ -45,6 +46,13 @@ export type SearchInit = {
   heartbeatIntervalMs: number;
   /** OS nice for this compute thread (resolved on the main thread). */
   backgroundWorkerNice: number;
+  /**
+   * One `Int32` the pool sets to 1 when it starts shutting down, shared by
+   * every worker it spawns. A call the worker takes off its queue after that
+   * is refused without running, so `shutdown` is answered as soon as the call
+   * already running returns rather than after every call queued before it.
+   */
+  stopping: SharedArrayBuffer;
 };
 
 /**
@@ -65,6 +73,12 @@ export type SearchCall = {
    * analogue of the io/writer fairness signal.
    */
   enqueueMs: number;
+  /**
+   * One `Int32` the pool sets to 1 once the caller has given up. The worker
+   * reads it before the call starts and between its stages, and answers with
+   * an error instead of finishing; a stage already running runs to its end.
+   */
+  cancelled?: SharedArrayBuffer;
 };
 
 /**
@@ -78,6 +92,8 @@ export type SearchTemporalIntentCall = {
   text: string;
   options: TemporalIntentOptions;
   enqueueMs: number;
+  /** As {@link SearchCall.cancelled}. */
+  cancelled?: SharedArrayBuffer;
 };
 
 /**
@@ -126,6 +142,8 @@ export type SearchToMain =
   | { type: "initError"; error: string }
   | { type: "heartbeat"; ts: number }
   | { type: "temporalIntentWarm" }
+  /** A lexical ranker on this worker wants a rebuild (see `LexicalIndexAlert`). */
+  | { type: "lexicalIndexAlert"; alert: LexicalIndexAlert }
   | WorkerLogMessage
   | SearchResult
   | { type: "shutdownComplete" };

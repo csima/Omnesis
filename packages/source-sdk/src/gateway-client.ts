@@ -428,9 +428,49 @@ export interface AnalyticsPageIngest {
   observationId?: string;
 }
 
+/** One document preview image, named as the page that wrote its document names it. */
+export interface DocumentPreviewUpload {
+  providerId: string;
+  sourceId: string;
+  externalId: string;
+  contentType: "image/jpeg" | "image/webp";
+  width: number;
+  height: number;
+  capturedAt: string;
+  bytes: Uint8Array;
+}
+
+/**
+ * How the gateway answered a preview upload.
+ *
+ * - `stored`: kept.
+ * - `not-found`: the gateway has no such document.
+ * - `unsupported`: this gateway keeps no previews for the source — an older
+ *   gateway without the route, one without its preview store, or a source
+ *   type this collector did not declare previews for. Asking again before the
+ *   collector reconnects gets the same answer.
+ * - `refused`: the gateway will not keep this image — the source is paused or
+ *   removed, the document was deleted for good, or the image is one the
+ *   store does not take.
+ * - `transient`: busy, unreachable or not ready yet; worth another try, after
+ *   `retryAfterMs` when the gateway named a wait.
+ */
+export type DocumentPreviewUploadResult =
+  | { outcome: "stored" }
+  | { outcome: "not-found" }
+  | { outcome: "unsupported"; code?: string }
+  | { outcome: "refused"; status: number; code?: string }
+  | { outcome: "transient"; reason: string; retryAfterMs?: number };
+
 export interface GatewayClient {
   /** Send a batch of documents to the gateway for upserting */
   upsertDocuments(documents: DocumentInput[]): Promise<void>;
+
+  /**
+   * Store a document's preview image. Never throws and never retries in-band:
+   * every failure comes back as an outcome the caller schedules around.
+   */
+  putDocumentPreview?(upload: DocumentPreviewUpload): Promise<DocumentPreviewUploadResult>;
 
   /**
    * Transcribe source audio (e.g. a WhatsApp voice note) via the gateway's
@@ -438,8 +478,9 @@ export interface GatewayClient {
    * held only for the request — nothing is persisted. Returns null when
    * transcription is disabled or no transcriber is configured. Rejects with
    * a transient `SyncError` when the transcriber or the gateway could not be
-   * reached, and with an `AudioUnreadableError` when the bytes decode to no
-   * audio.
+   * reached, and with an item-scoped `AudioRejectedError` when the gateway
+   * will not transcribe this recording: empty, larger than it accepts, or
+   * (as an `AudioUnreadableError`) bytes that decode to no audio.
    */
   transcribe(
     audio: Uint8Array,
@@ -900,6 +941,27 @@ export interface IndexStats {
       docsBuilt: number;
       docsTotal: number;
       percent: number;
+    } | null;
+  };
+  /**
+   * The keyword (full-text) index: the lexical version that built it and, when
+   * a release changed how text is cut into words, the rebuild to the new
+   * version running in the background. Search uses the active version until
+   * the rebuild switches in. Absent on older gateways.
+   */
+  lexicalIndex?: {
+    activeVersion: number | null;
+    targetVersion: number;
+    /** True while the index a switch replaced still awaits deletion. */
+    retiring: boolean;
+    building: {
+      version: number;
+      chunksDone: number;
+      chunksTotal: number;
+      percent: number;
+      startedAt: string;
+      /** "copying" while chunks are copied; "switching" once every chunk is in, until the switch. */
+      phase: "copying" | "switching";
     } | null;
   };
   /** Absent on older gateways and before the indexer reports its graph. */

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 Adrien Conrath
 
+import { createLabTable } from "../lab/store.js";
+
 import { createKnowledgeTables } from "../brain/knowledge/schema.js";
 import { createKnowledgeDecisionTable } from "../brain/knowledge/decision-storage.js";
 import { installKnowledgeOwnerTriggers } from "../brain/knowledge/owner-triggers.js";
@@ -27,15 +29,23 @@ import { createTemporalAnnotationTables } from "../enrichment/temporal-annotatio
 import { createDocumentTemporalProjectionTables } from "../enrichment/temporal-projections/document-storage.js";
 import { createNoteEntriesTables } from "../sources/omnesis-notes/storage.js";
 import { createVoiceNoteTables } from "../voice-notes/storage.js";
+import { createRecordingTables } from "../recordings/storage.js";
 import { createNoteAgentTables } from "../brain/note-agent/storage.js";
 import { createAgentMessagesTables } from "../sources/agent-conversations/storage.js";
 import { createAccessTables } from "../access/store.js";
 import { createAnswerPrivacyTables, createDirectAuditTables } from "../privacy/store.js";
 import { createSubscriptionTables } from "../subscriptions/store-schema.js";
 import { createTranscriptionVocabularyTables } from "../transcribe/vocabulary/storage.js";
+import { addStorageAuthority } from "./migration-219-storage-authority.js";
+import { createDeviceRetirementTables } from "./migration-222-device-retirement.js";
+import { addHistoryCleanup } from "./migration-220-history-cleanup.js";
+import { REVOKED_DEVICE_KEYS_TABLE } from "./migration-217-sticky-revocation.js";
+import { DEVICE_ENROLLMENT_PUBLIC_KEY_INDEX } from "./migration-214-device-enrollment.js";
 import { createSourceInventoryTables } from "./repositories/SourceInventoryRepository.js";
 import { addSourceSyncIssues } from "./migration-179-source-sync-issues.js";
 import { indexDocumentsBySourceExternalId } from "./migration-187-documents-source-external-index.js";
+import { indexDocumentsByIdAndType } from "./migration-216-documents-id-type-index.js";
+import { indexPersonNameAliases } from "./migration-218-person-name-alias-index.js";
 import { indexDocumentsBySourceCreatedRevision } from "./migration-208-documents-source-created-revision-index.js";
 import { addPendingSourcePages } from "./migration-178-pending-source-pages.js";
 import { addSourceWireContracts } from "./migration-177-source-wire-contract.js";
@@ -56,6 +66,40 @@ import { createDeviceDoctorRunsTable } from "./repositories/DeviceDoctorRunRepos
 import type Database from "better-sqlite3";
 
 type Db = Database.Database;
+
+/**
+ * The partial index cross-source deduplication reads, as SQLite records it in
+ * `sqlite_master` (which keeps the statement text without `IF NOT EXISTS`).
+ */
+const ATTACHMENT_CONTENT_HASH_INDEX_SQL = `CREATE INDEX idx_documents_attachment_content_hash
+       ON documents(extracted_content_hash)
+       WHERE json_extract(metadata, '$.documentType') IN ('attachment', 'file')
+         AND extracted_content_hash IS NOT NULL`;
+
+const collapseWhitespace = (sql: string): string => sql.replace(/\s+/g, " ").trim();
+
+/**
+ * Builds the attachment content-hash index only when it is missing or
+ * differs from {@link ATTACHMENT_CONTENT_HASH_INDEX_SQL}. Older stores
+ * indexed `content_hash` under the same name, so a differing definition is
+ * dropped and rebuilt; a matching one is kept. Building the index reads
+ * every document row through its content, so it must not happen on an
+ * ordinary boot.
+ */
+function ensureAttachmentContentHashIndex(db: Db): void {
+  const existing = db
+    .prepare<[], { sql: string | null }>(
+      "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_documents_attachment_content_hash'",
+    )
+    .get();
+  if (
+    existing &&
+    collapseWhitespace(existing.sql ?? "") === collapseWhitespace(ATTACHMENT_CONTENT_HASH_INDEX_SQL)
+  )
+    return;
+  db.exec("DROP INDEX IF EXISTS idx_documents_attachment_content_hash");
+  db.exec(ATTACHMENT_CONTENT_HASH_INDEX_SQL);
+}
 
 /**
  * Idempotent schema setup for `omnesis.db`. Creates every table, index,
@@ -184,6 +228,8 @@ function runSchemaSetupInTxn(db: Db): void {
   );
   // Declared-edge endpoints resolve by source and external id.
   indexDocumentsBySourceExternalId(db);
+  // A document's type by id, read without the row (see the migration).
+  indexDocumentsByIdAndType(db);
 
   // Partial index supporting cross-source dedup — duplicate
   // -content detection between binary-extracted docs (attachments and
@@ -193,16 +239,7 @@ function runSchemaSetupInTxn(db: Db): void {
   // match — the wrapped/unwrapped split made `content_hash` diverge for
   // identical bytes. Keep the predicate in sync with the
   // `BINARY_EXTRACTED_DOC_TYPES` set in `domain/LinkGraphService.ts`.
-  //
-  // Idempotent migration: prior installs indexed `content_hash`. Drop and
-  // recreate on the new column.
-  db.exec("DROP INDEX IF EXISTS idx_documents_attachment_content_hash");
-  db.exec(
-    `CREATE INDEX IF NOT EXISTS idx_documents_attachment_content_hash
-       ON documents(extracted_content_hash)
-       WHERE json_extract(metadata, '$.documentType') IN ('attachment', 'file')
-         AND extracted_content_hash IS NOT NULL`,
-  );
+  ensureAttachmentContentHashIndex(db);
 
   // Partial index supporting calendar-event link resolution by
   // RFC 5545 iCalUID. `resolveCalendarEventLink` queries by
@@ -244,6 +281,7 @@ function runSchemaSetupInTxn(db: Db): void {
       last_error TEXT,
       errored_at TEXT,
       last_error_remediation TEXT,
+      last_error_device_id TEXT,
       bg_color TEXT,
       accent_color TEXT,
       content_retention TEXT,
@@ -365,7 +403,8 @@ function runSchemaSetupInTxn(db: Db): void {
   // the id is a durable identity (per-device cursors, and — for partitioned
   // sources — external-id stream keys hang off it), so unpairing keeps the
   // row with its tokens dead, and a later pair under the same name adopts
-  // it, id intact. Hard delete is a separate explicit "forget forever" act.
+  // it, id intact. Forgetting retires the identity permanently; retained
+  // source streams keep only an immutable provenance anchor.
   db.exec(`
     CREATE TABLE IF NOT EXISTS devices (
       id TEXT PRIMARY KEY,
@@ -398,7 +437,12 @@ function runSchemaSetupInTxn(db: Db): void {
       desired_version TEXT,
       update_state TEXT,
       update_detail TEXT,
-      update_state_at INTEGER
+      update_state_at INTEGER,
+      enrollment_public_key TEXT,
+      enrollment_method TEXT,
+      enrollment_sign_in TEXT,
+      enrollment_sign_in_id TEXT,
+      enrolled_at INTEGER
     )
   `);
 
@@ -414,6 +458,16 @@ function runSchemaSetupInTxn(db: Db): void {
     db.exec(
       "CREATE UNIQUE INDEX IF NOT EXISTS idx_devices_install ON devices(kind, install_id) WHERE install_id IS NOT NULL",
     );
+  }
+  // Like the install index: an older database gets this column from migration
+  // 214, which runs after schema setup and creates the index with it.
+  if (
+    db
+      .prepare<[], { name: string }>("SELECT name FROM pragma_table_info('devices')")
+      .all()
+      .some((r) => r.name === "enrollment_public_key")
+  ) {
+    db.exec(DEVICE_ENROLLMENT_PUBLIC_KEY_INDEX);
   }
 
   createDeviceDoctorRunsTable(db);
@@ -432,7 +486,9 @@ function runSchemaSetupInTxn(db: Db): void {
       -- Optional expiry (unix ms). NULL = never expires (the default for
       -- pairing-minted device tokens). Short-lived callback credentials set
       -- this so an abandoned token cannot be replayed past its window.
-      expires_at INTEGER
+      expires_at INTEGER,
+      -- The token a rotation replaced; see rotateDeviceToken.
+      rotated_from TEXT
     )
   `);
   db.exec("CREATE INDEX IF NOT EXISTS idx_tokens_device ON tokens(device_id)");
@@ -469,7 +525,13 @@ function runSchemaSetupInTxn(db: Db): void {
       repair_device_id TEXT REFERENCES devices(id) ON DELETE CASCADE,
       -- The access level an integration paired with this code is put on,
       -- chosen from a portal session when the code was minted.
-      access_level_id TEXT
+      access_level_id TEXT,
+      -- A sign-in pairing. A non-NULL method means the row
+      -- this redeems onto is chosen only by its proven device key.
+      enrollment_public_key TEXT,
+      enrollment_method TEXT,
+      enrollment_sign_in TEXT,
+      enrollment_sign_in_id TEXT
     )
   `);
 
@@ -511,7 +573,8 @@ function runSchemaSetupInTxn(db: Db): void {
   // unpairing a device revokes it (see devices.revoked_at) and leaves its
   // memberships in place, dormant — device removal must never destroy a
   // source or its standing. Deleting a source removes its membership rows;
-  // forgetting a device (hard delete) is refused while it hosts sources.
+  // forgetting a source host retires its membership with a reviewed choice
+  // to preserve history or queue that device's contribution for deletion.
   db.exec(`
     CREATE TABLE IF NOT EXISTS source_devices (
       source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
@@ -522,6 +585,7 @@ function runSchemaSetupInTxn(db: Db): void {
     )
   `);
   db.exec("CREATE INDEX IF NOT EXISTS idx_source_devices_device ON source_devices(device_id)");
+  createDeviceRetirementTables(db);
   createSourceMemberConfigContractTable(db);
   createSourceStreamCleanupTable(db);
   createSourceModeTransitionTable(db);
@@ -1301,6 +1365,8 @@ function runSchemaSetupInTxn(db: Db): void {
     "CREATE INDEX IF NOT EXISTS idx_person_aliases_lookup ON person_aliases(alias_type, alias)",
   );
   db.exec("CREATE INDEX IF NOT EXISTS idx_person_aliases_person ON person_aliases(person_id)");
+  // Name aliases by their lowercased text, for case-insensitive name lookups (see the migration).
+  indexPersonNameAliases(db);
 
   // Every source that vouches for an alias, not only the first to see it.
   // `person_aliases.source_id` records the first asserter and cannot record a
@@ -1449,7 +1515,7 @@ function runSchemaSetupInTxn(db: Db): void {
   // the collector reconnects doesn't read as "the source was removed".
   createSourceDocumentProfilesTable(db);
 
-  // Briefs / Cognition Steward storage (experimental): open loops, briefs,
+  // Briefs / Brain storage (experimental): open loops, briefs,
   // the agent run queue, spend tracking, agent notes.
   createBriefsStorageTables(db);
   createSourceInventoryTables(db);
@@ -1471,6 +1537,10 @@ function runSchemaSetupInTxn(db: Db): void {
   // Developer-annotations store (OMNESIS_DEV_MODE): the operator → engineer
   // data-quality feedback channel.
   createDevAnnotationsTables(db);
+  createLabTable(db);
+  addStorageAuthority(db);
+  addHistoryCleanup(db);
+  db.exec(REVOKED_DEVICE_KEYS_TABLE);
   // Which agent conversations hold something the operator has not seen.
   createConversationReadStateTables(db);
 
@@ -1497,6 +1567,9 @@ function runSchemaSetupInTxn(db: Db): void {
   // Voice notes waiting on the gateway's transcriber (after note_entries,
   // which their rows reference).
   createVoiceNoteTables(db);
+  // Recorded conversations (experimental): sessions a phone uploads in
+  // chunks, held until their chunks are transcribed.
+  createRecordingTables(db);
   createNoteAgentTables(db);
   // agent-conversations: the append-only ledger of turns a
   // harness plugin pushes, projected into per-day conversation documents.

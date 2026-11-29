@@ -22,6 +22,7 @@ import {
   CliError,
   EXIT_AUTH,
   EXIT_GATEWAY_DOWN,
+  EXIT_USER_ERROR,
   GATEWAY_REQUEST_URL,
   missingTokenMessage,
 } from "../utils.js";
@@ -264,9 +265,8 @@ async function fetchStatus(): Promise<StatusData> {
 async function runOnce(json = false): Promise<void> {
   try {
     if (json) {
-      // Machine-readable: the status payload alone, no terminal rendering.
-      const data = await withSpinner("Loading status", () => fetchStatus());
-      console.log(JSON.stringify(data, null, 2));
+      const data = await fetchStatus();
+      process.stdout.write(`${JSON.stringify(data)}\n`);
       return;
     }
     const [data, fx] = await withSpinner("Loading status", () =>
@@ -547,10 +547,12 @@ export const statusCommand = defineCommand({
     },
   },
   async run(ctx) {
+    if (ctx.args.watch && ctx.args.json)
+      throw new CliError("--json cannot be combined with --watch", EXIT_USER_ERROR);
     if (ctx.args.watch) {
       await runWatch();
     } else {
-      await runOnce(Boolean(ctx.args.json));
+      await runOnce(ctx.args.json);
     }
   },
 });

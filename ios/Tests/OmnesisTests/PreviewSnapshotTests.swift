@@ -26,6 +26,653 @@ import XCTest
 @MainActor
 // swiftlint:disable:next type_body_length
 final class PreviewSnapshotTests: XCTestCase {
+    func testOmnesisLab() {
+        snapshot(
+            SettingsView(initialDestination: .lab, previewData: true)
+                .environment(AppStore.preview()),
+            name: "omnesis-lab"
+        )
+        snapshot(
+            NavigationStack { LabView(snapshot: PreviewMocks.labFeatures(enabled: false), preview: true) }
+                .environment(AppStore.preview()),
+            name: "omnesis-lab-all-off"
+        )
+        snapshot(
+            NavigationStack { LabView(snapshot: PreviewMocks.labFeatures(enabled: true), preview: true) }
+                .environment(AppStore.preview()).preferredColorScheme(.dark),
+            name: "omnesis-lab-all-on-dark"
+        )
+        snapshot(
+            NavigationStack { LabView(snapshot: PreviewMocks.lab, preview: true) }
+                .environment(AppStore.preview()),
+            name: "omnesis-lab-full-content",
+            size: CGSize(width: 393, height: 1400)
+        )
+        snapshot(
+            NavigationStack { LabView(snapshot: PreviewMocks.labFeatures(enabled: true), preview: true) }
+                .environment(AppStore.preview()).preferredColorScheme(.dark),
+            name: "omnesis-lab-full-content-dark",
+            size: CGSize(
+                width: 393,
+                height: 1400
+            )
+        )
+        snapshot(
+            NavigationStack { LabView(error: URLError(.notConnectedToInternet), preview: true) }
+                .environment(AppStore.preview()),
+            name: "omnesis-lab-offline"
+        )
+        snapshot(
+            NavigationStack {
+                LabView(snapshot: PreviewMocks.lab, error: URLError(.notConnectedToInternet), failedFeature: "brain", preview: true)
+            }.environment(AppStore.preview()), name: "omnesis-lab-save-failed"
+        )
+    }
+
+    func testAccountCloudPairingStates() {
+        for (phase, name) in [
+            (AccountCloudPairingCoordinator.Phase.idle, "idle"), (.connecting, "connecting"), (.signingIn, "signing-in"),
+            (.finding, "finding"), (.choosing, "choosing"), (.comparing, "comparing"), (.pairing, "pairing"), (.failed, "failed"),
+        ] {
+            snapshot(NavigationStack { PreviewMocks.accountPairingPanel(phase) }, name: "account-pairing-\(name)")
+        }
+        snapshot(
+            NavigationStack { PreviewMocks.accountPairingPanel(.comparing, approved: true, continues: false) },
+            name: "account-pairing-approved"
+        )
+        snapshot(
+            NavigationStack { PreviewMocks.accountPairingPanel(.joining, approvedHeld: true) },
+            name: "account-pairing-approved-joining"
+        )
+        for (approvalPage, name) in [(false, "account-pairing-waiting-for-ok"), (true, "account-pairing-waiting-face-id")] {
+            snapshot(
+                ScrollView { PreviewMocks.accountPairingWaiting(approvalPage: approvalPage).padding() }.background(Theme.bgPrimary),
+                name: name
+            )
+        }
+        snapshot(
+            NavigationStack { PreviewMocks.accountPairingPanel(.comparing, approvalPage: true) },
+            name: "account-pairing-approval-page"
+        )
+        snapshot(
+            NavigationStack { PreviewMocks.accountPairingPanel(.comparing, approvalPage: true) }.dynamicTypeSize(.accessibility2),
+            name: "account-pairing-approval-page-large"
+        )
+        snapshot(
+            NavigationStack {
+                PreviewMocks.accountPairingPanel(.comparing, approved: true, continues: false)
+            }.dynamicTypeSize(.accessibility2),
+            name: "account-pairing-approved-large"
+        )
+        snapshot(
+            NavigationStack { PreviewMocks.accountPairingPanel(.choosing) }.dynamicTypeSize(.accessibility2),
+            name: "account-pairing-choosing-large"
+        )
+    }
+
+    func testPairingEntryAndSignInChoice() {
+        let entry = NavigationStack {
+            PairingAccountEntryView(onSignIn: {}, onScan: {}, onManual: {})
+                .navigationTitle("Pair with your gateway")
+                .navigationBarTitleDisplayMode(.inline)
+        }
+        let small = CGSize(width: 320, height: 568)
+        snapshot(entry, name: "pairing-entry-account")
+        snapshot(entry.preferredColorScheme(.dark), name: "pairing-entry-account-dark")
+        snapshot(entry, name: "pairing-entry-account-small", size: small)
+        snapshot(entry.dynamicTypeSize(.accessibility2), name: "pairing-entry-account-large")
+        snapshot(
+            PairingView(accountConfiguration: PreviewMocks.accountCloudPairingConfiguration).environment(AppStore.preview()),
+            name: "pairing-entry-account-in-sheet"
+        )
+        func choice(google: Bool = true, notice: String? = nil, failure: String? = nil) -> some View {
+            NavigationStack {
+                AccountSignInChoiceView(googleAvailable: google, notice: notice, failure: failure, onGoogle: {}, onPasskey: {})
+                    .navigationTitle(AccountSignInChoiceView.title)
+                    .navigationBarTitleDisplayMode(.inline)
+            }
+        }
+        snapshot(choice(), name: "sign-in-choice")
+        snapshot(choice(), name: "sign-in-choice-small", size: small)
+        snapshot(choice().dynamicTypeSize(.accessibility2), name: "sign-in-choice-large")
+        snapshot(choice(google: false), name: "sign-in-choice-passkey-only")
+        snapshot(choice(notice: AccountPairingError.noPasskey.signInNotice), name: "sign-in-choice-no-passkey")
+        snapshot(choice(failure: accountPairingErrorMessage(AccountPairingError.expired)), name: "sign-in-choice-failed")
+        snapshot(
+            NavigationStack { PreviewMocks.accountPairingPanel(.idle) }.dynamicTypeSize(.accessibility2),
+            name: "account-pairing-idle-large"
+        )
+    }
+
+    func testAccountEnrollmentStates() {
+        snapshot(NavigationStack { PreviewMocks.accountPairingPanel(.waitingForGateway) }, name: "account-pairing-waiting-for-gateway")
+        snapshot(NavigationStack { PreviewMocks.accountPairingPanel(.joining) }, name: "account-pairing-joining")
+        for (error, name) in [
+            (AccountPairingError.expired, "expired"),
+            (.notYourGateway, "not-your-gateway"),
+            (.gatewayNeedsUpdate, "needs-update"),
+            (.noPasskey, "no-passkey"),
+            (.noAccount, "no-account"),
+        ] {
+            snapshot(NavigationStack { PreviewMocks.accountPairingPanel(.failed, error: error) }, name: "account-pairing-\(name)")
+        }
+        snapshot(
+            NavigationStack { PreviewMocks.accountPairingPanel(.failed, error: .noAccount) }.dynamicTypeSize(.accessibility2),
+            name: "account-pairing-no-account-large"
+        )
+    }
+
+    func testDevicesWithSignInEnrollment() {
+        let store = AppStore.preview()
+        let view = NavigationStack {
+            DevicesList(
+                devices: PreviewMocks.devicesWithSignInJoins,
+                thisDeviceId: PreviewMocks.devicePhone.id,
+                tokensByDevice: [:]
+            )
+            .background(Theme.bgPrimary.ignoresSafeArea())
+            .navigationTitle("Devices")
+            .navigationBarTitleDisplayMode(.inline)
+        }
+        snapshot(view.environment(store), name: "devices-sign-in-joins", size: CGSize(width: 393, height: 1100))
+        snapshot(
+            ScrollView {
+                DeviceCard(device: PreviewMocks.deviceJoinedWithGoogle, tokens: [])
+                    .padding(Theme.Spacing.lg)
+                    .dynamicTypeSize(.accessibility2)
+            }
+            .background(Theme.bgPrimary.ignoresSafeArea())
+            .environment(store),
+            name: "device-card-joined-large",
+            size: CGSize(width: 393, height: 480)
+        )
+    }
+
+    func testOmnesisAccountSettings() {
+        func screen(_ status: CloudRelayStatus?, failure: String? = nil, loadError: Error? = nil) -> some View {
+            NavigationStack {
+                OmnesisAccountView(
+                    model: OmnesisAccountModel(status: status, failure: failure, loadError: loadError),
+                    client: nil
+                )
+            }
+        }
+        let tall = CGSize(width: 393, height: 1500)
+        let taller = CGSize(width: 393, height: 2400)
+        snapshot(screen(PreviewMocks.cloudRelayNotConnected), name: "omnesis-account-not-connected")
+        snapshot(
+            screen(PreviewMocks.cloudRelayNotConnected).dynamicTypeSize(.accessibility2),
+            name: "omnesis-account-not-connected-large",
+            size: tall
+        )
+        snapshot(screen(PreviewMocks.cloudRelayWaiting), name: "omnesis-account-waiting")
+        snapshot(screen(PreviewMocks.cloudRelayVerification), name: "omnesis-account-security-check")
+        snapshot(
+            screen(PreviewMocks.cloudRelayVerification).dynamicTypeSize(.accessibility2),
+            name: "omnesis-account-security-check-large",
+            size: tall
+        )
+        snapshot(screen(PreviewMocks.cloudRelayRegistering), name: "omnesis-account-registering")
+        snapshot(screen(PreviewMocks.cloudRelayFailed), name: "omnesis-account-failed")
+        snapshot(screen(PreviewMocks.cloudRelayConnected), name: "omnesis-account-connected", size: tall)
+        snapshot(
+            screen(PreviewMocks.cloudRelayConnected).dynamicTypeSize(.accessibility2),
+            name: "omnesis-account-connected-large",
+            size: taller
+        )
+        snapshot(screen(PreviewMocks.cloudRelayChecking), name: "omnesis-account-checking", size: tall)
+        snapshot(screen(PreviewMocks.cloudRelayProblems), name: "omnesis-account-problems", size: tall)
+        snapshot(
+            screen(PreviewMocks.cloudRelayProblems).dynamicTypeSize(.accessibility2),
+            name: "omnesis-account-problems-large",
+            size: taller
+        )
+        snapshot(screen(PreviewMocks.cloudRelayIncident), name: "omnesis-account-incident", size: tall)
+        snapshot(screen(PreviewMocks.cloudRelayConnectedNotLinked), name: "omnesis-account-not-linked", size: tall)
+        snapshot(screen(PreviewMocks.cloudRelayDisconnected), name: "omnesis-account-disconnected", size: tall)
+        snapshot(screen(PreviewMocks.cloudRelayOff), name: "omnesis-account-off", size: tall)
+        snapshot(screen(PreviewMocks.cloudRelayOff).dynamicTypeSize(.accessibility2), name: "omnesis-account-off-large", size: taller)
+        snapshot(screen(PreviewMocks.cloudRelayUnavailable), name: "omnesis-account-unavailable")
+        snapshot(
+            screen(PreviewMocks.cloudRelayConnected, failure: CloudRelayPresentation.error("operation-in-progress"))
+                .dynamicTypeSize(.accessibility2),
+            name: "omnesis-account-failure-large",
+            size: taller
+        )
+        snapshot(screen(PreviewMocks.cloudRelayWaiting).dynamicTypeSize(.accessibility2), name: "omnesis-account-waiting-large")
+        snapshot(screen(nil, loadError: URLError(.notConnectedToInternet)), name: "omnesis-account-load-error")
+    }
+
+    func testOmnesisAccountSettingsRow() {
+        func row(_ model: OmnesisAccountModel) -> some View {
+            NavigationStack {
+                Form {
+                    Section("Gateway") {
+                        Label("Configure Devices", systemImage: "laptopcomputer.and.iphone")
+                        OmnesisAccountSettingsLink(model: model)
+                        Label("Policies", systemImage: "doc.text")
+                    }
+                    .listRowBackground(Theme.bgSecondary)
+                }
+                .scrollContentBackground(.hidden)
+                .background(Theme.bgPrimary)
+            }
+        }
+        let small = CGSize(width: 393, height: 320)
+        snapshot(
+            row(OmnesisAccountModel(status: PreviewMocks.cloudRelayConnected)),
+            name: "omnesis-account-settings-row",
+            size: small
+        )
+        snapshot(row(OmnesisAccountModel()), name: "omnesis-account-settings-row-absent", size: small)
+    }
+
+    func testPairingApprovalOffersToTrustASignIn() async {
+        for trusted in [false, true] {
+            let model = GatewayPairingApprovalModel()
+            await model.refresh(client: PreviewMocks.pairingRequestsWithTrust)
+            model.setTrustSignIn(trusted, requestId: "00000000-0000-4000-8000-000000000951")
+            let name = "pairing-approval-trust-sign-in-\(trusted ? "on" : "off")"
+            snapshot(GatewayPairingApprovalView(client: nil, model: model), name: name)
+        }
+    }
+
+    /// Pairing requests draws on the app's own background in every state: no request, one,
+    /// several at a large text size, and presented as the sheet Devices opens.
+    func testPairingRequestsUseTheAppBackground() async {
+        func loaded(_ client: PreviewMocks.PreviewPairingRequests) async -> GatewayPairingApprovalModel {
+            let model = GatewayPairingApprovalModel()
+            await model.refresh(client: client)
+            return model
+        }
+        let empty = await loaded(PreviewMocks.PreviewPairingRequests(rows: []))
+        snapshot(GatewayPairingApprovalView(client: nil, model: empty), name: "pairing-requests-empty")
+        let one = await loaded(PreviewMocks.pairingRequestsWithTrust)
+        snapshot(GatewayPairingApprovalView(client: nil, model: one), name: "pairing-requests-one")
+        let several = await loaded(PreviewMocks.pairingRequestsSeveral)
+        snapshot(
+            GatewayPairingApprovalView(client: nil, model: several).dynamicTypeSize(.accessibility2),
+            name: "pairing-requests-several-large",
+            size: CGSize(width: 393, height: 1700)
+        )
+        let revoked = await loaded(PreviewMocks.pairingRequestRevoked)
+        snapshot(GatewayPairingApprovalView(client: nil, model: revoked), name: "pairing-requests-removed-before")
+        let stepUp = await loaded(PreviewMocks.pairingRequestsNeedingStepUp)
+        if let request = stepUp.requests.first {
+            await stepUp.confirmAndApprove(request, client: PreviewMocks.pairingRequestsNeedingStepUp)
+        }
+        snapshot(
+            GatewayPairingApprovalView(client: PreviewMocks.pairingRequestsNeedingStepUp, model: stepUp),
+            name: "pairing-requests-confirm-its-you"
+        )
+        let denied = await loaded(PreviewMocks.pairingRequestsWithTrust)
+        if let request = denied.requests.first {
+            await denied.decide(request, approve: false, client: PreviewMocks.pairingRequestsWithTrust)
+        }
+        snapshot(GatewayPairingApprovalView(client: PreviewMocks.PreviewPairingPolicy(), model: denied), name: "pairing-requests-denied")
+        let presented = await loaded(PreviewMocks.pairingRequestsWithTrust)
+        snapshotPresented(
+            Theme.bgPrimary.ignoresSafeArea().sheet(isPresented: .constant(true)) {
+                GatewayPairingApprovalView(client: nil, model: presented)
+            },
+            name: "pairing-requests-in-sheet"
+        )
+        let presentedEmpty = await loaded(PreviewMocks.PreviewPairingRequests(rows: []))
+        snapshotPresented(
+            Theme.bgPrimary.ignoresSafeArea().sheet(isPresented: .constant(true)) {
+                GatewayPairingApprovalView(client: nil, model: presentedEmpty)
+            },
+            name: "pairing-requests-empty-in-sheet"
+        )
+    }
+
+    /// The pairing state for a Tailscale gateway address this phone cannot reach: on its own,
+    /// retrying, after a retry failed differently, at a large text size, and as the sheet it is.
+    func testTailnetPairingUnreachable() {
+        func state(isPairing: Bool = false, retryError: String? = nil) -> TailnetPairingUnreachableView {
+            TailnetPairingUnreachableView(
+                host: PreviewMocks.tailnetGatewayHost,
+                isPairing: isPairing,
+                retryError: retryError,
+                onOpenTailscale: {},
+                onTryAgain: {},
+                onCancel: {}
+            )
+        }
+        snapshot(state(), name: "tailnet-pairing-unreachable")
+        snapshot(state(isPairing: true), name: "tailnet-pairing-retrying")
+        snapshot(state(retryError: PairingErrorMessage.usedOrExpiredCode), name: "tailnet-pairing-retry-failed")
+        snapshot(state().dynamicTypeSize(.accessibility2), name: "tailnet-pairing-unreachable-large")
+        snapshotPresented(
+            Theme.bgPrimary.ignoresSafeArea().sheet(isPresented: .constant(true)) { state() },
+            name: "tailnet-pairing-in-sheet"
+        )
+    }
+
+    /// Waiting for your OK with devices that asked through Tailscale: beside one that signed in,
+    /// on their own, none of either kind, a Tailscale request gone by its decision, an
+    /// unreachable gateway, a request that ran out, a large text size, and as the sheet
+    /// Devices opens.
+    func testWaitingForYourOKWithTailscaleRequests() async {
+        func joins(_ client: PreviewMocks.PreviewTailscaleJoinRequests) async -> TailscaleJoinRequestsModel {
+            let model = TailscaleJoinRequestsModel()
+            await model.refresh(client: client)
+            return model
+        }
+        func signedIn(_ client: PreviewMocks.PreviewPairingRequests) async -> GatewayPairingApprovalModel {
+            let model = GatewayPairingApprovalModel()
+            await model.refresh(client: client)
+            return model
+        }
+        func sheet(_ tailscale: TailscaleJoinRequestsModel, cloud: GatewayPairingApprovalModel? = nil) -> GatewayPairingApprovalView {
+            GatewayPairingApprovalView(client: nil, model: cloud, tailscaleModel: tailscale)
+        }
+        let two = PreviewMocks.tailscaleJoinRequestsTwo
+        await snapshot(sheet(joins(two), cloud: signedIn(PreviewMocks.pairingRequestsWithTrust)), name: "waiting-for-ok-both-kinds")
+        await snapshot(
+            sheet(joins(two), cloud: signedIn(PreviewMocks.pairingRequestsWithTrust)),
+            name: "waiting-for-ok-both-kinds-full",
+            size: CGSize(width: 393, height: 1500)
+        )
+        await snapshot(sheet(joins(two)), name: "waiting-for-ok-tailscale-only")
+        let noJoins = PreviewMocks.PreviewTailscaleJoinRequests(rows: [])
+        await snapshot(
+            sheet(joins(noJoins), cloud: signedIn(PreviewMocks.PreviewPairingRequests(rows: []))),
+            name: "waiting-for-ok-both-kinds-none"
+        )
+
+        let rows = PreviewMocks.tailscaleJoinRows
+        let gone = await joins(PreviewMocks.PreviewTailscaleJoinRequests(rows: rows))
+        await gone.decide(rows[0], approve: true, client: PreviewMocks.PreviewTailscaleJoinRequests(rows: [rows[1]], decisionGone: true))
+        snapshot(sheet(gone), name: "waiting-for-ok-tailscale-request-gone")
+
+        let unavailable = PreviewMocks.PreviewTailscaleJoinRequests(rows: [], unavailable: true)
+        await snapshot(sheet(joins(unavailable)), name: "waiting-for-ok-tailscale-unavailable")
+        await snapshot(
+            sheet(joins(PreviewMocks.PreviewTailscaleJoinRequests(rows: [PreviewMocks.tailscaleJoinExpired]))),
+            name: "waiting-for-ok-tailscale-expired"
+        )
+        await snapshot(
+            sheet(joins(two)).dynamicTypeSize(.accessibility2),
+            name: "waiting-for-ok-tailscale-large",
+            size: CGSize(width: 393, height: 1700)
+        )
+        let presented = await joins(two)
+        let presentedCloud = await signedIn(PreviewMocks.pairingRequestsWithTrust)
+        snapshotPresented(
+            Theme.bgPrimary.ignoresSafeArea().sheet(isPresented: .constant(true)) { sheet(presented, cloud: presentedCloud) },
+            name: "waiting-for-ok-both-kinds-in-sheet"
+        )
+    }
+
+    /// The Devices entry to Waiting for your OK is there for whichever kind this phone reviews,
+    /// and with neither the screen's toolbar is exactly as it is without the entry at all.
+    func testWaitingForYourOKEntryFollowsTheKinds() throws {
+        func toolbar(_ kinds: DeviceApprovalKinds?) -> some View {
+            NavigationStack {
+                Theme.bgPrimary.ignoresSafeArea()
+                    .navigationTitle("Devices")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            if let kinds {
+                                GatewayPairingRequestsButton(kinds: kinds, client: nil, tailscale: nil)
+                            }
+                        }
+                    }
+            }
+        }
+        let bar = CGSize(width: 393, height: 140)
+        snapshot(toolbar(nil), name: "waiting-for-ok-entry-absent", size: bar)
+        snapshot(toolbar(DeviceApprovalKinds.neither), name: "waiting-for-ok-entry-flags-off", size: bar)
+        snapshot(
+            toolbar(DeviceApprovalKinds(tailscaleEmbed: true, scopes: ["read"])),
+            name: "waiting-for-ok-entry-not-admin",
+            size: bar
+        )
+        snapshot(toolbar(DeviceApprovalKinds(cloud: false, tailscale: true)), name: "waiting-for-ok-entry-tailscale", size: bar)
+        snapshot(toolbar(DeviceApprovalKinds(cloud: true, tailscale: false)), name: "waiting-for-ok-entry-cloud", size: bar)
+        try assertSameImage("waiting-for-ok-entry-absent", "waiting-for-ok-entry-flags-off")
+        try assertSameImage("waiting-for-ok-entry-absent", "waiting-for-ok-entry-not-admin")
+        try assertDifferentImage("waiting-for-ok-entry-absent", "waiting-for-ok-entry-tailscale")
+        try assertSameImage("waiting-for-ok-entry-tailscale", "waiting-for-ok-entry-cloud")
+    }
+
+    /// The two sign-in buttons are the same rounded rectangle at the same height, stretched
+    /// or not, and the pairing code reads large at any length.
+    func testSignInButtonsShareOneShape() {
+        let small = CGSize(width: 393, height: 320)
+        let buttons = VStack(spacing: Theme.Spacing.md) {
+            GoogleSignInButton(fillsWidth: true) {}
+            PasskeySignInButton(fillsWidth: true) {}
+            HStack(spacing: Theme.Spacing.md) {
+                GoogleSignInButton {}
+                PasskeySignInButton {}
+            }
+        }
+        .padding()
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Theme.bgPrimary)
+        snapshot(buttons, name: "sign-in-buttons-same-shape", size: small)
+        snapshot(buttons.dynamicTypeSize(.accessibility2), name: "sign-in-buttons-same-shape-large", size: CGSize(width: 393, height: 520))
+        let codes = VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
+            PairingCodeText(code: "465 774")
+            PairingCodeText(code: "003 579")
+        }
+        .padding()
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(Theme.bgPrimary)
+        snapshot(codes, name: "pairing-code-lengths", size: small)
+        snapshot(codes.dynamicTypeSize(.accessibility2), name: "pairing-code-lengths-large", size: CGSize(width: 393, height: 520))
+    }
+
+    /// Devices waiting to pair get the access-request row: alone, counted, stacked with an
+    /// access request, and at a large text size on a narrow screen.
+    func testPairingRequestBannerStates() {
+        let row = CGSize(width: 393, height: 150)
+        snapshot(
+            PairingRequestBanner(offer: PairingRequestBannerOffer(count: 1), onReview: {}, onDismiss: {}),
+            name: "198a-pairing-request-banner-one",
+            size: row
+        )
+        snapshot(
+            PairingRequestBanner(offer: PairingRequestBannerOffer(count: 3), onReview: {}, onDismiss: {}),
+            name: "198b-pairing-request-banner-several",
+            size: row
+        )
+        snapshot(
+            VStack(spacing: 0) {
+                AccessPendingRequestBanner(
+                    offer: AccessPendingRequestBannerOffer(newest: PreviewMocks.accessPendingRequests[0], count: 1),
+                    onReview: {},
+                    onDismiss: {}
+                )
+                PairingRequestBanner(offer: PairingRequestBannerOffer(count: 1), onReview: {}, onDismiss: {})
+            },
+            name: "198c-pairing-and-access-request-banners",
+            size: CGSize(width: 393, height: 220)
+        )
+        snapshot(
+            PairingRequestBanner(offer: PairingRequestBannerOffer(count: 12), onReview: {}, onDismiss: {})
+                .environment(\.dynamicTypeSize, .accessibility2),
+            name: "198d-pairing-request-banner-large-narrow",
+            size: CGSize(width: 320, height: 320)
+        )
+    }
+
+    /// The home screen with a device waiting to pair: its row sits above the section, and
+    /// under the access request when both wait.
+    func testHomeShellShowsWaitingPairingRequestBanner() {
+        PendingPairingRequests.shared.seedForPreview(PreviewMocks.pairingRequestsWithTrust.rows)
+        defer { PendingPairingRequests.shared.seedForPreview(nil) }
+        let store = AppStore.preview(
+            sources: PreviewMocks.sources,
+            statusesBySource: PreviewMocks.syncStatuses,
+            deviceNames: PreviewMocks.deviceNames,
+            statusSnapshot: PreviewMocks.statusSnapshot,
+            indexStats: PreviewMocks.indexStats,
+            agentPreview: PreviewMocks.agentConversationsRich
+        )
+        snapshot(
+            HomeView().environment(store).environment(store.notificationRouter),
+            name: "198-home-pairing-request-banner"
+        )
+        PendingPairingRequests.shared.seedForPreview(PreviewMocks.pairingRequestsSeveral.rows)
+        let stacked = AppStore.preview(
+            sources: PreviewMocks.sources,
+            statusesBySource: PreviewMocks.syncStatuses,
+            deviceNames: PreviewMocks.deviceNames,
+            statusSnapshot: PreviewMocks.statusSnapshot,
+            indexStats: PreviewMocks.indexStats,
+            pendingAccessRequests: [PreviewMocks.accessPendingRequests[0]],
+            agentPreview: PreviewMocks.agentConversationsRich
+        )
+        snapshot(
+            HomeView().environment(stacked).environment(stacked.notificationRouter),
+            name: "198e-home-pairing-and-access-request-banners"
+        )
+    }
+
+    private func assertDifferentImage(_ first: String, _ second: String, file: StaticString = #filePath, line: UInt = #line) throws {
+        for suffix in ["", "-light"] {
+            let left = try Data(contentsOf: Self.outputDir.appendingPathComponent("\(first)\(suffix).png"))
+            let right = try Data(contentsOf: Self.outputDir.appendingPathComponent("\(second)\(suffix).png"))
+            XCTAssertNotEqual(left, right, "\(first)\(suffix) and \(second)\(suffix) are the same image", file: file, line: line)
+        }
+    }
+
+    private func assertSameImage(_ first: String, _ second: String, file: StaticString = #filePath, line: UInt = #line) throws {
+        for suffix in ["", "-light"] {
+            let left = try Data(contentsOf: Self.outputDir.appendingPathComponent("\(first)\(suffix).png"))
+            let right = try Data(contentsOf: Self.outputDir.appendingPathComponent("\(second)\(suffix).png"))
+            XCTAssertEqual(left, right, "\(first)\(suffix) and \(second)\(suffix) differ", file: file, line: line)
+        }
+    }
+
+    func testGoogleSignInButton() {
+        XCTAssertNotNil(UIImage(named: "GoogleSignInMark"), "Google sign-in artwork must be bundled as an original-color image")
+        snapshot(GoogleSignInButton {}.padding(), name: "google-sign-in-button")
+        snapshot(GoogleSignInButton {}.padding().preferredColorScheme(.dark), name: "google-sign-in-button-dark")
+        snapshot(GoogleSignInButton {}.padding().dynamicTypeSize(.accessibility2), name: "google-sign-in-button-large")
+    }
+
+    func testChapterTwoTrustSurfaces() async {
+        let now = Date()
+        let code = "465 774"
+        let row = GatewayPairingApprovalRequest(
+            requestId: "00000000-0000-4000-8000-000000000901",
+            kind: "android",
+            name: "Test phone",
+            status: "pending",
+            verificationCode: code,
+            expiresAt: now.timeIntervalSince1970 * 1000 + 600_000
+        )
+        let payload = PairingPayload.v4(.init(
+            gatewayUrl: "https://gateway.example.test",
+            pairingCode: "SYNTHETIC",
+            tls: .pinnedKeyStrict(spkiFingerprint: String(repeating: "ab", count: 32))
+        ))
+        for dark in [false, true] {
+            let suffix = dark ? "dark" : "light"
+            snapshot(
+                PairingConfirmationSheet(payload: payload, isPairing: false, onCancel: {}, onConfirm: {})
+                    .preferredColorScheme(dark ? .dark : .light),
+                name: "chapter-two-key-confirm-\(suffix)"
+            )
+            snapshot(
+                PairingConfirmationSheet(payload: payload, isPairing: false, onCancel: {}, onConfirm: {})
+                    .preferredColorScheme(dark ? .dark : .light).dynamicTypeSize(.accessibility2),
+                name: "chapter-two-key-confirm-large-\(suffix)"
+            )
+            for compared in [false, true] {
+                let model = GatewayPairingApprovalModel(now: { now })
+                await model.refresh(client: SnapshotApprovalClient(rows: [row]))
+                model.setCompared(compared, requestId: row.id)
+                snapshot(
+                    GatewayPairingApprovalView(client: nil, model: model).preferredColorScheme(dark ? .dark : .light),
+                    name: "chapter-two-approval-\(compared ? "compared" : "pending")-\(suffix)"
+                )
+                if compared {
+                    let largeModel = GatewayPairingApprovalModel(now: { now })
+                    await largeModel.refresh(client: SnapshotApprovalClient(rows: [row]))
+                    largeModel.setCompared(true, requestId: row.id)
+                    snapshot(
+                        GatewayPairingApprovalView(client: nil, model: largeModel).preferredColorScheme(dark ? .dark : .light)
+                            .dynamicTypeSize(.accessibility2),
+                        name: "chapter-two-approval-large-\(suffix)"
+                    )
+                }
+            }
+            let failedModel = GatewayPairingApprovalModel(now: { now })
+            await failedModel.refresh(client: SnapshotApprovalClient(rows: [], unavailable: true))
+            snapshot(
+                GatewayPairingApprovalView(client: nil, model: failedModel).preferredColorScheme(dark ? .dark : .light),
+                name: "chapter-two-approval-unavailable-\(suffix)"
+            )
+            let cachedModel = GatewayPairingApprovalModel(now: { now })
+            await cachedModel.refresh(client: SnapshotApprovalClient(rows: [row]))
+            await cachedModel.refresh(client: SnapshotApprovalClient(rows: [], unavailable: true))
+            snapshot(
+                GatewayPairingApprovalView(client: nil, model: cachedModel).preferredColorScheme(dark ? .dark : .light),
+                name: "chapter-two-approval-cached-error-\(suffix)"
+            )
+            snapshot(VStack(spacing: 16) {
+                GatewayConnectionPill(path: .local)
+                GatewayConnectionPill(path: .relay)
+                GatewayConnectionPill(path: .reconnecting)
+            }.preferredColorScheme(dark ? .dark : .light), name: "chapter-two-paths-\(suffix)")
+        }
+    }
+
+    func testChapterTwoSettingsAndLegacyPairing() {
+        for path in [GatewayConnectionPath.local, .relay, .reconnecting] {
+            let state: DeviceSocket.ConnectionState = path == .reconnecting ? .connecting :
+                .connected(deviceId: "preview-device", deviceName: "Test phone", scopes: ["read", "admin"])
+            snapshot(
+                SettingsView(initialDestination: .root, previewData: true)
+                    .environment(AppStore.preview(pairedDeviceId: "preview-device", wsState: state, connectionPath: path)),
+                name: "chapter-two-settings-\(path.rawValue)"
+            )
+        }
+        snapshot(
+            PairingConfirmationSheet(
+                payload: .v3(.init(
+                    gatewayUrl: "https://gateway.example.test",
+                    pairingCode: "TEST-CODE",
+                    fingerprint: String(repeating: "ab", count: 32)
+                )),
+                isPairing: false,
+                onCancel: {},
+                onConfirm: {}
+            ),
+            name: "chapter-two-legacy-leaf-qr"
+        )
+        snapshot(PairingConfirmationSheet(
+            payload: .v2(.init(gatewayUrl: "https://gateway.example.test", pairingCode: "TEST-CODE")),
+            isPairing: false,
+            onCancel: {},
+            onConfirm: {}
+        ), name: "chapter-two-legacy-direct-qr")
+        snapshot(PairingManualEntryView(
+            gatewayURL: .constant("https://gateway.example.test"),
+            pairingCode: .constant(""),
+            isPairing: false,
+            onCancel: {},
+            onPair: {}
+        ), name: "chapter-two-legacy-manual-entry")
+    }
+
+    private struct SnapshotApprovalClient: GatewayPairingApproving {
+        let rows: [GatewayPairingApprovalRequest]
+        var unavailable = false
+        func pairingApprovalRequests() async throws -> [GatewayPairingApprovalRequest] {
+            if unavailable { throw URLError(.cannotConnectToHost) }
+            return rows
+        }
+
+        func decidePairingApproval(requestId: String, approve: Bool) async throws {}
+    }
+
     func testTaskTellFanLayouts() {
         testTasksFanMain()
         testTasksFanChat()
@@ -682,11 +1329,14 @@ final class PreviewSnapshotTests: XCTestCase {
             "delta": Data(repeating: 0x40, count: 4800).base64EncodedString(),
         ])
         XCTAssertEqual(session.scheduledPlaybackFramesForTesting, 2400)
-        let output = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4096))
-        // The source completes before this delayed signal reaches the mixer.
-        XCTAssertEqual(try engine.renderOffline(4096, to: output), .success)
+        let output = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: Self.offlineRenderQuantum))
         let channel = try XCTUnwrap(output.floatChannelData?[0])
-        let firstPeak = (0 ..< Int(output.frameLength)).reduce(Float.zero) { max($0, abs(channel[$1])) }
+        // The source completes before this delayed signal reaches the mixer.
+        var firstPeak: Float = 0
+        for _ in 0 ..< 4096 / Self.offlineRenderQuantum {
+            XCTAssertEqual(try engine.renderOffline(Self.offlineRenderQuantum, to: output), .success)
+            firstPeak = (0 ..< Int(output.frameLength)).reduce(firstPeak) { max($0, abs(channel[$1])) }
+        }
         XCTAssertEqual(firstPeak, 0, accuracy: 0.001)
         let clock = ContinuousClock()
         let deadline = clock.now.advanced(by: .seconds(10))
@@ -705,18 +1355,26 @@ final class PreviewSnapshotTests: XCTestCase {
         )
     }
 
+    /// An offline engine has no clock, so one render call moves the player by its whole
+    /// frame count at once. The player node takes a scheduled buffer in a few microseconds
+    /// after `scheduleBuffer` returns; a 4,096-frame render started inside that window stays
+    /// silent and leaves a 100 ms clip scheduled 240 frames ahead wholly behind the cursor,
+    /// where the node drops it and reports it rendered. Advance by less than that
+    /// scheduling lead, so a clip the node has yet to take in is still ahead of the cursor.
+    private static let offlineRenderQuantum: AVAudioFrameCount = 128
+
     /// Source completion excludes downstream latency; observe the required output too.
     private func renderVoicePlayback(
         _ session: RealtimeCallSession, engine: AVAudioEngine, format: AVAudioFormat, minimumPeak: Float
     ) async throws
         -> Float {
-        let output = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4096))
+        let output = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: Self.offlineRenderQuantum))
         var peak: Float = 0
         let clock = ContinuousClock()
         let deadline = clock.now.advanced(by: .seconds(10))
         while !session.playbackIsEmptyForTesting || peak <= minimumPeak, clock.now < deadline {
             XCTAssertLessThanOrEqual(session.scheduledPlaybackFramesForTesting, 48000)
-            let result = try engine.renderOffline(4096, to: output)
+            let result = try engine.renderOffline(Self.offlineRenderQuantum, to: output)
             XCTAssertEqual(result, .success)
             if let channel = output.floatChannelData?[0] {
                 for index in 0 ..< Int(output.frameLength) {
@@ -1364,7 +2022,7 @@ final class PreviewSnapshotTests: XCTestCase {
                         ForEach(
                             [
                                 DrainOutcome.delivered, .refused, .paused, .blocked,
-                                .unreachable, .stalled, .sending, .busy, .idle, .failed,
+                                .unreachable, .stalled, .busy, .idle, .failed,
                             ],
                             id: \.self
                         ) { outcome in
@@ -1437,6 +2095,14 @@ final class PreviewSnapshotTests: XCTestCase {
             indexStats: PreviewMocks.indexStats
         )
         snapshot(SourcesView(menuOpen: .constant(false)).environment(store), name: "02d-sources-internal-row")
+    }
+
+    func testSourceDetailHistorical() {
+        let store = AppStore.preview(sources: [PreviewMocks.sourceHistorical])
+        snapshot(
+            NavigationStack { SourceDetailView(sourceId: PreviewMocks.sourceHistorical.id) }.environment(store),
+            name: "03a-source-detail-historical"
+        )
     }
 
     func testSourceDetailSyncing() {
@@ -1613,8 +2279,90 @@ final class PreviewSnapshotTests: XCTestCase {
     // MARK: - Onboarding + pairing
 
     func testOnboarding() {
-        let store = AppStore.preview()
-        snapshot(OnboardingView().environment(store), name: "06-onboarding")
+        for scheme in [ColorScheme.dark, .light] {
+            assertOnboardingCanvas(scheme: scheme)
+        }
+        snapshot(
+            OnboardingView().environment(AppStore.preview()).dynamicTypeSize(.accessibility3),
+            name: "06-onboarding-large-text"
+        )
+    }
+
+    private func assertOnboardingCanvas(scheme: ColorScheme) {
+        guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first else {
+            return XCTFail("Onboarding needs a window scene to exercise safe areas")
+        }
+        let window = UIWindow(windowScene: scene)
+        let host = UIHostingController(rootView: OnboardingView()
+            .environment(AppStore.preview())
+            .environment(\.appearanceStore, AppearanceStore(mode: scheme == .dark ? .dark : .light))
+            .preferredColorScheme(scheme))
+        window.overrideUserInterfaceStyle = scheme == .dark ? .dark : .light
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        window.layoutIfNeeded()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.6))
+
+        func descendants(of view: UIView) -> [UIView] {
+            [view] + view.subviews.flatMap { descendants(of: $0) }
+        }
+        guard let scroll = descendants(of: host.view).compactMap({ $0 as? UIScrollView }).first else {
+            return XCTFail("Onboarding must remain scrollable")
+        }
+        let top = -scroll.adjustedContentInset.top
+        let bottom = max(top, scroll.contentSize.height - scroll.bounds.height + scroll.adjustedContentInset.bottom)
+        for (state, offset) in [("top", top), ("scrolled", max(bottom, top + 120)), ("overscroll", top - 100)] {
+            scroll.setContentOffset(CGPoint(x: 0, y: offset), animated: false)
+            window.layoutIfNeeded()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+            let bars = descendants(of: host.view).compactMap { $0 as? UINavigationBar }
+            XCTAssertTrue(bars.allSatisfy { $0.isHidden || $0.alpha == 0 }, "No navigation title at \(state)")
+
+            let renderer = UIGraphicsImageRenderer(bounds: window.bounds)
+            let image = renderer.image { _ in
+                window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
+            }
+            let appearance = scheme == .dark ? "dark" : "light"
+            let name = "06-onboarding-\(appearance)-\(state)"
+            do {
+                try writeSnapshotPNG(image, to: Self.outputDir.appendingPathComponent("\(name).png"))
+            } catch {
+                XCTFail("Cannot write \(name): \(error)")
+            }
+            assertOnboardingBackground(image, isDark: scheme == .dark, state: state)
+        }
+    }
+
+    private func assertOnboardingBackground(_ image: UIImage, isDark: Bool, state: String) {
+        guard let cgImage = image.cgImage else { return XCTFail("Missing onboarding image") }
+        // Convert to a known RGBA layout before checking the full-height margin,
+        // including both safe areas and the navigation bar's former region.
+        let width = cgImage.width
+        let height = cgImage.height
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        let rendered = pixels.withUnsafeMutableBytes { bytes -> Bool in
+            guard let context = CGContext(
+                data: bytes.baseAddress,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: width * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else { return false }
+            context.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return true
+        }
+        XCTAssertTrue(rendered)
+        let expected = isDark ? 0 : 255
+        let marginX = Int(2 * image.scale)
+        for y in stride(from: 0, to: height, by: 10) {
+            let offset = (y * width + marginX) * 4
+            for channel in 0 ..< 3 {
+                XCTAssertEqual(Int(pixels[offset + channel]), expected, accuracy: 1, "Uniform canvas at y=\(y), \(state)")
+            }
+        }
     }
 
     func testOnboardingLegacyPairingRecovery() {
@@ -2592,6 +3340,33 @@ final class PreviewSnapshotTests: XCTestCase {
         snapshot(list.environment(store), name: "192c-devices-forget-refused")
     }
 
+    func testForgetDeviceKeepHistory() {
+        snapshotPresented(forgetDeviceSheet(data: .keep), name: "192d-devices-forget-keep")
+    }
+
+    func testForgetDeviceDeleteData() {
+        snapshotPresented(forgetDeviceSheet(data: .delete), name: "192e-devices-forget-delete")
+    }
+
+    private func forgetDeviceSheet(data: DeviceForgetData) -> some View {
+        NavigationStack {
+            DevicesList(devices: PreviewMocks.devicesWithRevoked, tokensByDevice: [:])
+                .background(Theme.bgPrimary)
+                .navigationTitle("Devices")
+                .navigationBarTitleDisplayMode(.inline)
+        }
+        .sheet(isPresented: .constant(true)) {
+            ForgetDeviceConfirmation(
+                device: PreviewMocks.deviceRevoked,
+                impact: PreviewMocks.deviceForgetCatalogImpact,
+                initialData: data,
+                onRefresh: { PreviewMocks.deviceForgetCatalogImpact },
+                onForget: { _, _ in }
+            )
+        }
+        .environment(AppStore.preview(sourceIconByType: PreviewMocks.deviceForgetIcons))
+    }
+
     func testDevicesEmpty() {
         // Empty-state copy + icon when no devices are paired.
         let store = AppStore.preview()
@@ -2685,60 +3460,54 @@ final class PreviewSnapshotTests: XCTestCase {
     }
 
     func testPairDeviceResult() {
-        // Pairing result: the one-time code, expiry, host picker, and the
-        // generated QR (encoded from a fixed payload so the QR is stable).
+        // Pairing result: the one-time code, expiry, the QR for the gateway's recommended
+        // address (seeded so it is stable), and the gateway's other addresses.
         let store = AppStore.preview()
-        let view = NavigationStack {
-            PairingResultView(
-                pending: PreviewMocks.pendingPairing,
-                kind: "ios",
-                identities: PreviewMocks.networkIdentities,
-                encodeQr: { code, url in
-                    "{\"v\":4,\"gatewayUrl\":\"\(url)\",\"pairingCode\":\"\(code)\",\"tls\":{\"mode\":\"system\"}}"
-                },
-                // Seed the resolved payload so the QR renders in the captured
-                // frame (the async .task wouldn't complete before the snapshot).
-                initialPayload: #"{"v":4,"gatewayUrl":"https://gateway.example:7600","pairingCode":"7K3M-9QX2","tls":{"mode":"system"}}"#
-            )
-            .background(Theme.bgPrimary.ignoresSafeArea())
-            .navigationTitle("Pair a device")
-            .navigationBarTitleDisplayMode(.inline)
+        func result(
+            _ plan: PairingAddressPlan?,
+            kind: String = "ios",
+            repair: String? = nil,
+            expanded: Bool = false,
+            title: String = "Pair a device"
+        )
+            -> some View {
+            NavigationStack {
+                PairingResultView(
+                    pending: PreviewMocks.pendingPairing,
+                    kind: kind,
+                    repairDeviceName: repair,
+                    plan: plan,
+                    initialPayload: plan == nil || kind == "agent" ? nil : PreviewMocks.pairingQrPayload,
+                    expanded: expanded
+                )
+                .background(Theme.bgPrimary.ignoresSafeArea())
+                .navigationTitle(title)
+                .navigationBarTitleDisplayMode(.inline)
+            }
+            .environment(store)
         }
-        snapshot(view.environment(store), name: "59-pair-result", size: CGSize(width: 393, height: 620))
-    }
-
-    func testRepairDeviceResult() {
-        let store = AppStore.preview()
-        let payload = #"{"v":4,"gatewayUrl":"https://gateway.example:7600","pairingCode":"7K3M-9QX2","tls":{"mode":"system"}}"#
-        let view = NavigationStack {
-            PairingResultView(
-                pending: PreviewMocks.pendingPairing,
-                kind: "ios",
-                identities: PreviewMocks.networkIdentities,
-                repairDeviceName: PreviewMocks.deviceRevoked.name,
-                initialPayload: payload
-            )
-            .background(Theme.bgPrimary.ignoresSafeArea())
-            .navigationTitle("Repair device")
-            .navigationBarTitleDisplayMode(.inline)
-        }
-        snapshot(view.environment(store), name: "59a-repair-result", size: CGSize(width: 393, height: 620))
-    }
-
-    func testPairAgentResult() {
-        let store = AppStore.preview()
-        let view = NavigationStack {
-            PairingResultView(
-                pending: PreviewMocks.pendingPairing,
-                kind: "agent",
-                identities: PreviewMocks.networkIdentities,
-                gatewayOrigin: URL(string: "https://gateway.example:7600")
-            )
-            .background(Theme.bgPrimary.ignoresSafeArea())
-            .navigationTitle("Connect an agent")
-            .navigationBarTitleDisplayMode(.inline)
-        }
-        snapshot(view.environment(store), name: "59b-pair-agent-result", size: CGSize(width: 393, height: 620))
+        let plan = PreviewMocks.pairingAddressPlan
+        let tall = CGSize(width: 393, height: 1300)
+        snapshot(result(plan), name: "59-cloud-pair-result", size: CGSize(width: 393, height: 720))
+        snapshot(result(plan, expanded: true), name: "59-cloud-pair-result-addresses", size: tall)
+        snapshot(
+            result(plan, expanded: true).dynamicTypeSize(.accessibility2),
+            name: "59-cloud-pair-result-addresses-large",
+            size: CGSize(width: 393, height: 2400)
+        )
+        snapshot(result(PreviewMocks.pairingAddressPlanHomeOnly, expanded: true), name: "59-cloud-pair-result-home-only", size: tall)
+        snapshot(result(PreviewMocks.pairingAddressPlanNoneUsable), name: "59-cloud-pair-result-none-usable", size: tall)
+        snapshot(result(nil), name: "59-cloud-pair-result-finding", size: CGSize(width: 393, height: 400))
+        snapshot(
+            result(plan, repair: PreviewMocks.deviceRevoked.name, title: "Repair device"),
+            name: "59a-cloud-repair-result",
+            size: CGSize(width: 393, height: 720)
+        )
+        snapshot(
+            result(PreviewMocks.pairingAddressPlanAgent, kind: "agent", expanded: true, title: "Connect an agent"),
+            name: "59b-cloud-pair-agent-result",
+            size: CGSize(width: 393, height: 720)
+        )
     }
 
     // MARK: - Document detail
@@ -2981,6 +3750,129 @@ final class PreviewSnapshotTests: XCTestCase {
         snapshot(view, name: "31d-inspector-graph-tab-same-entity")
     }
 
+    /// Graph tab rows for attachments: the preview beside each child that
+    /// has one (a video's with its play badge), and the strip's file-type
+    /// placeholder for a child without one or whose preview the gateway no
+    /// longer serves. Rendered in a window so that missing preview settles
+    /// into its placeholder before the capture.
+    func testInspectorGraphTabAttachmentPreviews() {
+        PreviewMocks.primeDocumentPreviewImages()
+        let view = DocumentInspectorSheet(
+            doc: PreviewMocks.documentDetailWithAttachments,
+            people: [],
+            refs: nil,
+            attachments: PreviewMocks.attachmentsMixed,
+            initialTab: .graph
+        )
+        .environment(AppStore.preview())
+        .environment(\.documentPreviewSource, PreviewMocks.documentPreviewSource)
+        renderInWindow(view, name: "31f-inspector-graph-tab-attachment-previews")
+    }
+
+    // MARK: - Attachment strip
+
+    private func attachmentStrip(_ attachments: [DocumentAttachment]) -> some View {
+        NavigationStack {
+            ScrollView {
+                DocumentAttachmentStrip(attachments: attachments)
+                    .padding(Theme.Spacing.lg)
+            }
+            .background(Theme.bgPrimary.ignoresSafeArea())
+        }
+        .environment(AppStore.preview())
+        .environment(\.documentPreviewSource, PreviewMocks.documentPreviewSource)
+    }
+
+    private static let stripCanvas = CGSize(width: 393, height: 240)
+
+    func testAttachmentStripWithPreviews() {
+        PreviewMocks.primeDocumentPreviewImages()
+        snapshot(
+            attachmentStrip(PreviewMocks.attachmentsWithPreviews),
+            name: "30r-attachment-strip-previews",
+            size: Self.stripCanvas
+        )
+    }
+
+    /// Mixed: previews, typed placeholders, and (after loading settles in a
+    /// window) a missing preview falling back to its placeholder.
+    func testAttachmentStripMixed() {
+        PreviewMocks.primeDocumentPreviewImages()
+        for scheme in [ColorScheme.dark, .light] {
+            renderInWindow(
+                attachmentStrip(PreviewMocks.attachmentsMixed),
+                name: scheme == .dark ? "30s-attachment-strip-mixed" : "30s-attachment-strip-mixed-light",
+                scheme: scheme,
+                size: Self.stripCanvas
+            )
+        }
+    }
+
+    func testAttachmentStripWithoutPreviews() {
+        snapshot(
+            attachmentStrip(PreviewMocks.attachmentsWithoutPreviews),
+            name: "30t-attachment-strip-no-previews",
+            size: Self.stripCanvas
+        )
+    }
+
+    func testAttachmentStripLongFilename() {
+        PreviewMocks.primeDocumentPreviewImages()
+        snapshot(
+            attachmentStrip(PreviewMocks.attachmentsLongFilename),
+            name: "30u-attachment-strip-long-filename",
+            size: Self.stripCanvas
+        )
+    }
+
+    func testAttachmentStripLargeText() {
+        PreviewMocks.primeDocumentPreviewImages()
+        snapshot(
+            attachmentStrip(PreviewMocks.attachmentsMixed).environment(\.dynamicTypeSize, .accessibility3),
+            name: "30v-attachment-strip-large-text",
+            size: CGSize(width: 393, height: 520)
+        )
+    }
+
+    /// The document page with its strip on the Duo's displays: folded (a
+    /// phone), and open upright and on its side, where the strip has room
+    /// for every tile.
+    func testAttachmentStripDuo() {
+        PreviewMocks.primeDocumentPreviewImages()
+        let page = NavigationStack {
+            DocumentDetailPreviewWrapper(
+                doc: PreviewMocks.documentDetailWithAttachments,
+                meta: "Chat · Conversation · 2h ago",
+                annotations: [],
+                attachments: PreviewMocks.attachmentsMixed
+            )
+        }
+        .environment(AppStore.preview())
+        .environment(\.documentPreviewSource, PreviewMocks.documentPreviewSource)
+        for (label, size) in [
+            ("outer", Self.duoOuter),
+            ("upright", Self.duoInnerUpright),
+            ("side", Self.duoInnerOnItsSide),
+        ] {
+            renderSized(page, name: "30w-attachment-strip-duo-\(label)", size: size)
+        }
+        renderSized(page, name: "30w-attachment-strip-duo-side-light", scheme: .light, size: Self.duoInnerOnItsSide)
+    }
+
+    func testDocumentDetailWithAttachments() {
+        PreviewMocks.primeDocumentPreviewImages()
+        let view = NavigationStack {
+            DocumentDetailPreviewWrapper(
+                doc: PreviewMocks.documentDetailWithAttachments,
+                meta: "Chat · Conversation · 2h ago",
+                annotations: [],
+                attachments: PreviewMocks.attachmentsMixed
+            )
+        }
+        .environment(\.documentPreviewSource, PreviewMocks.documentPreviewSource)
+        snapshot(view.environment(AppStore.preview()), name: "30x-document-detail-attachments", size: CGSize(width: 393, height: 760))
+    }
+
     // MARK: - Source recent items
 
     func testSourceRecentDocuments() {
@@ -3069,6 +3961,28 @@ final class PreviewSnapshotTests: XCTestCase {
         )
     }
 
+    /// The Resync sheet on each selection, with and without the Brain line
+    /// under From scratch, then presented the way the source detail opens it.
+    func testSourceResyncChoice() {
+        func sheet(_ initial: SourceResyncMode, brainNote: Bool = false) -> some View {
+            SourceResyncSheet(
+                sourceName: humanName(for: PreviewMocks.sourceGmail.type),
+                modes: SourceResyncMode.allCases,
+                brainNote: brainNote,
+                initialMode: initial,
+                onConfirm: { _ in }
+            )
+        }
+        let size = CGSize(width: 393, height: 480)
+        snapshot(sheet(.inPlace), name: "50h-source-resync-in-place", size: size)
+        snapshot(sheet(.fromScratch), name: "50i-source-resync-from-scratch", size: size)
+        snapshot(sheet(.fromScratch, brainNote: true), name: "50j-source-resync-from-scratch-brain", size: size)
+        snapshotPresented(
+            Color.clear.sheet(isPresented: .constant(true)) { sheet(.inPlace) },
+            name: "50k-source-resync-presented"
+        )
+    }
+
     // MARK: - Settings
 
     func testSettingsConnected() async throws {
@@ -3127,10 +4041,33 @@ final class PreviewSnapshotTests: XCTestCase {
             SettingsView(initialDestination: .root, previewData: true)
                 .environment(AppStore.preview(
                     pairedDeviceId: "dev_iphone",
-                    wsState: .failed("Connection timed out")
+                    wsState: .reconnecting(.init(
+                        network: .available,
+                        lastError: "The request timed out.",
+                        failedAttemptsOnNetwork: GatewayConnectionStatus.sustainedFailureAttempts
+                    ))
                 )),
             name: "50b-settings-gateway-unreachable"
         )
+    }
+
+    func testSettingsGatewayOffline() {
+        snapshot(
+            SettingsView(initialDestination: .root, previewData: true)
+                .environment(AppStore.preview(
+                    pairedDeviceId: "dev_iphone",
+                    wsState: .reconnecting(.init(
+                        network: .unavailable,
+                        lastError: "The Internet connection appears to be offline.",
+                        failedAttemptsOnNetwork: 0
+                    ))
+                )),
+            name: "50c-settings-gateway-offline"
+        )
+    }
+
+    func testGatewayConnectionRowStates() {
+        snapshot(GatewayConnectionRowGallery(), name: "50d-gateway-connection-row-states")
     }
 
     func testSettingsNotificationTextUnavailable() {
@@ -4764,6 +5701,18 @@ final class PreviewSnapshotTests: XCTestCase {
         )
     }
 
+    func testGatewayErrorOffline() {
+        snapshot(
+            GatewayErrorView(
+                context: "load watches",
+                error: URLError(.notConnectedToInternet),
+                onRetry: {}
+            )
+            .environment(AppStore.preview()),
+            name: "80a-gateway-error-offline"
+        )
+    }
+
     func testGatewayErrorCertificate() {
         snapshot(
             GatewayErrorView(
@@ -6166,6 +7115,24 @@ final class PreviewSnapshotTests: XCTestCase {
         )
     }
 
+    func testCitationSourceActions() {
+        let store = AppStore.preview()
+        let view = ZStack {
+            Theme.bgPrimary.ignoresSafeArea()
+            CitationsDrawer(
+                trailAnnotations: PreviewMocks.citationSourceLinks,
+                isOpen: .constant(true)
+            )
+        }
+        .environment(store)
+        snapshot(view.preferredColorScheme(.dark), name: "citation-source-actions-dark")
+        snapshot(view.preferredColorScheme(.light), name: "citation-source-actions-light")
+        snapshot(
+            view.preferredColorScheme(.dark).dynamicTypeSize(.accessibility3),
+            name: "citation-source-actions-large-text"
+        )
+    }
+
     /// Drawer open on the unified Timeline. Voucher-journey fixture
     /// exercises every annotation shape (event-level note + doc quote
     /// + doc note + doc note-only) across Gmail and WhatsApp spine
@@ -6324,6 +7291,7 @@ final class PreviewSnapshotTests: XCTestCase {
         snapshot(view, name: "105-trail-timeline-long")
     }
 
+    /// Narrow titles and a file attachment keep their source actions inline.
     func testTrailTimelineViewUrlRepresentations() {
         let store = AppStore.preview()
         let view = ScrollView {
@@ -6582,6 +7550,243 @@ final class PreviewSnapshotTests: XCTestCase {
                 .environment(AppStore.preview())
         }
         snapshot(view, name: "111b-models-loading")
+    }
+
+    /// Every Decision model screen in one test, so one filtered run renders
+    /// the whole flow: the Models list's Decision card, the sheet in each
+    /// verify state, the provider list, and each kind of form.
+    func testDecisionModelScreens() {
+        let store = AppStore.preview()
+        decisionCardAndProviderSnapshots(store)
+        decisionSheetSnapshots(store)
+        decisionFormSnapshots(store)
+        decisionFormErrorSnapshots(store)
+        decisionUnifiedBackendSnapshots(store)
+    }
+
+    private static let decisionTallCanvas = CGSize(width: 393, height: 1100)
+
+    private func decisionCardAndProviderSnapshots(_ store: AppStore) {
+        let tall = Self.decisionTallCanvas
+        snapshot(
+            NavigationStack {
+                ModelsContent(overview: DecisionPreviewData.localOverview())
+                    .background(Theme.bgPrimary.ignoresSafeArea())
+                    .navigationTitle("Models")
+                    .navigationBarTitleDisplayMode(.inline)
+            }
+            .environment(store),
+            name: "111c-models-decision-card",
+            size: tall
+        )
+        snapshot(
+            NavigationStack { DecisionProviderList(overview: DecisionPreviewData.hostedOverview()) }
+                .environment(store),
+            name: "111j-decision-providers",
+            size: tall
+        )
+    }
+
+    private func decisionSheetSnapshots(_ store: AppStore) {
+        snapshot(
+            DecisionModelSheet(
+                overview: DecisionPreviewData.typesafeOverview(),
+                previewVerify: DecisionVerifyResult(ok: true, answeredBy: "jev-1.14.0", latencyMs: 240)
+            )
+            .environment(store),
+            name: "111d-decision-typesafe-verified"
+        )
+        snapshot(
+            DecisionModelSheet(
+                overview: DecisionPreviewData.localOverview(),
+                previewVerify: DecisionVerifyResult(
+                    ok: false,
+                    reason: "Nothing answered at http://127.0.0.1:11435/v1/systemone. Is the server running? (fetch failed)"
+                )
+            )
+            .environment(store),
+            name: "111e-decision-local-verify-failed"
+        )
+        snapshot(
+            DecisionModelSheet(
+                overview: DecisionPreviewData.hostedOverview(),
+                previewVerify: DecisionVerifyResult(ok: true, latencyMs: 310)
+            )
+            .environment(store),
+            name: "111g-decision-hosted-verified"
+        )
+        snapshot(
+            DecisionModelSheet(overview: DecisionPreviewData.unconfiguredOverview(), previewVerify: nil).environment(store),
+            name: "111i-decision-not-set-up"
+        )
+    }
+
+    private func decisionFormSnapshots(_ store: AppStore) {
+        let tall = Self.decisionTallCanvas
+        snapshot(
+            NavigationStack {
+                DecisionBackendForm(choice: .preset(DecisionPreviewData.ollama), overview: DecisionPreviewData.typesafeOverview())
+            }
+            .environment(store),
+            name: "111k-decision-form-local",
+            size: tall
+        )
+        snapshot(
+            NavigationStack {
+                DecisionBackendForm(
+                    choice: .preset(DecisionPreviewData.cloudflare),
+                    overview: DecisionPreviewData.localOverview(),
+                    previewParams: ["account": "4f1c2a9e7b3d4c5e8a6f0b1c2d3e4f5a"],
+                    previewApiKey: "example-key"
+                )
+            }
+            .environment(store),
+            name: "111l-decision-form-cloud-url-params",
+            size: tall
+        )
+        snapshot(
+            NavigationStack {
+                DecisionBackendForm(
+                    choice: .existing(DecisionPreviewData.existingOllaya),
+                    overview: DecisionPreviewData.localOverview(),
+                    previewProbed: ["kev", "winnow:e4b"]
+                )
+            }
+            .environment(store),
+            name: "111m-decision-form-existing-local",
+            size: tall
+        )
+    }
+
+    private func decisionFormErrorSnapshots(_ store: AppStore) {
+        snapshot(
+            NavigationStack {
+                DecisionBackendForm(
+                    choice: .preset(DecisionPreviewData.typesafe),
+                    overview: DecisionPreviewData.typesafeOverview(),
+                    previewTypeSafeListed: true
+                )
+            }
+            .environment(store),
+            name: "111n-decision-form-typesafe"
+        )
+        snapshot(
+            NavigationStack {
+                DecisionBackendForm(
+                    choice: .preset(DecisionPreviewData.openRouter),
+                    overview: DecisionPreviewData.unconfiguredOverview(),
+                    previewError: "Could not save: inference.backends.openrouter.decision.url: Invalid url"
+                )
+            }
+            .environment(store),
+            name: "111o-decision-form-save-error",
+            size: Self.decisionTallCanvas
+        )
+        snapshot(
+            NavigationStack {
+                DecisionBackendForm(
+                    choice: .custom,
+                    overview: DecisionPreviewData.typesafeOverview(),
+                    previewURL: "http://127.0.0.1:8080/v1/systemone",
+                    previewModel: "",
+                    previewProbed: ["studio-decider-small", "studio-decider-large"]
+                )
+            }
+            .environment(store),
+            name: "111p-decision-form-other-server",
+            size: Self.decisionTallCanvas
+        )
+        snapshot(
+            NavigationStack {
+                DecisionBackendForm(
+                    choice: .existing(DecisionPreviewData.existingOpenRouterUnreadableKey),
+                    overview: DecisionPreviewData.hostedOverview()
+                )
+            }
+            .environment(store),
+            name: "111q-decision-form-unreadable-key",
+            size: Self.decisionTallCanvas
+        )
+        snapshot(
+            NavigationStack {
+                DecisionBackendForm(
+                    choice: .existing(DecisionPreviewData.existingOllaya),
+                    overview: DecisionPreviewData.localOverview(),
+                    previewProbeNote: "Could not reach http://127.0.0.1:11435/v1/systemone: fetch failed"
+                )
+            }
+            .environment(store),
+            name: "111r-decision-form-probe-failed",
+            size: Self.decisionTallCanvas
+        )
+    }
+
+    /// One backend per provider: adding decisions to a backend with the key
+    /// it has, a new provider with both APIs, a decision-only provider, and a
+    /// chat backend whose decisions can be turned off.
+    private func decisionUnifiedBackendSnapshots(_ store: AppStore) {
+        let tall = Self.decisionTallCanvas
+        snapshot(
+            NavigationStack {
+                DecisionProviderList(overview: DecisionPreviewData.typesafeOverview())
+            }
+            .environment(store),
+            name: "111da-decision-providers-existing-key",
+            size: tall
+        )
+        snapshot(
+            NavigationStack {
+                DecisionBackendForm(
+                    choice: .enable(DecisionPreviewData.fireworksForDecisions),
+                    overview: DecisionPreviewData.typesafeOverview()
+                )
+            }
+            .environment(store),
+            name: "111db-decision-form-existing-key",
+            size: tall
+        )
+        snapshot(
+            NavigationStack {
+                DecisionBackendForm(
+                    choice: .enable(DecisionPreviewData.openRouterLabForDecisions),
+                    overview: DecisionPreviewData.typesafeOverview()
+                )
+            }
+            .environment(store),
+            name: "111df-decision-form-existing-backend-needs-key",
+            size: tall
+        )
+        snapshot(
+            NavigationStack {
+                DecisionBackendForm(
+                    choice: .preset(DecisionPreviewData.openRouter),
+                    overview: DecisionPreviewData.typesafeOverview(),
+                    previewApiKey: "example-key"
+                )
+            }
+            .environment(store),
+            name: "111dc-decision-form-both-apis",
+            size: tall
+        )
+        snapshot(
+            NavigationStack {
+                DecisionBackendForm(choice: .preset(DecisionPreviewData.fastino), overview: DecisionPreviewData.typesafeOverview())
+            }
+            .environment(store),
+            name: "111dd-decision-form-decision-only",
+            size: tall
+        )
+        snapshot(
+            NavigationStack {
+                DecisionBackendForm(
+                    choice: .existing(DecisionPreviewData.existingOpenRouter),
+                    overview: DecisionPreviewData.hostedOverview()
+                )
+            }
+            .environment(store),
+            name: "111de-decision-form-chat-backend",
+            size: tall
+        )
     }
 
     func testModelBehaviorEditorSavedOverrides() {
@@ -7629,10 +8834,22 @@ final class PreviewSnapshotTests: XCTestCase {
     }
 
     func testAddBackendSheet() {
-        // The add-backend preset grid (first step): one card per provider preset
-        // plus the "Custom" card.
-        let view = AddBackendSheet(presets: BackendsPreviewData.presets())
+        // The add-backend preset grid (first step): one card per provider in
+        // `presets` — those with decision models say so — plus the "Custom" card.
+        let view = AddBackendSheet(presets: DecisionPreviewData.presets)
         snapshot(view.environment(AppStore.preview()), name: "112c-add-backend-preset-grid")
+    }
+
+    func testBackendsServingChatAndDecisionModels() {
+        // One list: each row says whether it serves chat models, decision
+        // models or both; a decision-only row has no Test button.
+        let view = NavigationStack {
+            BackendsContent(backends: DecisionPreviewData.backendRows(), presets: DecisionPreviewData.presets)
+                .background(Theme.bgPrimary.ignoresSafeArea())
+                .navigationTitle("Backends")
+                .navigationBarTitleDisplayMode(.inline)
+        }
+        snapshot(view.environment(AppStore.preview()), name: "112z-backends-chat-and-decision", size: CGSize(width: 393, height: 1400))
     }
 
     func testBackendsWithProviderCredentials() {
@@ -7896,6 +9113,36 @@ final class PreviewSnapshotTests: XCTestCase {
             let form = Form { WatchCaptureSettingsSection(status: status) }
                 .environment(AppStore.preview())
             snapshot(form, name: "watch-capture-settings-\(index)", size: CGSize(width: 393, height: 540))
+        }
+    }
+
+    /// Settings → Safari in each state the pairing and its credential can be in.
+    func testSafariCaptureSettingsStates() {
+        struct SafariCase {
+            let status: SafariCaptureStatus
+            var expanded = false
+            var height: CGFloat = 620
+            let name: String
+        }
+        let cases = [
+            SafariCase(status: .ready, name: "ready"),
+            SafariCase(status: .ready, expanded: true, height: 860, name: "whats-sent"),
+            SafariCase(status: .preparing, name: "connecting"),
+            SafariCase(status: .unpaired, name: "unpaired"),
+        ]
+        for safariCase in cases {
+            let form = Form {
+                SafariCaptureSettingsSection(
+                    pairing: nil,
+                    status: safariCase.status,
+                    showsWhatsSent: safariCase.expanded
+                )
+            }
+            snapshot(
+                form,
+                name: "safari-capture-settings-\(safariCase.name)",
+                size: CGSize(width: 393, height: safariCase.height)
+            )
         }
     }
 

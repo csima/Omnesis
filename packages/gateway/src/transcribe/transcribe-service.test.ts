@@ -8,6 +8,7 @@ import {
   type WhisperRequestHeader,
   type WhisperWorkerMessage,
 } from "./whisper-worker-protocol.js";
+import { LOCAL_WHISPER_UNAVAILABLE } from "./whisper-transcriber.js";
 import type { WhisperWorkerProcess, WhisperWorkerSpawner } from "./whisper-transcriber.js";
 import type { ResolvedAssignment, TranscriptionVocabulary } from "@omnesis/core";
 
@@ -36,6 +37,9 @@ const localUnavailable: ResolvedAssignment = {
 /** In-memory worker stand-in: decodes requests, lets a test drive responses. */
 class FakeWorker implements WhisperWorkerProcess {
   killed = false;
+  private readonly closure = Promise.withResolvers<void>();
+  readonly joined = this.closure.promise;
+  joinedConfirmed = false;
   private msg: ((m: WhisperWorkerMessage) => void) | null = null;
   private exit:
     ((i: { code: number | null; signal: string | null; error?: Error }) => void) | null = null;
@@ -45,9 +49,12 @@ class FakeWorker implements WhisperWorkerProcess {
   write(frame: Buffer): void {
     if (!this.killed) this.decoder.push(frame);
   }
-  kill(): void {
+  kill(): Promise<void> {
     this.killed = true;
+    this.joinedConfirmed = true;
+    this.closure.resolve();
     this.exit?.({ code: null, signal: "SIGKILL" });
+    return this.joined;
   }
   onMessage(h: (m: WhisperWorkerMessage) => void): void {
     this.msg = h;
@@ -383,7 +390,7 @@ describe("TranscribeService", () => {
       runnable: false,
       reason: "Checking for the local transcription runtime.",
     });
-    await vi.waitFor(() => expect(svc.readiness().reason).toMatch(/smart-whisper/));
+    await vi.waitFor(() => expect(svc.readiness().reason).toBe(LOCAL_WHISPER_UNAVAILABLE));
     expect(svc.readiness().runnable).toBe(false);
     svc.readiness();
     expect(probes).toBe(1);

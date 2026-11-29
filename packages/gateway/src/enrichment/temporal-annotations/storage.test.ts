@@ -4,9 +4,11 @@
 import { existsSync, unlinkSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 
+import { join as fixtureJoin } from "node:path";
+import { tmpdir as fixtureTmpdir } from "node:os";
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 
-import { createDatabase } from "../../db.js";
+import { createFreshTestDatabase } from "../../testing/fresh-database.js";
 import { upsertDocuments } from "../../data/repositories/DocumentRepository.js";
 import { createOpenLoop, deleteOpenLoop } from "../../brain/storage/open-loops.js";
 import {
@@ -33,7 +35,7 @@ import type { Db } from "../../data/types.js";
 import type { DocumentInput } from "@omnesis/types";
 
 function testDbPath(): string {
-  return `/tmp/omnesis-test-${randomUUID()}.db`;
+  return fixtureJoin(fixtureTmpdir(), `omnesis-test-${randomUUID()}.db`);
 }
 function cleanupDb(path: string): void {
   for (const suffix of ["", "-wal", "-shm", "-journal"]) {
@@ -96,7 +98,7 @@ describe("temporal annotation storage", () => {
 
   beforeEach(() => {
     path = testDbPath();
-    db = createDatabase(path);
+    db = createFreshTestDatabase(path);
     upsertDocuments(db, [makeDoc("d1"), makeDoc("d2")]);
   });
   afterEach(() => {
@@ -348,7 +350,7 @@ describe("temporal annotation window / doc-invalidation reads", () => {
 
   beforeEach(() => {
     path = testDbPath();
-    db = createDatabase(path);
+    db = createFreshTestDatabase(path);
     upsertDocuments(db, [makeDoc("d1"), makeDoc("d2")]);
   });
   afterEach(() => {
@@ -604,7 +606,7 @@ describe("temporal annotation evidence + surgical invalidation", () => {
 
   beforeEach(() => {
     path = testDbPath();
-    db = createDatabase(path);
+    db = createFreshTestDatabase(path);
     upsertDocuments(db, [makeDoc("d1"), makeDoc("d2")]);
   });
   afterEach(() => {
@@ -1020,7 +1022,7 @@ describe("temporal annotation evidence + surgical invalidation", () => {
       evidence: [{ docId: d1, quote: "scheduled for 2026-11-03" }],
     });
 
-    // The steward re-points the link set at d2 without re-grounding; the live
+    // The Brain re-points the link set at d2 without re-grounding; the live
     // atom's doc is re-unioned, so the entry stays keyed to d1.
     expect(updateTemporalAnnotation(db, "tix_repoint", { documentIds: [d2] }, 1_500)).toBe(true);
     expect(getTemporalAnnotationById(db, "tix_repoint")!.documentIds).toEqual([d1, d2].sort());

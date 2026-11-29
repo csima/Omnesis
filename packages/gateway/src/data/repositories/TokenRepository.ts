@@ -492,26 +492,36 @@ export function hasTokens(db: Db): boolean {
  * Returns the raw token if one was created, null if already present.
  */
 export function ensureBootstrapToken(db: Db, configDir: string): string | null {
-  if (hasTokens(db)) return null;
+  // Keep rows provisional until the private credential file is published.
+  // Nested callers retain their transaction via better-sqlite3 savepoints.
+  return db.transaction((): string | null => {
+    if (hasTokens(db)) return null;
 
-  // Create a bootstrap device with admin + read + write:* scopes — enough to
-  // pair the first real device (typically the operator CLI).
-  const deviceId = DeviceId(randomUUID());
-  db.prepare(
-    `INSERT INTO devices (id, name, kind, capabilities, paired_at)
-     VALUES (?, ?, ?, ?, ?)`,
-  ).run(deviceId, "bootstrap", "cli" as DeviceKind, devicesCapabilitiesCodec.serialize({}), now());
+    // Create a bootstrap device with admin + read + write:* scopes — enough to
+    // pair the first real device (typically the operator CLI).
+    const deviceId = DeviceId(randomUUID());
+    db.prepare(
+      `INSERT INTO devices (id, name, kind, capabilities, paired_at)
+       VALUES (?, ?, ?, ?, ?)`,
+    ).run(
+      deviceId,
+      "bootstrap",
+      "cli" as DeviceKind,
+      devicesCapabilitiesCodec.serialize({}),
+      now(),
+    );
 
-  const { token } = createToken(
-    db,
-    deviceId,
-    [SCOPE_ADMIN, SCOPE_READ, SCOPE_WRITE_ALL],
-    "bootstrap",
-  );
-  const tokenPath = join(configDir, "token");
-  ensurePrivateDirSync(configDir);
-  writeSecretTextFileSync(tokenPath, token + "\n", { configDir });
-  return token;
+    const { token } = createToken(
+      db,
+      deviceId,
+      [SCOPE_ADMIN, SCOPE_READ, SCOPE_WRITE_ALL],
+      "bootstrap",
+    );
+    const tokenPath = join(configDir, "token");
+    ensurePrivateDirSync(configDir);
+    writeSecretTextFileSync(tokenPath, token + "\n", { configDir });
+    return token;
+  })();
 }
 
 // --- Session management (portal cookie auth) ---
@@ -676,4 +686,14 @@ export function isDeviceTokenActive(db: Db, id: TokenId, deviceId: DeviceId): bo
       "SELECT 1 AS active FROM tokens WHERE id = ? AND device_id = ? AND (expires_at IS NULL OR expires_at > ?)",
     )
     .get(id, deviceId, Date.now());
+}
+
+/** Non-expired device credentials eligible for a scoped administrative reminder. */
+export function listDeviceIdsWithActiveScope(db: Db, scope: Scope): DeviceId[] {
+  return db
+    .prepare<[number, string], { device_id: string }>(
+      "SELECT DISTINCT device_id FROM tokens WHERE (expires_at IS NULL OR expires_at >= ?) AND EXISTS (SELECT 1 FROM json_each(tokens.scopes) WHERE value = ?)",
+    )
+    .all(now(), scope)
+    .map((row) => DeviceId(row.device_id));
 }

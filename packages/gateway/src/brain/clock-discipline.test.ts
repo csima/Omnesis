@@ -13,7 +13,7 @@
  */
 
 import { readdirSync, readFileSync } from "node:fs";
-import { join, relative } from "node:path";
+import { join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, test } from "vitest";
 
@@ -30,7 +30,7 @@ const WHITELIST: Record<string, string> = {
   "storage/open-loops.ts": "retireLoop's `opts.now ??` fallback for direct callers",
   "waker/event-handler.ts": "log rate-limiter in warnDropped — deliberately wall time",
   "interactive-loop-port.ts":
-    "serves the live interactive agent (not the replay-driven Cognition Steward); times a real search for the tool-call card's durationMs, like the sibling agent ports",
+    "serves the live interactive agent (not the replay-driven Brain); times a real search for the tool-call card's durationMs, like the sibling agent ports",
 };
 
 function walk(dir: string): string[] {
@@ -47,7 +47,7 @@ describe("brain clock discipline", () => {
   test("bare Date.now() appears only in whitelisted files", () => {
     const offenders: string[] = [];
     for (const file of walk(BRAIN_ROOT)) {
-      const rel = relative(BRAIN_ROOT, file);
+      const rel = relative(BRAIN_ROOT, file).split(sep).join("/");
       if (!readFileSync(file, "utf8").includes("Date.now()")) continue;
       if (!(rel in WHITELIST)) offenders.push(rel);
     }

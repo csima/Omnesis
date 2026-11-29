@@ -8,7 +8,7 @@
  * text block.
  */
 
-import Anthropic from "@anthropic-ai/sdk";
+import Anthropic, { type ClientOptions } from "@anthropic-ai/sdk";
 import type { AnthropicEffortLevel, AnthropicThinkingTypes } from "@omnesis/core";
 
 /**
@@ -16,6 +16,16 @@ import type { AnthropicEffortLevel, AnthropicThinkingTypes } from "@omnesis/core
  * that thinks by default would spend that budget thinking and return no text.
  */
 export const NO_THINKING: Anthropic.ThinkingConfigDisabled = { type: "disabled" };
+
+/**
+ * A client for calls that send a sampling temperature, kept on API version
+ * 2023-06-01. SDK 1.x defaults to 2026-10-21, where any `temperature` is a 400
+ * even at its default value, so these calls would lose it on the models that
+ * still honour it.
+ */
+export function samplingClient(options: ClientOptions): Anthropic {
+  return new Anthropic({ ...options, defaultHeaders: { "anthropic-version": "2023-06-01" } });
+}
 
 /**
  * Thinking off on models that refuse `disabled`: the model thinks only between
@@ -157,6 +167,18 @@ export class AnthropicTemperature {
       return send(undefined);
     }
   }
+}
+
+/**
+ * The request with the sampling temperature added when there is one. SDK 1.x
+ * dropped `temperature` from its request types, and the API accepts it only on
+ * the version `samplingClient` sends. This is the one place it is added.
+ */
+export function withTemperature(
+  request: Anthropic.MessageCreateParamsNonStreaming,
+  temperature: number | undefined,
+): Anthropic.MessageCreateParamsNonStreaming {
+  return temperature === undefined ? request : ({ ...request, temperature } as typeof request);
 }
 
 /** A 400 whose message names the `temperature` parameter. */

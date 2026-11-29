@@ -37,12 +37,15 @@
  * that cannot itself be interrupted. It needs no scheduler and no worker.
  */
 
+import { join } from "node:path";
+import { tmpdir } from "node:os";
 import { randomUUID } from "node:crypto";
 import { existsSync, unlinkSync } from "node:fs";
 import Database from "better-sqlite3";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { ProviderId, SourceId } from "@omnesis/types";
-import { createDatabase, getWipeEpoch } from "../db.js";
+import { getWipeEpoch } from "../db.js";
+import { createFreshTestDatabase } from "../testing/fresh-database.js";
 import { UPSERT_WITH_CURSOR_CHUNK_SIZE } from "../data/repositories/DocumentRepository.js";
 import { runWithPriority } from "../priority.js";
 import { Scheduler } from "./scheduler.js";
@@ -125,8 +128,8 @@ describe("A source wipe against a chunking page", () => {
   }
 
   beforeEach(async () => {
-    dbPath = `/tmp/omnesis-priority-limits-${randomUUID()}.db`;
-    const seed = createDatabase(dbPath);
+    dbPath = join(tmpdir(), `omnesis-priority-limits-${randomUUID()}.db`);
+    const seed = createFreshTestDatabase(dbPath);
     seed.close();
     scheduler = new Scheduler({ enablePreemption: true });
     scheduler.registerRunner(

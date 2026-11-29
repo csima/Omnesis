@@ -35,6 +35,7 @@
 
 import { createHash, randomUUID } from "node:crypto";
 import { createLogger, type Logger } from "@omnesis/core";
+import { addRecordingsLabFeature, createLabTable } from "../lab/store.js";
 import { createKnowledgeTables } from "../brain/knowledge/schema.js";
 import { createKnowledgePendingReadIndexes } from "../brain/knowledge/pending-work-query.js";
 import { createKnowledgeBatchReadIndexes } from "../brain/knowledge/batch-query.js";
@@ -92,6 +93,8 @@ import { installTranscriptionVocabulary } from "../transcribe/vocabulary/storage
 import { createNoteAgentTables } from "../brain/note-agent/storage.js";
 import { createNoteHandoffTables } from "../brain/note-agent/handoffs.js";
 import { markWebRedactionDue } from "../sources/web/backfill.js";
+import { addStorageAuthority } from "./migration-219-storage-authority.js";
+import { addHistoryCleanup } from "./migration-220-history-cleanup.js";
 import { migrateV152AccessGrants } from "./migration-152-access-grants.js";
 import { migrateV153AccessPolicyFamilies } from "./migration-153-access-policy-families.js";
 import { markLinkStatsDirty } from "./DirtyMarks.js";
@@ -136,8 +139,8 @@ import { runSchemaSetup } from "./schema.js";
 import { compactKnowledgeJournal } from "./migration-205-knowledge-journal.js";
 import { addConversationAuthors } from "./migration-206-conversation-authors.js";
 import { compactKnowledgeHistoryTargets } from "./migration-207-knowledge-history-targets.js";
-import { createHostAgentGrantTables } from "./migration-213-host-agent-grants.js";
-import { allowHostAgentDenials } from "./migration-215-host-agent-denials.js";
+import { createHostAgentGrantTables } from "./migration-223-host-agent-grants.js";
+import { allowHostAgentDenials } from "./migration-225-host-agent-denials.js";
 import {
   createLegacyBriefClaimsTables,
   createLegacyBriefTables,
@@ -162,6 +165,12 @@ import { migrateV182PrivateKeyJwtClients } from "./migration-182-private-key-jwt
 import { addCredentialApprovedAudience } from "./migration-183-credential-approved-audience.js";
 import { indexDocumentsBySourceExternalId } from "./migration-187-documents-source-external-index.js";
 import { indexDocumentsBySourceCreatedRevision } from "./migration-208-documents-source-created-revision-index.js";
+import { addAnnotationRecheckQueuedAt } from "./migration-213-annotation-recheck-queued.js";
+import { addDeviceEnrollment } from "./migration-214-device-enrollment.js";
+import { indexDocumentsByIdAndType } from "./migration-216-documents-id-type-index.js";
+import { addStickyDeviceRevocation } from "./migration-217-sticky-revocation.js";
+import { indexPersonNameAliases } from "./migration-218-person-name-alias-index.js";
+import { addDeviceRetirement } from "./migration-222-device-retirement.js";
 import { LATEST_SCHEMA_VERSION } from "./schema-version.js";
 import type { Db } from "./types.js";
 
@@ -260,7 +269,7 @@ function addNameFrequencyColumns(db: Db): void {
 /**
  * The table a pre-rename migration must actually touch.
  *
- * Migration 72 renamed the steward's tables into the cognition vocabulary, and
+ * Migration 72 renamed the Brain's tables into the cognition vocabulary, and
  * the migrations before it were rewritten to the new names. That is only half
  * right: `runSchemaSetup` runs the current DDL on every boot BEFORE migrations,
  * so an install upgrading from before 72 reaches those earlier steps with the
@@ -1002,21 +1011,20 @@ export const MIGRATIONS: readonly Migration[] = [
     },
   },
   {
-    // Briefs / Cognition Steward storage (experimental): open loops + ledger +
+    // Briefs / Brain storage (experimental): open loops + ledger +
     // doc edges, briefs + citation/loop edges, the agent run queue, daily
     // spend totals, the agent-notes blob. Same idempotent DDL function
     // `runSchemaSetup` calls, so fresh and upgrading installs converge on
     // one source of truth.
     version: 33,
-    description:
-      "add Briefs / Cognition Steward storage tables (open loops, briefs, run queue, spend, notes)",
+    description: "add Briefs / Brain storage tables (open loops, briefs, run queue, spend, notes)",
     up(db) {
       createBriefsStorageTables(db);
       createLegacyBriefTables(db);
     },
   },
   {
-    // Decay engine (Briefs / Cognition Steward): the per-loop back-off counter
+    // Decay engine (Briefs / Brain): the per-loop back-off counter
     // on open_loops. The engine-state table it pairs with is covered by
     // the idempotent createBriefsStorageTables call. The ALTER is
     // pragma-guarded because installs whose open_loops was created by
@@ -1035,7 +1043,7 @@ export const MIGRATIONS: readonly Migration[] = [
     },
   },
   {
-    // Debounce-ceiling engine (Briefs / Cognition Steward): the mutable per-cycle
+    // Debounce-ceiling engine (Briefs / Brain): the mutable per-cycle
     // anchor `cognition_runs.cycle_anchor_at`. It anchors the max-defer
     // ceiling that keeps a continuously-folded `data` run claimable within a
     // bounded time — see storage/run-queue.ts. Existing rows back-fill to
@@ -1060,7 +1068,7 @@ export const MIGRATIONS: readonly Migration[] = [
     },
   },
   {
-    // Graph-based reconcile candidates (Briefs / Cognition Steward): the
+    // Graph-based reconcile candidates (Briefs / Brain): the
     // `open_loop_people` join table lets the identity-based reconcile scan
     // find loops sharing a datum's actors/involved people. The idempotent
     // createBriefsStorageTables call creates the table (and index) on both
@@ -1085,7 +1093,7 @@ export const MIGRATIONS: readonly Migration[] = [
     },
   },
   {
-    // Consolidation store (Briefs / Cognition Steward): the append-only
+    // Consolidation store (Briefs / Brain): the append-only
     // `retired_loops` table records a compact trace of every loop resolved or
     // removed, so reconcile can recognise a recurring commitment as a known
     // recurrence rather than a fresh loop. A brand-new IF NOT EXISTS table via
@@ -1104,7 +1112,7 @@ export const MIGRATIONS: readonly Migration[] = [
     // via the idempotent createAnnotationStorageTables (also called from
     // runSchemaSetup for fresh installs) — no ALTER, no backfill.
     version: 38,
-    description: "add doc_annotations store for the Cognition Steward",
+    description: "add doc_annotations store for the Brain",
     up(db) {
       createAnnotationStorageTables(db);
     },
@@ -1168,7 +1176,7 @@ export const MIGRATIONS: readonly Migration[] = [
     },
   },
   {
-    // Split prompt-cache usage out of the steward spend totals so the
+    // Split prompt-cache usage out of the Brain spend totals so the
     // cache-hit rate is observable per day. prompt_tokens stays the
     // input-side TOTAL; the new columns are subsets of it. Guarded ALTERs
     // (runSchemaSetup creates the full shape on fresh installs, ahead of
@@ -2109,11 +2117,11 @@ export const MIGRATIONS: readonly Migration[] = [
   },
   {
     version: 72,
-    description: "rename the steward tables to the cognition vocabulary",
+    description: "rename the Brain tables to the cognition vocabulary",
     up(db) {
       // The tables were named after the Loop Agent, itself named after the
       // loops it first maintained. The actor now has a name covering what it
-      // does — the Cognition Steward — and `cognition` is the code vocabulary.
+      // does — the Brain — and `cognition` is the code vocabulary.
       //
       // The awkward part is ordering: `runSchemaSetup` runs its DDL on every
       // boot BEFORE migrations, so by the time this runs an upgrading install
@@ -4978,17 +4986,72 @@ export const MIGRATIONS: readonly Migration[] = [
   },
   {
     version: 213,
+    description: "remember when the re-verification sweep last queued each annotation",
+    up: addAnnotationRecheckQueuedAt,
+  },
+  {
+    version: 214,
+    description: "record how a device joined by signing in",
+    up: addDeviceEnrollment,
+  },
+  {
+    version: 215,
+    description: "persist Omnesis Lab feature opt-ins",
+    up(db) {
+      createLabTable(db);
+      db.exec(`INSERT OR IGNORE INTO lab_features (id, enabled)
+        VALUES ('tasks', EXISTS(SELECT 1 FROM open_loops UNION ALL SELECT 1 FROM open_loop_ledger LIMIT 1));`);
+    },
+  },
+  {
+    version: 216,
+    description: "index documents by id and type so a person's channel counts never read content",
+    up: indexDocumentsByIdAndType,
+  },
+  {
+    version: 217,
+    description:
+      "keep revoked device keys from joining automatically; record each device's sign-in",
+    up: addStickyDeviceRevocation,
+  },
+  {
+    version: 218,
+    description: "index name aliases by their lowercased text so a name lookup seeks",
+    up: indexPersonNameAliases,
+  },
+  {
+    version: 219,
+    description: "persist source-bound storage policy authority and resumable trim jobs",
+    up: addStorageAuthority,
+  },
+  {
+    version: 220,
+    description: "persist bounded history cleanup commands and restart authority",
+    up: addHistoryCleanup,
+  },
+  {
+    version: 221,
+    description: "offer Recordings in Omnesis Lab, kept on where conversations were recorded",
+    up: addRecordingsLabFeature,
+  },
+  {
+    version: 222,
+    description: "retain forgotten device provenance independently of active source membership",
+    up: addDeviceRetirement,
+  },
+  {
+    version: 223,
     description: "agent hosts that say who is calling, and the access level of each host agent",
     up: createHostAgentGrantTables,
   },
   {
-    version: 214,
+    version: 224,
     description:
       "mark stored web pages and visits due a background redaction pass with the shaped rules",
     up: markWebRedactionDue,
   },
   {
-    version: 215,
+    version: 225,
     description: "host agents denied by name, and no host access left behind a removed connection",
     up: (db) => allowHostAgentDenials(db),
   },
@@ -5275,6 +5338,15 @@ export function runDowngradeCompatCheck(db: Db, opts?: { log?: Logger }): void {
   );
 }
 
+/** Content-free progress for startup observers. Committed means the version stamp is durable. */
+export interface MigrationProgress {
+  phase: "planned" | "started" | "committed" | "failed";
+  current: number;
+  total: number;
+  completed: number;
+  version?: number;
+}
+
 /**
  * Run any unapplied migrations. Idempotent: repeated calls after the
  * head version is reached are no-ops.
@@ -5285,7 +5357,11 @@ export function runDowngradeCompatCheck(db: Db, opts?: { log?: Logger }): void {
  */
 export function runMigrations(
   db: Db,
-  opts?: { log?: Logger; migrations?: readonly Migration[] },
+  opts?: {
+    log?: Logger;
+    migrations?: readonly Migration[];
+    onProgress?: (progress: MigrationProgress) => void;
+  },
 ): void {
   const logger = opts?.log ?? log;
   const list = opts?.migrations ?? MIGRATIONS;
@@ -5296,6 +5372,26 @@ export function runMigrations(
   // Sort by version so an out-of-order MIGRATIONS list still applies
   // sensibly (defensive: the constant is supposed to be ordered).
   const eligible = list.filter((m) => m.version > current).sort((a, b) => a.version - b.version);
+
+  let completed = 0;
+  const notify = (phase: MigrationProgress["phase"], version?: number): void => {
+    try {
+      opts?.onProgress?.({
+        phase,
+        current:
+          phase === "planned"
+            ? 0
+            : Math.min(completed + (phase === "committed" ? 0 : 1), eligible.length),
+        total: eligible.length,
+        completed,
+        ...(version === undefined ? {} : { version }),
+      });
+    } catch {
+      // An observer cannot turn an applied migration into a reported rollback.
+      logger.warn("Migration progress observer failed");
+    }
+  };
+  notify("planned");
 
   if (eligible.length === 0) {
     if (current < LATEST_SCHEMA_VERSION) {
@@ -5312,6 +5408,7 @@ export function runMigrations(
 
   for (const m of eligible) {
     if (m.version <= current) continue;
+    notify("started", m.version);
     logger.info(`running migration ${m.version}: ${m.description}`);
     const startMs = Date.now();
     if (m.ownTransaction) {
@@ -5328,6 +5425,8 @@ export function runMigrations(
           "INSERT INTO schema_migrations (version, description, run_at, duration_ms) VALUES (?, ?, ?, ?)",
         ).run(m.version, m.description, Date.now(), Date.now() - startMs);
         db.exec("COMMIT");
+        completed += 1;
+        notify("committed", m.version);
         logger.info(`migration ${m.version} applied in ${Date.now() - startMs}ms`);
       } catch (err) {
         try {
@@ -5335,6 +5434,7 @@ export function runMigrations(
         } catch {
           /* no transaction active — the body already rolled back */
         }
+        notify("failed", m.version);
         throw new Error(
           `migration ${m.version} (${m.description}) failed: ${err instanceof Error ? (err.stack ?? err.message) : String(err)}`,
           { cause: err },
@@ -5342,14 +5442,16 @@ export function runMigrations(
       }
       continue;
     }
-    db.exec("BEGIN");
     try {
+      db.exec("BEGIN");
       m.up(db);
       db.exec(`PRAGMA user_version = ${m.version}`);
       db.prepare(
         "INSERT INTO schema_migrations (version, description, run_at, duration_ms) VALUES (?, ?, ?, ?)",
       ).run(m.version, m.description, Date.now(), Date.now() - startMs);
       db.exec("COMMIT");
+      completed += 1;
+      notify("committed", m.version);
       logger.info(`migration ${m.version} applied in ${Date.now() - startMs}ms`);
     } catch (err) {
       // Try to roll back if a transaction is still active; if SQLite
@@ -5363,6 +5465,7 @@ export function runMigrations(
           `migration ${m.version}: rollback skipped (${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)})`,
         );
       }
+      notify("failed", m.version);
       throw new Error(
         `migration ${m.version} (${m.description}) failed: ${err instanceof Error ? (err.stack ?? err.message) : String(err)}`,
         { cause: err },

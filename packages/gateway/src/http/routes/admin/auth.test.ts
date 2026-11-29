@@ -14,16 +14,20 @@
 
 import { existsSync, unlinkSync } from "node:fs";
 import { randomUUID } from "node:crypto";
+import { join as fixtureJoin } from "node:path";
+import { tmpdir as fixtureTmpdir } from "node:os";
 import { describe, expect, test, beforeEach, afterEach, vi } from "vitest";
 
 import { SCOPE_ADMIN, SCOPE_READ, DeviceId, SourceType, type Scope } from "@omnesis/types";
 import { friendlyOauthError } from "../../oauth-callback.js";
-import { createDatabase } from "../../../db.js";
+import { createFreshTestDatabase } from "../../../testing/fresh-database.js";
+import { fixedPublicAddress } from "../../../public-address.js";
 import { createServer } from "../../../server.js";
 import { createToken } from "../../../data/repositories/TokenRepository.js";
 import { createDevice } from "../../../data/repositories/DeviceRepository.js";
 import { directWriteGate } from "../../../write-gate.js";
 import { AuthFlowRegistry, type AuthFlow } from "../../../auth-flows.js";
+import type { createDatabase } from "../../../db.js";
 import type { DeviceWsServer } from "../../../ws.js";
 import type { WireChallenge } from "@omnesis/source-sdk";
 
@@ -134,8 +138,8 @@ describe("typed challenge answers", () => {
 });
 
 beforeEach(() => {
-  dbPath = `/tmp/omnesis-auth-code-http-${randomUUID()}.db`;
-  db = createDatabase(dbPath);
+  dbPath = fixtureJoin(fixtureTmpdir(), `omnesis-auth-code-http-${randomUUID()}.db`);
+  db = createFreshTestDatabase(dbPath);
   ADMIN_TOKEN = mintToken([SCOPE_ADMIN, SCOPE_READ]);
   authFlows = new AuthFlowRegistry();
   sendCommand = vi.fn().mockResolvedValue({ ok: true });
@@ -264,7 +268,7 @@ describe("POST /admin/auth-flows", () => {
       writeGate: directWriteGate(db),
       authFlows,
       wsServer: { sendCommand, isConnected: () => true } as unknown as DeviceWsServer,
-      publicBaseUrl: "https://gw.example.com:7600",
+      publicAddress: fixedPublicAddress("https://gw.example.com:7600"),
     });
     createDevice(db, { name: `collector-${randomUUID()}`, kind: "collector" });
     const res = await startFlowRequest({ sourceType: "test-oauth-source" });
@@ -276,6 +280,29 @@ describe("POST /admin/auth-flows", () => {
     ];
     expect(command).toBe("auth.begin");
     expect(payload.publicBaseUrl).toBe("https://gw.example.com:7600");
+  });
+
+  test("forwards a public address saved while the gateway runs", async () => {
+    let address: string | undefined = undefined;
+    app = createServer(db, dbPath, {
+      writeGate: directWriteGate(db),
+      authFlows,
+      wsServer: { sendCommand, isConnected: () => true } as unknown as DeviceWsServer,
+      publicAddress: {
+        baseUrl: () => address,
+        mcpResourceUrls: () => [],
+        setByEnvironment: () => false,
+      },
+    });
+    createDevice(db, { name: `collector-${randomUUID()}`, kind: "collector" });
+    expect((await startFlowRequest({ sourceType: "test-oauth-source" })).status).toBe(200);
+    address = "https://gw.example.org";
+    expect((await startFlowRequest({ sourceType: "test-oauth-source" })).status).toBe(200);
+    const payloads = sendCommand.mock.calls.map((call) => call[2] as Record<string, unknown>);
+    expect(payloads.map((payload) => payload.publicBaseUrl)).toEqual([
+      undefined,
+      "https://gw.example.org",
+    ]);
   });
 
   test("publicBaseUrl is undefined in auth.begin when the gateway has none configured", async () => {

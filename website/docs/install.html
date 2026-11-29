@@ -196,6 +196,15 @@
           </table>
         </div>
 
+        <p>
+          Production gateways include minimal daily installation telemetry, enabled by default. The
+          installer explains its version/platform payload and monthly rotating identifier before
+          reporting can begin; it adds no interactive step. No personal content is collected.
+          Disable it with <code>OMNESIS_TELEMETRY=off</code> in the gateway environment,
+          <code>omnesis config set /telemetry/enabled false</code>, or the portal setting. See
+          <a href="operating#installation-telemetry">Installation telemetry</a>.
+        </p>
+
         <h2 id="requirements">Requirements</h2>
         <ul>
           <li>
@@ -211,7 +220,11 @@
             gateway. Local embeddings use a CUDA or Vulkan GPU when one is present and the CPU
             otherwise; <code>OMNESIS_LLAMA_GPU=false</code> forces the CPU.
           </li>
-          <li><strong>Windows</strong> is not supported.</li>
+          <li>
+            <strong>Windows x64</strong> runs <a href="#windows-source">manually from source</a>.
+            The installer and background-service management support macOS and Linux. Windows ARM
+            support remains pending.
+          </li>
           <li>
             <strong>Node.js 24.16 or newer within Node 24, or Node.js 26.1 or newer</strong>, for a
             source install. Node 25 and Node 24.0 to 24.15 are not supported. When no supported Node
@@ -223,6 +236,15 @@
             the machine. The installer refuses a smaller machine before it fetches or builds
             Omnesis, though it may already have installed Node 24. On a machine with swap to spare,
             <code>OMNESIS_BUILD_MEMORY_MB=4096</code> builds anyway.
+          </li>
+          <li>
+            <strong>About 1.5 GB of disk</strong> in the source checkout for the gateway's Tailscale
+            helper, the small program that gives the gateway its own Tailscale device. The build
+            uses Go when Go 1.27.4 or newer is installed; otherwise it downloads that version from
+            <code>go.dev</code>, checks it against its published checksum and keeps it inside the
+            checkout, with the helper's build caches, so updates reuse it. If the helper cannot be
+            built, the install still completes without the Tailscale device, and the next update
+            tries again.
           </li>
         </ul>
         <div class="callout">
@@ -279,11 +301,14 @@ Help me install Omnesis across the devices I choose. Read https://omnesis.dev/in
           <li>Checks the platform: macOS or Linux, amd64 or arm64. Anything else is refused.</li>
           <li>
             Installs Node 24 when no supported Node is on your PATH: Homebrew on macOS, NodeSource
-            on Linux.
+            through apt or dnf on Linux, and the distribution's own Node 24 LTS package through
+            pacman on Arch Linux.
           </li>
           <li>
             For a Linux source install, installs make, C/C++ compilers and Python 3 if they are
-            missing.
+            missing. On Arch Linux it installs them without refreshing the package databases; if
+            pacman reports missing packages, run <code>sudo pacman -Syu</code> and re-run the
+            installer.
           </li>
           <li>
             Installs the newest stable release of the <code>omnesis</code> CLI (a checkout in
@@ -1537,8 +1562,8 @@ Share /Users/maya/Documents/Vault with the collector, read-only? [Y/n]</pre>
         <h2 id="from-source">From source</h2>
         <p>
           For development, use the Node version recorded in <code>.nvmrc</code>. Source builds
-          require Node 24.16 or newer within Node 24, or Node 26.1 or newer. Run the two daemons
-          directly from a checkout:
+          require Node 24.16 or newer within Node 24, or Node 26.1 or newer. On macOS or Linux, run
+          the two daemons directly from a checkout:
         </p>
         <div class="term">
           <div class="term-bar"><span></span><span></span><span></span></div>
@@ -1564,8 +1589,68 @@ Share /Users/maya/Documents/Vault with the collector, read-only? [Y/n]</pre>
           equivalents of <code>omnesis gateway serve</code> and <code>omnesis collector run</code>.
           <code>npm run collector</code> and <code>npm run cli</code> trust the gateway's
           self-signed certificate for you. To run them as supervised services instead of in two
-          terminals, use <code>npm run cli -- service install</code>.
+          terminals on macOS or Linux, use <code>npm run cli -- service install</code>.
         </p>
+        <h3 id="windows-source">Windows x64: manual runtime</h3>
+        <p>
+          Use x64 Node 24.16 or newer within Node 24, Python 3, Visual Studio Build Tools with
+          Desktop development with C++ and a Windows SDK, and Git for Windows with OpenSSL. Clone
+          the repository, then run these commands in PowerShell from the checkout:
+        </p>
+        <div class="term">
+          <div class="term-bar"><span></span><span></span><span></span></div>
+          <div class="term-body">
+            <pre>
+npm ci
+node scripts/ci/build-windows-sqlite.mjs
+node scripts/ci/build-windows-usearch.mjs
+npm run tailnet-helper:build
+$env:PATH = "$env:ProgramFiles\Git\usr\bin;$env:PATH"</pre>
+          </div>
+        </div>
+        <p>
+          <code>npm run tailnet-helper:build</code> builds the helper that gives the gateway its own
+          Tailscale device, with Go 1.27.4 or newer when it is installed, or else that version,
+          downloaded from <code>go.dev</code> and checked against its published checksum.
+        </p>
+        <p>
+          Windows has no automatic Omnesis OS-keyring backend. Set
+          <code>OMNESIS_SECRET_STORE=passphrase</code> and supply a strong passphrase through
+          <code>OMNESIS_KEYRING_PASSPHRASE</code> or <code>OMNESIS_KEYRING_PASSPHRASE_FILE</code>,
+          as described under <a href="security#passphrase">passphrase-backed encryption</a>. Use the
+          same values and configuration directory in every terminal. Initialize the encrypted stores
+          and start the gateway:
+        </p>
+        <div class="term">
+          <div class="term-bar"><span></span><span></span><span></span></div>
+          <div class="term-body">
+            <pre>
+$env:OMNESIS_SECRET_STORE = "passphrase"
+node --import tsx packages/cli/src/index.ts keyring init --backend passphrase
+node --import tsx packages/cli/src/index.ts keyring storage-init --backend passphrase --host all
+node --import tsx packages/cli/src/index.ts gateway serve</pre>
+          </div>
+        </div>
+        <p>
+          In another terminal with the same environment, start the collector. Use a third terminal
+          for CLI commands:
+        </p>
+        <div class="term">
+          <div class="term-bar"><span></span><span></span><span></span></div>
+          <div class="term-body">
+            <pre>
+# terminal 2
+node --import tsx packages/cli/src/index.ts collector run
+# terminal 3
+node --import tsx packages/cli/src/index.ts status</pre>
+          </div>
+        </div>
+        <p>
+          These are manually managed processes. Windows installation scripts, service registration,
+          automatic updates and full uninstallation are outside this setup. Providers that require
+          macOS still need a Mac collector. Windows ARM support remains pending.
+        </p>
+
         <p>
           To change Omnesis rather than only run it, read the
           <a href="https://github.com/omnesis-dev/Omnesis/blob/main/CONTRIBUTING.md"
@@ -1576,7 +1661,7 @@ Share /Users/maya/Documents/Vault with the collector, read-only? [Y/n]</pre>
         </p>
 
         <p>
-          For an isolated test gateway from a development checkout, use
+          For an isolated test gateway from a development checkout on macOS or Linux, use
           <code
             >scripts/dev-instance.sh start --session "Codex: navigation" --purpose "Try the new
             navigation"</code
@@ -1591,9 +1676,9 @@ Share /Users/maya/Documents/Vault with the collector, read-only? [Y/n]</pre>
 
         <h2 id="uninstall">Uninstall</h2>
         <p>
-          <code>omnesis uninstall</code> removes Omnesis from the machine it runs on: everything it
-          finds, or only the parts you name. Your data stays in the config directory unless you add
-          <code>--purge</code>, which deletes it.
+          On macOS and Linux, <code>omnesis uninstall</code> removes Omnesis from the machine it
+          runs on: everything it finds, or only the parts you name. Your data stays in the config
+          directory unless you add <code>--purge</code>, which deletes it.
         </p>
         <div class="term">
           <div class="term-bar"><span></span><span></span><span></span></div>
@@ -1728,12 +1813,12 @@ Share /Users/maya/Documents/Vault with the collector, read-only? [Y/n]</pre>
         </p>
         <ul>
           <li>
-            On a second machine, remove its device from the gateway as well. For a collector, first
-            move or detach the sources it hosts (see
-            <a href="sources#managing-sources">Managing sources</a>); then, on the gateway host, run
-            <code>omnesis devices revoke &lt;device&gt; --forget</code>; the uninstall prints the
-            device's name. Revoking a harness machine's device also signs its agent out of its
-            connection.
+            On a second machine, forget its device from the gateway as well. On the gateway host,
+            run <code>omnesis devices revoke &lt;device&gt; --forget</code>; the uninstall prints
+            the device's name. If it hosts sources, choose whether to keep its indexed history (the
+            default) or remove data held only by that device. The portal and mobile apps offer the
+            same choice under <a href="setup#tokens">Settings → Devices</a>. Revoking a harness
+            machine's device also signs its agent out of its connection.
           </li>
           <li>Restart OpenClaw or Hermes so the running harness stops loading the plugin.</li>
           <li>

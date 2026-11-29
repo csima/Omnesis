@@ -63,7 +63,7 @@ on:
       lanes:
         description: Which lanes to run
         type: choice
-        options: [all, single-host, docker, tailnet, coverage, vector-compat]
+        options: [all, single-host, docker, tailnet, coverage, vector-compat, service-node]
         default: all
 
 permissions: {}
@@ -84,7 +84,8 @@ env:
 jobs:
   single-host:
     name: ${{ matrix.lane }} single host (${{ matrix.os }})
-    if: github.event_name != 'workflow_dispatch' || inputs.lanes == 'all' || inputs.lanes == 'single-host'
+    needs: tailnet-seated
+    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || inputs.lanes == 'all' || inputs.lanes == 'single-host') }}
     strategy:
       fail-fast: false
       matrix:
@@ -105,6 +106,9 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Keep this job off production Omnesis services
+        id: production-network
+        run: $GITHUB_WORKSPACE/scripts/ci/production-network.sh isolate
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: 24
@@ -120,6 +124,41 @@ jobs:
         if: always()
         run: E2E_WORK="$RUNNER_TEMP/install-e2e" scripts/install-e2e/host-sampler.sh print
 
+      - name: Check nothing tried to reach production Omnesis services
+        if: ${{ always() && steps.production-network.outcome == 'success' }}
+        run: $GITHUB_WORKSPACE/scripts/ci/production-network.sh verify
+
+  # A real launchd agent whose Node has no npm beside it takes a fleet update,
+  # and a collector started over an unfinished update restores itself. Two
+  # installs on one disposable Mac stand in for the gateway and the collector.
+  collector-service-node:
+    name: F1 collector whose service Node has no npm (macos-15)
+    needs: tailnet-seated
+    if: ${{ !cancelled() && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.lanes == 'all' || inputs.lanes == 'service-node'))) }}
+    runs-on: macos-15
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - name: Turn off Spotlight indexing
+        run: sudo mdutil -a -i off
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Keep this job off production Omnesis services
+        id: production-network
+        run: $GITHUB_WORKSPACE/scripts/ci/production-network.sh isolate
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 24
+      - name: Refuse without npm, update once it is linked, recover an unfinished update
+        run: E2E_WORK="$RUNNER_TEMP/install-e2e" scripts/install-e2e/collector-service-node.sh
+
+      - name: Check nothing tried to reach production Omnesis services
+        if: ${{ always() && steps.production-network.outcome == 'success' }}
+        run: $GITHUB_WORKSPACE/scripts/ci/production-network.sh verify
+
   vector-compat:
     name: Intel vector compatibility diagnosis
     if: github.event_name == 'workflow_dispatch' && inputs.lanes == 'vector-compat'
@@ -132,6 +171,9 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+      - name: Keep this job off production Omnesis services
+        id: production-network
+        run: $GITHUB_WORKSPACE/scripts/ci/production-network.sh isolate
       - name: Verify fixed source and actual Intel platform
         env:
           TARGET_SHA: ${{ github.sha }}
@@ -161,8 +203,13 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      - name: Check nothing tried to reach production Omnesis services
+        if: ${{ always() && steps.production-network.outcome == 'success' }}
+        run: $GITHUB_WORKSPACE/scripts/ci/production-network.sh verify
+
   installer-coverage:
-    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.lanes == 'all' || inputs.lanes == 'coverage'))
+    needs: tailnet-seated
+    if: ${{ !cancelled() && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.lanes == 'all' || inputs.lanes == 'coverage'))) }}
     permissions:
       contents: read
     uses: ./.github/workflows/installer-coverage.yml
@@ -175,7 +222,8 @@ jobs:
   # the same real supervisors.
   uninstall:
     name: ${{ matrix.lane }} uninstall (${{ matrix.os }})
-    if: github.event_name != 'workflow_dispatch' || inputs.lanes == 'all' || inputs.lanes == 'single-host'
+    needs: tailnet-seated
+    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || inputs.lanes == 'all' || inputs.lanes == 'single-host') }}
     strategy:
       fail-fast: false
       matrix:
@@ -196,6 +244,9 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Keep this job off production Omnesis services
+        id: production-network
+        run: $GITHUB_WORKSPACE/scripts/ci/production-network.sh isolate
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: 24
@@ -211,12 +262,17 @@ jobs:
         if: always()
         run: E2E_WORK="$RUNNER_TEMP/install-e2e" scripts/install-e2e/host-sampler.sh print
 
+      - name: Check nothing tried to reach production Omnesis services
+        if: ${{ always() && steps.production-network.outcome == 'success' }}
+        run: $GITHUB_WORKSPACE/scripts/ci/production-network.sh verify
+
   # The update away from the newest release runs that release's own `npm ci`
   # over its own node_modules, so a lockfile npm cannot reconcile in place
   # strands every source install on it. Minutes, not the lanes' hour.
   lockfile-upgrade:
     name: U1 npm ci over the newest release (${{ matrix.os }})
-    if: github.event_name != 'workflow_dispatch' || inputs.lanes == 'all' || inputs.lanes == 'single-host'
+    needs: tailnet-seated
+    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || inputs.lanes == 'all' || inputs.lanes == 'single-host') }}
     strategy:
       fail-fast: false
       matrix:
@@ -230,11 +286,18 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Keep this job off production Omnesis services
+        id: production-network
+        run: $GITHUB_WORKSPACE/scripts/ci/production-network.sh isolate
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: 24
       - name: Install the newest release, then the candidate over it
         run: node scripts/install-e2e/lockfile-upgrade.mjs check
+
+      - name: Check nothing tried to reach production Omnesis services
+        if: ${{ always() && steps.production-network.outcome == 'success' }}
+        run: $GITHUB_WORKSPACE/scripts/ci/production-network.sh verify
 
   # Docker on Linux: the published release, then this checkout's images over
   # it, owner-only files under a group-writable umask, the doctor, backups, a
@@ -250,6 +313,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Keep this job off production Omnesis services
+        id: production-network
+        run: $GITHUB_WORKSPACE/scripts/ci/production-network.sh isolate
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: 24
@@ -270,16 +336,21 @@ jobs:
         if: always()
         run: E2E_WORK="$RUNNER_TEMP/install-e2e" scripts/install-e2e/host-sampler.sh print
 
+      - name: Check nothing tried to reach production Omnesis services
+        if: ${{ always() && steps.production-network.outcome == 'success' }}
+        run: $GITHUB_WORKSPACE/scripts/ci/production-network.sh verify
+
   # Docker on a Mac, through Colima on the Intel runner (no Apple Silicon
   # runner can start a VM): the published images with this checkout's
   # installer and launcher, re-run, doctor, backups and uninstall.
   docker-host-mac:
     name: D2 Docker single host (macos-15-intel, Colima)
-    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.lanes == 'all' || inputs.lanes == 'docker'))
+    needs: tailnet-seated
+    if: ${{ !cancelled() && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.lanes == 'all' || inputs.lanes == 'docker'))) }}
     runs-on: macos-15-intel
-    # Colima's VM is slow on the Intel runner: about 30 minutes to start it,
-    # about 40 to pull the two images and 10 for the gateway's first boot, so
-    # a passing journey takes about 90 minutes.
+    # Colima's VM is slow on the Intel runner: a few minutes to start it,
+    # then 20 to 40 to pull the two images and boot the gateway, so a
+    # passing journey takes 30 to 60 minutes.
     timeout-minutes: 150
     permissions:
       contents: read
@@ -287,11 +358,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Keep this job off production Omnesis services
+        id: production-network
+        run: $GITHUB_WORKSPACE/scripts/ci/production-network.sh isolate
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: 24
+      # Pinned release binaries instead of Homebrew, which compiles them from
+      # source on an Intel Mac; see scripts/install-e2e/colima-up.sh.
+      - name: Docker CLI, Compose, Lima and Colima
+        run: E2E_WORK="$RUNNER_TEMP/install-e2e" scripts/install-e2e/colima-up.sh install
       - name: Docker through Colima
-        uses: douglascamata/setup-docker-macos-action@d5ccc6aae0ce23e7700154f5e63cc53e6433ac48 # v1.1.0
+        run: E2E_WORK="$RUNNER_TEMP/install-e2e" scripts/install-e2e/colima-up.sh start
       - name: Sample host resources
         continue-on-error: true
         run: E2E_WORK="$RUNNER_TEMP/install-e2e" scripts/install-e2e/host-sampler.sh start
@@ -305,6 +383,10 @@ jobs:
       - name: Host resources over the lane
         if: always()
         run: E2E_WORK="$RUNNER_TEMP/install-e2e" scripts/install-e2e/host-sampler.sh print
+
+      - name: Check nothing tried to reach production Omnesis services
+        if: ${{ always() && steps.production-network.outcome == 'success' }}
+        run: $GITHUB_WORKSPACE/scripts/ci/production-network.sh verify
 
   tailnet-plan:
     name: Tailnet lanes — eligibility
@@ -393,6 +475,39 @@ jobs:
           path: ${{ runner.temp }}/fixtures.tgz
           retention-days: 1
           compression-level: 0
+
+  # A tailnet lane is a pair of jobs, a Linux gateway and a Mac collector, and
+  # the gateway can wait only so long for its partner's runner. The account's
+  # few macOS runners are shared by every workflow, and GitHub hands them out
+  # roughly in the order jobs were queued. The collectors queue last in this
+  # run (they follow the fixture job), so the run's own Mac lanes, which have
+  # no partner and can wait any time, would take the runners ahead of them.
+  # Every other Mac job of this run (and the Linux legs of the same matrices)
+  # waits for this one, which ends once each collector has had a runner. It
+  # never judges a lane: a collector that gets no runner fails its pair, and
+  # the jobs held here start anyway, because each waits with !cancelled().
+  # Outside a full run on main it is skipped, and they start at once.
+  tailnet-seated:
+    name: Tailnet lanes — collectors have runners
+    needs: tailnet-fixture
+    runs-on: ubuntu-latest
+    # The gateways' own wait for their partners, then a margin.
+    timeout-minutes: 250
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 24
+      - name: Wait for every tailnet collector to get a runner
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PARTNERS: T1 tailnet collector,T2 tailnet collector,T3 tailnet collector
+        run: node scripts/install-e2e/partner.mjs seated --partners "$PARTNERS" --timeout 14400 --interval 60
 
   tailnet-gateway:
     name: ${{ matrix.lane }} tailnet gateway (${{ matrix.os }})

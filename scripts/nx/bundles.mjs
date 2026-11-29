@@ -28,6 +28,7 @@ export const bundles = {
       "sync-tombstone-cascade.e2e.test.ts",
       "structured-claims.e2e.test.ts",
       "state-migration.e2e.test.ts",
+      "storage-management.e2e.test.ts",
       "auth-challenge.e2e.test.ts",
       "old-collector-wire.e2e.test.ts",
       "new-collector-old-gateway.e2e.test.ts",
@@ -47,6 +48,8 @@ export const bundles = {
       "near-dup*.e2e.test.ts",
       "temporal-*.e2e.test.ts",
       "embed*.e2e.test.ts",
+      "lexical-*.e2e.test.ts",
+      "*-keyword-*.e2e.test.ts",
     ],
   },
   "agent-brain-watch": {
@@ -55,6 +58,7 @@ export const bundles = {
       "agent-*.e2e.test.ts",
       "*-agent.e2e.test.ts",
       "brain-*.e2e.test.ts",
+      "decision-*.e2e.test.ts",
       "briefs-*.e2e.test.ts",
       "interactive-memory.e2e.test.ts",
       "omnesis-chat.e2e.test.ts",
@@ -98,6 +102,7 @@ export const bundles = {
       "transcribe.e2e.test.ts",
       "transcription-vocabulary.e2e.test.ts",
       "voice-notes.e2e.test.ts",
+      "recordings.e2e.test.ts",
       "mobile-source-modes.e2e.test.ts",
       "local-transcripts-multi-device.e2e.test.ts",
       "packages/providers/**/*.e2e.test.ts",
@@ -110,6 +115,13 @@ export const bundles = {
       "notification-queue.e2e.test.ts",
       "push-transport-selection.e2e.test.ts",
       "relay-push.e2e.test.ts",
+      "cloud-relay.e2e.test.ts",
+      "cloud-relay-failclosed.e2e.test.ts",
+      "cloud-relay-recovery.e2e.test.ts",
+      "cloud-relay-proxy-protocol.e2e.test.ts",
+      "account-enrollment-*.e2e.test.ts",
+      "account-deletion.e2e.test.ts",
+      "relay-address-pairing.e2e.test.ts",
       "secure-storage*.e2e.test.ts",
       "sidecar-encryption.e2e.test.ts",
       "tofu.e2e.test.ts",
@@ -119,6 +131,11 @@ export const bundles = {
       "restart-durability.e2e.test.ts",
     ],
   },
+  // The gateway's own Tailscale device on a private test tailnet; needs Go.
+  "tailscale-embed": {
+    kind: "e2e",
+    tests: ["tailscale-embed*.e2e.test.ts"],
+  },
   "gateway-core": {
     kind: "e2e",
     tests: [
@@ -126,6 +143,8 @@ export const bundles = {
       "advanced.e2e.test.ts",
       "analytics-row-key.e2e.test.ts",
       "cli.e2e.test.ts",
+      "collector-parent-shutdown.e2e.test.ts",
+      "windows-process-snapshot.e2e.test.ts",
       "sources-add-cli.e2e.test.ts",
       "declared-edges.e2e.test.ts",
       "fleet-update.e2e.test.ts",
@@ -134,6 +153,9 @@ export const bundles = {
       "websocket.e2e.test.ts",
       "phone-region.e2e.test.ts",
       "scheduler-heartbeat.e2e.test.ts",
+      "gateway-startup.e2e.test.ts",
+      "gateway-lifecycle.e2e.test.ts",
+      "installation-telemetry.e2e.test.ts",
       "packages/gateway/**/*.e2e.test.ts",
       "packages/cli/**/*.e2e.test.ts",
     ],
@@ -230,9 +252,34 @@ function isNativeWire(path) {
   );
 }
 
+/** The gateway's own Tailscale device: its helper, gateway module, routes, CLI and tests. */
+function isTailscaleEmbed(path) {
+  return (
+    path.startsWith("packages/tailnet-helper/") ||
+    path.startsWith("packages/gateway/src/tailscale-embed") ||
+    path === "packages/gateway/src/http/routes/tailscale.ts" ||
+    path === "packages/core/src/tailscale-embed-wire.ts" ||
+    /^packages\/cli\/src\/(?:commands\/)?tailscale/.test(path) ||
+    /^packages\/collector\/src\/e2e\/(?:tailnet-harness\.ts|fixture-pki\.ts|tailscale-embed)/.test(
+      path,
+    ) ||
+    path.startsWith("scripts/tailnet-test/") ||
+    path.startsWith("scripts/tailnet-helper/")
+  );
+}
+
 const areas = [
+  { test: (p) => p.startsWith("packages/cloud-relay/"), bundles: ["security-notifications"] },
+  { test: isTailscaleEmbed, bundles: ["tailscale-embed"] },
   {
-    test: (p) => /packages\/(?:core|types|config|source-sdk|gateway-client)\/src\//.test(p),
+    // The test PKI and the account-enrollment harness serve the relay's suites too.
+    test: (p) =>
+      /^packages\/collector\/src\/e2e\/(?:fixture-pki|account-enrollment-harness)\.ts$/.test(p),
+    bundles: ["security-notifications"],
+  },
+  {
+    test: (p) =>
+      /packages\/(?:core|platform|types|config|source-sdk|gateway-client)\/src\//.test(p),
     bundles: ["gateway-core"],
   },
   { test: (p) => p.startsWith("ios/"), bundles: ["ios-logic"] },
@@ -266,6 +313,7 @@ const areas = [
   {
     test: (p) =>
       p.startsWith("packages/") &&
+      !isTailscaleEmbed(p) &&
       /(?:search|embed|indexer|search-index|ranking|people|identity|graph|link|temporal|near-dup)/.test(
         p,
       ),
@@ -288,6 +336,13 @@ const areas = [
   {
     test: (p) => p.startsWith("packages/providers/") || p.startsWith("packages/providers-synth/"),
     bundles: ["ingestion-providers", "source-lifecycle"],
+  },
+  {
+    // The gateway's own audio intake: recorded conversations, transcription and
+    // voice notes, whose E2E suites sit in the ingestion bundle.
+    test: (p) =>
+      /^packages\/gateway\/src\/.*(?:recordings|transcrib|transcription|voice-notes)/.test(p),
+    bundles: ["ingestion-providers"],
   },
   {
     test: (p) =>
@@ -313,7 +368,7 @@ export function behavioralBundles(files) {
     if (
       /^(?:docs|website|\.claude|\.agents|\.changeset)\//.test(file) ||
       /(?:^|\/)(?:CHANGELOG|README)\.md$/.test(file) ||
-      /^(?:AGENTS|CLAUDE|README|CONTRIBUTING|ARCHITECTURE|SECURITY|SUPPORT|CODE_OF_CONDUCT|CHANGELOG|CLA|LICENSE|THIRD_PARTY_NOTICES|TRADEMARKS)\.md$/.test(
+      /^(?:AGENTS|CLAUDE|README|CONTRIBUTING|ARCHITECTURE|SECURITY|SUPPORT|CODE_OF_CONDUCT|CHANGELOG|CLA|LICENSE|THIRD_PARTY_NOTICES|TRADEMARKS|TELEMETRY)\.md$/.test(
         file,
       )
     )
@@ -323,6 +378,9 @@ export function behavioralBundles(files) {
       selected.add(nativeBundle);
       continue;
     }
+    // A changed E2E suite runs in the bundle that owns it, whatever its path says.
+    if (file.endsWith(".e2e.test.ts"))
+      for (const name of allE2EBundles) if (bundleTestArgs(name, [file]).length) selected.add(name);
     for (const area of areas)
       if (area.test(file)) area.bundles.forEach((name) => selected.add(name));
   }

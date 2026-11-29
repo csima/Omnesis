@@ -3,12 +3,15 @@
 
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, unlinkSync } from "node:fs";
+import { join as fixtureJoin } from "node:path";
+import { tmpdir as fixtureTmpdir } from "node:os";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { SCOPE_READ, type DeviceId, type Scope, type TokenId } from "@omnesis/types";
-import { createDatabase } from "../../db.js";
+import { createFreshTestDatabase } from "../../testing/fresh-database.js";
 import { createDevice } from "../../data/repositories/DeviceRepository.js";
 import { createSession, createToken } from "../../data/repositories/TokenRepository.js";
 import { AuthService } from "./AuthService.js";
+import type { createDatabase } from "../../db.js";
 import type { WriteGate } from "../../write-gate.js";
 import type { StatusCache } from "./StatusCache.js";
 
@@ -16,11 +19,12 @@ let dbPath: string;
 let db: ReturnType<typeof createDatabase>;
 
 beforeEach(() => {
-  dbPath = `/tmp/omnesis-auth-service-test-${randomUUID()}.db`;
-  db = createDatabase(dbPath);
+  dbPath = fixtureJoin(fixtureTmpdir(), `omnesis-auth-service-test-${randomUUID()}.db`);
+  db = createFreshTestDatabase(dbPath);
 });
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   vi.useRealTimers();
   db.close();
   for (const suffix of ["", "-wal", "-shm", "-journal"]) {
@@ -136,5 +140,74 @@ describe("AuthService portal sessions", () => {
     expect(service.getSession(sessionId)).toEqual({ authenticated: false });
     expect(purgeExpiredSession).toHaveBeenCalledWith(sessionId);
     expect(refreshSessionActivity).not.toHaveBeenCalled();
+  });
+});
+
+describe("AuthService sign-in portal codes", () => {
+  test("a portal code minted without a sign-in takes the ordinary path", async () => {
+    const { createPairing } = await import("../../data/repositories/DeviceRepository.js");
+    const redeemEnrollmentPairing = vi.fn();
+    const legacy = vi.fn(async () => {
+      throw new Error("the ordinary pairing path was taken");
+    });
+    const service = new AuthService({
+      db,
+      writeGate: (await import("../../write-gate.js")).directWriteGate(db),
+      statusCache: { bump: vi.fn() } as unknown as StatusCache,
+      createOrReplaceDeviceForPair: legacy,
+      redeemEnrollmentPairing,
+    });
+    const pending = createPairing(db, { kind: "portal", scopes: [SCOPE_READ] });
+    await service.login(pending.pairingCode, {}).catch(() => undefined);
+    expect(redeemEnrollmentPairing).not.toHaveBeenCalled();
+    // The code went down the path every portal code has always taken.
+    expect(legacy).toHaveBeenCalledTimes(1);
+  });
+
+  test("a code from a sign-in redeems through the device-key path as a new device", async () => {
+    const { PairingService } = await import("./PairingService.js");
+    const { directWriteGate } = await import("../../write-gate.js");
+    const { createPairing } = await import("../../data/repositories/DeviceRepository.js");
+    const { lookupSession } = await import("../../data/repositories/TokenRepository.js");
+    const writeGate = directWriteGate(db);
+    const legacy = vi.fn();
+    const joined = vi.fn();
+    const pairing = new PairingService({
+      db,
+      writeGate,
+      statusCache: { bump: vi.fn() },
+      sourceService: { clearRemovedForDeviceTypes: vi.fn().mockResolvedValue(undefined) },
+      onDeviceJoined: joined,
+    });
+    const service = new AuthService({
+      db,
+      writeGate,
+      statusCache: { bump: vi.fn() } as unknown as StatusCache,
+      createOrReplaceDeviceForPair: legacy,
+      redeemEnrollmentPairing: (pairingCode, capabilities) =>
+        pairing.redeem({ pairingCode, capabilities }),
+    });
+    const victim = createDevice(db, {
+      name: "Office browser",
+      kind: "portal",
+      capabilities: { installId: "victim-browser" },
+    });
+    const pending = createPairing(db, {
+      kind: "portal",
+      scopes: [SCOPE_READ],
+      enrollment: { method: "automatic", signIn: "passkey", devicePublicKey: "portal-key" },
+    });
+
+    const result = await service.login(pending.pairingCode, {
+      deviceName: "Office browser",
+      installId: "victim-browser",
+    });
+    if (!result.ok) throw new Error(result.error);
+    expect(legacy).not.toHaveBeenCalled();
+    const session = lookupSession(db, result.sessionId).info!;
+    expect(session.credentialDeviceId).not.toBe(victim.id);
+    expect(joined).toHaveBeenCalledWith(
+      expect.objectContaining({ deviceId: session.credentialDeviceId, signIn: "passkey" }),
+    );
   });
 });

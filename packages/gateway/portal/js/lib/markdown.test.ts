@@ -7,6 +7,17 @@ vi.mock("dompurify", () => ({ default: { sanitize: (html: string) => html } }));
 // @ts-expect-error — portal modules are plain JS.
 import { renderCopyableMarkdown } from "./markdown.js";
 
+it("links copyable HTTP URL values only when requested by the setup renderer", () => {
+  const text = '`https://example.org/setup?a=1&b=2` and `javascript:alert(1)` and `localhost`';
+  const result = renderCopyableMarkdown(text, { linkCodeUrls: true });
+  expect(result.html).toContain('href="https://example.org/setup?a=1&amp;b=2"');
+  expect(result.html.match(/<a /g)).toHaveLength(1);
+  expect(result.targets.map((target: { text: string }) => target.text)).toEqual([
+    "https://example.org/setup?a=1&b=2", "javascript:alert(1)", "localhost",
+  ]);
+  expect(renderCopyableMarkdown(text).html).not.toContain("<a ");
+});
+
 describe("Markdown copy payloads", () => {
   it("normalizes inline whitespace without interpreting literal HTML or entities", () => {
     const result = renderCopyableMarkdown("`  00123\n<&amp;>  ` and ``a`b``");
@@ -41,4 +52,21 @@ describe("Markdown copy payloads", () => {
     }
     expect(renderCopyableMarkdown("```javascript\nconst n = 1;\n```").targets[0].plain).toBe(false);
   });
+});
+
+it("colors fenced, unlabelled and standalone JSON while preserving copy text", () => {
+  const json = '{\n  "count": 3, "ready": true\n}';
+  for (const input of [json, `\`\`\`json\n${json}\n\`\`\``, `\`\`\`\n${json}\n\`\`\``]) {
+    const result = renderCopyableMarkdown(input);
+    expect(result.html).toContain('class="cm-tok-property"');
+    expect(result.html).toContain('class="cm-tok-number"');
+    expect(result.targets[0].plain).toBe(false);
+    expect(result.targets[0].text).toBe(json + "\n");
+  }
+});
+
+it("leaves prose, explicit text fences and other languages unchanged", () => {
+  for (const input of ['```text\n{"a":1}\n```', '```js\nconst a = 1;\n```', 'A normal paragraph.']) {
+    expect(renderCopyableMarkdown(input).html).not.toContain("cm-tok-");
+  }
 });

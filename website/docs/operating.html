@@ -135,6 +135,7 @@
               <ul class="side-sub">
                 <li><a href="#services">Services</a></li>
                 <li><a href="#monitoring">Monitoring</a></li>
+                <li><a href="#storage">Storage</a></li>
                 <li><a href="#configuration">Configuration</a></li>
                 <li><a href="#models">Models</a></li>
                 <li><a href="#troubleshooting">Troubleshooting</a></li>
@@ -174,9 +175,12 @@
         <p>
           For a native install, the <a href="install">installer</a> registers the gateway and
           collector as user services: launchd LaunchAgents on macOS, systemd user units on Linux.
-          Both start at login and restart on failure. <code>omnesis service install</code> sets them
-          up on a machine where the installer did not. Name a component to install just one, for
-          example <code>omnesis service install collector</code> on a machine that only syncs.
+          Both start at login and restart on failure. On macOS the gateway runs as a standard
+          service rather than a background job, so macOS does not throttle the answers it gives the
+          apps, search and agents; the collector runs as a background job, so its syncing gives way
+          to the programs you are using. <code>omnesis service install</code> sets them up on a
+          machine where the installer did not. Name a component to install just one, for example
+          <code>omnesis service install collector</code> on a machine that only syncs.
         </p>
         <p>
           The other verbs are <code>start</code>, <code>stop</code>, <code>restart</code>,
@@ -230,9 +234,24 @@ collector    omnesis-collector.service                running        41283</pre>
           its own configuration directory.
         </p>
         <p>
+          During startup, the gateway serves a progress page as soon as its HTTPS certificate and
+          listener are ready. Open the portal or a saved link to see the current startup step,
+          completed steps, and database migration progress. The page opens your original destination
+          automatically when the required services are ready. API requests, including
+          <code>/health</code>, return <code>503</code> until then; a visible progress page does not
+          mean the API is ready. Search preparation can continue after the portal opens.
+        </p>
+        <p>
           During shutdown the gateway refuses new requests and disconnects WebSocket clients;
           requests already in flight get a short window to finish. Clients reconnect once it is
           back.
+        </p>
+        <p>
+          Collector shutdown refuses new source-management commands, cancels history imports, and
+          waits for accepted commands and imports to finish. Authentication waits for its process to
+          finish before reporting success. Unconfirmed cleanup is logged and keeps the process
+          running for investigation. Import working files are kept when their worker's cleanup
+          cannot be confirmed.
         </p>
         <p>
           A collector whose event loop stops turning for five minutes (alive, but stuck and syncing
@@ -294,8 +313,9 @@ collector    omnesis-collector.service                running        41283</pre>
           <code>omnesis status</code> prints one row per source: sync state, document count, index
           coverage, last sync, and the ingested and indexed date ranges. It ends with the gateway's
           version and a count of how the paired devices compare to it (see
-          <a href="updating#compatibility">Version compatibility</a>). Pass <code>-w</code>
-          to keep it open as a live view.
+          <a href="updating#compatibility">Version compatibility</a>). Pass <code>-w</code> to keep
+          it open as a live view. Pass <code>--json</code> for one machine-readable status snapshot
+          without terminal formatting. JSON output cannot be combined with <code>--watch</code>.
         </p>
         <div class="term">
           <div class="term-bar"><span></span><span></span><span></span></div>
@@ -368,7 +388,29 @@ Gateway 1.4.0  <span class="t-dim">·</span>  <span class="t-dim">devices: 3 cur
           show N/A. On macOS the permission belongs to the collector's executable, so a file your
           terminal can read may still be refused to the collector. The portal's checks only read;
           <code>omnesis doctor --fix-permissions</code>, run on the affected host, is what restores
-          owner-only file modes under its configuration directory.
+          private file access under its configuration directory.
+        </p>
+
+        <p>
+          On Windows, startup stops before loading <code>.env</code> when its access controls cannot
+          be verified. Run exactly <code>omnesis doctor --fix-permissions</code> on that host for an
+          early repair of directory access and inheritance on an already-private file. Broad file
+          access is refused without reading or changing its contents: stop related processes, review
+          permissions, and recreate the file privately before retrying. A successful early repair
+          exits with status <code>2</code>. Review <code>.env</code>, then rerun the command.
+          Commands that update <code>.env</code> refuse an unreadable existing file; restore its
+          read access before changing configuration. Additional flags and remote or fleet selections
+          are refused during this early repair.
+        </p>
+
+        <p>
+          The first native operation on Windows verifies ownership and initializes a protected
+          helper. Loading Windows PowerShell for the ownership check has its own 30-second limit,
+          which does not count toward the operation; on a freshly started computer this first load
+          can take several seconds. Verification and initialization then share a 30-second deadline,
+          shortened by the operation's remaining timeout. Preparing inputs and initializing the
+          helper count toward that same operation timeout. An operation stops if its helper cannot
+          be verified.
         </p>
 
         <h3 id="stalls">Event-loop stalls</h3>
@@ -423,6 +465,189 @@ Gateway 1.4.0  <span class="t-dim">·</span>  <span class="t-dim">devices: 3 cur
           <code>info</code>, <code>warn</code> or <code>error</code>; default <code>info</code>) and
           <code>OMNESIS_LOG_FILE</code>, which also writes a rotated copy to that file. Set them on
           a service with <code>omnesis service install --env</code>.
+        </p>
+
+        <h2 id="storage">Storage</h2>
+        <p>
+          Open <strong>Settings → Storage</strong> in the portal to see the gateway's measured
+          files, the capacity of each disk it uses, and estimated usage by source. The on-disk
+          breakdown relates each store's file size to the data shown in source totals and the
+          remaining storage. Expand a database store to see its database file, write logs and other
+          files, including vector graph files for the search index. Write logs can retain copies of
+          recently changed database pages.
+        </p>
+        <p>
+          <strong>Brain run logs</strong> are the Brain's execution transcripts;
+          <strong>Chat history</strong> holds conversations with the built-in agent. Document and
+          search-index measurements run independently in the background. Document totals and history
+          appear as soon as they are measured, while index measurements can still be running. Each
+          measurement shows its status and last measurement time. A failed refresh keeps previous
+          measurements visible and offers a retry. Database allocation details are measured
+          separately; waiting for those details does not hide measured source totals or history.
+        </p>
+        <p>
+          Expand a source to see a monthly and cumulative breakdown of the data currently stored,
+          grouped by its source date. Source totals include document payload, stored vectors,
+          indexed text and a share of the lexical index weighted by indexed text size. Shared
+          database overhead, vector graph files and analytics are excluded from the source
+          estimates. Measurements refresh in the background. Collector caches on other machines are
+          outside this gateway view.
+        </p>
+        <p>
+          Set an optional maximum gateway size in GiB. An empty field means there is no custom size
+          limit. Disk protection always applies: growth pauses when a gateway disk reaches 95% used
+          space or has less than the safety reserve available (500 MiB by default). The gateway
+          checks every disk holding its stores, including stores moved outside its configuration
+          directory. Capacity is sampled, so the limit is a safety threshold rather than a hard
+          filesystem reservation; concurrent writes and other applications can consume space between
+          measurements.
+        </p>
+        <p>
+          Storage pressure pauses ingestion and space-growing background work; existing data is not
+          deleted to satisfy a limit. Reads and storage controls remain available. A warning
+          triangle marks Settings when storage needs attention. The Storage tab explains the problem
+          and offers controls. Free disk space by removing unused downloaded models or moving
+          retained backup copies to another disk, or raise your gateway size limit. Removing source
+          data makes database pages reusable but may leave physical usage unchanged, so trimming
+          alone may not clear the limit. Work resumes after space clears the recovery margin,
+          avoiding repeated pause/resume cycles near the threshold. If a current capacity
+          measurement cannot be obtained, growth pauses until measurement succeeds again.
+        </p>
+        <p>
+          Choose <strong>Trim</strong> from a source row’s actions. Enter a cutoff date and review
+          the shaded area on the chart, then confirm once to remove all eligible documents before
+          that date. Omnesis saves the request and works through it in bounded background batches,
+          resuming after a gateway restart. The source row reports progress, pending search cleanup
+          and completion. Contacts and documents with ambiguous dates are exempt; newer documents
+          and other sources are preserved. Originals in the connected service remain untouched. A
+          one-off trim suppresses those items locally so an ordinary sync does not immediately
+          restore them. The orange area under a source’s cumulative curve shows the portion
+          scheduled for trimming. Charts update as measurements refresh in the background.
+        </p>
+        <p>
+          Choose <strong>Set rolling retention</strong> from the same source menu. Enter the number
+          of days to keep, review the shaded portion of the chart, and confirm automatic removal. It
+          trims stored older documents in bounded background batches and keeps newly received older
+          documents out. It does not trim analytics rows or collector-owned archives. Turning it off
+          stops automatic trimming; widening it allows older documents to be imported again, subject
+          to the source's import window. The source chart shows scheduled removal in orange and
+          updates in the background as data is removed. See
+          <a href="sources#storage-retention">Source retention</a>.
+        </p>
+        <p>
+          The Storage page also lets you trim <strong>Brain run logs</strong> and
+          <strong>Chat history</strong>, or delete old completed <strong>Backups</strong>. Choose a
+          cutoff date and confirm to start a background cleanup of all eligible items before that
+          date. Brain logs use the run's completion date; chats use their last activity. Pinned,
+          permanent and active conversations are protected. Removing Brain log files does not delete
+          knowledge produced by those runs.
+        </p>
+        <p>
+          Backup cleanup keeps the newest completed backup by default. Clear that protection only if
+          you intend to remove your last local backup; incomplete or active backups remain
+          protected. Cleanup progress and results stay on the Storage page after a reload or
+          restart. Cancellation stops new selections after any already committed removal finishes.
+          These are one-off commands and do not change automatic retention settings.
+        </p>
+        <h3 id="storage-cli">Storage from the CLI</h3>
+        <p>
+          <code>omnesis storage</code> shows storage measurements and capacity protection. Add
+          <code>--json</code> for the gateway's structured measurements, or use
+          <code>storage status --source SOURCE_ID --history</code> to inspect one source's monthly
+          document, vector and indexed-text payloads. With <code>--source</code>, JSON output is a
+          projection of that source's measurements and jobs; otherwise it contains the full gateway
+          snapshot. Replace <code>SOURCE_ID</code> with the exact identifier from
+          <code>omnesis sources list</code>. Shared full-text index allocation is reported
+          separately: the portal's per-source totals also include an estimated share of those shared
+          pages. Pending measurements remain unavailable rather than appearing as zero.
+        </p>
+        <div class="term">
+          <pre>
+omnesis storage status
+omnesis storage status --json
+omnesis storage refresh
+omnesis storage policy --max-bytes 2147483648
+omnesis storage policy --max-bytes unlimited
+omnesis storage retention
+omnesis storage retention SOURCE_ID --days 90 --yes
+omnesis storage retention SOURCE_ID --off
+omnesis storage trim SOURCE_ID --before 2020-01-01 --yes --wait
+omnesis storage cleanup brain-transcripts --before 2020-01-01 --yes --wait
+omnesis storage cleanup conversations --before 2020-01-01 --yes --wait
+omnesis storage cleanup backups --before 2020-01-01 --yes --wait
+omnesis storage jobs
+omnesis storage jobs --watch
+omnesis storage wait JOB_ID
+omnesis storage cancel JOB_ID --yes</pre>
+        </div>
+        <p>
+          Limits are bytes: <code>2147483648</code> is 2 GiB. Removing a custom size limit leaves
+          disk protection enabled. <code>storage policy</code> also accepts
+          <code>--disk-used-percent</code> and <code>--resume-margin-percent</code>; with no options
+          it only displays the current policy. Retention with <code>--days</code> authorizes ongoing
+          deletion and requires <code>--yes</code>; <code>--off</code> disables only that source's
+          rolling policy. This does not change the source's import-age setting.
+        </p>
+        <p>
+          Cutoffs are exclusive: a date such as <code>2020-01-01</code> means midnight UTC at the
+          start of that day. A full UTC timestamp ends with <code>Z</code> and may include
+          milliseconds. The trim and cleanup commands require both a cutoff and <code>--yes</code>;
+          omitted arguments never mean “delete everything”. Backup cleanup preserves the newest
+          completed backup unless <code>--include-newest</code> is explicitly supplied. Active,
+          incomplete and protected items keep the same safeguards as in the portal.
+        </p>
+        <p>
+          Starting a command returns its durable job ID. Add <code>--wait</code>, or later use
+          <code>storage wait JOB_ID</code>, to follow it through completion, including pending
+          search cleanup. <code>--timeout</code> sets the wait in seconds (default 600); a timeout
+          or Ctrl+C stops waiting and leaves the gateway job running.
+          <code>storage cancel</code> applies to Brain log, chat and backup cleanup jobs; source
+          trims do not have a cancellation action. Cancellation can finish an already committed
+          removal before stopping. When output is piped, the CLI uses JSON;
+          <code>jobs --watch</code> emits newline-delimited JSON snapshots and follows the jobs
+          active when watching starts.
+        </p>
+        <p>
+          Deletion frees pages inside a database for reuse; it does not guarantee a smaller file on
+          disk. Omnesis does not automatically run a full database compaction under storage
+          pressure: that operation can need substantial temporary space. The configuration keys are
+          under <code>gateway.storage</code>; the disk reserve remains
+          <code>gateway.minFreeDiskMb</code>.
+        </p>
+
+        <h2 id="installation-telemetry">Installation telemetry</h2>
+        <p>
+          Production gateways share a minimal daily installation census by default: gateway version,
+          verified public commit (or <code>custom</code>), operating-system family, CPU architecture
+          and an identifier derived from a local random secret that rotates every UTC calendar
+          month. The schema version and rotation month accompany the report. No personal content,
+          connected accounts, conversations or feature usage are included. Network failures never
+          affect the gateway. Test, synthetic and development gateways do not instantiate production
+          reporting.
+        </p>
+        <p>
+          The installer displays an informational notice before startup, without adding a prompt.
+          The portal's first-visit notice offers <strong>Agree</strong> and
+          <strong>Disable telemetry</strong>; both acknowledgement and preference are saved on the
+          gateway. After acknowledgement, the explanatory card disappears; the preference control
+          and documentation link remain in Settings. Previously disabled gateways are not prompted.
+          Change the setting at any time in
+          <strong>Settings → Config → Installation telemetry</strong>, or run
+          <code>omnesis config set /telemetry/enabled false</code>. This cancels scheduled and
+          in-flight reports without a restart. To resume, use
+          <code>omnesis config set /telemetry/enabled true</code>.
+        </p>
+        <p>
+          <code>OMNESIS_TELEMETRY=off</code> in the gateway environment or configuration directory's
+          <code>.env</code> forcibly disables reporting and wins over the saved setting. Remove it
+          and reload the service environment before re-enabling. Individual daily records expire at
+          the first hourly cleanup after their UTC rotation month ends; identifier-free statistics
+          remain. The census cannot accurately deduplicate unique installations across month
+          boundaries. See the complete
+          <a href="https://github.com/omnesis-dev/Omnesis/blob/main/TELEMETRY.md"
+            >payload, retention and limitations</a
+          >
+          and the <a href="/privacy#installation-telemetry">privacy policy</a>.
         </p>
 
         <h2 id="configuration">Configuration</h2>
@@ -538,14 +763,15 @@ Gateway 1.4.0  <span class="t-dim">·</span>  <span class="t-dim">devices: 3 cur
           Widening the window, or setting it to <code>unlimited</code>, admits older items from then
           on, but a source that has finished its first sync reads only what changes, so it does not
           go back for the older history by itself. To fetch it, run
-          <code>omnesis sources resync &lt;id&gt;</code> after widening: resync first deletes
-          everything the source has indexed, then syncs it again from scratch under the new window.
-          Narrowing the window keeps older items out from then on and deletes nothing already
-          stored. <code>activityRetention.maxAge</code> is separate: it removes expired operational
-          history and unpinned agent conversations in small background batches, never data ingested
-          from sources, and never pinned, running or pending work. Without it, activity is kept
-          forever. Deleted data frees space inside the databases for reuse, but a database file may
-          not shrink on disk.
+          <code>omnesis sources resync &lt;id&gt;</code> after widening: the source is read again
+          from the start under the new window, and nothing already indexed is deleted. Narrowing the
+          window keeps older items out from then on and deletes nothing already stored. To remove
+          stored source documents, use the explicit trim or rolling retention controls in
+          <a href="#storage">Settings → Storage</a>. <code>activityRetention.maxAge</code> is
+          separate: it removes expired operational history and unpinned agent conversations in small
+          background batches, never data ingested from sources, and never pinned, running or pending
+          work. Without it, activity is kept forever. Deleted data frees space inside the databases
+          for reuse, but a database file may not shrink on disk.
         </p>
         <p>
           <code>gateway.snapshotAbsence</code> controls how cautiously Omnesis deletes items that a
@@ -708,8 +934,9 @@ Gateway 1.4.0  <span class="t-dim">·</span>  <span class="t-dim">devices: 3 cur
             <strong>Use decision gate for Apple Watch complication</strong>. Without an available
             decision model, the complication offers Ask and Tell. If routing fails after Send, or
             the intent is uncertain, it falls back to Ask. The transcript is sent to the decision
-            backend. See <a href="apps#voice-and-quick-capture">Apple Watch</a> for the capture
-            flow.
+            backend. The Wear OS watch app is routed by the same choice and the same setting, which
+            the Android phone exposes as <strong>Use decision gate for watch capture</strong>. See
+            <a href="apps#voice-and-quick-capture">Apple Watch</a> for the capture flow.
           </li>
           <li>
             <strong>Email dates in time queries.</strong> When
@@ -723,13 +950,170 @@ Gateway 1.4.0  <span class="t-dim">·</span>  <span class="t-dim">devices: 3 cur
         </ul>
         <p>
           Assigning a decision model does not enable every use automatically; each flow keeps its
-          own controls. It is served by TypeSafe Jev, a cloud model, and requires
-          <strong>Allow cloud inference</strong>. Add its key under
-          <strong>Settings → Models → Decision model</strong> or with
-          <code>omnesis backend key set typesafe</code>, then assign
-          <code>omnesis model assign decision typesafe/jev-1.13.0</code>. The iPhone and Android
-          apps show the assignment; change it from the portal or terminal.
+          own controls. Set it up under <strong>Settings → Models → Decision model</strong> in the
+          portal or the iPhone and Android apps: pick the backend that runs the model, then a model.
+          The model is asked one test question when you save it, so a model the server does not have
+          or a refused key is reported then rather than by decisions that fail later.
         </p>
+        <h4 id="decision-model-providers">Where the decision model runs</h4>
+        <p>
+          A decision model is not a chat model: it answers typed questions from probabilities over
+          fixed answers, through a decision API. A provider's decision API belongs to the same
+          backend as its OpenAI-compatible API, under <code>inference.backends</code>, with the same
+          API key: a backend can serve chat models, decision models, or both. Its decision API is
+          the backend's <code>decision</code> block, and the assignment names the backend and the
+          model, <code>&lt;backend&gt;/&lt;model&gt;</code>. Adding a backend from a provider that
+          has a decision API sets up both; for a backend you already have, such as Fireworks AI set
+          up for the agent, the Decision model card offers its decision models and adds them with
+          the key the backend already holds.
+        </p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Provider</th>
+                <th>Endpoint</th>
+                <th>Notes</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Ollaya, on this machine</td>
+                <td><code>http://127.0.0.1:11435/v1/systemone</code></td>
+                <td>
+                  Open decision models (Kev, Laya, d1, Strands Decider and others) pulled with
+                  <code>ollaya pull &lt;model&gt;</code>. No key, no cloud inference.
+                </td>
+              </tr>
+              <tr>
+                <td>Ollama, on this machine</td>
+                <td><code>http://127.0.0.1:11434/v1/systemone</code></td>
+                <td>
+                  Pull a decision model such as <code>d3:4b</code> first. No key, no cloud
+                  inference.
+                </td>
+              </tr>
+              <tr>
+                <td>TypeSafe</td>
+                <td><code>https://api.typesafe.ai/v1/systemone</code></td>
+                <td>
+                  Jev, the model every threshold was tuned on. Built in: its key is set with
+                  <code>omnesis backend key set typesafe</code> and the assignment is
+                  <code>typesafe/&lt;model&gt;</code>. Setting <code>inference.typesafe.url</code>
+                  points it at a deployment of your own, which needs no key; any endpoint under
+                  <code>typesafe.ai</code> is TypeSafe's and needs its key.
+                </td>
+              </tr>
+              <tr>
+                <td>OpenRouter, Fireworks AI</td>
+                <td>Each provider's own decision endpoint</td>
+                <td>
+                  The same backend and key as the provider's chat models. OpenRouter alone serves
+                  most hosted decision models, including Jev, Perplexity Decider, d1, Clef,
+                  Microsoft-Decision-1, Drex and GPT-6 Luna.
+                </td>
+              </tr>
+              <tr>
+                <td>Ollama Cloud, Perplexity, Baseten, DeepInfra, Vercel AI Gateway, AI/ML API</td>
+                <td>Each provider's own decision endpoint</td>
+                <td>Hosted decision models with an API key; the backend serves only them.</td>
+              </tr>
+              <tr>
+                <td>Cloudflare Workers AI</td>
+                <td>
+                  <code>https://api.cloudflare.com/client/v4/accounts/&lt;account&gt;/ai/run</code>
+                </td>
+                <td>
+                  Clef and Clef-Flash; asks for your account ID. Workers AI shortens long text to
+                  fit the model without saying so.
+                </td>
+              </tr>
+              <tr>
+                <td>OpenAI</td>
+                <td><code>https://api.openai.com/v1/decisions</code></td>
+                <td>
+                  GPT-6 Luna through OpenAI's own Decisions API, with the key of the OpenAI backend.
+                </td>
+              </tr>
+              <tr>
+                <td>Google AI (Gemini)</td>
+                <td><code>https://generativelanguage.googleapis.com/v1beta/decisions</code></td>
+                <td>
+                  Gemini Decision 1 through Google's own Decisions API, with the key of the Google
+                  backend.
+                </td>
+              </tr>
+              <tr>
+                <td>Microsoft Foundry</td>
+                <td>
+                  <code
+                    >https://&lt;resource&gt;.services.ai.azure.com/providers/microsoft/v1/systemone</code
+                  >
+                </td>
+                <td>Microsoft-Decision-1; the model is your deployment's name.</td>
+              </tr>
+              <tr>
+                <td>Fastino</td>
+                <td><code>https://api.fastino.ai/v1/systemone</code></td>
+                <td>GLiDE.</td>
+              </tr>
+              <tr>
+                <td>Another decision server</td>
+                <td>Its System One URL</td>
+                <td>
+                  Any server that accepts TypeSafe's System One request, such as a model's own
+                  <code>serve</code> command on your network.
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p>
+          A provider off the gateway host sends the content being judged to that provider, so it
+          needs <strong>Allow cloud inference</strong>; one on the gateway host does not, and needs
+          a key only if the server asks for one. Keys are kept in the gateway's secret store, never
+          in <code>omnesis.json</code>. The model lists come from each provider's preset and from
+          the <a href="https://models.dev">models.dev</a> decision catalog; for Ollaya, Ollama and
+          other servers on your network the gateway also lists the models installed there.
+        </p>
+        <h4 id="decision-model-thresholds">Thresholds</h4>
+        <p>
+          A decision compares the model's score with a threshold. The defaults were chosen on
+          TypeSafe Jev's scores; another model may score the same email higher or lower, and so keep
+          more or less than Jev would. Each threshold is a setting you can move. For email dates,
+          <code>enrichment.dates.worthThreshold</code> is the worth an email must reach, on the
+          question's 0–3 scale, for its dates to stay in time queries (1.08 by default). A change
+          re-sorts the emails already judged from the scores they were given, without asking the
+          model again, and the decision ledger records the threshold each judgement used. Change it
+          under <strong>Settings → Config</strong> in the portal or with
+          <code>omnesis config</code>.
+        </p>
+        <div class="term">
+          <div class="term-bar"><span></span><span></span><span></span></div>
+          <div class="term-body">
+            <p>
+              <span class="t-prompt">❯</span>
+              <span class="t-cmd">omnesis backend add ollaya</span>
+            </p>
+            <pre>
+✔ Backend ollaya added (decision models at http://127.0.0.1:11435/v1/systemone)</pre>
+            <p>
+              <span class="t-prompt">❯</span>
+              <span class="t-cmd">omnesis decision enable fireworks</span>
+            </p>
+            <pre>
+✔ fireworks serves decision models at https://api.fireworks.ai/inference/v1/systemone, with its own key</pre>
+            <p>
+              <span class="t-prompt">❯</span>
+              <span class="t-cmd">omnesis decision verify ollaya winnow:e4b</span>
+            </p>
+            <pre>✔ ollaya/winnow:e4b answered in 310 ms</pre>
+            <p>
+              <span class="t-prompt">❯</span>
+              <span class="t-cmd">omnesis model assign decision ollaya/winnow:e4b</span>
+            </p>
+          </div>
+        </div>
         <p>Backend support depends on the capability. Available backend families are:</p>
 
         <ul>
@@ -741,7 +1125,9 @@ Gateway 1.4.0  <span class="t-dim">·</span>  <span class="t-dim">devices: 3 cur
           <li>
             <strong>Any OpenAI-compatible HTTP server</strong>, with presets for OpenAI, Google,
             Mistral, Groq, Cerebras, Together, Fireworks, DeepSeek, NVIDIA, xAI, Meta, Moonshot AI,
-            Regolo AI and OpenRouter.
+            Regolo AI and OpenRouter. The same backend can also serve decision models through the
+            provider's decision API, and some backends serve only those; see
+            <a href="#decision-model-providers">Where the decision model runs</a>.
           </li>
           <li>
             <strong>Anthropic</strong>, assigned as <code>anthropic/&lt;model&gt;</code>. Add the
@@ -885,10 +1271,18 @@ Gateway 1.4.0  <span class="t-dim">·</span>  <span class="t-dim">devices: 3 cur
         </p>
         <p>
           The local engine depends on the role. The <code>embedder</code> runs a GGUF model in the
-          gateway through node-llama-cpp, on the GPU through Metal on Apple Silicon. The
-          <code>transcriber</code> runs whisper.cpp in a separate process, so a crash in the native
-          code cannot take the gateway down; it uses the GPU through Metal on Apple Silicon and the
-          CPU elsewhere. The <code>ocr</code> role has three local runtimes:
+          gateway through node-llama-cpp, on the GPU through Metal on Apple Silicon. On Windows with
+          an Intel CPU that has AMX, llama.cpp cannot free a model without crashing the process, so
+          a local GGUF model stays in memory from its first load until the gateway restarts, and
+          loading it again reuses that copy. There, a gateway that stops after closing its stores
+          can still exit with status 0xC0000374. The <code>transcriber</code> runs whisper.cpp in a
+          separate process, so a crash in the native code cannot take the gateway down; it uses the
+          GPU through Metal on Apple Silicon and the CPU elsewhere. Its engine is compiled from
+          source when Omnesis is installed, and an install where that build fails goes ahead without
+          it: on a machine without a C/C++ compiler, and on Linux with GCC 14 or later, which
+          rejects the whisper.cpp source. There, local Whisper models cannot run, the gateway
+          reports why, and the <code>transcriber</code> role needs a transcription server, described
+          below. The <code>ocr</code> role has three local runtimes:
           <code>apple-vision</code> (macOS, with the Swift toolchain installed),
           <code>tesseract</code> (with the <code>tesseract</code> binary installed), and
           <code>gguf</code>, a llama.cpp vision model you supply, run through
@@ -1175,6 +1569,12 @@ Gateway 1.4.0  <span class="t-dim">·</span>  <span class="t-dim">devices: 3 cur
         </p>
 
         <h3 id="codex">Codex runtime and capacity</h3>
+        <p>
+          On Windows, Codex authentication sharing between isolated runtimes requires permission to
+          create file symbolic links. Enable Windows Developer Mode for a standard account before
+          configuring this optional backend. Omnesis keeps its Codex state in dedicated private
+          directories; do not point it at a personal Codex home or a general working directory.
+        </p>
         <p>
           Omnesis manages a Codex runtime version tested with the installed release. In
           <strong>Settings → Models → Backends</strong>, <strong>Refresh model list</strong> asks
@@ -1471,8 +1871,9 @@ Gateway 1.4.0  <span class="t-dim">·</span>  <span class="t-dim">devices: 3 cur
           authentication, permission and collector problems.
           <code>omnesis sources debug &lt;id&gt;</code> shows a source's sync position and counts,
           <code>omnesis sources reauth &lt;provider&gt;:&lt;account&gt;</code> signs an account in
-          again, and <code>omnesis sources resync &lt;id&gt;</code> rebuilds a source's data from
-          the start; use resync only when that is needed.
+          again, and <code>omnesis sources resync &lt;id&gt;</code> reads a source again from the
+          start: in place by default, which deletes nothing, or with <code>--from-scratch</code>,
+          which deletes the source's data first.
           <code>omnesis sources legacy-rows &lt;id&gt;</code> lists, claims or drops the rows of a
           shared analytics table that no account has claimed. Pages captured by the browser
           extension cannot be resynced, because nothing holds their past copies to fetch again. See
@@ -1555,6 +1956,28 @@ Gateway 1.4.0  <span class="t-dim">·</span>  <span class="t-dim">devices: 3 cur
                 <td><a href="connect">Agents &amp; MCP</a></td>
               </tr>
               <tr>
+                <td><code>cloud</code></td>
+                <td>
+                  Connect this gateway to your Omnesis account, unlink it, start over a connection
+                  that didn't finish, and show its status; turn the relay off and on; decide how new
+                  devices join and approve the ones that wait
+                </td>
+                <td>
+                  <a href="setup#omnesis-account">Setup → Omnesis account</a>,
+                  <a href="setup#new-devices">New devices</a>
+                </td>
+              </tr>
+              <tr>
+                <td><code>tailscale</code></td>
+                <td>
+                  Turn the gateway's own Tailscale device on and off, sign it in, open its public
+                  MCP address, and let collectors join from your tailnet
+                </td>
+                <td>
+                  <a href="setup#tailscale-device">Setup → The gateway's own Tailscale device</a>
+                </td>
+              </tr>
+              <tr>
                 <td><code>push</code></td>
                 <td>Phone notification credentials and tests</td>
                 <td><a href="notifications">Notifications</a></td>
@@ -1573,12 +1996,27 @@ Gateway 1.4.0  <span class="t-dim">·</span>  <span class="t-dim">devices: 3 cur
                 <td><a href="#configuration">Configuration</a></td>
               </tr>
               <tr>
+                <td><code>storage</code></td>
+                <td>
+                  Measure storage, set limits and retention, trim data and follow cleanup jobs
+                </td>
+                <td><a href="#storage-cli">Storage from the CLI</a></td>
+              </tr>
+              <tr>
                 <td>
                   <code>model</code>, <code>backend</code>, <code>codex</code>,
                   <code>claude-code</code>, <code>index</code>
                 </td>
                 <td>Assign models, add inference backends, rebuild the vector index</td>
                 <td><a href="#models">Models</a></td>
+              </tr>
+              <tr>
+                <td><code>decision</code></td>
+                <td>
+                  List the providers with decision models, enable or disable a backend's decision
+                  API, list its models, verify the Decision model
+                </td>
+                <td><a href="#decision-model">Decision model</a></td>
               </tr>
               <tr>
                 <td><code>secure</code>, <code>keyring</code>, <code>tls</code></td>

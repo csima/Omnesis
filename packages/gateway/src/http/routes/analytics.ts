@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 Adrien Conrath
 
-import type Database from "better-sqlite3";
+import Database from "better-sqlite3";
 import { createLogger, describeSqlGrantRefusal } from "@omnesis/core";
 import { scopeSatisfies, SCOPE_WRITE_ALL } from "@omnesis/types";
 import { analyticsSchemaUsesDynamicColumns, type AnalyticsTableSchema } from "@omnesis/source-sdk";
@@ -9,23 +9,14 @@ import {
   getSqliteCatalog,
   getSqliteTableInfo,
   getSqliteTableActivity,
+  readSqliteQuery,
 } from "../../sqlite-catalog.js";
-import {
-  SqlQueryRunner,
-  SqlQueryTimeoutError,
-  SqlWorkerBusyError,
-} from "../../sql-query-runner.js";
 import { enforceBroadWriteScope, enforceWriteScopeForSource, scope } from "../scope.js";
 import { ANALYTICS_INGEST_BODY_LIMIT_BYTES, ingestBodyLimit } from "../body-limits.js";
 import { ScopedSqlDeniedError } from "../../analytics/sandbox-tables.js";
 import { validateJson } from "../validate.js";
 import { analyticsIngestBody, sqlBody } from "../schemas/index.js";
-import {
-  BadRequestError,
-  GatewayTimeoutError,
-  NotFoundError,
-  ServiceUnavailableError,
-} from "../errors.js";
+import { BadRequestError, NotFoundError, ServiceUnavailableError } from "../errors.js";
 import {
   assertCanonicalWebSourceIds,
   filterCapturableVisits,
@@ -35,6 +26,7 @@ import type { WebCapturePolicy } from "@omnesis/provider-web/capture-policy";
 import type { RouteApp } from "./types.js";
 import type { AnalyticsService } from "../services/AnalyticsService.js";
 import type { SourceService } from "../services/SourceService.js";
+import type { IComputeScheduler } from "../services/ports.js";
 
 type Db = Database.Database;
 
@@ -45,63 +37,75 @@ export interface AnalyticsRoutesDeps {
   analyticsService: AnalyticsService | null;
   /** Authoritative push gate — rejects ingest for a removed/paused source. */
   sourceService: SourceService;
+  /**
+   * The io read worker `/sql` runs on. Absent, the query runs on the main
+   * thread, on a read-only handle of the route's own.
+   */
+  ioGate?: Pick<IComputeScheduler, "sqliteQuery">;
   /** The capture policy web visit rows are judged by on ingest. */
   webCapturePolicy?: () => WebCapturePolicy | null;
-  /** SQLCipher key of the store, so the `/sql` worker can open its own read-only handle. */
-  sqlEncryptionKey?: Buffer | null;
-  /** Per-query budget for `/sql`; defaults to `OMNESIS_SQL_TIMEOUT_MS` (15 s, clamped 1..60 s). */
-  sqlTimeoutMs?: number;
-  /** Receives the `/sql` runner so the composition root can stop its worker on shutdown. */
-  onSqlQueryRunner?: (runner: SqlQueryRunner) => void;
 }
 
 /**
  * /sql + /analytics/* + /sqlite/* + /analytics/activity/:table.
  * Mirrors the original block at server.ts:3213-3421.
  */
-export function mountAnalyticsRoutes(app: RouteApp, deps: AnalyticsRoutesDeps): void {
+export function mountAnalyticsRoutes(
+  app: RouteApp,
+  deps: AnalyticsRoutesDeps,
+): { close(): Promise<void> } {
   const { db, analyticsService, sourceService, webCapturePolicy } = deps;
 
-  // `/sql` runs user SQL, which over a large store can sit inside SQLite's
-  // native code for minutes. It therefore never runs on this thread: the runner
-  // executes it in a worker thread that opens its own read-only handle on the
-  // same store (same key, same pragmas), under a hard per-query deadline.
-  // better-sqlite3 enforces no writes at the engine level when
-  // `readonly: true`, so any INSERT / UPDATE / DELETE / DROP / ALTER / CREATE
-  // (including ones smuggled through CTEs, leading comments, multi-statement
-  // scripts, or PRAGMA writes) fails with "attempt to write a readonly
-  // database", and no keyword block-list is needed. The worker's handle is
-  // always read-only, so a test harness's writable DB cannot take a write
-  // through `/sql` either. An in-memory store cannot be reopened by another
-  // thread, so it runs inline on a read-only handle (tests only).
-  const sqlRunner = new SqlQueryRunner({
-    dbPath: db.name,
-    encryptionKey: deps.sqlEncryptionKey ?? null,
-    timeoutMs: deps.sqlTimeoutMs,
-    inlineDb: db.memory ? db : undefined,
-  });
-  deps.onSqlQueryRunner?.(sqlRunner);
-
-  // SQLite raw query — `validateJson(sqlBody)` enforces shape (sql:
-  // required string, limit: optional number) and surfaces the
-  // uniform validation envelope. The prepare/columns/all reshape lives in
-  // `sqlite-catalog.ts:runSqliteQuery`; this handler is a thin transport layer
-  // that maps engine errors → 400 and a blown deadline → 504.
-  app.post("/sql", scope.admin(), validateJson(sqlBody), async (c) => {
-    const body = c.req.valid("json");
-    try {
-      return c.json(await sqlRunner.run(body));
-    } catch (err) {
-      if (err instanceof SqlQueryTimeoutError) {
-        throw new GatewayTimeoutError(
-          `${err.message}. Narrow the query: filter on an exact source_id = '...' and an ` +
-            "indexed time bound instead of full-table LIKE / json_each scans.",
-          { timeoutMs: err.timeoutMs },
-        );
+  // `/sql` runs the caller's query on an io worker, on a read-only connection
+  // kept for it (`scheduler/io-sql-handlers.ts`): a scan of a large store takes
+  // seconds, and on the main thread those seconds would stop every request,
+  // timer and task the gateway has. The engine is the read-only gate: an
+  // INSERT / UPDATE / DELETE / DROP / ALTER / CREATE, however smuggled, fails
+  // with "attempt to write a readonly database"; see `runSqliteQuery`. Without
+  // a worker the query runs here on a read-only handle of the route's own, so
+  // a test harness's writable database cannot accept a write through `/sql`
+  // either.
+  let fallbackDb: Db | null = null;
+  let closed = false;
+  const readOnlyFallback = (): Db => {
+    if (closed) throw new ServiceUnavailableError("Analytics routes are closed");
+    if (db.readonly) return db;
+    if (!fallbackDb) {
+      const candidate = new Database(db.name, { readonly: true, fileMustExist: true });
+      try {
+        candidate.exec("PRAGMA busy_timeout = 5000");
+        candidate.exec("PRAGMA mmap_size = 0");
+      } catch (error) {
+        const failures = [error];
+        try {
+          candidate.close();
+        } catch (cleanup) {
+          failures.push(cleanup);
+        }
+        if (failures.length > 1)
+          throw new AggregateError(failures, "Analytics fallback initialization failed", {
+            cause: error,
+          });
+        throw error;
       }
-      if (err instanceof SqlWorkerBusyError) throw new ServiceUnavailableError(err.message);
-      throw new BadRequestError(err instanceof Error ? err.message : String(err));
+      fallbackDb = candidate;
     }
+    return fallbackDb;
+  };
+
+  // `validateJson(sqlBody)` enforces shape (sql: required string, limit:
+  // optional number) and surfaces the uniform validation envelope. The read
+  // returns the body already serialized, or the engine's refusal, which
+  // answers 400 with its message.
+  app.post("/sql", scope.admin(), validateJson(sqlBody), async (c) => {
+    if (closed) throw new ServiceUnavailableError("Analytics routes are closed");
+    const body = c.req.valid("json");
+    const request = { sql: body.sql, limit: body.limit };
+    const read = deps.ioGate
+      ? await deps.ioGate.sqliteQuery(request)
+      : readSqliteQuery(readOnlyFallback(), request);
+    if ("error" in read) throw new BadRequestError(read.error);
+    return c.body(read.json, 200, { "Content-Type": "application/json" });
   });
 
   app.post(
@@ -377,4 +381,14 @@ export function mountAnalyticsRoutes(app: RouteApp, deps: AnalyticsRoutesDeps): 
       throw err;
     }
   });
+
+  return {
+    close() {
+      closed = true;
+      return Promise.resolve().then(() => {
+        if (fallbackDb?.open) fallbackDb.close();
+        fallbackDb = null;
+      });
+    },
+  };
 }

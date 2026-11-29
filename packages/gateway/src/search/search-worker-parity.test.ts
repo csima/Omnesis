@@ -19,7 +19,7 @@ import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, afterEach, beforeEach, describe, expect, test } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import {
   createIndexDatabase,
   deleteChunksByDocument,
@@ -292,6 +292,73 @@ describe("SearchPipeline candidate-gen gate", () => {
     expect(asked).toEqual(["budget last week"]);
   });
 
+  test("a search given up on while it waits for a worker fails with the signal's reason and never runs inline", async () => {
+    const controller = new AbortController();
+    let seen: AbortSignal | undefined;
+    pipeline.setSearchPool(
+      fakePool({
+        isReady: true,
+        inflightCount: 0,
+        maxInflightBeforeFallback: 2,
+        candidateGen: (_req, signal) => {
+          seen = signal;
+          return new Promise((_resolve, reject) =>
+            signal?.addEventListener("abort", () => reject(signal.reason)),
+          );
+        },
+      }),
+    );
+    const searching = pipeline.search({ text: "budget" }, undefined, {
+      signal: controller.signal,
+    });
+    await vi.waitFor(() => expect(seen).toBe(controller.signal));
+    const reason = new Error("tool budget spent");
+    controller.abort(reason);
+    await expect(searching).rejects.toBe(reason);
+    expect(pipeline.getSearchWorkerFallbacks()).toEqual({
+      saturated: 0,
+      error: 0,
+      unconfigured: 0,
+    });
+  });
+
+  test("a search whose signal has already fired does not start", async () => {
+    let calls = 0;
+    pipeline.setSearchPool(
+      fakePool({
+        isReady: true,
+        inflightCount: 0,
+        maxInflightBeforeFallback: 2,
+        candidateGen: async () => {
+          calls += 1;
+          throw new Error("must not be called once aborted");
+        },
+      }),
+    );
+    const reason = new Error("caller gone");
+    await expect(
+      pipeline.search({ text: "budget" }, undefined, { signal: AbortSignal.abort(reason) }),
+    ).rejects.toBe(reason);
+    expect(calls).toBe(0);
+  });
+
+  test("an inline run stops at the stage boundary after its signal fires", () => {
+    const controller = new AbortController();
+    const reason = new Error("caller gone");
+    let checkpoints = 0;
+    const request = noEmbedderRequest();
+    expect(() =>
+      runCandidateGen({ indexDb: db }, request, () => {
+        checkpoints += 1;
+        // The caller gives up while the BM25 lane runs.
+        if (checkpoints === 2) controller.abort(reason);
+        controller.signal.throwIfAborted();
+      }),
+    ).toThrow(reason);
+    expect(checkpoints).toBe(2);
+    expect(runCandidateGen({ indexDb: db }, request).results.length).toBeGreaterThan(0);
+  });
+
   test("not-ready pool → runs inline (bucketed as saturated)", async () => {
     let calls = 0;
     pipeline.setSearchPool(
@@ -372,7 +439,7 @@ function noEmbedderRequest(): CandidateGenRequest {
 }
 
 test("candidate generation refreshes a completed model flip before comparing model ids", () => {
-  const dbPath = `/tmp/omnesis-refresh-before-model-${randomUUID()}.db`;
+  const dbPath = join(tmpdir(), `omnesis-refresh-before-model-${randomUUID()}.db`);
   const db = createIndexDatabase(dbPath);
   let activeModel = "fictional-embedder-a";
   let refreshes = 0;
@@ -404,7 +471,7 @@ test("candidate generation refreshes a completed model flip before comparing mod
 });
 
 test("candidate generation degrades safely when a native refresh fails", () => {
-  const dbPath = `/tmp/omnesis-refresh-failure-${randomUUID()}.db`;
+  const dbPath = join(tmpdir(), `omnesis-refresh-failure-${randomUUID()}.db`);
   const db = createIndexDatabase(dbPath);
   const request = noEmbedderRequest();
   request.embedderPresent = true;

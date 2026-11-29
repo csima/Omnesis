@@ -29,10 +29,12 @@ import androidx.test.rule.GrantPermissionRule
 import androidx.test.uiautomator.By
 import androidx.test.uiautomator.UiDevice
 import androidx.test.uiautomator.Until
+import dev.omnesis.android.DebugPairingSeed
 import dev.omnesis.android.MainActivity
 import java.util.UUID
 import java.util.regex.Pattern
 import org.junit.After
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -94,14 +96,16 @@ class MobileJourneyTest {
         val denySelector = By.res(Pattern.compile(".*permissioncontroller:id/permission_deny_button"))
         var deny: androidx.test.uiautomator.UiObject2? = null
         tap("onboarding.pair")
+        // The pairing screen opens on its entry, beside the cloud account sign-in; direct
+        // pairing starts at its scanner row, tapped below once it is on screen.
         val deadline = System.currentTimeMillis() + PAIRING_TIMEOUT_MS
         while (deny == null && System.currentTimeMillis() < deadline) {
             // A stalled system app's "isn't responding" dialog can cover the
             // request; waiting on it is the emulator's business, not the app's.
             device.findObject(By.res("android", "aerr_wait"))?.click()
             deny = device.wait(Until.findObject(denySelector), 5_000)
-            if (deny == null && onScreen(hasTestTag("onboarding.pair"))) {
-                compose.onAllNodesWithTag("onboarding.pair").onFirst().performClick()
+            for (tag in listOf("onboarding.pair", "pairing.entry.scan")) {
+                if (deny == null && onScreen(hasTestTag(tag))) compose.onAllNodesWithTag(tag).onFirst().performClick()
             }
         }
         checkNotNull(deny) { "the pairing screen never asked for the camera" }.click()
@@ -158,15 +162,48 @@ class MobileJourneyTest {
         waitFor(hasText(AGENT_ANSWER, substring = true), "the agent's answer did not mention \"$AGENT_ANSWER\"", AGENT_TIMEOUT_MS)
     }
 
+    /**
+     * Settings → airplane mode → the row says the phone is offline, without asking
+     * to pair again → airplane mode off → connected on the same pairing, well inside
+     * the backoff the outage earned. Real radios on a real emulator: this is the one
+     * place the system's network callback and the socket are exercised together.
+     */
+    @Test
+    fun losingTheNetworkRecoversWithoutPairingAgain() {
+        launchPaired()
+        tap("menu.toggle")
+        tap("menu.settings")
+        waitFor(hasText("Connected"), "Settings never showed the live connection", PAIRING_TIMEOUT_MS)
+
+        try {
+            setAirplaneMode(true)
+            waitFor(hasText("Waiting for network"), "losing the network did not read as offline", PAIRING_TIMEOUT_MS)
+            assertFalse(
+                "being offline must not suggest pairing again",
+                onScreen(hasText("re-pair using", substring = true)),
+            )
+            // Long enough for the ladder to reach a wait the reconnect below must not sit out.
+            Thread.sleep(OFFLINE_SOAK_MS)
+        } finally {
+            setAirplaneMode(false)
+        }
+        waitFor(hasText("Connected"), "the app did not reconnect on the same pairing", RECONNECT_TIMEOUT_MS)
+    }
+
     // --- steps ---
 
-    /** Launches the app paired through the DEBUG seam, which runs the real code exchange. */
+    private fun setAirplaneMode(enabled: Boolean) {
+        device.executeShellCommand("cmd connectivity airplane-mode ${if (enabled) "enable" else "disable"}")
+    }
+
+    /**
+     * Launches the app paired through the DEBUG seam, which runs the real code exchange. The
+     * seed is handed over in the app's own process, where this instrumentation runs.
+     */
     private fun launchPaired() {
         val pairing = gateway.mintPairing("Journey Android ${UUID.randomUUID().toString().take(8)}")
+        DebugPairingSeed.offer(gateway.url, pairing.code, gateway.fingerprint)
         val intent = Intent(ApplicationProvider.getApplicationContext(), MainActivity::class.java)
-            .putExtra("seed_url", gateway.url)
-            .putExtra("seed_code", pairing.code)
-            .putExtra("seed_fingerprint", gateway.fingerprint)
         scenario = ActivityScenario.launch(intent)
         waitFor(hasText("Connection verified"), "the seeded pairing never reached phone setup", PAIRING_TIMEOUT_MS)
         skipPhoneSetup()
@@ -225,6 +262,10 @@ class MobileJourneyTest {
         const val AGENT_ANSWER = "Studio Northstar"
         const val STEP_TIMEOUT_MS = 30_000L
         const val PAIRING_TIMEOUT_MS = 60_000L
+        const val OFFLINE_SOAK_MS = 40_000L
+
+        // Well under the 30s backoff the soak earned, on top of the radios coming back.
+        const val RECONNECT_TIMEOUT_MS = 25_000L
         const val AGENT_TIMEOUT_MS = 60_000L
     }
 }

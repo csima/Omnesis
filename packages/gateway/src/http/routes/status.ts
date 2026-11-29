@@ -35,6 +35,7 @@ import { readScanProgressView } from "../../indexer/scan-progress.js";
 import { resolveSearchSettings } from "../../search/search-config.js";
 import { scope } from "../scope.js";
 import { readTestInstance } from "../services/test-instance.js";
+import { telemetryStatus } from "../services/telemetry.js";
 import { GATEWAY_VERSION } from "../../version.js";
 import { GATEWAY_COMPAT } from "../../compat.js";
 import { BadRequestError, ValidationError } from "../errors.js";
@@ -48,12 +49,16 @@ import type { ConfigStore } from "../../config-store.js";
 import type { StatusCache } from "../services/StatusCache.js";
 import type { RouteApp } from "./types.js";
 import type Database from "better-sqlite3";
+import type { LabFlags } from "../../lab/store.js";
 
 type Db = Database.Database;
 
 const log = createLogger("gateway:http").child("routes:status");
 
 export interface StatusRoutesDeps {
+  /** Whether this installation has the gateway's own Tailscale device (its helper program). */
+  tailscaleEmbed?: boolean;
+  getLabStatus?: () => LabFlags;
   db: Db;
   dbPath?: string;
   config?: OmnesisConfig;
@@ -100,12 +105,15 @@ export interface StatusRoutesDeps {
   vetAssignment?: (
     role: CapabilityRole,
     value: AssignmentValue,
+    /** The whole config write, so a check can tell what else it changes. */
+    body: unknown,
   ) => Promise<{ ok: true } | { ok: false; reason: string }>;
   /**
    * The gateway's whole on-disk footprint, by store. When omitted, `/status`
    * reports `diskUsage: null` and clients fall back to `dbSizeBytes`.
    */
   getDiskUsage?: () => DiskUsageSnapshot | null;
+  getStoragePressure?: () => import("../../storage/pressure.js").StoragePressureSnapshot | null;
 }
 
 /**
@@ -118,6 +126,22 @@ const GENERAL_CAPABILITIES = {
   taskConversations: { min: 1, max: 1 },
   taskNoteCapture: { min: 1, max: 1 },
 } as const;
+
+/**
+ * The general capabilities plus the experimental wire features an
+ * authenticated app decides about. `recordings`: the chunked
+ * conversation-recording routes, served once Recordings is on in Omnesis Lab
+ * and a transcriber is wired.
+ */
+function appCapabilities(
+  transcriberWired: boolean,
+  lab: LabFlags,
+): Record<string, { min: number; max: number }> {
+  return {
+    ...GENERAL_CAPABILITIES,
+    ...(lab.recordings && transcriberWired ? { recordings: { min: 1, max: 1 } } : {}),
+  };
+}
 
 /**
  * Health/config/status/db-size routes. Mirrors the original blocks at
@@ -142,6 +166,8 @@ export function mountStatusRoutes(app: RouteApp, deps: StatusRoutesDeps): void {
     getDiskUsage,
     vetAssignment,
   } = deps;
+  const labStatus = (): LabFlags =>
+    deps.getLabStatus?.() ?? { brain: false, tasks: false, watches: false, recordings: false };
 
   /**
    * Refuse a config write whose capability assignments include one the
@@ -156,7 +182,7 @@ export function mountStatusRoutes(app: RouteApp, deps: StatusRoutesDeps): void {
     for (const [role, value] of Object.entries(assignments as Record<string, unknown>)) {
       if (!CAPABILITY_ROLES.includes(role as CapabilityRole)) continue;
       if (value !== null && typeof value !== "string") continue;
-      const verdict = await vetAssignment(role as CapabilityRole, value);
+      const verdict = await vetAssignment(role as CapabilityRole, value, body);
       if (!verdict.ok) {
         throw new ValidationError(verdict.reason, [
           { path: `/inference/assignments/${role}`, message: verdict.reason },
@@ -184,9 +210,10 @@ export function mountStatusRoutes(app: RouteApp, deps: StatusRoutesDeps): void {
       status: "ok",
       version: GATEWAY_VERSION,
       experimental: experimentalVisible(),
+      ...(deps.tailscaleEmbed ? { tailscaleEmbed: true } : {}),
       capabilities: {
         sourceContract: SOURCE_CONTRACT_WIRE_RANGE,
-        ...GENERAL_CAPABILITIES,
+        ...appCapabilities(getDictationStatus !== undefined, labStatus()),
         ...(experimentalEnabled()
           ? {
               browserFeatures: { min: 1, max: 1 },
@@ -202,7 +229,7 @@ export function mountStatusRoutes(app: RouteApp, deps: StatusRoutesDeps): void {
         // integration — transcript ingestion and Answer through /mcp — is
         // generally available, so this is the seam that keeps a default
         // gateway's integration honest instead of half-installed.
-        subscriptions: experimentalVisible(),
+        subscriptions: labStatus().watches,
       },
       compat: {
         schema: GATEWAY_COMPAT.stores.mainDb.version,
@@ -261,6 +288,8 @@ export function mountStatusRoutes(app: RouteApp, deps: StatusRoutesDeps): void {
   // is wired in. Mirrors the conditional block at server.ts:739-793.
   if (configStore) {
     const store = configStore;
+
+    app.get("/admin/telemetry", scope.admin(), (c) => c.json(telemetryStatus(store.get())));
 
     app.get("/admin/config", scope.admin(), (c) => {
       return c.json({
@@ -523,10 +552,11 @@ export function mountStatusRoutes(app: RouteApp, deps: StatusRoutesDeps): void {
       ? getConfigHealth()
       : { degradedRoles: [], lastConfigError: null };
 
+    const lab = labStatus();
     const brainGate = getBriefsStatus
       ? getBriefsStatus()
       : {
-          visible: experimentalVisible(),
+          visible: lab.brain,
           enabled: false,
           modelAssigned: false,
           active: false,
@@ -545,6 +575,7 @@ export function mountStatusRoutes(app: RouteApp, deps: StatusRoutesDeps): void {
       // `diskUsage`, which is the whole footprint with its breakdown.
       dbSizeBytes,
       diskUsage: getDiskUsage?.() ?? null,
+      storagePressure: deps.getStoragePressure?.() ?? null,
       uptime: Math.floor(process.uptime()),
       configHealth,
       modelHealth: deps.getModelHealth?.() ?? { warnings: [] },
@@ -556,6 +587,7 @@ export function mountStatusRoutes(app: RouteApp, deps: StatusRoutesDeps): void {
       // read this to decide whether to surface experimental features —
       // experimental sources, Watches, Briefs, and other gated tools. Off by default.
       experimental: experimentalVisible(),
+      ...(deps.tailscaleEmbed ? { tailscaleEmbed: true } : {}),
       // Gateway-wide developer mode (OMNESIS_DEV_MODE). Separate from
       // experimental. Clients read this to reveal the "developer annotations"
       // capture affordance (portal ⚑ button, mobile shake-to-annotate). Off by
@@ -588,15 +620,17 @@ export function mountStatusRoutes(app: RouteApp, deps: StatusRoutesDeps): void {
       // to `POST /notes/voice`. A client that finds no field, or finds it
       // inactive, saves the phone's own transcript as a plain note.
       dictation: getDictationStatus?.() ?? inactiveDictationStatus(),
-      // Tasks are available on every install; `noteAgent` says whether a Tell
+      // Tasks require their Lab opt-in; `noteAgent` says whether a Tell
       // Omnesis note is read by an agent that can add and change them.
-      tasks: { available: true, noteAgent: noteAgent.active },
+      labAvailable: experimentalEnabled(),
+      lab,
+      tasks: { available: lab.tasks, noteAgent: noteAgent.active && lab.tasks },
       // The note agent's setting beside that verdict: whether the owner leaves
       // it on, and whether a background-agent model can run.
       noteAgent,
       // The optional wire features an authenticated client decides about,
       // the same entries `/health` names.
-      capabilities: GENERAL_CAPABILITIES,
+      capabilities: appCapabilities(getDictationStatus !== undefined, lab),
       transcriptionVocabulary: getTranscriptionVocabularyEnabled?.() ?? false,
       // How long the gateway believes a client's "I am showing this
       // conversation" mark without a refresh. Clients pace their own refresh

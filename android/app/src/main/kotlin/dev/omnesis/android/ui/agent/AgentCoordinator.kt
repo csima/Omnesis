@@ -497,6 +497,10 @@ class AgentCoordinator @Inject constructor(private val composerStore: AgentCompo
         _state.value = initial
     }
 
+    /** Test seam: run the launch path [rebuild] starts, and return once it has chosen. */
+    @VisibleForTesting
+    internal suspend fun bootstrapForTesting() = bootstrap()
+
     /**
      * Re-run bootstrap after a transient fatal. Preserves resume-most-recent so the
      * user's open transcript isn't skipped past (a fresh `newConversation()` would).
@@ -508,10 +512,19 @@ class AgentCoordinator @Inject constructor(private val composerStore: AgentCompo
 
     private suspend fun bootstrap() {
         val choice = sessionChoice
+        val blankDraft = composerStore.read(composerAccount, null).takeIf { _state.value.sessionId == null }
         refreshConversations()
         // An explicit open that landed while the list was loading owns the surface — skip the
         // default resume entirely.
         if (sessionChoice != choice) return
+        // So do words typed into the blank conversation meanwhile: the person has started a new
+        // conversation, so it stays on screen with its composer as it is, rather than a stored
+        // one being swapped in or the field being rebuilt under their fingers.
+        if (blankDraft != null && _state.value.sessionId == null &&
+            composerStore.read(composerAccount, null) != blankDraft
+        ) {
+            return
+        }
         // Resume the most recent transcript so the app re-opens where the user left off; fall
         // through to a fresh (empty, lazily-minted) session on the very first launch. Keyed on
         // updatedAt, not list order — the list is sorted pinned-first, so the first row may be an
@@ -2166,6 +2179,17 @@ internal fun awaitsFirstMessage(state: AgentCoordinator.UiState): Boolean =
     state.conversationOrigin?.kind == ConversationOrigin.TASK_KIND &&
         !state.transcriptLoading &&
         state.chat.turns.isEmpty()
+
+/**
+ * Whether the composer asks for the keyboard when the conversation comes on screen: a blank
+ * chat waiting for its first words, a prompt being edited, or a task conversation nobody has
+ * written in. A new chat that already carries a question — one asked from the capture
+ * screen, still being sent — shows its answer instead, with the keyboard down.
+ */
+internal fun composerTakesFocus(state: AgentCoordinator.UiState): Boolean =
+    (state.sessionId == null && state.chat.turns.isEmpty()) ||
+        state.composer.editingPrompt ||
+        awaitsFirstMessage(state)
 
 /**
  * Legacy gateways can return the creating run's folded transcript before the messages the user

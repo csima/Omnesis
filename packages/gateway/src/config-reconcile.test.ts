@@ -7,7 +7,7 @@ import { describe, test, expect, beforeEach, afterEach } from "vitest";
 type Db = Database.Database;
 import { type OmnesisConfig } from "@omnesis/config";
 import { AccountId, SourceType } from "@omnesis/types";
-import { createDatabase } from "./db.js";
+import { createFreshTestDatabase } from "./testing/fresh-database.js";
 import {
   addSourceMember,
   createSource,
@@ -21,14 +21,16 @@ import { initializeOrAssertSourceMemberConfigContract } from "./data/repositorie
 import { reconcileConfig } from "./config-reconcile.js";
 import { directWriteGate, type WriteGate } from "./write-gate.js";
 import type Database from "better-sqlite3";
+import { join as fixtureJoin } from "node:path";
+import { tmpdir as fixtureTmpdir } from "node:os";
 
 let db: Db;
 let dbPath: string;
 let w: WriteGate;
 
 beforeEach(() => {
-  dbPath = `/tmp/omnesis-reconcile-${randomUUID()}.db`;
-  db = createDatabase(dbPath);
+  dbPath = fixtureJoin(fixtureTmpdir(), `omnesis-reconcile-${randomUUID()}.db`);
+  db = createFreshTestDatabase(dbPath);
   w = directWriteGate(db);
 });
 

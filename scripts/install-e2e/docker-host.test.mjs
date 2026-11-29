@@ -17,7 +17,10 @@ const workflow = parse(readFileSync(join(root, ".github/workflows/install-e2e.ym
  * written as (comparisons of two context values with literals).
  */
 function runsFor(job, event, lanes = "all") {
+  // An unwrapped condition, or a ${{ }} one evaluated in a run nobody cancelled.
   const expression = job.if
+    .replace(/^\$\{\{\s*|\s*\}\}$/gu, "")
+    .replaceAll("cancelled()", "false")
     .replaceAll("github.event_name", "event")
     .replaceAll("inputs.lanes", "lanes");
   expect(expression).toMatch(/^[\w\s=!&|()'.-]+$/u);
@@ -44,10 +47,15 @@ describe("install-e2e Docker single-host lanes", () => {
     expect(runsFor(mac, "workflow_dispatch", "all")).toBe(true);
     expect(runsFor(mac, "workflow_dispatch", "docker")).toBe(true);
     for (const event of ["pull_request", "push"]) expect(runsFor(mac, event)).toBe(false);
-    expect(
-      mac.steps.some((step) => step.uses?.startsWith("douglascamata/setup-docker-macos-action@")),
-    ).toBe(true);
     expect(mac.steps.some((step) => step.run?.includes("docker-host.sh mac"))).toBe(true);
+  });
+
+  test("D2 installs its pinned Docker tools and starts Colima before the journey", () => {
+    const at = (command) => mac.steps.findIndex((step) => step.run?.includes(command));
+    expect(at("colima-up.sh install")).toBeGreaterThanOrEqual(0);
+    expect(at("colima-up.sh install")).toBeLessThan(at("colima-up.sh start"));
+    expect(at("colima-up.sh start")).toBeLessThan(at("docker-host.sh mac"));
+    expect(mac.steps.some((step) => step.uses?.includes("setup-docker"))).toBe(false);
   });
 
   test("both lanes read only, pin every action, and keep their credentials out of the checkout", () => {
@@ -76,6 +84,29 @@ describe("install-e2e Docker single-host lanes", () => {
       );
     }
     expect(workflow.on.workflow_dispatch.inputs.lanes.options).toContain("docker");
+  });
+
+  test("every install that reads the registry from the runner first waits for it to answer", () => {
+    const lines = readFileSync(join(root, "scripts/install-e2e/docker-host.sh"), "utf8").split(
+      "\n",
+    );
+    const reads = lines.flatMap((line, i) =>
+      /^installer( |$)/u.test(line.trim()) && !line.includes("--build") ? [i] : [],
+    );
+    // The first install, and the macOS re-run over the published images.
+    expect(reads).toHaveLength(2);
+    for (const i of reads) expect(lines[i - 1].trim()).toBe('await_registry "$REGISTRY_HOST"');
+    expect(lines).toContain("REGISTRY_HOST=ghcr.io");
+  });
+
+  test("on mac the images are pulled into the VM before the first install", () => {
+    const script = readFileSync(join(root, "scripts/install-e2e/docker-host.sh"), "utf8");
+    const prefetch = script.indexOf('[ "$SCENARIO" = linux ] || prefetch_images');
+    expect(prefetch).toBeGreaterThan(0);
+    expect(prefetch).toBeLessThan(script.indexOf('group "Install the newest published release'));
+    expect(script).toMatch(
+      /pull_image "\$REGISTRY_HOST" "\$REGISTRY_HOST\/omnesis-dev\/\$image:\$PREFETCHED_TAG"/u,
+    );
   });
 
   test("the lane refuses to run outside CI and names its scenarios", () => {

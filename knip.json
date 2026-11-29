@@ -7,6 +7,8 @@
         "scripts/release/*.mjs",
         "scripts/site/*.mjs",
         "scripts/install-e2e/cli-trace.cjs",
+        "scripts/tailnet-helper/*.mjs",
+        "scripts/tailnet-test/*.mjs",
         "scripts/blog/*.{mjs,ts}",
         "bench/*.ts",
         "evals/universes/*/_build/*.mjs",
@@ -47,6 +49,7 @@
         "src/workers/*.ts",
         "src/icon-rasterize-worker.ts",
         "src/transcribe/whisper-worker.ts",
+        "src/recordings/voices/voice-worker.ts",
         "src/indexer/usearch-validate-subprocess.ts",
         "src/**/*.test.ts",
         "src/search/bench-*.ts",
@@ -59,7 +62,8 @@
         "portal/vendor/*.js",
         "scripts/*.mjs"
       ],
-      "project": ["src/**/*.ts", "portal/js/**/*.js", "portal/vendor/**/*.js"]
+      "project": ["src/**/*.ts", "portal/js/**/*.js", "portal/vendor/**/*.js"],
+      "ignoreDependencies": ["snowball-stemmers"]
     },
     "packages/collector": {
       "entry": [
@@ -72,6 +76,8 @@
       ],
       "ignoreDependencies": [
         "@omnesis/provider-activity-segments-synth",
+        "@omnesis/provider-antigravity",
+        "@omnesis/provider-antigravity-synth",
         "@omnesis/provider-claude-code-synth",
         "@omnesis/provider-codex-synth",
         "@omnesis/provider-hermes-synth",
@@ -107,6 +113,7 @@
         "@omnesis/provider-granola-synth",
         "@omnesis/provider-health-connect-synth",
         "@omnesis/provider-hermes",
+        "@omnesis/provider-kondo",
         "@omnesis/provider-immich",
         "@omnesis/provider-immich-synth",
         "@omnesis/provider-imap",
@@ -118,6 +125,7 @@
         "@omnesis/provider-notion-synth",
         "@omnesis/provider-obsidian",
         "@omnesis/provider-obsidian-synth",
+        "@omnesis/provider-omatel",
         "@omnesis/provider-openclaw",
         "@omnesis/provider-outlook",
         "@omnesis/provider-outlook-synth",
@@ -126,6 +134,7 @@
         "@omnesis/provider-pi",
         "@omnesis/provider-plaid",
         "@omnesis/provider-plaid-synth",
+        "@omnesis/provider-plaud",
         "@omnesis/provider-screen-time",
         "@omnesis/provider-screen-time-synth",
         "@omnesis/provider-strava",
@@ -172,15 +181,26 @@
         "src/chrome/popup.ts",
         "src/chrome/notes.ts",
         "src/chrome/content.ts",
+        "src/safari/background-entry.ts",
+        "src/safari/content.ts",
+        "src/safari/popup.ts",
         "src/**/*.test.ts"
       ]
+    },
+    "packages/platform": {
+      "entry": ["src/**/*.test.ts"]
     }
   },
   "ignore": [
     "website/**",
     ".claude/**",
     "integrations/**",
-    "extension/scripts/test-manifest.d.mts"
+    "extension/scripts/test-manifest.d.mts",
+    "extension/scripts/build-safari.d.mts",
+    "ios/Sources/OmnesisSafariExtension/Resources/background.js",
+    "ios/Sources/OmnesisSafariExtension/Resources/content.js",
+    "ios/Sources/OmnesisSafariExtension/Resources/popup.js",
+    "scripts/lib/check-process.d.mts"
   ],
   "rules": {
     "files": "error",

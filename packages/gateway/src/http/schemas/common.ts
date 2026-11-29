@@ -69,6 +69,10 @@ export const deviceCapabilitySchema = z
     replicaVersionPolicies: z.record(sourceTypeSchema, z.literal("source-updated-at")).optional(),
     syncLease: z.boolean().optional(),
     deviceDoctor: z.literal(true).optional(),
+    // The client can show and decide sign-in pairing requests.
+    pairingNotifications: z.boolean().optional(),
+    // The client can show and decide Tailscale join requests.
+    tailscaleJoinNotifications: z.boolean().optional(),
     pushAppId: z.string().trim().min(1).max(255).optional(),
     // Lenient on purpose: a mode a newer client reports must not fail its
     // hello or pairing; `deviceTlsTrustMode` narrows it when read.

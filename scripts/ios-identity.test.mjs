@@ -75,6 +75,7 @@ describe("iOS build identities", () => {
       "OmnesisDemo",
       "OmnesisNotificationService",
       "OmnesisWidgets",
+      "OmnesisSafariExtension",
       "OmnesisWatch",
       "OmnesisWatchWidgets",
       "OmnesisDemoWatch",
@@ -88,6 +89,7 @@ describe("iOS build identities", () => {
       OmnesisDemo: `${base}.demo`,
       OmnesisNotificationService: `${base}.notification-service`,
       OmnesisWidgets: `${base}.widgets`,
+      OmnesisSafariExtension: `${base}.safari-extension`,
       OmnesisWatch: `${base}.watchkitapp`,
       OmnesisWatchWidgets: `${base}.watchkitapp.widgets`,
       OmnesisDemoWatch: `${base}.demo.watchkitapp`,
@@ -115,22 +117,34 @@ describe("iOS build identities", () => {
   });
 
   it.each(["dev.omnesis.ios", "com.example.myomnesis"])(
-    "isolates notification and task-widget Keychain groups for %s",
+    "isolates notification, task-widget and web-capture Keychain groups for %s",
     (base) => {
       const shared = `${base}.notifications`;
       const widgetShared = `${base}.task-widgets`;
+      const safariShared = `${base}.safari`;
       const production = read("ios/Omnesis.entitlements");
       const demo = read("ios/Omnesis-Demo.entitlements");
       const service = read("ios/OmnesisNotificationService.entitlements");
       const widgets = read("ios/OmnesisWidgets.entitlements");
+      const safari = read("ios/OmnesisSafariExtension.entitlements");
       const group = (xml) =>
         [...xml.matchAll(/<string>\$\(AppIdentifierPrefix\)([^<]+)<\/string>/g)].map((match) =>
           expanded(match[1], base),
         );
-      expect(group(production)).toEqual([base, shared, widgetShared]);
+      expect(group(production)).toEqual([base, shared, widgetShared, safariShared]);
       expect(group(demo)).toEqual([`${base}.demo`]);
       expect(group(service)).toEqual([shared]);
       expect(group(widgets)).toEqual([widgetShared]);
+      expect(group(safari)).toEqual([safariShared]);
+      expect(targetSetting("OmnesisSafariExtension", "CODE_SIGN_ENTITLEMENTS")).toBe(
+        "OmnesisSafariExtension.entitlements",
+      );
+      for (const path of ["ios/Info.plist", "ios/Sources/OmnesisSafariExtension/Info.plist"]) {
+        expect(expanded(plistValue(path, "OmnesisSafariAccessGroup"), base)).toBe(
+          `$(AppIdentifierPrefix)${safariShared}`,
+        );
+      }
+      expect(read("ios/Info-Demo.plist")).not.toContain("OmnesisSafariAccessGroup");
       expect(targetSetting("OmnesisWidgets", "CODE_SIGN_ENTITLEMENTS")).toBe(
         "OmnesisWidgets.entitlements",
       );
@@ -163,6 +177,26 @@ describe("iOS build identities", () => {
     );
     expect(plistValue("ios/Omnesis-Demo.entitlements", "aps-environment")).toBe(
       "$(OMNESIS_APNS_ENVIRONMENT)",
+    );
+  });
+
+  // Passkey sign-in to the cloud account needs the relay's domain as a web
+  // credentials domain, so every distribution profile of the two phone apps
+  // must carry the Associated Domains capability.
+  it("gives both phone apps the passkey domain and an Associated Domains profile", () => {
+    for (const path of ["ios/Omnesis.entitlements", "ios/Omnesis-Demo.entitlements"]) {
+      expect(read(path)).toMatch(
+        /<key>com\.apple\.developer\.associated-domains<\/key>\s*<array>\s*<string>webcredentials:\$\(OMNESIS_CLOUD_RELAY_RP_ID\)<\/string>\s*<\/array>/,
+      );
+    }
+    expect(read("ios/Config.xcconfig")).toMatch(
+      /^OMNESIS_CLOUD_RELAY_RP_ID = relay\.omnesis\.app$/m,
+    );
+    expect(spec.targets.Omnesis.settings.configs.Release.PROVISIONING_PROFILE_SPECIFIER).toBe(
+      "Omnesis Cloud App Store",
+    );
+    expect(spec.targets.OmnesisDemo.settings.configs.Release.PROVISIONING_PROFILE_SPECIFIER).toBe(
+      "Omnesis Cloud Demo App Store",
     );
   });
 
@@ -537,20 +571,61 @@ describe("hosted iOS simulator preparation", () => {
     }
     // A booted phone can be missing from Xcode's destinations for a while;
     // xcodebuild then exits 70 before compiling anything.
-    const steps = workflow.jobs["build-and-test"].steps;
-    const discover = steps.findIndex((step) =>
+    const buildSteps = workflow.jobs["build-and-test"].steps;
+    const discover = buildSteps.findIndex((step) =>
       step.run?.includes("scripts/ci/wait-ios-destination.mjs"),
     );
     expect(discover).toBeGreaterThan(
-      steps.findIndex((step) => step.run?.includes("scripts/ci/resolve-ios-packages.sh")),
+      buildSteps.findIndex((step) => step.run?.includes("scripts/ci/resolve-ios-packages.sh")),
     );
-    expect(discover).toBeLessThan(steps.findIndex((step) => step.name?.startsWith("lane [")));
-    expect(steps[discover].run).toContain('"$IOS_DESTINATION"');
-    const journeys = parse(read(".github/workflows/mobile-journeys.yml")).jobs.ios.steps;
+    expect(discover).toBeLessThan(buildSteps.findIndex((step) => step.name === "lane [ios-build]"));
+    expect(buildSteps[discover].run).toContain('"$IOS_DESTINATION"');
+    const mobile = parse(read(".github/workflows/mobile-journeys.yml")).jobs;
+    const journeys = mobile.ios.steps;
     expect(journeys.find((step) => step.name === "Prepare iPhone simulator").run).toContain(
       "OMNESIS_JOURNEY_IOS_UDID=$udid",
     );
     expect(read("scripts/run-mobile-journeys.sh")).toContain('udid="$OMNESIS_JOURNEY_IOS_UDID"');
+    // The cloud pairing interaction tests need no gateway: they run in a job
+    // of their own, beside the journeys, under the same conditions.
+    expect(journeys.map((step) => step.name)).not.toContain(
+      "lane [ios-cloud-pairing-interactions]",
+    );
+    const cloud = mobile["ios-cloud-pairing"];
+    expect(cloud.if).toBe(mobile.ios.if);
+    expect(cloud.needs).toBe(mobile.ios.needs);
+    expect(cloud["runs-on"]).toBe(mobile.ios["runs-on"]);
+    const steps = cloud.steps;
+    const index = (name) => steps.findIndex((step) => step.name === name);
+    expect(steps[index("Prepare iPhone simulator")].run).toContain("OMNESIS_IOS_UDID=$udid");
+    const generate = steps[index("Generate the project and resolve its packages")];
+    expect(generate.run).toContain("xcodegen generate");
+    expect(generate.run).toContain("scripts/ci/resolve-ios-packages.sh OmnesisDemoUITests");
+    const lane = index("lane [ios-cloud-pairing-interactions]");
+    expect(lane).toBeGreaterThan(index("Generate the project and resolve its packages"));
+    expect(lane).toBeGreaterThan(index("Prepare iPhone simulator"));
+    const interactions = steps[lane];
+    expect(interactions.run).toContain("-scheme OmnesisDemoUITests");
+    expect(interactions.run).toContain(
+      "-only-testing:OmnesisDemoUITests/CloudPairingInteractionUITests",
+    );
+    expect(interactions.run).toContain("platform=iOS Simulator,id=$OMNESIS_IOS_UDID");
+    expect(interactions.run).toContain("-disableAutomaticPackageResolution");
+    expect(interactions.run).toContain("-enableCodeCoverage YES");
+    expect(interactions.run).toContain("${{ runner.temp }}/cloud-pairing/cloud-pairing.xcresult");
+    // The step's status is xcodebuild's, through the wrapper that retries
+    // only a UI test runner that never initialized.
+    expect(interactions.run).toMatch(
+      /^\s*node scripts\/ci\/xcodebuild-ui-tests\.mjs \\\n\s*--log "\$\{\{ runner\.temp \}\}\/cloud-pairing\/cloud-pairing-xcodebuild\.log" -- \\\n\s*test \\$/m,
+    );
+    expect(interactions.run).not.toContain("| tee");
+    const upload = steps[index("Upload cloud pairing artifacts")];
+    expect(upload.if).toBe("failure() || cancelled()");
+    expect(upload.with).toMatchObject({
+      name: "ios-cloud-pairing",
+      path: "${{ runner.temp }}/cloud-pairing/",
+    });
+    expect(index("Upload cloud pairing artifacts")).toBeGreaterThan(lane);
   });
 });
 
@@ -680,6 +755,31 @@ describe("Xcode simulator destination discovery", () => {
     expect(elapsed).toBe(45000);
   });
 
+  it("kills a hung discovery probe and tries again within the default budget", () => {
+    let elapsed = 0;
+    const timeouts = [];
+    waitForIOSDestination({
+      destination: "platform=iOS Simulator,id=00000000-0000-0000-0000-000000000000",
+      now: () => elapsed,
+      wait: () => {},
+      log: () => {},
+      run: (_command, _args, timeout) => {
+        timeouts.push(timeout);
+        if (timeouts.length === 1) {
+          elapsed += timeout;
+          throw new Error("spawnSync xcodebuild ETIMEDOUT");
+        }
+        elapsed += 160_000;
+        return [
+          "Available destinations for the scheme:",
+          "{ platform:iOS Simulator, id:00000000-0000-0000-0000-000000000000, OS:26.0, name:iPhone 17 }",
+        ].join("\n");
+      },
+    });
+    expect(timeouts).toEqual([300_000, 300_000]);
+    expect(elapsed).toBe(460_000);
+  });
+
   it("bounds a slow discovery probe by the remaining wall budget and includes diagnostics", () => {
     let elapsed = 0;
     const check = discovery([], {
@@ -702,31 +802,34 @@ describe("Xcode simulator destination discovery", () => {
   });
 });
 
-it("reads eligible Xcode destinations emitted on stderr by a successful command", () => {
-  const fixture = mkdtempSync(join(tmpdir(), "ios-destination-output-"));
-  try {
-    const command = join(fixture, "xcodebuild");
-    const udid = "00000000-0000-0000-0000-000000000017";
-    writeFileSync(
-      command,
-      `#!/usr/bin/env bash\ncat >&2 <<'DESTINATIONS'\nAvailable destinations for the "Omnesis" scheme:\n{ platform:macOS, arch:arm64, variant:Designed for [iPad,iPhone], id:mac, name:local }\n{ platform:iOS Simulator, id:${udid}, OS:26.5, name:iPhone 17 }\nDESTINATIONS\n`,
-    );
-    chmodSync(command, 0o755);
-    const result = spawnSync(
-      process.execPath,
-      [join(root, "scripts/ci/wait-ios-destination.mjs"), `platform=iOS Simulator,id=${udid}`],
-      {
-        env: { ...process.env, PATH: `${fixture}:${process.env.PATH}` },
-        encoding: "utf8",
-        timeout: 5000,
-      },
-    );
-    expect(result.status, result.stderr).toBe(0);
-    expect(result.stderr).toContain("Xcode destination ready");
-  } finally {
-    rmSync(fixture, { recursive: true, force: true });
-  }
-});
+it.skipIf(process.platform === "win32")(
+  "reads eligible Xcode destinations emitted on stderr by a successful command",
+  () => {
+    const fixture = mkdtempSync(join(tmpdir(), "ios-destination-output-"));
+    try {
+      const command = join(fixture, "xcodebuild");
+      const udid = "00000000-0000-0000-0000-000000000017";
+      writeFileSync(
+        command,
+        `#!/usr/bin/env bash\ncat >&2 <<'DESTINATIONS'\nAvailable destinations for the "Omnesis" scheme:\n{ platform:macOS, arch:arm64, variant:Designed for [iPad,iPhone], id:mac, name:local }\n{ platform:iOS Simulator, id:${udid}, OS:26.5, name:iPhone 17 }\nDESTINATIONS\n`,
+      );
+      chmodSync(command, 0o755);
+      const result = spawnSync(
+        process.execPath,
+        [join(root, "scripts/ci/wait-ios-destination.mjs"), `platform=iOS Simulator,id=${udid}`],
+        {
+          env: { ...process.env, PATH: `${fixture}:${process.env.PATH}` },
+          encoding: "utf8",
+          timeout: 5000,
+        },
+      );
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stderr).toContain("Xcode destination ready");
+    } finally {
+      rmSync(fixture, { recursive: true, force: true });
+    }
+  },
+);
 
 describe("latest iOS destination discovery", () => {
   const udid = "00000000-0000-0000-0000-000000000017";
@@ -777,16 +880,21 @@ describe("latest iOS destination discovery", () => {
   });
 });
 
-// Run the actual wrapper without Xcode or a gateway. Child stubs record whether
-// readiness failure cleans up and preserves evidence, and how the run is started.
-describe("iOS live gateway startup", () => {
-  function runWrapper({
-    destination,
-    simulatorFails = false,
-    discoveryFails = false,
-    gatewayStarts = false,
-    xcodebuildExits = [],
-  } = {}) {
+// Run the actual wrapper without Xcode or a gateway. Child stubs record the
+// order of each step, so startup and test-run failures show what ran and what
+// was cleaned up.
+// These wrappers run the macOS Xcode/iOS lane; identity and planning checks above remain portable.
+describe.skipIf(process.platform === "win32")("iOS live gateway wrapper", () => {
+  const LOST =
+    "xcodebuild: error: Unable to find a device matching the provided destination specifier:";
+
+  /**
+   * `xcodebuild` lists one outcome per `xcodebuild test` call: `lost` refuses
+   * the destination as Xcode does (exit 70, result bundle already created),
+   * `failed` is a test failure (exit 65) and `passed` succeeds. Without it the
+   * gateway fails to start. `discoveryFailsAt` makes that readiness wait fail.
+   */
+  function runWrapper({ destination, simulatorFails = false, discoveryFailsAt, xcodebuild } = {}) {
     const fixture = mkdtempSync(join(tmpdir(), "ios-e2e-startup-"));
     try {
       const scripts = join(fixture, "scripts");
@@ -807,7 +915,10 @@ describe("iOS live gateway startup", () => {
         `
         if [[ "$1" == */wait-ios-destination.mjs ]]; then
           echo "discover:$2" >> "$TEST_CALLS"
-          ${discoveryFails ? "exit 71" : "exit 0"}
+          if [[ "$(grep -c '^discover:' "$TEST_CALLS")" == "\${TEST_DISCOVERY_FAILS_AT:-}" ]]; then
+            exit 71
+          fi
+          exit 0
         fi
         if [[ "$1" == */verify-ios-e2e-results.mjs ]]; then
           echo "verify" >> "$TEST_CALLS"
@@ -826,34 +937,52 @@ describe("iOS live gateway startup", () => {
         if [[ "$1" == start ]]; then
           echo "\${OMNESIS_E2E_DISABLE_ICON_FETCH:-}:\${OMNESIS_E2E_DISABLE_RELEASE_CHECK:-}" > "$TEST_CALLS.network"
           mkdir -p "$OMNESIS_CONFIG_DIR/logs"
-          ${
-            gatewayStarts
-              ? 'echo "synthetic-token" > "$OMNESIS_CONFIG_DIR/token"; exit 0'
-              : `echo "synthetic startup diagnostic" > "$OMNESIS_CONFIG_DIR/logs/gateway.stdout.log"
+          echo "synthetic startup diagnostic" > "$OMNESIS_CONFIG_DIR/logs/gateway.stdout.log"
+          if [[ -n "\${TEST_XCODEBUILD:-}" ]]; then
+            echo "synthetic-token" > "$OMNESIS_CONFIG_DIR/token"
+            exit 0
+          fi
           echo "SYNTH_GATEWAY_NOT_READY" >&2
-          exit 23`
-          }
+          exit 23
         fi
       `,
       );
-      executable(join(bin, "curl"), `echo '{"items":[{}]}'`);
-      // Each xcodebuild run takes the next exit status; 70 is Xcode's
-      // pre-build "device not found" failure, any other is the run's own.
+      executable(join(bin, "curl"), `echo '{"items":[{"id":"person"}]}'`);
       executable(
         join(bin, "xcodebuild"),
         `
-        count=$(( $(cat "$TEST_CALLS.xcodebuild" 2>/dev/null || echo 0) + 1 ))
-        echo "$count" > "$TEST_CALLS.xcodebuild"
-        echo "xcodebuild:$1" >> "$TEST_CALLS"
-        exits=(${xcodebuildExits.join(" ")} 0)
-        status="\${exits[count - 1]:-0}"
-        if [[ "$status" == 70 ]]; then
-          echo "xcodebuild: error: Unable to find a device matching the provided destination specifier:" >&2
+        [[ "$1" == test ]]
+        while [[ "$1" != -resultBundlePath ]]; do shift; done
+        bundle="$2"
+        attempt="$(( $(grep -c '^test:' "$TEST_CALLS" || true) + 1 ))"
+        outcome="$(cut -d, -f"$attempt" <<<"$TEST_XCODEBUILD")"
+        echo "test:$outcome" >> "$TEST_CALLS"
+        if [[ -e "$bundle" ]]; then
+          echo "xcodebuild: error: Existing file at -resultBundlePath" >&2
+          exit 64
         fi
-        exit "$status"
+        mkdir "$bundle"
+        case "$outcome" in
+          lost)
+            echo "${LOST}" >&2
+            echo '  Available destinations for the "Omnesis" scheme:' >&2
+            exit 70 ;;
+          failed)
+            echo "** TEST FAILED **"
+            exit 65 ;;
+          passed)
+            echo "** TEST SUCCEEDED **" ;;
+        esac
       `,
       );
-      executable(join(bin, "xcrun"), 'echo "results:$1" >> "$TEST_CALLS"; echo "{}"');
+      executable(
+        join(bin, "xcrun"),
+        `
+        [[ "$1 $2" == "xcresulttool get" ]]
+        echo "results" >> "$TEST_CALLS"
+        echo '{"testNodes":[]}'
+      `,
+      );
       const env = {
         ...process.env,
         PATH: `${bin}:${process.env.PATH}`,
@@ -864,21 +993,22 @@ describe("iOS live gateway startup", () => {
       delete env.OMNESIS_E2E_DEST;
       delete env.OMNESIS_E2E_DISABLE_ICON_FETCH;
       delete env.OMNESIS_E2E_DISABLE_RELEASE_CHECK;
+      delete env.TEST_XCODEBUILD;
+      delete env.TEST_DISCOVERY_FAILS_AT;
       if (destination) env.OMNESIS_E2E_DEST = destination;
+      if (xcodebuild) env.TEST_XCODEBUILD = xcodebuild.join(",");
+      if (discoveryFailsAt) env.TEST_DISCOVERY_FAILS_AT = String(discoveryFailsAt);
       const result = spawnSync("bash", [join(scripts, "run-ios-e2e.sh")], {
         env,
         encoding: "utf8",
         timeout: 10_000,
       });
+      const started = !simulatorFails && discoveryFailsAt !== 1;
       return {
         ...result,
         calls: readFileSync(calls, "utf8").trim().split("\n"),
-        gatewayNetworkFlags:
-          simulatorFails || discoveryFails ? undefined : readFileSync(`${calls}.network`, "utf8"),
-        log:
-          simulatorFails || discoveryFails || gatewayStarts
-            ? undefined
-            : readFileSync(join(config, "logs/gateway.stdout.log"), "utf8"),
+        gatewayNetworkFlags: started ? readFileSync(`${calls}.network`, "utf8") : undefined,
+        log: started ? readFileSync(join(config, "logs/gateway.stdout.log"), "utf8") : undefined,
       };
     } finally {
       rmSync(fixture, { recursive: true, force: true });
@@ -927,7 +1057,7 @@ describe("iOS live gateway startup", () => {
   });
 
   it("does not spawn a gateway when Xcode cannot discover the prepared phone", () => {
-    const result = runWrapper({ discoveryFails: true });
+    const result = runWrapper({ discoveryFailsAt: 1 });
     expect(result.status).toBe(71);
     expect(result.calls.map((call) => call.split(":")[0])).toEqual([
       "prepare",
@@ -937,58 +1067,60 @@ describe("iOS live gateway startup", () => {
     ]);
   });
 
-  const started = [
+  const discovered = "discover:platform=iOS Simulator,id=00000000-0000-0000-0000-000000000017";
+  const beforeTests = [
+    expect.stringMatching(/^prepare:/),
     "project",
     "packages",
-    "discover:platform=iOS Simulator,id=00000000-0000-0000-0000-000000000019",
+    discovered,
     "start:300",
   ];
-  const destination = "platform=iOS Simulator,id=00000000-0000-0000-0000-000000000019";
 
-  it("checks Xcode still lists the phone after the gateway boots", () => {
-    const result = runWrapper({ destination, gatewayStarts: true });
-    expect(result.status).toBe(0);
+  it("runs the live tests once and verifies their results", () => {
+    const result = runWrapper({ xcodebuild: ["passed"] });
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.calls).toEqual([...beforeTests, "test:passed", "results", "verify", "stop:300"]);
+    expect(result.stdout).toContain("** TEST SUCCEEDED **");
+  });
+
+  it("waits again and retries once when Xcode loses the destination before building", () => {
+    const result = runWrapper({ xcodebuild: ["lost", "passed"] });
+    expect(result.status, result.stderr).toBe(0);
     expect(result.calls).toEqual([
-      ...started,
-      `discover:${destination}`,
-      "xcodebuild:test",
-      "results:xcresulttool",
+      ...beforeTests,
+      "test:lost",
+      discovered,
+      "test:passed",
+      "results",
       "verify",
       "stop:300",
     ]);
+    expect(result.stdout).toContain("Unable to find a device matching");
+    expect(result.stderr).toContain("retrying once");
   });
 
-  it("waits and starts once more when Xcode loses the phone before building", () => {
-    const result = runWrapper({ destination, gatewayStarts: true, xcodebuildExits: [70] });
-    expect(result.status).toBe(0);
-    expect(result.calls).toEqual([
-      ...started,
-      `discover:${destination}`,
-      "xcodebuild:test",
-      `discover:${destination}`,
-      "xcodebuild:test",
-      "results:xcresulttool",
-      "verify",
-      "stop:300",
-    ]);
-  });
-
-  it("starts at most twice when Xcode keeps losing the phone", () => {
-    const result = runWrapper({ destination, gatewayStarts: true, xcodebuildExits: [70, 70] });
+  it("fails when Xcode loses the destination a second time", () => {
+    const result = runWrapper({ xcodebuild: ["lost", "lost", "passed"] });
     expect(result.status).toBe(70);
-    expect(result.calls.filter((call) => call === "xcodebuild:test")).toHaveLength(2);
-    expect(result.calls.at(-1)).toBe("stop:300");
-  });
-
-  it("never reruns failing tests", () => {
-    const result = runWrapper({ destination, gatewayStarts: true, xcodebuildExits: [65] });
-    expect(result.status).toBe(65);
     expect(result.calls).toEqual([
-      ...started,
-      `discover:${destination}`,
-      "xcodebuild:test",
+      ...beforeTests,
+      "test:lost",
+      discovered,
+      "test:lost",
       "stop:300",
     ]);
+  });
+
+  it("does not retry a test failure", () => {
+    const result = runWrapper({ xcodebuild: ["failed", "passed"] });
+    expect(result.status).toBe(65);
+    expect(result.calls).toEqual([...beforeTests, "test:failed", "stop:300"]);
+  });
+
+  it("fails without a second test run when the destination does not come back", () => {
+    const result = runWrapper({ xcodebuild: ["lost", "passed"], discoveryFailsAt: 2 });
+    expect(result.status).toBe(71);
+    expect(result.calls).toEqual([...beforeTests, "test:lost", discovered, "stop:300"]);
   });
 
   it("allows a cold macOS boot and uploads only failure logs after the live lane", () => {
@@ -1003,4 +1135,209 @@ describe("iOS live gateway startup", () => {
     expect(upload.with.path).toBe("${{ env.OMNESIS_CONFIG_DIR }}/logs/*.log");
     expect(upload.with["retention-days"]).toBe(7);
   });
+});
+
+/** Run the real wrapper through fixture setup, stopping at the mocked Xcode launch. */
+function bootstrap(failedFeature = "") {
+  const fixture = mkdtempSync(join(tmpdir(), "ios-lab-fixture-"));
+  try {
+    const scripts = join(fixture, "scripts");
+    const bin = join(fixture, "bin");
+    const calls = join(fixture, "calls");
+    const handoff = join(fixture, "simulator-handoff.json");
+    mkdirSync(join(scripts, "ci"), { recursive: true });
+    mkdirSync(join(fixture, "ios"));
+    mkdirSync(bin);
+    const wrapper = readFileSync(join(root, "scripts/run-ios-e2e.sh"), "utf8");
+    // Relocate the simulator's fixed handoff only in this stubbed copy, so
+    // parallel tests cannot touch a real native lane's /tmp configuration.
+    const fixedHandoff = "CONFIG_FILE=/tmp/omnesis-ios-e2e-config.json";
+    if (!wrapper.includes(fixedHandoff)) throw new Error("Update the fixture handoff isolation");
+    writeFileSync(
+      join(scripts, "run-ios-e2e.sh"),
+      wrapper.replace(fixedHandoff, 'CONFIG_FILE="$TEST_HANDOFF"'),
+    );
+    function executable(path, source) {
+      writeFileSync(path, `#!/usr/bin/env bash\nset -eu\n${source}`);
+      chmodSync(path, 0o755);
+    }
+    executable(join(bin, "node"), 'echo "discovery" >> "$TEST_CALLS"');
+    executable(join(bin, "xcodegen"), 'echo "project" >> "$TEST_CALLS"');
+    executable(join(scripts, "ci/resolve-ios-packages.sh"), 'echo "packages" >> "$TEST_CALLS"');
+    executable(
+      join(scripts, "synth-gateway.sh"),
+      `
+      if [[ "$1" == start ]]; then
+        echo "start:experimental=$OMNESIS_EXPERIMENTAL" >> "$TEST_CALLS"
+        mkdir -p "$OMNESIS_CONFIG_DIR/logs" "$OMNESIS_CONFIG_DIR/tls"
+        echo fixture-token > "$OMNESIS_CONFIG_DIR/token"
+        echo fixture-certificate > "$OMNESIS_CONFIG_DIR/tls/cert.pem"
+      else
+        echo stop >> "$TEST_CALLS"
+      fi
+    `,
+    );
+    executable(
+      join(bin, "curl"),
+      `
+      route=""
+      for argument in "$@"; do
+        if [[ "$argument" == https://localhost:17601/* ]]; then route="$argument"; fi
+      done
+      if [[ "$route" == */admin/lab/* ]]; then
+        feature="\${route##*/}"
+        [[ "$*" == *"--cacert $OMNESIS_CONFIG_DIR/tls/cert.pem"* ]]
+        [[ "$*" == *"Authorization: Bearer fixture-token"* ]]
+        [[ "$*" == *'-X PUT --data {"enabled":true}'* ]]
+        echo "lab:$feature" >> "$TEST_CALLS"
+        if [[ "$feature" == "$TEST_FAILED_FEATURE" ]]; then exit 22; fi
+        echo '{}'
+      elif [[ "$route" == */people/search* ]]; then
+        echo people >> "$TEST_CALLS"
+        echo '{"items":[{"id":"person_example"}]}'
+      else
+        echo unexpected-route >&2
+        exit 77
+      fi
+    `,
+    );
+    executable(join(bin, "xcodebuild"), 'echo xcodebuild >> "$TEST_CALLS"; exit 59');
+    const result = spawnSync("bash", [join(scripts, "run-ios-e2e.sh")], {
+      env: {
+        ...process.env,
+        PATH: `${bin}:${process.env.PATH}`,
+        OMNESIS_CONFIG_DIR: join(fixture, "config"),
+        OMNESIS_GATEWAY_PORT: "17601",
+        OMNESIS_E2E_DEST: "platform=iOS Simulator,name=Fixture phone",
+        OMNESIS_EXPERIMENTAL: "0",
+        TEST_CALLS: calls,
+        TEST_HANDOFF: handoff,
+        TEST_FAILED_FEATURE: failedFeature,
+      },
+      encoding: "utf8",
+      timeout: 10_000,
+    });
+    return { ...result, calls: readFileSync(calls, "utf8").trim().split("\n") };
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
+}
+
+describe.skipIf(process.platform === "win32")("iOS live gateway Lab fixture", () => {
+  it("opts into Tasks and Watches before launching native tests, keeping Brain off", () => {
+    const result = bootstrap();
+    expect(result.status, result.stderr).toBe(59);
+    expect(result.calls).toEqual([
+      "project",
+      "packages",
+      "discovery",
+      "start:experimental=1",
+      "lab:tasks",
+      "lab:watches",
+      "people",
+      "xcodebuild",
+      "stop",
+    ]);
+  });
+
+  it.each(["tasks", "watches"])(
+    "fails before Xcode and cleans up when %s opt-in fails",
+    (feature) => {
+      const result = bootstrap(feature);
+      expect(result.status, result.stderr).toBe(22);
+      expect(result.calls).toContain(`lab:${feature}`);
+      expect(result.calls).not.toContain("xcodebuild");
+      expect(result.calls.at(-1)).toBe("stop");
+    },
+  );
+});
+
+const processedIdentityBase = "com.example.myomnesis";
+const processedIdentityFixture = `
+import plistlib, sys
+from pathlib import Path
+products, source, base, change = sys.argv[1:]
+with Path(source).open("rb") as stream:
+    identifiers = plistlib.load(stream)["BGTaskSchedulerPermittedIdentifiers"]
+identifiers = [value.replace("$(PRODUCT_BUNDLE_IDENTIFIER)", base) for value in identifiers]
+if change == "missing":
+    identifiers.pop()
+elif change == "extra":
+    identifiers.append(f"{base}.unexpected")
+
+def write(relative, info):
+    bundle = Path(products) / "Omnesis.app" / relative
+    bundle.mkdir(parents=True, exist_ok=True)
+    with (bundle / "Info.plist").open("wb") as stream:
+        plistlib.dump(info, stream)
+
+group = f"EXAMPLETEAM.{base}.notifications"
+safari_group = f"EXAMPLETEAM.{base}.safari"
+write("", {
+    "CFBundleIdentifier": base,
+    "BGTaskSchedulerPermittedIdentifiers": identifiers,
+    "OmnesisKeychainAccessGroup": group,
+    "OmnesisSafariAccessGroup": safari_group,
+    "NSLocalNetworkUsageDescription": "Connect to a fictional gateway.",
+    "OmnesisGoogleClientID": "fixture.apps.googleusercontent.com",
+    "CFBundleURLTypes": [{"CFBundleURLSchemes": ["omnesis", "com.googleusercontent.apps.fixture"]}],
+    "OmnesisCloudRelayURL": "https://relay.example.com",
+})
+for name, suffix in [("OmnesisNotificationService", "notification-service"), ("OmnesisWidgets", "widgets")]:
+    write(f"PlugIns/{name}.appex", {
+        "CFBundleIdentifier": f"{base}.{suffix}",
+        "OmnesisKeychainAccessGroup": group,
+        "NSLocalNetworkUsageDescription": "Connect to a fictional gateway.",
+    })
+write("PlugIns/OmnesisSafariExtension.appex", {
+    "CFBundleIdentifier": f"{base}.safari-extension",
+    "OmnesisSafariAccessGroup": safari_group,
+    "NSLocalNetworkUsageDescription": "Connect to a fictional gateway.",
+})
+(Path(products) / "Omnesis.app/PlugIns/OmnesisSafariExtension.appex/manifest.json").write_text("{}")
+write("Watch/OmnesisWatch.app", {
+    "CFBundleIdentifier": f"{base}.watchkitapp", "WKCompanionAppBundleIdentifier": base,
+})
+write("Watch/OmnesisWatch.app/PlugIns/OmnesisWatchWidgets.appex", {
+    "CFBundleIdentifier": f"{base}.watchkitapp.widgets",
+})
+`;
+
+describe.skipIf(process.platform === "win32")("processed iOS background-task identities", () => {
+  for (const source of ["Info.plist", "Info-Demo.plist"]) {
+    it.each(["unchanged", "missing", "extra"])(`${source}: %s task identifiers`, (change) => {
+      const products = mkdtempSync(join(tmpdir(), "omnesis-built-identities-"));
+      try {
+        const setup = spawnSync(
+          "python3",
+          [
+            "-c",
+            processedIdentityFixture,
+            products,
+            join(root, "ios", source),
+            processedIdentityBase,
+            change,
+          ],
+          { encoding: "utf8", timeout: 5000 },
+        );
+        expect(setup.status, setup.stderr).toBe(0);
+        const checked = spawnSync(
+          "python3",
+          [join(root, "ios/scripts/verify-built-identities.py"), products, processedIdentityBase],
+          { encoding: "utf8", timeout: 5000 },
+        );
+        if (change === "unchanged") {
+          expect(checked.status, checked.stderr).toBe(0);
+          expect(checked.stdout).toContain(
+            `Verified processed app, extension, widget and Watch identities for ${processedIdentityBase}`,
+          );
+        } else {
+          expect(checked.status).toBe(1);
+          expect(checked.stderr).toContain("app background task IDs: expected");
+        }
+      } finally {
+        rmSync(products, { recursive: true, force: true });
+      }
+    });
+  }
 });

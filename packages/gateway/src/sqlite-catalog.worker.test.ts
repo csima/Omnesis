@@ -11,8 +11,10 @@
 
 import { randomUUID } from "node:crypto";
 import { existsSync, unlinkSync } from "node:fs";
+import { join as fixtureJoin } from "node:path";
+import { tmpdir as fixtureTmpdir } from "node:os";
 import { afterEach, beforeEach, expect, it } from "vitest";
-import { createDatabase } from "./db.js";
+import { createFreshTestDatabase } from "./testing/fresh-database.js";
 import { Scheduler } from "./scheduler/scheduler.js";
 import { IoTaskRunner } from "./scheduler/runners/io.js";
 import { ioGateFromScheduler, type IoGate } from "./scheduler/io-ops.js";
@@ -28,8 +30,8 @@ let scheduler: Scheduler;
 let io: IoGate;
 
 beforeEach(async () => {
-  dbPath = `/tmp/omnesis-test-${randomUUID()}.db`;
-  db = createDatabase(dbPath) as unknown as Database.Database;
+  dbPath = fixtureJoin(fixtureTmpdir(), `omnesis-test-${randomUUID()}.db`);
+  db = createFreshTestDatabase(dbPath) as unknown as Database.Database;
   const insert = db.prepare(
     `INSERT INTO people (id, canonical_name, source, first_seen, last_seen, created_at, updated_at)
      VALUES (?, 'fixture person', 'fixture', ?, ?, ?, ?)`,

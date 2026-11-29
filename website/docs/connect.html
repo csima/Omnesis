@@ -687,10 +687,17 @@
         <p>
           Any client that speaks Streamable HTTP MCP and completes OAuth can connect to
           <code>/mcp</code>; clients that cannot do both are not supported. The client discovers the
-          gateway's OAuth metadata, signs in, and stores and refreshes its own tokens. Sign-in needs
-          <code>gateway.publicBaseUrl</code> set, as described below; only a client on the gateway's
-          own machine that connects over a loopback address can sign in without it. Where each
-          client runs decides which address it can use:
+          gateway's OAuth metadata, signs in, and stores and refreshes its own tokens. It signs in
+          at an address the gateway knows as its own, and where the client runs decides which one:
+          on the gateway's own computer, the plain loopback address (<a href="#this-computer"
+            >this computer</a
+          >); on another computer at home, the gateway's home-network addresses, once you allow it
+          (<a href="#home-network">home network</a>); anywhere else,
+          <code>gateway.publicBaseUrl</code>, the Omnesis relay, or a Tailscale address (<a
+            href="#mcp-address"
+            >choose the address</a
+          >). <a href="#connect-an-agent"><strong>Connect an agent</strong></a> in the portal asks
+          where the agent runs first and gives the address and the setup that go with it.
         </p>
         <table>
           <thead>
@@ -704,14 +711,20 @@
           <tbody>
             <tr>
               <td>Claude Code</td>
-              <td>your machine</td>
-              <td>a configured HTTPS address its machine can reach</td>
+              <td>your computer</td>
+              <td>
+                <code>http://localhost:7601/mcp</code> on the gateway's computer; elsewhere an HTTPS
+                address its computer can reach
+              </td>
               <td><a href="#claude-code">Claude Code</a></td>
             </tr>
             <tr>
               <td>Codex</td>
-              <td>your machine</td>
-              <td>a configured HTTPS address its machine can reach</td>
+              <td>your computer</td>
+              <td>
+                <code>http://localhost:7601/mcp</code> on the gateway's computer; elsewhere an HTTPS
+                address its computer can reach
+              </td>
               <td><a href="#codex">Codex</a></td>
             </tr>
             <tr>
@@ -733,48 +746,106 @@
               <td><a href="#chatgpt">ChatGPT</a></td>
             </tr>
             <tr>
+              <td>Grok bot</td>
+              <td>xAI's servers</td>
+              <td>a public HTTPS address</td>
+              <td><a href="#grok-bot">Grok bot</a></td>
+            </tr>
+            <tr>
+              <td>Muse</td>
+              <td>Meta's servers</td>
+              <td>a public HTTPS address</td>
+              <td><a href="#muse">Muse</a></td>
+            </tr>
+            <tr>
               <td>Antigravity CLI</td>
-              <td>your machine</td>
-              <td>a configured HTTPS address its machine can reach</td>
+              <td>your computer</td>
+              <td>
+                <code>http://localhost:7601/mcp</code> on the gateway's computer; elsewhere an HTTPS
+                address its computer can reach
+              </td>
               <td><a href="#antigravity">Antigravity</a></td>
             </tr>
             <tr>
               <td>OpenClaw, Hermes</td>
-              <td>your machine</td>
-              <td>a configured HTTPS address its machine can reach</td>
+              <td>your computer</td>
+              <td>an HTTPS address its computer can reach, on the gateway's computer too</td>
               <td><a href="#openclaw-hermes">OpenClaw and Hermes</a></td>
             </tr>
           </tbody>
         </table>
 
+        <h3 id="connect-an-agent">Connect an agent in the portal</h3>
+        <p>
+          <strong>Settings → Access → Connect an agent</strong> adds an agent in two steps. The
+          first asks <strong>Where does the agent run?</strong>, because that decides which address
+          it can use:
+        </p>
+        <ul>
+          <li>
+            <strong>On this computer</strong>, the one the gateway runs on: the plain address
+            <code>http://localhost:7601/mcp</code>, which needs no certificate (see
+            <a href="#this-computer">an agent on the gateway's computer</a>). While that address
+            does not answer, the dialog says why and gives the gateway's HTTPS loopback address
+            instead.
+          </li>
+          <li>
+            <strong>At home</strong>, another computer on the same network: the gateway's
+            home-network addresses, once agents there may sign in. Until then the dialog offers
+            <strong>Allow agents on my home network</strong>, with a short form of the points in
+            <a href="#home-network">an agent on your home network</a>.
+          </li>
+          <li>
+            <strong>Somewhere else</strong>, another network or a hosted app: the addresses away
+            from home, which are the Omnesis relay, a Tailscale address and your own domain, with a
+            choice between them when there are several. ChatGPT, the Claude apps and Grok bot are
+            offered only here, because they connect from their own servers, which cannot reach the
+            gateway's addresses at home.
+          </li>
+        </ul>
+        <p>
+          The dialog opens on <strong>Somewhere else</strong> when the gateway has an address away
+          from home, and on <strong>On this computer</strong> otherwise. Under the address, choose
+          your agent for its setup, with this gateway's values filled in; an agent that cannot use
+          the address is marked and says why. The second step is the
+          <strong>Authorization code</strong>. When the agent's sign-in opens in a browser already
+          signed in to the portal, you approve it there and skip this step. Otherwise the sign-in
+          page shows a short code: enter it here and press <strong>Review request</strong>, or enter
+          it on your phone (see <a href="#approving-a-connection">Approve the connection</a>).
+        </p>
+
         <h3 id="mcp-address">Choose the address</h3>
         <p>
           <code>gateway.publicBaseUrl</code> (or the <code>OMNESIS_PUBLIC_BASE_URL</code>
           environment variable) is the gateway's HTTPS address for MCP sign-in: the OAuth issuer
-          every client remembers, so pick it once and keep it. Until it is set,
-          <strong>Connect an agent</strong> offers a loopback address for agents running on the
-          gateway’s own machine; hosted clients and clients on other machines need a configured
-          address. This address can be private for local clients. A client on your machine, such as
-          Claude Code, Codex, OpenClaw or Hermes, can use this address or one listed in
+          every client remembers, so pick it once and keep it. A saved address takes effect at once,
+          with no restart; when the environment variable is set, it wins over the setting. This
+          address can be private for local clients. A client on your machine, such as Claude Code,
+          Codex, OpenClaw or Hermes, can use this address or one listed in
           <code>gateway.mcpResourceUrls</code>, as long as its machine can reach it.
         </p>
         <p>
+          Tailscale on the gateway's computer needs no setting: while it serves the gateway, its
+          MagicDNS name, with its port, is a sign-in address of its own, as listed in
+          <strong>Connect an agent</strong>. A client on the gateway's own machine can always sign
+          in at a loopback address such as <code>https://localhost:7600/mcp</code>, whatever else is
+          set; when no other address answers MCP, <strong>Connect an agent</strong> offers that one.
+        </p>
+        <p>
           Hosted connectors run on their provider's servers, so they can reach your gateway only at
-          an Internet-reachable HTTPS address, and that address must be
-          <code>gateway.publicBaseUrl</code> or one of the listed extras. A name that resolves only
-          inside your tailnet or your home network cannot serve them, and the request may fail
-          before the gateway sees it. <a href="#tailscale-funnel">Tailscale Funnel</a> publishes the
-          gateway's tailnet name without a domain of your own; a domain you own goes through
+          an Internet-reachable HTTPS address, and that address must be one of the addresses above.
+          A name that resolves only inside your tailnet or your home network cannot serve them, and
+          the request may fail before the gateway sees it.
+          <a href="#tailscale-funnel">Tailscale Funnel</a> publishes the gateway's tailnet name
+          without a domain of your own; a domain you own goes through
           <a href="setup#public-domain">From the Internet</a>.
         </p>
         <p>
           To accept sign-ins at more than one address, list each extra address as an exact
           <code>/mcp</code> URL in <code>gateway.mcpResourceUrls</code>, each on its own origin. The
           addresses share connections, but a token issued for one address is not valid at another.
-          Once <code>gateway.publicBaseUrl</code> is set, loopback is no longer accepted implicitly;
-          list it in <code>gateway.mcpResourceUrls</code> if a local client uses it. Keeping an old
-          address listed lets clients refresh while they move to the new one, though some clients
-          ask you to sign in again.
+          Keeping an old address listed lets clients refresh while they move to the new one, though
+          some clients ask you to sign in again.
         </p>
         <p>
           A reverse proxy in front of the gateway must forward the root-level
@@ -793,6 +864,148 @@
           Dynamic Client Registration authenticate as public clients or with a client secret.
         </p>
 
+        <h3 id="this-computer">An agent on the gateway's computer</h3>
+        <p>
+          An agent on the computer the gateway runs on connects at
+          <code>http://localhost:7601/mcp</code>: plain HTTP, which the MCP authorization rules
+          allow only on loopback, so there is no certificate to trust and every agent connects as
+          is. It is the gateway's port plus one, and it listens on <code>127.0.0.1</code> and
+          <code>::1</code> alone, so nothing off the computer can reach it. It serves only the MCP
+          endpoint and the sign-in routes an MCP client uses; the portal's pages redirect to the
+          gateway's HTTPS address. For Claude Code:
+        </p>
+        <div class="term">
+          <div class="term-bar"><span></span><span></span><span></span></div>
+          <div class="term-body">
+            <p>
+              <span class="t-prompt">❯</span>
+              <span class="t-cmd"
+                >claude mcp add --transport http --scope user omnesis
+                http://localhost:7601/mcp</span
+              >
+            </p>
+          </div>
+        </div>
+        <p>
+          <code>gateway.localMcp.port</code>, or the <code>OMNESIS_LOCAL_MCP_PORT</code> environment
+          variable, which wins over it, moves it, and <code>gateway.localMcp.enabled</code> turns it
+          off; both take effect on the next start. When another program holds the port, the gateway
+          still starts, and <strong>Settings → Connectivity</strong> says so with the setting to
+          change. A gateway in a container does not offer it, since the container's loopback is not
+          the computer's. Agents on the gateway's computer can always also sign in at its HTTPS
+          loopback address, such as <code>https://localhost:7600/mcp</code>, after
+          <a href="#trust-certificate">trusting its certificate</a>.
+        </p>
+
+        <h3 id="home-network">An agent on your home network</h3>
+        <p>
+          An agent on another computer on the same network, such as a laptop running Codex, can sign
+          in at the gateway's home-network addresses — its <code>.local</code> name and its local IP
+          addresses, at the gateway's port — once you allow it under
+          <strong>Settings → Connectivity → MCP server → Your home network</strong>, or from
+          <strong>Connect an agent</strong>. It is off until you turn it on, and your devices pair
+          over the home network whatever you choose. Where you turn it on, the portal lists these
+          points in short. Before you turn it on, know that:
+        </p>
+        <ul>
+          <li>
+            Anyone on your network can reach these addresses and the sign-in page. A connection
+            still needs your approval, in the portal or on a paired phone, as everywhere.
+          </li>
+          <li>
+            The agent's computer has to trust the gateway's certificate. For Claude Code with a
+            <a href="setup#certificates">mkcert certificate</a>, download it from
+            <strong>Connect an agent</strong> and point Claude Code at it. Claude Code cannot trust
+            the gateway's own self-signed certificate, and Codex is not offered a certificate step
+            for another computer: its setting may replace the authorities it already trusts. For
+            either, run the agent on the gateway's computer or reach the gateway from away.
+          </li>
+          <li>
+            Prefer the <code>.local</code> name where the agent's computer resolves it. An address
+            in numbers can change when your router hands out a new one; the <code>.local</code> name
+            stays the same.
+          </li>
+          <li>
+            Hosted apps such as ChatGPT, the Claude apps and Grok bot cannot use it: they connect
+            from their own servers, which cannot reach your home network. Give them an address away
+            from home instead.
+          </li>
+        </ul>
+        <p>
+          A home-network address signs agents in at itself: it is its own sign-in address, so a
+          token issued there is valid there only. Only a request that reaches the gateway straight
+          from a private network qualifies, never one through the relay, Tailscale or Funnel.
+          Turning it off again stops new sign-ins there, and the tokens agents received there stop
+          working. A home-network address already named in <code>gateway.publicBaseUrl</code> or
+          <code>gateway.mcpResourceUrls</code> keeps signing agents in exactly as configured,
+          whatever this choice.
+        </p>
+
+        <h3 id="mcp-per-address">MCP on each address</h3>
+        <p>
+          The MCP server answers at every address the gateway has, as far as that address reaches,
+          until you turn it off there; the home network is the one address that starts off.
+          <strong>Settings → Connectivity → MCP server</strong> sets it address by address, under
+          <strong>At home</strong> and <strong>Away from home</strong>. The summary's
+          <strong>MCP</strong> lines, <strong>This computer</strong>,
+          <strong>Your home network</strong> and <strong>Away from home</strong>, each open that
+          page.
+        </p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Address</th>
+                <th>Choices</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>This computer</td>
+                <td>
+                  None: agents there always connect (see
+                  <a href="#this-computer">an agent on the gateway's computer</a>)
+                </td>
+              </tr>
+              <tr>
+                <td>Your home network</td>
+                <td>
+                  <strong>Off</strong> or <strong>Agents may sign in</strong> (see
+                  <a href="#home-network">an agent on your home network</a>)
+                </td>
+              </tr>
+              <tr>
+                <td>This gateway's own Tailscale device, Tailscale on this computer</td>
+                <td>
+                  <strong>Off</strong>, <strong>Your Tailscale network</strong>, or
+                  <strong>Your Tailscale network and the Internet</strong>
+                </td>
+              </tr>
+              <tr>
+                <td>Omnesis relay, your own domain or reverse proxy</td>
+                <td><strong>On</strong> or <strong>Off</strong></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p>
+          <strong>Your Tailscale network and the Internet</strong> publishes the MCP server alone
+          through Tailscale Funnel, while the portal and your devices' connections stay on your
+          tailnet. Letting MCP answer further can ask for your passkey; narrowing it never does. A
+          port other than 443 is flagged, since some agents, such as ChatGPT, connect only there.
+          Away from home, an address where MCP is off returns <code>404</code> for the MCP endpoint
+          and the OAuth routes an MCP client signs in through, as a gateway without them would, and
+          its discovery documents stop listing it; the portal and your devices' own connections at
+          that address are unaffected. The one exception is an agent you already connected at that
+          address: while the access token it last received there is valid, its calls are told that
+          MCP is turned off for the address in the gateway's settings, so the agent can say why it
+          stopped working, and they still reach no tool. Renewing that token is one of the sign-in
+          routes, so once it expires the address looks absent to that agent too. Turning the address
+          back on lets the agent continue without signing in again. Agents on the gateway's computer
+          always reach the MCP server; agents on your home network do once you allow it (see
+          <a href="#home-network">home network</a>).
+        </p>
+
         <h3 id="tailscale-funnel">Publish the gateway with Tailscale Funnel</h3>
         <p>
           If the gateway already serves a
@@ -804,6 +1017,16 @@
           8443 and 10000, so the public address has no <code>:7600</code>; your own devices keep
           dialling port 7600 as before. Publish on 443: ChatGPT connects only on that port.
         </p>
+        <p>
+          The portal can do this for you. In <strong>Settings → Connectivity</strong>, open
+          <strong>Tailscale on this computer</strong> and press <strong>Set it up for me</strong>,
+          then choose <strong>Your Tailscale network and the Internet</strong> for it under
+          <strong>MCP server</strong>: the gateway runs <code>tailscale funnel</code> and answers
+          only MCP through it. Tick <strong>Also reachable from the Internet</strong> on the first
+          page to publish the portal and your devices' connections too. If the gateway may not
+          change Tailscale, it shows the command to run yourself. The steps below publish the whole
+          gateway by hand.
+        </p>
         <ol>
           <li>
             Allow Funnel for the tailnet. It needs MagicDNS and HTTPS certificates, as the Tailscale
@@ -812,21 +1035,20 @@
           </li>
           <li>
             On the gateway machine, publish port 443 and forward it to the gateway (on Linux, as
-            root or the machine's Tailscale operator). <code>https+insecure</code> is needed because
-            the gateway's certificate names the MagicDNS name, not <code>localhost</code>; that hop
-            never leaves the machine. <code>--bg</code> keeps Funnel running across restarts.
+            root or the machine's Tailscale operator). It replaces anything already served on port
+            443, so check <code>tailscale serve status</code> first. <code>https+insecure</code> is
+            needed because the gateway's certificate names the MagicDNS name, not
+            <code>localhost</code>; that hop never leaves the machine. <code>--bg</code> keeps
+            Funnel running across restarts. Every Funnel request reaches the gateway from the
+            Tailscale daemon on the same machine; the gateway takes the client's address from the
+            <code>X-Forwarded-For</code> header Tailscale sets, so its rate limits apply to each
+            Internet client.
           </li>
           <li>
-            Add <code>OMNESIS_TRUST_PROXY=true</code> to <code>~/.config/omnesis/.env</code>. Every
-            Funnel request reaches the gateway from the Tailscale daemon on the same machine, and
-            the gateway exempts same-machine callers from its rate limits. With this setting it
-            takes the client's address from the <code>X-Forwarded-For</code> header Tailscale sets,
-            so its limits apply to each Internet client.
-          </li>
-          <li>
-            Set the public address, without a port, and restart the gateway. The portal's
+            The gateway finds the address itself: the portal's
             <strong>Connect an agent</strong> dialog then shows
-            <code>https://studio.tail-example.ts.net/mcp</code>.
+            <code>https://studio.tail-example.ts.net/mcp</code>. A gateway in a container cannot see
+            Tailscale on its host, so there set the public address, without a port.
           </li>
           <li>
             From a device outside the tailnet, such as a phone on mobile data, open
@@ -844,36 +1066,35 @@
               <span class="t-prompt">❯</span>
               <span class="t-cmd">tailscale funnel --bg https+insecure://localhost:7600</span>
             </p>
-            <p class="t-dim"># step 4</p>
+            <p class="t-dim"># step 3, in a container only</p>
             <p>
               <span class="t-prompt">❯</span>
               <span class="t-cmd"
                 >omnesis config set /gateway/publicBaseUrl https://studio.tail-example.ts.net</span
               >
             </p>
-            <p>
-              <span class="t-prompt">❯</span>
-              <span class="t-cmd">omnesis service restart gateway</span>
-            </p>
           </div>
         </div>
         <p>
-          The gateway keeps listening on its tailnet and home-network addresses for your devices, so
-          with <code>OMNESIS_TRUST_PROXY</code> set it logs a warning at start: a client that
-          reaches port 7600 directly could name its own address in that header and choose which rate
-          limit it counts against. It can never pass as the gateway machine itself. Keep port 7600
-          closed to the Internet.
+          The gateway keeps listening on its tailnet and home-network addresses for your devices. A
+          client that reaches port 7600 directly is known by its own address, whatever header it
+          sends. Keep port 7600 closed to the Internet.
         </p>
         <p>
-          Funnel publishes the whole gateway, not only <code>/mcp</code>. A connector needs the
-          discovery documents under <code>/.well-known/</code>, the sign-in endpoints under
-          <code>/oauth/</code>, and the approval page, which loads the portal's styles and scripts;
-          the portal's login page and the pairing endpoint become reachable from the Internet too.
-          Every route that returns your data still requires a device token, a portal session or an
-          approved OAuth token. Portal login and pairing are rate-limited per client address, and a
-          pairing code is single-use and expires in ten minutes. A connector's sign-in grants
-          nothing until you <a href="#approving-a-connection">approve it</a> in a signed-in portal
-          or a paired phone; the approval page alone shows only a code.
+          Funnel set up by hand publishes the whole gateway, not only <code>/mcp</code>, until you
+          untick <strong>Also reachable from the Internet</strong> on the portal's page for
+          Tailscale on this computer. From then on the gateway answers <code>404</code> to any
+          request Tailscale forwards from the Internet other than the MCP server and what an agent
+          signs in through; this needs Tailscale 1.104 or later, which marks those requests. A
+          connector needs the discovery documents under <code>/.well-known/</code>, the sign-in
+          endpoints under <code>/oauth/</code>, and the approval page, which loads the portal's
+          styles and scripts; while the whole gateway is published, the portal's login page and the
+          pairing endpoint are reachable from the Internet too. Every route that returns your data
+          still requires a device token, a portal session or an approved OAuth token. Failed portal
+          logins and pairing attempts are limited per client address, and a pairing code is
+          single-use and expires in ten minutes. A connector's sign-in grants nothing until you
+          <a href="#approving-a-connection">approve it</a> in a signed-in portal or a paired phone;
+          the approval page alone shows only a code.
         </p>
         <p>
           The public address is also where the Notion, Outlook and Strava sources send their sign-in
@@ -994,10 +1215,15 @@
           <code>curl</code> and Python, trust only the file <code>SSL_CERT_FILE</code> names, and
           exporting it everywhere would break their connections. For the agents themselves both
           settings add to the authorities they already trust, so their own connections keep working.
-          An agent on another machine needs a copy of the file there, with the same variable set to
-          the copy's path. Copy only <code>rootCA.pem</code>, never <code>rootCA-key.pem</code>. The
-          portal does not offer the setting for a certificate of your own that no public authority
-          issued; set the variable to the authority that issued it.
+          An agent on another computer needs a copy of the file there, with the same variable set to
+          the copy's path: on the home network, <strong>Connect an agent</strong> offers it as a
+          download for Claude Code and writes the line for that computer. Copy only
+          <code>rootCA.pem</code>, never <code>rootCA-key.pem</code>. A Tailscale certificate covers
+          the gateway's Tailscale name, not its home-network addresses, so an agent there is in the
+          self-signed row. An agent on the gateway's own computer needs none of this at
+          <a href="#this-computer"><code>http://localhost:7601/mcp</code></a
+          >. The portal does not offer the setting for a certificate of your own that no public
+          authority issued; set the variable to the authority that issued it.
         </p>
 
         <h3 id="claude-code">Claude Code</h3>
@@ -1009,15 +1235,17 @@
           Claude Code accepts only a certificate issued by an authority it trusts. With a Tailscale
           certificate or one for a domain of your own it connects as is; with a mkcert certificate
           it needs the <a href="#trust-certificate">one-time trust setting</a> first. It cannot
-          connect to a gateway that serves its self-signed certificate at all: give the gateway a
-          Tailscale, domain or mkcert <a href="setup#certificates">certificate</a> first. OpenClaw
-          and Hermes verify a Tailscale or domain certificate by name and pin any other
-          certificate's fingerprint, so they connect either way.
+          connect over HTTPS to a gateway that serves its self-signed certificate at all: on the
+          gateway's own computer use <a href="#this-computer">the plain loopback address</a>, which
+          needs no certificate; elsewhere give the gateway a Tailscale, domain or mkcert
+          <a href="setup#certificates">certificate</a> first, or reach it through Tailscale or the
+          Omnesis relay. OpenClaw and Hermes verify a Tailscale or domain certificate by name and
+          pin any other certificate's fingerprint, so they connect either way.
         </p>
         <p>
           The Claude plugin declares the HTTP connection and adds skills that teach Claude how to
           use Answer, Direct, and Notes and how to set up or repair the connection. It asks for your
-          gateway's MCP URL (the HTTPS URL ending in <code>/mcp</code>), and it neither launches an
+          gateway's MCP URL (the URL ending in <code>/mcp</code>), and it neither launches an
           Omnesis process nor stores a gateway credential. <code>--sparse</code> checks out only the
           plugin instead of the whole repository:
         </p>
@@ -1204,6 +1432,14 @@
           requested access before approving it.
         </p>
 
+        <h3 id="muse">Muse</h3>
+        <p>
+          In the portal, open <strong>Settings → Access → Connect an agent</strong> and choose
+          <strong>Muse</strong>. Copy the prompt into Muse: it includes this gateway's MCP address
+          and asks Muse to install the server and authenticate with OAuth. Complete the sign-in and
+          review the requested access before approving it.
+        </p>
+
         <h3 id="antigravity">Antigravity</h3>
         <p>Add the server to Antigravity CLI:</p>
         <div class="term">
@@ -1311,8 +1547,10 @@
           line with its URL and certificate fingerprint. Mint the pairing code it asks for with
           <code>omnesis devices pair --kind agent</code>, or in the portal under
           <strong>Settings → Devices</strong>. The role refuses a machine that does not already have
-          OpenClaw or Hermes; it never installs them for you. The portal writes this line for you:
-          under <strong>Settings → Access</strong>, open <strong>Connect an agent</strong>, choose
+          OpenClaw or Hermes; it never installs them for you. Windows Hermes also requires Node.js
+          24 or newer on PATH for private credential storage and refresh coordination; Linux and
+          macOS Hermes use Python directly. The portal writes this line for you: under
+          <strong>Settings → Access</strong>, open <strong>Connect an agent</strong>, choose
           OpenClaw or Hermes, and create a pairing code there. The command it shows carries the
           gateway's address, the code and, where the gateway serves that address itself, its
           certificate fingerprint.
@@ -1491,8 +1729,10 @@
           config and <code>.env</code>, leaving every other setting as it was. Add
           <code>--dir</code> for a harness home outside its default. Restart the harness afterwards
           so it stops loading the plugin, and revoke the agent device on the gateway host, as the
-          command reminds you, to end its pairing and sign-in there too. The rest of
-          <a href="install#uninstall">uninstalling</a> covers the other components.
+          command reminds you, to end its pairing and sign-in there too. On Windows, name one or
+          both integrations explicitly and omit <code>--purge</code>; removing Omnesis services, the
+          CLI, and its data is not supported. <a href="install#uninstall">Uninstalling</a> covers
+          the other components.
         </p>
 
         <h3 id="harness-access">Pairing and corpus access</h3>

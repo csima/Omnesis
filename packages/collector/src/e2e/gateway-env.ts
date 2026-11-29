@@ -3,7 +3,8 @@
 
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 
 /**
  * A spawned E2E gateway exercises the production worker paths, but its tiny
@@ -20,18 +21,31 @@ const E2E_GATEWAY_DEFAULTS: Readonly<NodeJS.ProcessEnv> = {
   OMNESIS_CPU_CONCURRENCY: "2",
   OMNESIS_SEARCH_WORKER_CONCURRENCY: "1",
   OMNESIS_USEARCH_BACKFILL_THREADS: "1",
+  // The relay certificate monitor is on by default and queries a public CT
+  // provider; a harness that tests it opts back in explicitly.
+  OMNESIS_CLOUD_RELAY_CERTIFICATE_MONITOR_ENABLED: "0",
+  // The plain address for agents on the gateway's computer takes a port the
+  // system picks: its default, the gateway's port plus one, could be the port
+  // another test gateway has just been handed.
+  OMNESIS_LOCAL_MCP_PORT: "0",
 };
 
 const E2E_INTERNAL_DEFAULTS: Readonly<NodeJS.ProcessEnv> = {
+  // This authority is fixed after inherited defaults, even if a test enables telemetry.
+  OMNESIS_RUNTIME_MODE: "test",
+  OMNESIS_TELEMETRY: "off",
   // Spawned gateways must never turn a test run into a release-network probe.
   OMNESIS_E2E_DISABLE_RELEASE_CHECK: "1",
   // Nor wait on a third-party icon host: synthetic sources inherit their real
   // providers' hosted icons, and every source meta push fetches them.
   OMNESIS_E2E_DISABLE_ICON_FETCH: "1",
+  // Nor reach the production cloud relay: a test that wants a relay names its
+  // own with OMNESIS_CLOUD_RELAY_URL, and without one there is no relay at all.
+  OMNESIS_E2E_DISABLE_DEFAULT_RELAY: "1",
 };
 
 const require = createRequire(import.meta.url);
-const TSX_ENTRY = join(dirname(require.resolve("tsx/package.json")), "dist", "cli.mjs");
+const TSX_ENTRY = pathToFileURL(require.resolve("tsx")).href;
 
 export function e2eGatewayEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const inherited = { ...base };
@@ -42,7 +56,7 @@ export function e2eGatewayEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.Pro
 
 /** Avoid the extra `npx → tsx` wrapper processes around every test gateway. */
 export function e2eTsxCommand(entry: string): { command: string; args: string[] } {
-  return { command: process.execPath, args: [TSX_ENTRY, entry] };
+  return { command: process.execPath, args: ["--import", TSX_ENTRY, entry] };
 }
 
 /**

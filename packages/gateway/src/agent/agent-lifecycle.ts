@@ -28,6 +28,7 @@ import {
 } from "@omnesis/agent";
 import {
   createLogger,
+  ownedProcessCleanupReceipt,
   resolveModelDisplay,
   experimentalVisible,
   type CompleteCapability,
@@ -38,6 +39,7 @@ import {
 } from "@omnesis/core";
 import { CONFIG_DEFAULTS, type AgentKnowledgeMode } from "@omnesis/config";
 import { SCOPE_ADMIN } from "@omnesis/types";
+import { labFeatureEnabled } from "../lab/store.js";
 
 import { resolveAnthropicApiKey } from "../model-credentials.js";
 import { directIndexWriteGate } from "../indexer/index-write-gate.js";
@@ -76,6 +78,10 @@ import {
   renderSourceRestrictedAnswerSection,
   rendersTimeline,
 } from "./system-prompt.js";
+import type {
+  HistoryCleanupCandidate,
+  HistoryCleanupOutcome,
+} from "../storage/history-cleanup-types.js";
 import type { WatchFiringRecord } from "./watch-port.js";
 import type { MessageCountGate } from "./message-count-port.js";
 import type { ConversationNotification } from "./conversation-notifier.js";
@@ -102,6 +108,7 @@ import type Database from "better-sqlite3";
 import type { OperatorInstructionsStore } from "../instructions/store.js";
 import type { ResolvedSpecialist } from "./subagent-service.js";
 import type { TemporalStoreReads } from "../enrichment/temporal/temporal-store-window.js";
+import type { PrivacyExchangeReads } from "../privacy/exchange-reads.js";
 
 export const PRIVACY_STATE_SWEEP_INTERVAL_MS = 60_000;
 
@@ -445,6 +452,9 @@ export function createAgentService(
       catalog,
       sourceTypes,
       experimental,
+      brainEnabled: !restricted && labFeatureEnabled(db, "brain"),
+      tasksEnabled: !restricted && labFeatureEnabled(db, "tasks"),
+      watchesEnabled: !restricted && labFeatureEnabled(db, "watches"),
       selfMemory,
       selfPersonId,
       knowledgeRootContext:
@@ -462,6 +472,7 @@ export function createAgentService(
     return prompt;
   };
   return new AgentService({
+    labEnabled: (id) => labFeatureEnabled(db, id),
     backendFactory,
     ...(deps.retrievalCritic ? { retrievalCritic: deps.retrievalCritic } : {}),
     useBrainKnowledgeMode,
@@ -649,6 +660,8 @@ export interface AgentLifecycleDeps {
   mentionWorthGateActive?: () => boolean;
   /** Read worker forwarded to the temporal port for off-thread `temporal_query`. */
   temporalStoreReads?: TemporalStoreReads;
+  /** Read worker for the Privacy page's exchange pages. */
+  privacyExchangeReads?: PrivacyExchangeReads;
   /** Worker-coordinated bounded index cleanup for activity retention. */
   deleteDocumentIndexBatch?: (
     documentId: string,
@@ -661,6 +674,8 @@ export interface AgentLifecycleDeps {
   }>;
   /** Best-effort generic push notification for a newly held answer. */
   notifyPrivacyApproval?: (approvalId: string) => Promise<void>;
+  /** Every newly held answer, as it is held; see AnswerService's `onApprovalHeld`. */
+  onPrivacyApprovalHeld?: () => void;
   /** Best-effort push delivery for a turn that outlived its `notifyAfterMs` budget. */
   notifyAgentAnswer?: (notification: AgentAnswerNotification) => Promise<void>;
   /** Best-effort push for a conversation that just became unread. */
@@ -776,6 +791,73 @@ export class AgentLifecycle {
     this.routeDeps.agentService?.setInteractiveWriteProfile(profile);
   }
 
+  private readonly historyCleanupOwners = new Set<string>();
+  reserveHistoryCleanup(id: string): boolean {
+    if (this.historyCleanupOwners.has(id)) return true;
+    if (this.routeDeps.agentService && !this.routeDeps.agentService.reserveHistoryCleanup(id))
+      return false;
+    this.historyCleanupOwners.add(id);
+    return true;
+  }
+  releaseHistoryCleanup(id: string): void {
+    this.historyCleanupOwners.delete(id);
+    this.routeDeps.agentService?.releaseHistoryCleanup(id);
+  }
+
+  /** Available independently of any chat model; source/index cleanup never requires inference. */
+  async cleanupConversation(
+    candidate: HistoryCleanupCandidate,
+    cutoffMs: number,
+  ): Promise<HistoryCleanupOutcome> {
+    return this.withAgentServiceStable(async () => {
+      if (!this.reserveHistoryCleanup(candidate.id))
+        return { state: "protected", reason: "active" } as const;
+      const retentionCandidate = {
+        id: candidate.id,
+        updatedAt: candidate.detail ?? "",
+        fileIdentity: candidate.identity,
+      };
+      const active = this.routeDeps.agentService;
+      if (active) {
+        const outcome = await active.cleanupConversation(
+          retentionCandidate,
+          cutoffMs,
+          candidate.bytesEstimate,
+        );
+        return outcome;
+      }
+      const store = this.deps.conversationStore;
+      if (
+        !store.retentionCandidateIsCurrent ||
+        !(await store.retentionCandidateIsCurrent(retentionCandidate, cutoffMs))
+      ) {
+        return { state: "protected", reason: "changed" } as const;
+      }
+      const removeBatch = () =>
+        this.omnesisChatRuntime
+          ? this.omnesisChatRuntime.onConversationRetained(candidate.id)
+          : retainOmnesisChatConversation(
+              {
+                writeGate: this.deps.writeGate,
+                indexWriteGate: directIndexWriteGate(this.deps.indexDb),
+                readDb: this.deps.db,
+                ...(this.deps.deleteDocumentIndexBatch
+                  ? { retentionIndexDeleteBatch: this.deps.deleteDocumentIndexBatch }
+                  : {}),
+              },
+              candidate.id,
+            );
+      if (!(await removeBatch())) return { state: "pending" } as const;
+      const removed = store.deleteForRetention
+        ? await store.deleteForRetention(candidate.id)
+        : await store.delete(candidate.id);
+      if (removed) await this.conversationReadState.forget([candidate.id]);
+      return removed
+        ? { state: "removed", bytesEstimate: candidate.bytesEstimate }
+        : { state: "protected", reason: "already-removed" };
+    });
+  }
+
   async pruneConversations(
     cutoffMs: number,
     limit = 1,
@@ -797,6 +879,7 @@ export class AgentLifecycle {
       const forgotten: string[] = [];
       for (let index = 0; index < page.items.length && index < deleteLimit; index += 1) {
         const candidate = page.items[index]!;
+        if (this.historyCleanupOwners.has(candidate.id)) continue;
         if (!(await store.retentionCandidateIsCurrent(candidate, cutoffMs))) continue;
         try {
           const complete = this.omnesisChatRuntime
@@ -912,6 +995,7 @@ export class AgentLifecycle {
         db: deps.db,
         policyStore: privacyPolicyStore,
         writeGate: deps.writeGate,
+        exchangeReads: deps.privacyExchangeReads,
       }),
       disabledReason: undefined,
       agentConfig: {
@@ -935,6 +1019,7 @@ export class AgentLifecycle {
       reviewer: this.privacyReviewer,
       policyStore: this.privacyPolicyStore,
       notifyApproval: this.deps.notifyPrivacyApproval,
+      onApprovalHeld: this.deps.onPrivacyApprovalHeld,
     });
   }
 
@@ -1284,6 +1369,11 @@ export class AgentLifecycle {
         log.warn(`agent disabled: ${agentDisabledReason}`);
         break;
 
+      case "decision":
+        agentDisabledReason = "A decision model serves only the Decision model capability.";
+        log.warn(`agent disabled: ${agentDisabledReason}`);
+        break;
+
       default: {
         const _exhaustive: never = agentResolved;
         agentDisabledReason = `Unexpected agent assignment kind: ${(agentResolved as { kind: string }).kind}`;
@@ -1305,6 +1395,8 @@ export class AgentLifecycle {
       agentService.setInteractiveWriteProfile(this.interactiveWriteProfile);
     }
 
+    if (agentService)
+      for (const id of this.historyCleanupOwners) agentService.reserveHistoryCleanup(id);
     this.routeDeps.agentService = agentService;
     this.routeDeps.answerService = agentService
       ? this.makeAnswerService(agentService, maxToolIterations)
@@ -1385,7 +1477,8 @@ export class AgentLifecycle {
     if (previousService) {
       try {
         await previousService.dispose();
-      } catch {
+      } catch (error) {
+        if (ownedProcessCleanupReceipt(error)) throw error;
         /* best-effort */
       }
     }
@@ -1528,6 +1621,9 @@ export class AgentLifecycle {
       case "typesafe":
         newReason = "TypeSafe serves only the Decision model capability.";
         break;
+      case "decision":
+        newReason = "A decision model serves only the Decision model capability.";
+        break;
       default: {
         const _exhaustive: never = resolved;
         newReason = `Unexpected agent kind: ${(resolved as { kind: string }).kind}`;
@@ -1546,6 +1642,8 @@ export class AgentLifecycle {
     if (newService && this.interactiveWriteProfile) {
       newService.setInteractiveWriteProfile(this.interactiveWriteProfile);
     }
+    if (newService)
+      for (const id of this.historyCleanupOwners) newService.reserveHistoryCleanup(id);
     this.routeDeps.agentService = newService;
     this.routeDeps.answerService = newService
       ? this.makeAnswerService(newService, maxToolIterations)

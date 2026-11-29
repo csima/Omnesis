@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Adrien Conrath
 
 /**
- * Per-run Cognition Steward transcripts — operator debug artifacts, one JSON
+ * Per-run Brain transcripts — operator debug artifacts, one JSON
  * file per run attempt on the gateway's filesystem (like logs, and like
  * the conversation store's JSON-file convention).
  *
@@ -25,6 +25,7 @@
 
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
@@ -36,6 +37,12 @@ import {
 import { opendir, readFile, unlink } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import Sqlite from "better-sqlite3";
+import { fileIdentity } from "../agent/conversation-retention.js";
+import type {
+  HistoryCleanupCandidate,
+  HistoryCleanupPage,
+  HistoryCleanupOutcome,
+} from "../storage/history-cleanup-types.js";
 import type { AgentContextAssessment } from "@omnesis/core";
 import type { CognitionRunKind, CognitionRunUsage } from "./storage/types.js";
 
@@ -110,6 +117,7 @@ interface IndexScanState {
 // restarts the unfinished enumeration with idempotent upserts.
 const INDEX_OPERATION_TAILS = new Map<string, Promise<void>>();
 const INDEX_SCAN_STATES = new Map<string, IndexScanState>();
+const INDEX_OWNERS = new Map<string, Set<FsCognitionTranscriptStore>>();
 
 function parseRef(fileName: string): CognitionTranscriptRef | null {
   const match = FILE_PATTERN.exec(fileName);
@@ -131,14 +139,27 @@ export class FsCognitionTranscriptStore {
   private pruneDir: Dir | null = null;
   private indexDb: Sqlite.Database | null = null;
   private closed = false;
+  private activeIndexOperation = false;
+  private closePromise: Promise<void> | null = null;
   private backgroundIndexBuild: Promise<void> | null = null;
 
   constructor(private readonly dir: string) {
-    this.reconcilePendingRefs();
+    const key = resolve(this.indexPath());
+    const owners = INDEX_OWNERS.get(key) ?? new Set<FsCognitionTranscriptStore>();
+    owners.add(this);
+    INDEX_OWNERS.set(key, owners);
+    try {
+      this.index();
+    } catch (error) {
+      owners.delete(this);
+      if (!owners.size) INDEX_OWNERS.delete(key);
+      throw error;
+    }
   }
 
   /** Persist one attempt's transcript (creates the directory on demand). */
   save(transcript: CognitionRunTranscript): void {
+    this.assertOpen();
     mkdirSync(this.dir, { recursive: true });
     const name = `${transcript.finishedAt}-${sanitizeRunId(transcript.runId)}-a${transcript.attempt}.json`;
     const ref = parseRef(name);
@@ -156,6 +177,7 @@ export class FsCognitionTranscriptStore {
 
   /** All stored transcripts, oldest first. */
   list(): CognitionTranscriptRef[] {
+    this.assertOpen();
     const refs: CognitionTranscriptRef[] = [];
     for (const fileName of this.readDir()) {
       const ref = parseRef(fileName);
@@ -272,6 +294,7 @@ export class FsCognitionTranscriptStore {
    * crafted name from escaping the transcripts directory.
    */
   load(fileName: string): CognitionRunTranscript {
+    this.assertOpen();
     if (!FILE_PATTERN.test(fileName)) {
       throw new Error(`not a transcript file name: ${fileName}`);
     }
@@ -280,6 +303,7 @@ export class FsCognitionTranscriptStore {
 
   /** Asynchronous counterpart for HTTP reads and bounded index traversal. */
   async loadAsync(fileName: string): Promise<CognitionRunTranscript> {
+    this.assertOpen();
     if (!FILE_PATTERN.test(fileName)) {
       throw new Error(`not a transcript file name: ${fileName}`);
     }
@@ -360,6 +384,79 @@ export class FsCognitionTranscriptStore {
     });
   }
 
+  /** A manual command owns an indexed cursor independently of the automatic sweep. */
+  async cleanupPage(cutoff: number, cursor: string | null): Promise<HistoryCleanupPage> {
+    return this.withIndexOperation(async (): Promise<HistoryCleanupPage> => {
+      if (!(await this.advanceIndexBatch()))
+        return { cursor, scanned: 0, protectedReasons: {}, done: false, progressed: true };
+      const boundary = cursor
+        ? (JSON.parse(cursor) as { finishedAt: number; fileName: string })
+        : { finishedAt: -1, fileName: "" };
+      const row = this.index()
+        .prepare<[number, number, string], { file_name: string; finished_at: number }>(
+          `SELECT file_name,finished_at FROM transcript_refs WHERE state='committed' AND finished_at<?
+        AND (finished_at,file_name)>(?,?) ORDER BY finished_at,file_name LIMIT 1`,
+        )
+        .get(cutoff, boundary.finishedAt, boundary.fileName);
+      if (!row) return { cursor, scanned: 0, protectedReasons: {}, done: true };
+      const next = JSON.stringify({ finishedAt: row.finished_at, fileName: row.file_name });
+      try {
+        const st = lstatSync(join(this.dir, row.file_name), { bigint: true });
+        if (!st.isFile())
+          return { cursor: next, scanned: 1, protectedReasons: { unsafe: 1 }, done: false };
+        return {
+          cursor: next,
+          scanned: 1,
+          protectedReasons: {},
+          done: false,
+          candidate: {
+            id: row.file_name,
+            identity: fileIdentity(st),
+            bytesEstimate: Number(st.size),
+          },
+        };
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        this.removeIndexedRefs([row.file_name]);
+        return {
+          cursor: next,
+          scanned: 1,
+          protectedReasons: { "already-removed": 1 },
+          done: false,
+        };
+      }
+    });
+  }
+
+  /** Reuse the archive's durable deleting state; no yield separates identity validation and unlink. */
+  async cleanupRemove(
+    candidate: HistoryCleanupCandidate,
+    cutoff: number,
+  ): Promise<HistoryCleanupOutcome> {
+    return this.withIndexOperation(async () => {
+      const ref = parseRef(candidate.id);
+      if (!ref || ref.finishedAt >= cutoff) return { state: "protected", reason: "unsafe" };
+      try {
+        const st = lstatSync(join(this.dir, candidate.id), { bigint: true });
+        if (!st.isFile()) return { state: "protected", reason: "unsafe" };
+        if (fileIdentity(st) !== candidate.identity)
+          return { state: "protected", reason: "changed" };
+        this.markIndexedRefState(candidate.id, "deleting");
+        unlinkSync(join(this.dir, candidate.id));
+        this.removeIndexedRefs([candidate.id]);
+        return { state: "removed", bytesEstimate: candidate.bytesEstimate };
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+          this.removeIndexedRefs([candidate.id]);
+          return { state: "protected", reason: "already-removed" };
+        }
+        if (existsSync(join(this.dir, candidate.id)))
+          this.markIndexedRefState(candidate.id, "committed");
+        throw error;
+      }
+    });
+  }
+
   /**
    * Delete every stored attempt of the named runs.
    *
@@ -425,35 +522,90 @@ export class FsCognitionTranscriptStore {
    * read and write; what remains per call is the statement itself.
    */
   private index(): Sqlite.Database {
-    if (this.closed) throw new Error(`transcript store is closed: ${this.dir}`);
-    this.indexDb ??= this.openIndex();
+    // An operation already admitted before close drains to a consistent batch
+    // boundary; public entrypoints and queued operations still fail closed.
+    if (!this.activeIndexOperation) this.assertOpen();
+    if (!this.indexDb) {
+      const db = this.openIndex();
+      try {
+        this.reconcilePendingRefs(db);
+      } catch (error) {
+        const failures: unknown[] = [error];
+        try {
+          db.close();
+        } catch (cleanup) {
+          failures.push(cleanup);
+        }
+        if (failures.length > 1)
+          throw new AggregateError(failures, "Transcript recovery and cleanup failed", {
+            cause: error,
+          });
+        throw error;
+      }
+      this.indexDb = db;
+    }
     return this.indexDb;
   }
 
   /**
-   * Closes the ref index for good: every later call on the store fails, and a
-   * background index build in flight stops at its next batch. The gateway's
-   * stores live as long as the process, which closes their connections as it
-   * exits; this is for stores with a shorter life, such as a test's.
+   * Closes the store for good: later resource operations fail, and a background
+   * index build stops at its next batch. The caller awaits archive-local work
+   * and owned directory/SQLite handles.
+   * Other facades retain a shared discovery cursor until its final owner closes.
    */
-  close(): void {
+  close(): Promise<void> {
+    if (this.closePromise) return this.closePromise;
     this.closed = true;
-    this.indexDb?.close();
-    this.indexDb = null;
+    this.closePromise = this.withIndexOperation(async () => {
+      const failures: unknown[] = [];
+      const closeDirectory = async (directory: Dir | null): Promise<void> => {
+        if (!directory) return;
+        try {
+          await directory.close();
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ERR_DIR_CLOSED") failures.push(error);
+        }
+      };
+      await closeDirectory(this.pruneDir);
+      this.pruneDir = null;
+      const key = resolve(this.indexPath());
+      const owners = INDEX_OWNERS.get(key);
+      owners?.delete(this);
+      if (!owners?.size) {
+        await closeDirectory(INDEX_SCAN_STATES.get(key)?.directory ?? null);
+        INDEX_SCAN_STATES.delete(key);
+        INDEX_OWNERS.delete(key);
+      }
+      try {
+        this.indexDb?.close();
+      } catch (error) {
+        failures.push(error);
+      }
+      this.indexDb = null;
+      if (failures.length) throw new AggregateError(failures, "Transcript store cleanup failed");
+    }, true).finally(async () => {
+      await this.backgroundIndexBuild;
+    });
+    return this.closePromise;
+  }
+
+  private assertOpen(): void {
+    if (this.closed) throw new Error(`transcript store is closed: ${this.dir}`);
   }
 
   private openIndex(): Sqlite.Database {
     mkdirSync(this.dir, { recursive: true });
     const db = new Sqlite(this.indexPath());
-    const empty =
-      db
-        .prepare<[], { count: number }>(
-          "SELECT COUNT(*) AS count FROM sqlite_master WHERE type IN ('table', 'index')",
-        )
-        .get()?.count === 0;
-    if (empty) db.pragma("auto_vacuum = INCREMENTAL");
-    db.pragma("journal_mode = WAL");
-    db.exec(`
+    try {
+      const empty =
+        db
+          .prepare<[], { count: number }>(
+            "SELECT COUNT(*) AS count FROM sqlite_master WHERE type IN ('table', 'index')",
+          )
+          .get()?.count === 0;
+      if (empty) db.pragma("auto_vacuum = INCREMENTAL");
+      db.pragma("journal_mode = WAL");
+      db.exec(`
       CREATE TABLE IF NOT EXISTS transcript_refs (
         file_name TEXT PRIMARY KEY,
         run_id TEXT NOT NULL,
@@ -470,19 +622,32 @@ export class FsCognitionTranscriptStore {
         value TEXT NOT NULL
       );
     `);
-    const columns = db
-      .prepare<[], { name: string }>("SELECT name FROM pragma_table_info('transcript_refs')")
-      .all()
-      .map((row) => row.name);
-    if (!columns.includes("state")) {
-      db.exec("ALTER TABLE transcript_refs ADD COLUMN state TEXT NOT NULL DEFAULT 'committed'");
-    }
-    db.exec(`
+      const columns = db
+        .prepare<[], { name: string }>("SELECT name FROM pragma_table_info('transcript_refs')")
+        .all()
+        .map((row) => row.name);
+      if (!columns.includes("state")) {
+        db.exec("ALTER TABLE transcript_refs ADD COLUMN state TEXT NOT NULL DEFAULT 'committed'");
+      }
+      db.exec(`
       CREATE INDEX IF NOT EXISTS idx_transcript_refs_state_newest
         ON transcript_refs(state, finished_at DESC, file_name DESC);
       CREATE INDEX IF NOT EXISTS idx_transcript_refs_run_state
         ON transcript_refs(run_id, state, finished_at DESC, file_name DESC);
     `);
+    } catch (error) {
+      const failures: unknown[] = [error];
+      try {
+        db.close();
+      } catch (cleanup) {
+        failures.push(cleanup);
+      }
+      if (failures.length > 1)
+        throw new AggregateError(failures, "Transcript index setup and cleanup failed", {
+          cause: error,
+        });
+      throw error;
+    }
     return db;
   }
 
@@ -521,8 +686,7 @@ export class FsCognitionTranscriptStore {
    * of the archive, and a state this build does not know (one a newer build
    * wrote before a rollback) is still settled.
    */
-  private reconcilePendingRefs(): void {
-    const db = this.index();
+  private reconcilePendingRefs(db: Sqlite.Database): void {
     const pending = db
       .prepare<[], { file_name: string }>(
         `SELECT file_name FROM transcript_refs
@@ -554,7 +718,7 @@ export class FsCognitionTranscriptStore {
   }
 
   private startBackgroundIndexBuild(): void {
-    if (this.backgroundIndexBuild) return;
+    if (this.closed || this.backgroundIndexBuild) return;
     this.backgroundIndexBuild = (async () => {
       let complete = false;
       while (!complete) {
@@ -570,7 +734,11 @@ export class FsCognitionTranscriptStore {
       });
   }
 
-  private async withIndexOperation<T>(operation: () => Promise<T>): Promise<T> {
+  private async withIndexOperation<T>(
+    operation: () => Promise<T>,
+    allowClosed = false,
+  ): Promise<T> {
+    if (!allowClosed) this.assertOpen();
     const key = resolve(this.indexPath());
     const previous = INDEX_OPERATION_TAILS.get(key) ?? Promise.resolve();
     let release!: () => void;
@@ -581,8 +749,11 @@ export class FsCognitionTranscriptStore {
     INDEX_OPERATION_TAILS.set(key, tail);
     await previous.catch(() => {});
     try {
+      if (!allowClosed) this.assertOpen();
+      this.activeIndexOperation = true;
       return await operation();
     } finally {
+      this.activeIndexOperation = false;
       release();
       if (INDEX_OPERATION_TAILS.get(key) === tail) INDEX_OPERATION_TAILS.delete(key);
     }

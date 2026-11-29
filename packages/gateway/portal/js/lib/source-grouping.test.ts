@@ -43,10 +43,10 @@ describe("groupSourceRows", () => {
   test("a type with several rows folds under one group with its summary", () => {
     const rows = [
       row("calendar:maya@example.com", "synced", 12),
-      row("team-chat:T01-U01", "syncing", 100, { syncStatus: { state: "syncing", lastSyncAt: "2026-03-02T09:00:00Z" } }),
-      row("team-chat:T02-U02", "error", 5, { syncStatus: { state: "error", lastSyncAt: "2026-03-02T11:30:00Z" } }),
-      row("team-chat:T03-U03", "syncing", 20),
-      row("team-chat:T04-U04", "synced", 0),
+      row("team-chat:workspace-01", "syncing", 100, { syncStatus: { state: "syncing", lastSyncAt: "2026-03-02T09:00:00Z" } }),
+      row("team-chat:workspace-02", "error", 5, { syncStatus: { state: "error", lastSyncAt: "2026-03-02T11:30:00Z" } }),
+      row("team-chat:workspace-03", "syncing", 20),
+      row("team-chat:workspace-04", "synced", 0),
       row("notes:local", "idle", 3),
     ];
     const entries = groupSourceRows(rows);
@@ -57,10 +57,10 @@ describe("groupSourceRows", () => {
     ]);
     const group = entries[1];
     expect(group.rows.map((r: Row) => r.id)).toEqual([
-      "team-chat:T01-U01",
-      "team-chat:T02-U02",
-      "team-chat:T03-U03",
-      "team-chat:T04-U04",
+      "team-chat:workspace-01",
+      "team-chat:workspace-02",
+      "team-chat:workspace-03",
+      "team-chat:workspace-04",
     ]);
     expect(group.states).toEqual([
       { state: "error", count: 1 },
@@ -85,8 +85,8 @@ describe("groupSourceRows", () => {
 
   test("a removing row counts as removing, and an unsynced row as idle", () => {
     const rows = [
-      row("team-chat:T01-U01", "synced", 4, { removing: true, syncStatus: null }),
-      row("team-chat:T02-U02", "synced", 6, { syncStatus: null }),
+      row("team-chat:workspace-01", "synced", 4, { removing: true, syncStatus: null }),
+      row("team-chat:workspace-02", "synced", 6, { syncStatus: null }),
     ];
     const [group] = groupSourceRows(rows);
     expect(group.states).toEqual([
@@ -120,9 +120,9 @@ describe("groupSourceRows", () => {
 describe("groupStateSummary", () => {
   test("reads each state with its count, attention first", () => {
     const [group] = groupSourceRows([
-      ...Array.from({ length: 14 }, (_, i) => row(`team-chat:T${i}-U${i}`, "syncing", 1)),
-      row("team-chat:TX-UX", "needs-auth", 1),
-      row("team-chat:TY-UY", "synced", 1),
+      ...Array.from({ length: 14 }, (_, i) => row(`team-chat:workspace-${i}`, "syncing", 1)),
+      row("team-chat:workspace-X", "needs-auth", 1),
+      row("team-chat:workspace-Y", "synced", 1),
     ]);
     expect(groupStateSummary(group.states)).toBe("1 needs auth · 14 syncing · 1 synced");
   });
@@ -146,12 +146,12 @@ describe("groupExpanded", () => {
 
 describe("accountRowLabel", () => {
   test("uses the account's own label", () => {
-    expect(accountRowLabel("team-chat:T01-U01", "Northstar", "Team chat")).toBe("Northstar");
+    expect(accountRowLabel("team-chat:workspace-01", "Northstar", "Team chat")).toBe("Northstar");
   });
 
   test("falls back to the account half when the label only repeats the family", () => {
-    expect(accountRowLabel("team-chat:T01-U01", "Team chat", "Team chat")).toBe("T01-U01");
-    expect(accountRowLabel("team-chat:T01-U01", "", "Team chat")).toBe("T01-U01");
+    expect(accountRowLabel("team-chat:workspace-01", "Team chat", "Team chat")).toBe("workspace-01");
+    expect(accountRowLabel("team-chat:workspace-01", "", "Team chat")).toBe("workspace-01");
   });
 
   test("an id naming no account keeps the id itself", () => {

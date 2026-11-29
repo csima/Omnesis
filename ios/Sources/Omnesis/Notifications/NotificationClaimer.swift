@@ -13,11 +13,13 @@ public enum ClaimedNotificationRoute: Equatable, Sendable, Decodable {
     case needsAuth(sourceId: String, providerId: String?)
     case privacyApproval(approvalId: String)
     case accessAuthorization
+    /// A device waiting for the owner's OK; newer gateways name the request.
+    case devicePairing(requestId: String? = nil)
     case unknown
 
     private enum CodingKeys: String, CodingKey {
         case kind, conversationId, watchId, firingKey
-        case sourceId, providerId, approvalId
+        case sourceId, providerId, approvalId, requestId
     }
 
     public init(from decoder: Decoder) throws {
@@ -63,6 +65,8 @@ public enum ClaimedNotificationRoute: Equatable, Sendable, Decodable {
             }
         case "access-authorization":
             self = .accessAuthorization
+        case "device-pairing":
+            self = .devicePairing(requestId: try? values.decodeIfPresent(String.self, forKey: .requestId))
         default:
             self = .unknown
         }
@@ -129,7 +133,8 @@ public struct ClaimedNotification: Decodable, Equatable, Sendable {
                  ("watch", .watch(_, _, _)),
                  ("needs-auth", .needsAuth(_, _)),
                  ("privacy-approval", .privacyApproval(_)),
-                 ("access-authorization", .accessAuthorization):
+                 ("access-authorization", .accessAuthorization),
+                 ("device-pairing", .devicePairing(_)):
                 route
             default:
                 nil
@@ -155,8 +160,13 @@ public struct ClaimedNotification: Decodable, Equatable, Sendable {
             ["kind": "privacy-approval", "targetId": approvalId]
         case .accessAuthorization:
             ["kind": "access-authorization", "targetId": "access"]
+        case .devicePairing:
+            ["kind": "device-pairing", "targetId": "pairing"]
         case .unknown, nil:
             ["kind": kind, "targetId": targetId]
+        }
+        if case .devicePairing(let requestId?) = matchedRoute {
+            omnesis["requestId"] = requestId
         }
         if let affectedDeviceId {
             omnesis["affectedDeviceId"] = affectedDeviceId
@@ -407,7 +417,16 @@ public struct NotificationClaimer: Sendable {
         }
     }
 
-    public init(baseURL: URL, token: String, request: @escaping Request) {
+    public init(baseURL: URL, token: String, ownedSession: URLSession) {
+        let owner = GatewayOwnedSession(ownedSession)
+        self.init(baseURL: baseURL, token: token) { request in try await owner.data(for: request) }
+    }
+
+    public init(
+        baseURL: URL,
+        token: String,
+        request: @escaping Request
+    ) {
         self.baseURL = baseURL
         self.token = token
         self.request = request
@@ -453,6 +472,12 @@ public struct NotificationClaimer: Sendable {
         urlRequest.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         urlRequest.setValue("application/json", forHTTPHeaderField: "Accept")
         urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if path == "/notifications/claim" {
+            // This app routes devices waiting for approval and devices waiting to
+            // join through Tailscale. A gateway that never sends them ignores the headers.
+            urlRequest.setValue("1", forHTTPHeaderField: "X-Omnesis-Pairing-Notifications")
+            urlRequest.setValue("1", forHTTPHeaderField: "X-Omnesis-Tailscale-Join-Notifications")
+        }
         urlRequest.httpBody = try JSONEncoder().encode(body)
         let (data, response) = try await request(urlRequest)
         guard let http = response as? HTTPURLResponse else {
@@ -504,19 +529,25 @@ public enum NotificationClaimCredentials {
         let deviceId: String
         let tlsMode: String?
         let fingerprint: String?
+        let spkiFingerprint: String?
+        let directCandidates: [GatewayDirectCandidate]?
 
         init(
             url: String,
             token: String,
             deviceId: String,
             tlsMode: String? = nil,
-            fingerprint: String?
+            fingerprint: String?,
+            spkiFingerprint: String? = nil,
+            directCandidates: [GatewayDirectCandidate]? = nil
         ) {
             self.url = url
             self.token = token
             self.deviceId = deviceId
             self.tlsMode = tlsMode
             self.fingerprint = fingerprint
+            self.spkiFingerprint = spkiFingerprint
+            self.directCandidates = directCandidates
         }
     }
 
@@ -546,7 +577,10 @@ public enum NotificationClaimCredentials {
     }
 
     public static func load(keychain: Keychain? = nil) -> NotificationClaimer? {
-        let resolvedKeychain = keychain ?? sharedKeychain()
+        load(store: keychain ?? sharedKeychain())
+    }
+
+    static func load(store resolvedKeychain: any PairingStore) -> NotificationClaimer? {
         let bundled: StoredCredential? = try? stored(keychain: resolvedKeychain)
         let rawURL = bundled?.url ??
             (try? resolvedKeychain.get(Keys.url))
@@ -563,20 +597,35 @@ public enum NotificationClaimCredentials {
         else {
             return nil
         }
+        let route: GatewayDirectRoute? = if tlsMode == .pinnedKeyStrict {
+            try? GatewayDirectRoute.maintained(origin: baseURL, candidates: bundled?.directCandidates ?? [])
+        } else if tlsMode.isStrict, let candidates = bundled?.directCandidates {
+            try? GatewayDirectRoute(origin: baseURL, candidates: candidates)
+        } else { nil }
         let session: URLSession
         switch tlsMode {
         case .system:
             guard baseURL.scheme?.lowercased() == "https" else { return nil }
             session = URLSession.shared
-        case .pinnedLeaf:
+        case .pinnedKeyStrict:
+            guard let spki = bundled?.spkiFingerprint, spki.count == 64, spki.allSatisfy(\.isHexDigit),
+                  baseURL.scheme?.lowercased() == "https" else { return nil }
+            session = PinnedSession(spkiFingerprint: spki, host: baseURL.host, directRoute: route).session
+        case .pinnedLeaf, .pinnedLeafStrict:
             guard let fingerprint,
                   fingerprint.count == 64,
                   fingerprint.allSatisfy(\.isHexDigit)
             else { return nil }
-            session = PinnedSession(fingerprintHex: fingerprint, host: baseURL.host).session
+            session = PinnedSession(
+                fingerprintHex: fingerprint,
+                host: tlsMode == .pinnedLeafStrict ? nil : baseURL.host,
+                requireCertificateValidity: tlsMode == .pinnedLeafStrict,
+                directRoute: route
+            ).session
         case .legacy:
             return nil
         }
+        if tlsMode.requiresPin { return NotificationClaimer(baseURL: baseURL, token: token, ownedSession: session) }
         return NotificationClaimer(baseURL: baseURL, token: token, session: session)
     }
 }

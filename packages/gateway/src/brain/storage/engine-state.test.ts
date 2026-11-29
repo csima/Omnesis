@@ -3,8 +3,10 @@
 
 import { existsSync, unlinkSync } from "node:fs";
 import { randomUUID } from "node:crypto";
+import { join as fixtureJoin } from "node:path";
+import { tmpdir as fixtureTmpdir } from "node:os";
 import { describe, test, expect, beforeEach, afterEach } from "vitest";
-import { createDatabase } from "../../db.js";
+import { createFreshTestDatabase } from "../../testing/fresh-database.js";
 import {
   addToCognitionEngineCounter,
   bumpCognitionDecayDirty,
@@ -19,7 +21,7 @@ import type Database from "better-sqlite3";
 type Db = Database.Database;
 
 function testDbPath(): string {
-  return `/tmp/omnesis-test-${randomUUID()}.db`;
+  return fixtureJoin(fixtureTmpdir(), `omnesis-test-${randomUUID()}.db`);
 }
 function cleanupDb(path: string): void {
   for (const suffix of ["", "-wal", "-shm", "-journal"]) {
@@ -27,12 +29,12 @@ function cleanupDb(path: string): void {
   }
 }
 
-describe("steward engine state", () => {
+describe("Brain engine state", () => {
   let path: string;
   let db: Db;
   beforeEach(() => {
     path = testDbPath();
-    db = createDatabase(path);
+    db = createFreshTestDatabase(path);
   });
   afterEach(() => {
     db.close();
@@ -74,7 +76,7 @@ describe("addToCognitionEngineCounter", () => {
 
   beforeEach(() => {
     cpath = testDbPath();
-    cdb = createDatabase(cpath);
+    cdb = createFreshTestDatabase(cpath);
   });
   afterEach(() => {
     cdb.close();

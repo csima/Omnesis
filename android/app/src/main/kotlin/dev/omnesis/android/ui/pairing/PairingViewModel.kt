@@ -3,6 +3,7 @@
 
 package dev.omnesis.android.ui.pairing
 
+import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -16,13 +17,21 @@ import java.net.URI
 import javax.inject.Inject
 
 @HiltViewModel
-class PairingViewModel @Inject constructor(
-    private val session: SessionManager,
+class PairingViewModel internal constructor(
+    private val session: () -> SessionManager,
+    accountPorts: AccountPairingPorts,
+    googleAvailable: Boolean,
+    passkeyAvailable: Boolean = android.os.Build.VERSION.SDK_INT >= 28,
 ) : ViewModel() {
+    @Inject constructor(session: SessionManager) : this({ session }, AccountPairingDefaults.ports(session), googlePairingConfigured())
 
-    /** Which pairing affordance is on screen. Scanner-first, mirroring iOS `PairingView`. */
-    enum class Mode { Scan, Manual }
-    enum class TrustKind { System, PinnedLeaf, Legacy }
+    /**
+     * Which pairing affordance is on screen. With a way to sign in to the Omnesis account it opens
+     * on [Mode.Account], the entry offering sign-in or direct pairing; otherwise scanner-first,
+     * mirroring iOS `PairingView`.
+     */
+    enum class Mode { Scan, Manual, Account }
+    enum class TrustKind { System, PinnedLeaf, PinnedKey, Legacy }
 
     /**
      * A decoded payload awaiting explicit user confirmation. Mirrors the iOS
@@ -38,6 +47,18 @@ class PairingViewModel @Inject constructor(
         val fingerprint: String?,
         /** Closure that performs the actual pair when the user confirms. */
         val confirm: suspend SessionManager.() -> Unit,
+        /** The code marked the gateway URL as an address on the owner's Tailscale network. */
+        val tailnet: Boolean = false,
+    )
+
+    /**
+     * A pairing whose code marked a Tailscale address this phone could not reach. The screen
+     * offers to open Tailscale and to try [retry] again, in place of the generic error.
+     */
+    data class TailnetUnreachable(
+        val retry: Pending,
+        /** What the last retry failed with when it was not the Tailscale address again. */
+        val retryError: String? = null,
     )
 
     data class State(
@@ -49,15 +70,57 @@ class PairingViewModel @Inject constructor(
         val isPairing: Boolean = false,
         val error: String? = null,
         val pending: Pending? = null,
+        val googleAvailable: Boolean = false,
+        val passkeyAvailable: Boolean = false,
+        /** The Omnesis account sign-in; null when this phone has no way to sign in. */
+        val account: AccountPairingState? = null,
+        /** The account's sign-in choices are open, past the entry's single button. */
+        val choosingSignIn: Boolean = false,
+        val tailnetUnreachable: TailnetUnreachable? = null,
     ) {
         val canSubmit: Boolean get() = gatewayUrl.isNotBlank() && pairingCode.isNotBlank() && !isPairing
     }
 
-    private val _state = MutableStateFlow(State())
+    private val signIn = googleAvailable || passkeyAvailable
+    private val _state = MutableStateFlow(State(
+        mode = if (signIn) Mode.Account else Mode.Scan,
+        googleAvailable = googleAvailable,
+        passkeyAvailable = passkeyAvailable,
+        account = if (signIn) AccountPairingState() else null,
+    ))
     val state = _state.asStateFlow()
 
-    fun showScanner() = _state.update { it.copy(mode = Mode.Scan, error = null) }
-    fun showManualEntry() = _state.update { it.copy(mode = Mode.Manual, error = null) }
+    /** Null when this phone has no way to sign in, so nothing account-related ever reaches the state. */
+    private val account = if (signIn) AccountPairingController(viewModelScope, accountPorts) { value -> _state.update { it.copy(account = value) } } else null
+
+    fun showScanner() { account?.cancel(); _state.update { it.copy(mode = Mode.Scan, choosingSignIn = false, error = null, tailnetUnreachable = null) } }
+    fun showManualEntry() { account?.cancel(); _state.update { it.copy(mode = Mode.Manual, choosingSignIn = false, error = null, tailnetUnreachable = null) } }
+    /** Back to the account entry, from direct pairing or the sign-in choices. */
+    fun showAccount() {
+        val account = account ?: return
+        account.cancel()
+        _state.update { it.copy(mode = Mode.Account, choosingSignIn = false, error = null) }
+    }
+    /** The entry's one button: the next step asks how to sign in. */
+    fun showSignInChoices() {
+        if (account == null) return
+        _state.update { it.copy(mode = Mode.Account, choosingSignIn = true, error = null) }
+    }
+    fun startGoogle(context: Context) {
+        val account = account?.takeIf { _state.value.googleAvailable } ?: return
+        _state.update { it.copy(mode = Mode.Account, choosingSignIn = true) }
+        account.start(context, AccountPairingController.Method.Google)
+    }
+    fun startPasskey(context: Context) {
+        val account = account?.takeIf { _state.value.passkeyAvailable } ?: return
+        _state.update { it.copy(mode = Mode.Account, choosingSignIn = true) }
+        account.start(context, AccountPairingController.Method.Passkey)
+    }
+    /** Back to the sign-in choices. */
+    fun cancelAccountSignIn() { account?.cancel() }
+    fun chooseAccountGateway(gatewayId: String) { account?.choose(gatewayId) }
+    fun finishAccountPairing() { account?.finish() }
+    override fun onCleared() { account?.cancel(); super.onCleared() }
 
     fun onUrlChange(v: String) = _state.update { it.copy(gatewayUrl = v, error = null) }
     fun onCodeChange(v: String) = _state.update { it.copy(pairingCode = v, error = null) }
@@ -110,6 +173,7 @@ class PairingViewModel @Inject constructor(
                     trustKind = payloadTrustKind(payload),
                     fingerprint = payloadFingerprint(payload),
                     confirm = { pairFromQr(raw) },
+                    tailnet = payload.tailnet,
                 ),
             )
         }
@@ -127,17 +191,48 @@ class PairingViewModel @Inject constructor(
         val pending = _state.value.pending ?: return
         if (_state.value.isPairing) return
         _state.update { it.copy(isPairing = true, error = null) }
+        exchange(pending)
+    }
+
+    /** "Try again" on the Tailscale state: the same confirmed payload, exchanged again. */
+    fun retryTailnetPairing() {
+        val retry = _state.value.tailnetUnreachable?.retry ?: return
+        if (_state.value.isPairing) return
+        _state.update { it.copy(isPairing = true, error = null) }
+        exchange(retry)
+    }
+
+    /** Leave the Tailscale state for the scanner, dropping the payload it would retry. Not while a retry runs. */
+    fun dismissTailnetUnreachable() {
+        if (_state.value.isPairing) return
+        _state.update { it.copy(tailnetUnreachable = null) }
+    }
+
+    private fun exchange(pending: Pending) {
         viewModelScope.launch {
+            // On success SessionManager flips to Paired and RootScreen swaps this screen out.
             runCatching {
-                pending.confirm(session)
+                pending.confirm(session())
             }.onFailure { e ->
+                val retrying = _state.value.tailnetUnreachable != null
                 _state.update {
-                    it.copy(
-                        mode = Mode.Manual,
-                        isPairing = false,
-                        pending = null,
-                        error = pairingErrorMessage(e, gatewayHost = pending.hostAndPort),
-                    )
+                    when (val failure = pairingFailure(e, gatewayHost = pending.hostAndPort, tailnet = pending.tailnet)) {
+                        PairingFailure.TailnetUnreachable -> it.copy(
+                            isPairing = false,
+                            pending = null,
+                            tailnetUnreachable = TailnetUnreachable(pending),
+                        )
+                        // A retry that fails another way stays on the Tailscale state and says so.
+                        is PairingFailure.Message -> if (retrying) it.copy(
+                            isPairing = false,
+                            tailnetUnreachable = TailnetUnreachable(pending, retryError = failure.text),
+                        ) else it.copy(
+                            mode = Mode.Manual,
+                            isPairing = false,
+                            pending = null,
+                            error = failure.text,
+                        )
+                    }
                 }
             }
         }
@@ -154,6 +249,8 @@ class PairingViewModel @Inject constructor(
         is PairingPayload.V4 -> when (val tls = payload.tls) {
             PairingPayload.V4Tls.System -> null
             is PairingPayload.V4Tls.PinnedLeaf -> tls.fingerprint.lowercase()
+            is PairingPayload.V4Tls.PinnedLeafStrict -> tls.fingerprint.lowercase()
+            is PairingPayload.V4Tls.PinnedKeyStrict -> tls.spkiFingerprint.lowercase()
         }
         is PairingPayload.V3 -> payload.fingerprint.lowercase()
         is PairingPayload.V2, is PairingPayload.V1 -> null
@@ -163,6 +260,8 @@ class PairingViewModel @Inject constructor(
         is PairingPayload.V4 -> when (payload.tls) {
             PairingPayload.V4Tls.System -> "System-trusted HTTPS (V4)"
             is PairingPayload.V4Tls.PinnedLeaf -> "TLS-pinned (V4)"
+            is PairingPayload.V4Tls.PinnedLeafStrict -> "Verified gateway (V4)"
+            is PairingPayload.V4Tls.PinnedKeyStrict -> "Verified gateway public key (V4)"
         }
         is PairingPayload.V3 -> "TLS-pinned HTTPS (V3)"
         is PairingPayload.V2 -> "HTTPS (V2)"
@@ -173,6 +272,8 @@ class PairingViewModel @Inject constructor(
         is PairingPayload.V4 -> when (payload.tls) {
             PairingPayload.V4Tls.System -> TrustKind.System
             is PairingPayload.V4Tls.PinnedLeaf -> TrustKind.PinnedLeaf
+            is PairingPayload.V4Tls.PinnedLeafStrict -> TrustKind.PinnedLeaf
+            is PairingPayload.V4Tls.PinnedKeyStrict -> TrustKind.PinnedKey
         }
         is PairingPayload.V3 -> TrustKind.PinnedLeaf
         is PairingPayload.V2, is PairingPayload.V1 -> TrustKind.Legacy

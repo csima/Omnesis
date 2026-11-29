@@ -52,6 +52,11 @@ export const CONFIG_DEFAULTS = {
     preUpdateCount: 2,
   },
   releaseCheck: true,
+  telemetry: {
+    enabled: true,
+    acknowledged: false,
+    noticeShown: false,
+  },
   brain: {
     knowledge: {
       immediateThreshold: 0.8,
@@ -77,7 +82,7 @@ export const CONFIG_DEFAULTS = {
       contextHandoffTokens: 120000,
       maxStalledHandoffs: 2,
     },
-    // Omnesis Brain / Cognition Steward (experimental). Runtime resolution lives in
+    // Omnesis Brain (experimental). Runtime resolution lives in
     // packages/gateway/src/brain/config.ts; a cross-check test there keeps
     // these display mirrors honest.
     documentReadChars: 16384,
@@ -123,6 +128,26 @@ export const CONFIG_DEFAULTS = {
     reverification: { enabled: true, intervalDays: 14, maxPerSweep: 12, batchSize: 6 },
     provenanceRecheck: { enabled: true },
     tasks: { autoApply: true, proposeGate: "shadow" },
+    // Tuned on TypeSafe Jev.
+    thresholds: {
+      worthGate: 1.08,
+      discovery: 0.25,
+      impact: 0.25,
+      reviewNow: 0.75,
+      reviewDormant: 0.25,
+      recordBelongs: 0.81,
+      documentRecordValue: 1.5,
+      personRecordValue: 1.5,
+      personWithdrawal: 1.5,
+      profileDistillation: 1.5,
+      wikiRepair: 1.5,
+      outcomeIntegrity: 1.5,
+      outcomeDeadline: 1.5,
+      sameTask: 2,
+      taskNoteNew: 1,
+      taskAdopt: 1.5,
+      taskWithhold: 0.5,
+    },
     interest: { enabled: true, lookup: { perPolarity: 4, cosineFloor: 0.55, overlapFloor: 0.2 } },
     // Ignored; kept so existing configs still parse.
     judge: { enabled: true },
@@ -162,6 +187,7 @@ export const CONFIG_DEFAULTS = {
       pendingContentWaitMs: 3_600_000,
       numericDateOrder: "auto",
       worthGate: false,
+      worthThreshold: 1.08,
     },
   },
   search: {
@@ -238,6 +264,13 @@ export const CONFIG_DEFAULTS = {
       cacheSizeBytes: 64 * 1024 * 1024,
     },
     minFreeDiskMb: 500,
+    storage: {
+      maxDiskUsedPercent: 95,
+      resumeMarginPercent: 2,
+      measurementIntervalMs: 30_000,
+      measurementMaxAgeMs: 120_000,
+      retention: [],
+    },
     // Mirrors DEFAULTS.snapshotAbsence* in the gateway's runtime-settings
     // (config can't import from gateway); the cross-check test pins the two
     // together.
@@ -359,6 +392,9 @@ export const CONFIG_DEFAULTS = {
       enabled: true,
       hostname: "omnesis.local",
     },
+    localMcp: {
+      enabled: true,
+    },
     tls: {
       autoRenew: true,
       renewBeforeDays: 30,
@@ -378,6 +414,10 @@ export const CONFIG_DEFAULTS = {
       enabled: true,
       maxPageSize: 1000,
       minBetweenPageSleep: "10ms",
+    },
+    lexicalRebuild: {
+      batchSize: 1000,
+      pause: "50ms",
     },
     chunker: {
       chunkSize: 2048,
@@ -522,6 +562,7 @@ export const NO_STATIC_DEFAULT_PATHS: readonly string[] = [
   "/dataRetention/maxAge", // globally optional; no fallback
   "/activityRetention/maxAge", // globally optional; absent keeps activity forever
   "/brain/transcriptRetention", // legacy per-cognition override; absent inherits activity retention
+  "/gateway/storage/maxBytes", // unset/null = no gateway byte quota; disk safeguards still apply
   "/gateway/ioConcurrency", // machine-dependent: clamp(memory budget / 2.5 GiB, 2, 6)
   "/gateway/searchWorker/concurrency", // machine-dependent: clamp(memory budget / 5 GiB, 1, 3)
   // machine-dependent: max(1, min(max(2, floor(cores / 2) - 2), memory budget / 4 GiB))
@@ -530,6 +571,7 @@ export const NO_STATIC_DEFAULT_PATHS: readonly string[] = [
   "/gateway/analyticsMemoryLimitMb", // machine-dependent: clamp(memory budget / 4, 512 MiB, 4 GiB)
   "/gateway/analyticsThreads", // machine-dependent: clamp(cores / 2, 2, 8)
   "/gateway/mdns/serviceName", // defaults to the OS hostname in gateway boot code
+  "/gateway/localMcp/port", // the gateway's port plus one, in gateway boot code
   "/agent/subagentTreeTokenBudget", // unset = unbounded tree budget (a warning is logged)
   "/gateway/publicBaseUrl", // unset = loopback-only MCP OAuth + localhost source callback fallback
   "/gateway/pairingSystemTrustOrigins", // unset = installer-proven origin plus origin-shaped publicBaseUrl
@@ -546,6 +588,7 @@ export const NO_STATIC_DEFAULT_PATHS: readonly string[] = [
  * inherited, automatic, or simply not configured.
  */
 const CONFIG_UNSET_DESCRIPTIONS: Readonly<Record<string, string>> = {
+  "/gateway/storage/maxBytes": "No gateway size limit; disk capacity safeguards still apply.",
   "/self/name": "No display name is configured.",
   "/self/emails": "No self email addresses are configured.",
   "/self/phones": "No self phone numbers are configured.",
@@ -580,6 +623,8 @@ const CONFIG_UNSET_DESCRIPTIONS: Readonly<Record<string, string>> = {
   "/gateway/mcpResourceUrls":
     "Only the canonical MCP resource derived from gateway.publicBaseUrl is trusted.",
   "/gateway/mdns/serviceName": "Uses the operating system hostname.",
+  "/gateway/localMcp/port":
+    "The gateway's port plus one (7601 with the default 7600), unless OMNESIS_LOCAL_MCP_PORT sets it.",
   "/agent/subagentTreeTokenBudget": "Unlimited; a warning is logged when sub-agents fan out.",
   "/brain/transcriptRetention": "Uses activityRetention.maxAge.",
   "/brain/bootstrap/activeHours/from": "No active-hours restriction is applied.",

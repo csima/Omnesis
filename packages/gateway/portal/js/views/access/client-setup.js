@@ -9,15 +9,15 @@
 // OAuth flow, so nothing here carries a credential.
 
 import { AGENT_ICONS } from "./agent-brand.js";
+import { DOCS, hostedClientAddress, localClientAddress } from "./public-address.js";
+import { awayChoices } from "./agent-location.js";
+
+export { isPrivateAddress, usesNonStandardPort } from "./public-address.js";
 
 const SERVER_NAME = "omnesis";
 
-/** The gateway does not serve the docs; these are the published pages. */
-const DOCS = "https://omnesis.dev/docs";
 const DEVELOPER_MODE_GUIDE = "https://developers.openai.com/api/docs/guides/developer-mode";
 export const PUBLISH_DOCS = {
-  funnel: `${DOCS}/connect#tailscale-funnel`,
-  domain: `${DOCS}/setup#public-domain`,
   certificates: `${DOCS}/setup#certificates`,
   trust: `${DOCS}/connect#trust-certificate`,
 };
@@ -30,50 +30,6 @@ function shellQuote(value) {
   return /^[A-Za-z0-9_./:@%+=,-]+$/u.test(value) ? value : `'${value.replaceAll("'", `'\\''`)}'`;
 }
 
-const PRIVATE_SUFFIXES = [".local", ".internal", ".lan", ".home.arpa", ".localhost"];
-
-/**
- * Whether an address can only be reached from the gateway's own networks:
- * loopback, link-local, RFC 1918, carrier-grade NAT (which is where Tailscale
- * addresses live), IPv6 unique-local, and the reserved private DNS suffixes.
- * A public-looking name may still be unpublished; that the gateway cannot see.
- */
-export function isPrivateAddress(resource) {
-  let host;
-  try {
-    host = new URL(resource).hostname.toLowerCase();
-  } catch {
-    return false;
-  }
-  if (host === "localhost" || PRIVATE_SUFFIXES.some((suffix) => host.endsWith(suffix))) return true;
-  const v4 = host.match(/^(\d{1,3})\.(\d{1,3})\.\d{1,3}\.\d{1,3}$/u);
-  if (v4) {
-    const [a, b] = [Number(v4[1]), Number(v4[2])];
-    return (
-      a === 10 ||
-      a === 127 ||
-      (a === 169 && b === 254) ||
-      (a === 172 && b >= 16 && b <= 31) ||
-      (a === 192 && b === 168) ||
-      (a === 100 && b >= 64 && b <= 127)
-    );
-  }
-  if (host.startsWith("[")) {
-    const v6 = host.slice(1, -1);
-    return v6 === "::1" || /^f[cd]/u.test(v6) || /^fe[89ab]/u.test(v6);
-  }
-  return false;
-}
-
-/** Whether an https address names a port other than 443. */
-export function usesNonStandardPort(resource) {
-  try {
-    return new URL(resource).port !== "";
-  } catch {
-    return false;
-  }
-}
-
 /**
  * Whether the gateway's main address serves a certificate agents do not trust
  * out of the box. Only an explicit answer counts: a gateway that does not say
@@ -82,6 +38,16 @@ export function usesNonStandardPort(resource) {
 export function servesUntrustedCertificate(oauth) {
   const main = oauth.resources?.find((entry) => entry.resource === oauth.resource);
   return main?.publiclyTrusted === false;
+}
+
+/**
+ * Whether the main address is still getting its publicly trusted certificate:
+ * a Tailscale name or relay address the gateway was just given. Agents that
+ * require a public certificate wait for it rather than for the owner.
+ */
+export function mainCertificatePending(oauth) {
+  const main = oauth.resources?.find((entry) => entry.resource === oauth.resource);
+  return main?.certificatePending === true;
 }
 
 /**
@@ -172,9 +138,13 @@ function harnessCommands(harness, oauth, address, pairingCode) {
  *   finish the sign-in on a machine without a browser, with an optional
  *   command to run there.
  * - `needsPublicAddress` marks agents that reach the gateway from the Internet,
- *   and `standardPortOnly` those that only dial port 443. With an address such
- *   an agent cannot reach, it is `blocked` and has no commands or
- *   instructions, because none of them could work.
+ *   and `standardPortOnly` those that only dial port 443. Each gets an
+ *   `addressNotice` (see `hostedClientAddress`): whether it can use the
+ *   address, and the notice shown with it. With an address such an agent
+ *   cannot reach, it is `blocked` and has no commands or instructions,
+ *   because none of them could work. Any other agent gets an `addressNotice`,
+ *   and is `blocked`, only for an Omnesis address that cannot be used right
+ *   now (see `localClientAddress`).
  * - `needsTrustedCertificate` marks agents that only accept a certificate an
  *   authority they trust issued. Where the gateway's address serves one no
  *   public authority issued, the agent is `blocked` too, unless
@@ -185,13 +155,22 @@ function harnessCommands(harness, oauth, address, pairingCode) {
  * - `pairs` marks the managed integrations, which pair the machine they run on
  *   as an agent device before signing in.
  *
- * @param {{ resource: string, resources?: Array<{ resource: string, servedByGateway: boolean, direct: boolean, publiclyTrusted?: boolean }>, tlsFingerprintSha256?: string | null, certificate?: { kind: string, trustFile: string | null } | null }} oauth
- * @param {{ harnessAddress?: { gatewayUrl: string, servedByGateway: boolean, direct: boolean }, pairingCode?: string }} [pairing]
+ * `location` is where the agent runs (see `agent-location.js`). On this
+ * computer or another one at home, the agents that connect from their
+ * vendor's servers are left out: they could never reach those addresses. On
+ * another computer at home the trust step names the file the owner downloads
+ * from the dialog and saves there, since the gateway's own copy is on another
+ * machine.
+ *
+ * @param {{ resource: string, resources?: Array<{ resource: string, servedByGateway: boolean, direct: boolean, publiclyTrusted?: boolean, certificatePending?: boolean }>, tlsFingerprintSha256?: string | null, certificate?: { kind: string, trustFile: string | null } | null }} oauth
+ * @param {{ harnessAddress?: { gatewayUrl: string, servedByGateway: boolean, direct: boolean }, pairingCode?: string, relay?: { state: string, url?: string }, tailscale?: { state: string, url?: string }, location?: "machine" | "home" | "away" }} [options]
+ *   `oauth.resource` is the address selected in the dialog, `relay` the
+ *   gateway's relay-hosted address, from `relayPublicAddress`, and `tailscale`
+ *   its Tailscale device's address, from `tailscalePublicAddress`.
  */
-export function agentSetups(oauth, { harnessAddress, pairingCode } = {}) {
+export function agentSetups(oauth, { harnessAddress, pairingCode, relay, tailscale, location = "away" } = {}) {
   const url = shellQuote(oauth.resource);
   const address = harnessAddress ?? harnessAddresses(oauth)[0];
-  const privateAddress = isPrivateAddress(oauth.resource);
   const untrustedCertificate = servesUntrustedCertificate(oauth);
   const agents = [
     {
@@ -257,7 +236,10 @@ export function agentSetups(oauth, { harnessAddress, pairingCode } = {}) {
       // OpenSSL-based programs such as curl and Python take SSL_CERT_FILE as
       // the only authorities they trust, so it is kept to Codex's own command
       // rather than every shell.
-      certificateTrust: { variable: "SSL_CERT_FILE", kinds: ["mkcert", "self-signed"] },
+      // SSL_CERT_FILE may replace the authorities Codex trusts rather than add to them,
+      // which could cut it off from its own service (#168), so it is not offered for a
+      // computer other than the gateway's until that is shown not to happen.
+      certificateTrust: { variable: "SSL_CERT_FILE", kinds: ["mkcert", "self-signed"], gatewayComputerOnly: true },
       docs: `${DOCS}/connect#codex`,
     },
     {
@@ -294,7 +276,20 @@ export function agentSetups(oauth, { harnessAddress, pairingCode } = {}) {
         value: `Please connect to Omnesis using my MCP server at ${oauth.resource} and authenticate with OAuth.`,
       }],
       note: [],
+      needsPublicAddress: "Grok connects from xAI's servers",
       docs: `${DOCS}/connect#grok-bot`,
+    },
+    {
+      id: "muse",
+      name: "Muse",
+      icon: AGENT_ICONS["muse"],
+      commands: [{
+        label: "Paste this into Muse",
+        value: `Please install this MCP server in Muse: ${oauth.resource} (Omnesis). Authenticate with OAuth.`,
+      }],
+      note: [],
+      needsPublicAddress: "Muse connects from Meta's servers",
+      docs: `${DOCS}/connect#muse`,
     },
     {
       id: "antigravity",
@@ -329,18 +324,42 @@ export function agentSetups(oauth, { harnessAddress, pairingCode } = {}) {
       docs: `${DOCS}/connect#harness-install`,
     },
   ];
-  const nonStandardPort = usesNonStandardPort(oauth.resource);
-  return agents.map((agent) => {
-    const trustFile = untrustedCertificate ? agentTrustFile(agent, mainAddressCertificate(oauth)) : null;
-    if (
-      (agent.needsPublicAddress && privateAddress) ||
-      (agent.standardPortOnly && nonStandardPort) ||
-      (agent.needsTrustedCertificate && untrustedCertificate && !trustFile)
-    ) {
-      return { ...agent, blocked: true, commands: [], alternatives: false, note: [], headless: undefined };
-    }
+  // Away from home the loopback address is no alternative: it is this computer's own.
+  const choices = awayChoices(oauth, relay, tailscale);
+  const reachable = location === "away" ? agents : agents.filter((agent) => !agent.needsPublicAddress);
+  return reachable.map((listed) => {
+    // Addresses at home need no notice about the relay or publishing: the dialog says what they are.
+    const addressNotice =
+      location !== "away"
+        ? null
+        : listed.needsPublicAddress
+          ? hostedClientAddress(listed, oauth.resource, relay, choices)
+          : localClientAddress(oauth.resource, relay, choices);
+    const agent = addressNotice ? { ...listed, addressNotice } : listed;
+    const blocked = { ...agent, blocked: true, commands: [], alternatives: false, note: [], headless: undefined };
+    // An address that does not answer says nothing about the certificate behind it.
+    if (addressNotice && !addressNotice.usable) return blocked;
+    const trustable = location !== "home" || !agent.certificateTrust?.gatewayComputerOnly;
+    const trustFile =
+      untrustedCertificate && trustable ? agentTrustFile(agent, mainAddressCertificate(oauth)) : null;
+    if (agent.needsTrustedCertificate && untrustedCertificate && !trustFile) return blocked;
     if (!trustFile) return agent;
     const { variable } = agent.certificateTrust;
+    if (location === "home") {
+      const saved = downloadedTrustFile(oauth.certificate);
+      return {
+        ...agent,
+        trustStep: {
+          label: TRUST_STEP_LABEL,
+          value: `export ${variable}="$HOME/${saved}"`,
+          variable,
+          file: `~/${saved}`,
+          download: saved,
+          // mkcert's authority vouches for every certificate it makes, not this gateway's alone.
+          ...(oauth.certificate?.kind === "mkcert" ? { authority: true } : {}),
+        },
+      };
+    }
     return {
       ...agent,
       trustStep: {
@@ -351,4 +370,16 @@ export function agentSetups(oauth, { harnessAddress, pairingCode } = {}) {
       },
     };
   });
+}
+
+/** Where the dialog serves the gateway's trust file for an agent on another computer. */
+export const CERTIFICATE_DOWNLOAD = "/portal/api/access/certificate";
+
+/**
+ * The name the downloaded trust file has, which the trust step on another
+ * computer expects in the home folder: mkcert's authority, or the gateway's
+ * own certificate.
+ */
+export function downloadedTrustFile(certificate) {
+  return certificate?.kind === "mkcert" ? "omnesis-gateway-ca.pem" : "omnesis-gateway.pem";
 }

@@ -15,6 +15,7 @@
  */
 
 import { filterBackendModels } from "./backend-model-filter.js";
+import { addablePresets, backendServes } from "./backend-setup.js";
 
 /**
  * Capability role → bundled-catalog role. A capability with no bundled catalog
@@ -27,6 +28,8 @@ export const CAPABILITY_TO_CATALOG = {
   "privacy-reviewer": "agent",
   "entailment-verifier": "agent",
   "watch-judge": "agent",
+  // A decision is read from a chat model's next token.
+  decision: "agent",
   transcriber: "transcribe",
   ocr: undefined,
   "speech-to-speech": undefined,
@@ -39,10 +42,11 @@ export const CAPABILITY_TO_CATALOG = {
 export const TYPESAFE_DEFAULT_MODEL = "jev-1.13.0";
 
 /**
- * Whether a capability is served only by typed-decision backends. The
- * gateway resolves such a role to TypeSafe (or replay, for tests) and refuses
- * every chat backend, and it refuses TypeSafe for every other role — so the
- * picker mirrors both halves.
+ * Whether a capability is the Decision model. The gateway serves it from
+ * TypeSafe or a backend's decision API, and in experimental mode from a local
+ * chat model or an OpenAI-compatible HTTP backend that returns token
+ * probabilities; it refuses the cloud chat runtimes (Codex, Claude Code,
+ * Anthropic), which return none, and refuses TypeSafe for every other role.
  */
 export function isDecisionRole(role) {
   return role === "decision";
@@ -110,12 +114,17 @@ export function catalogProviderForBackend(overview, backendKey) {
 
 /**
  * Options for the capability model picker — the grid the user picks a model
- * source from. Ordered: Local, each preset, each existing custom HTTP backend,
- * Codex and Claude Code for roles they advertise, Anthropic, then "add a
- * custom HTTP backend".
+ * source from. Ordered: Local, each preset with an OpenAI-compatible API,
+ * each other backend that has one, Codex and Claude Code for roles they
+ * advertise, Anthropic, then "Other server". A backend or preset that serves
+ * only decision models has no card here.
  * Local/Anthropic cards appear only when the role has bundled catalog entries
- * for them. A decision role gets the TypeSafe card alone: no chat backend
- * can serve it, and TypeSafe serves nothing else.
+ * for them. For a decision role this is the chat-model grid of its picker:
+ * the TypeSafe card first, then — only when the gateway allows chat models for
+ * it (`decisionChatModels`, experimental mode) — Local and the Chat
+ * Completions HTTP backends; Codex, Claude Code and
+ * Anthropic return no token probabilities, so they are withheld, and TypeSafe
+ * serves nothing else.
  *
  * Each option carries the data a card needs: `configured` (is the backend set
  * up), `fitCount` (role-matching models it serves, when configured), and the
@@ -126,7 +135,10 @@ export function catalogProviderForBackend(overview, backendKey) {
  *   "add-custom" | "typesafe".
  */
 export function buildModelPickerOptions(overview, role) {
-  if (isDecisionRole(role)) return [{ kind: "typesafe" }];
+  const decision = isDecisionRole(role);
+  // Roles that need a Chat Completions backend (the Responses API has no
+  // single-token judgement shape they use).
+  const needsChatCompletions = decision || role === "watch-judge";
 
   const presets = overview.presets ?? [];
   const backends = overview.inference?.backends ?? {};
@@ -149,16 +161,19 @@ export function buildModelPickerOptions(overview, role) {
   }
 
 
-  const options = [];
+  const options = decision ? [{ kind: "typesafe" }] : [];
+  if (decision && overview.inference?.decisionChatModels !== true) return options;
 
   const localCount = localCatalogCount(catalog, catalogRole);
   if (localCount > 0) options.push({ kind: "local", count: localCount });
 
   const presetIds = new Set(presets.map((p) => p.id));
+  // `presets` are the providers with an OpenAI-compatible API; a backend that
+  // serves only decision models has no card here.
   for (const preset of presets) {
     const backend = backends[preset.id];
-    if (role === "watch-judge" && backend?.protocol === "responses") continue;
-    const configured = !!backend && backend.type === "http";
+    if (needsChatCompletions && backend?.protocol === "responses") continue;
+    const configured = backend?.type === "http" && backendServes(backend) !== "decision";
     options.push({
       kind: "preset",
       id: preset.id,
@@ -170,8 +185,8 @@ export function buildModelPickerOptions(overview, role) {
   }
 
   for (const [key, backend] of Object.entries(backends)) {
-    if (backend.type !== "http" || presetIds.has(key)) continue;
-    if (role === "watch-judge" && backend.protocol === "responses") continue;
+    if (backend.type !== "http" || backendServes(backend) === "decision" || presetIds.has(key)) continue;
+    if (needsChatCompletions && backend.protocol === "responses") continue;
     options.push({
       kind: "custom",
       id: key,
@@ -182,7 +197,7 @@ export function buildModelPickerOptions(overview, role) {
     });
   }
 
-  const codexCount = cliBackendFitCount(codex, role);
+  const codexCount = decision ? 0 : cliBackendFitCount(codex, role);
   if (codex?.configured === true && codexCount > 0) {
     options.push({
       kind: "codex",
@@ -193,7 +208,7 @@ export function buildModelPickerOptions(overview, role) {
     });
   }
 
-  const claudeCodeCount = cliBackendFitCount(claudeCode, role);
+  const claudeCodeCount = decision ? 0 : cliBackendFitCount(claudeCode, role);
   if (claudeCode?.installed === true && claudeCodeCount > 0) {
     options.push({
       kind: "claude-code",
@@ -205,7 +220,7 @@ export function buildModelPickerOptions(overview, role) {
     });
   }
 
-  const anthropicCount = anthropicCatalogCount(catalog, catalogRole);
+  const anthropicCount = decision ? 0 : anthropicCatalogCount(catalog, catalogRole);
   if (anthropicCount > 0) {
     options.push({
       kind: "anthropic",
@@ -220,17 +235,17 @@ export function buildModelPickerOptions(overview, role) {
 
 /**
  * Options for the "Add a backend" grid — not capability-scoped, so no Local
- * card and no per-role counts. Each preset and Anthropic carry a `configured`
- * flag so the grid can mark backends you've already set up; "add-custom" is
- * always last. Claude Code is offered whenever the gateway reports on it, even
+ * card and no per-role counts. Every preset a backend can be made from (all
+ * but the built-in TypeSafe), whatever it serves; each preset and Anthropic
+ * carry a `configured` flag so the grid can mark backends you've already set
+ * up; "add-custom" (Other server) is always last. Claude Code is offered whenever the gateway reports on it, even
  * when the CLI is missing, so its pane can explain how to install it.
  */
 export function buildAddBackendOptions(overview) {
-  const presets = overview.presets ?? [];
   const backends = overview.inference?.backends ?? {};
   const codex = overview.inference?.codex;
   const claudeCode = overview.inference?.claudeCode;
-  const options = presets.map((preset) => ({
+  const options = addablePresets(overview).map((preset) => ({
     kind: "preset",
     id: preset.id,
     preset,

@@ -13,6 +13,7 @@ import {
   launchdPlistPath,
   systemdUnitName,
   systemdUnitPath,
+  systemdWritablePaths,
   MIN_LOAD_CREDENTIAL_SYSTEMD,
   loadCredentialSupportWarning,
   parseSystemdVersion,
@@ -36,6 +37,14 @@ function spec(overrides: Partial<ServiceSpec> = {}): ServiceSpec {
 }
 
 describe("unit naming", () => {
+  it("keeps literal backslashes in a launchd target's home and log directory", () => {
+    const home = "/home/invented\\archive";
+    expect(darwinLogsDir(home)).toBe(`${home}/Library/Logs/Omnesis`);
+    expect(launchdLogPaths(`${home}/logs`, "collector")).toEqual({
+      out: `${home}/logs/dev.omnesis.collector.log`,
+      err: `${home}/logs/dev.omnesis.collector.err.log`,
+    });
+  });
   it("launchd label without instance", () => {
     expect(launchdLabel("gateway")).toBe("dev.omnesis.gateway");
     expect(launchdLabel("collector")).toBe("dev.omnesis.collector");
@@ -85,6 +94,12 @@ describe("buildServiceSpec", () => {
     homeDir: HOME,
     nodeBinDir: "/opt/node/bin",
   };
+
+  it("renders Linux target log paths with POSIX home semantics", () => {
+    expect(buildServiceSpec({ ...base, homeDir: "/home/invented\\archive" }).logsDir).toBe(
+      "/home/invented\\archive/.local/state/omnesis/logs",
+    );
+  });
 
   it("bakes OMNESIS_CONFIG_DIR and a PATH containing the node bin dir", () => {
     const s = buildServiceSpec(base);
@@ -250,8 +265,24 @@ describe("generateLaunchdPlist", () => {
     // Longer than the gateway's 60 s shutdown budget, so launchd never
     // SIGKILLs a daemon that is still closing its stores.
     expect(plist).toContain("<key>ExitTimeOut</key>\n    <integer>90</integer>");
-    expect(plist).toContain("<key>ProcessType</key>\n    <string>Background</string>");
     expect(plist).toContain("<key>Umask</key>\n    <integer>63</integer>");
+  });
+
+  it("runs the gateway in the Standard class and the collector in the Background class", () => {
+    // The gateway answers requests someone is waiting on: as a Background job
+    // it would queue behind every program the user runs. The collector's bulk
+    // sync is what Background is for.
+    const processType = (plist: string) =>
+      /<key>ProcessType<\/key>\n {4}<string>([A-Za-z]+)<\/string>/u.exec(plist)?.[1];
+    expect(processType(generateLaunchdPlist(spec()))).toBe("Standard");
+    expect(processType(generateLaunchdPlist(spec({ instance: "staging" })))).toBe("Standard");
+    expect(
+      processType(
+        generateLaunchdPlist(
+          spec({ component: "collector", exec: ["/usr/local/bin/omnesis", "collector", "run"] }),
+        ),
+      ),
+    ).toBe("Background");
   });
 
   it("renders the environment dict", () => {
@@ -344,6 +375,12 @@ describe("generateSystemdUnit", () => {
     expect(unit).toContain(
       "ReadWritePaths=/home/maya/.config/omnesis /home/maya/Library/Logs/Omnesis /srv/omnesis /srv/omnesis/index /srv/omnesis/analytics /var/log/omnesis",
     );
+  });
+
+  it("treats a backslash in a Linux database basename as data when finding its writable parent", () => {
+    expect(
+      systemdWritablePaths(spec({ env: { OMNESIS_DB_PATH: "/srv/archive/store\\one.sqlite" } })),
+    ).toEqual(["/home/maya/.config/omnesis", "/home/maya/Library/Logs/Omnesis", "/srv/archive"]);
   });
 
   it("mentions the instance in the description", () => {

@@ -76,13 +76,34 @@ const WOUND_BACK = [
   // 212 recreates the date pending-age index that 203 drops during the replay;
   // an install below the tail had it from migration 100.
   212,
-  // 213 creates the host agent grant tables, which undoHostAgentGrants drops.
+  // 213 adds a column idempotently; the installed schema already carries it.
   213,
-  // 214 re-redacts stored web pages; it repairs data, not shape.
+  // 214 adds device enrollment columns and the key table, which undoDeviceEnrollment drops.
   214,
-  // 215 rebuilds the host agent grants that undoHostAgentGrants drops, so 213
-  // recreates them in the shape 215 relaxes.
+  // 215 persists the Lab choices; windBack drops them before replay.
   215,
+  // 216 indexes documents by id and type; windBack drops the index.
+  216,
+  // 217 adds the sign-in id columns and the revoked key table, which undoStickyRevocation drops.
+  217,
+  // 218 indexes name aliases by their lowercased text; windBack drops the index.
+  218,
+  // 219 installs source identity markers, policy bindings and trim jobs, dropped by windBack.
+  219,
+  // 220 stores background cleanup jobs, dropped by windBack.
+  220,
+  // 221 admits Recordings into lab_features, which windBack drops; its effect
+  // on a table from before it is covered in lab.test.ts.
+  221,
+  // 222 adds device retirement and sync-error attribution, removed by windBack.
+  222,
+  // 223 creates the host agent grant tables, which undoHostAgentGrants drops.
+  223,
+  // 224 re-redacts stored web pages; it repairs data, not shape.
+  224,
+  // 225 rebuilds the host agent grants that undoHostAgentGrants drops, so 223
+  // recreates them in the shape 225 relaxes.
+  225,
 ];
 
 let dir: string;
@@ -148,7 +169,7 @@ function undoVocabulary(db: Db): void {
     db.exec("ALTER TABLE voice_note_transcriptions DROP COLUMN allow_vocabulary");
 }
 
-/** Undo migration 206: no agent host bindings and no host agent grants. */
+/** Undo migration 223: no agent host bindings and no host agent grants. */
 function undoHostAgentGrants(db: Db): void {
   db.exec("DROP TABLE IF EXISTS access_host_agent_grants");
   db.exec("DROP TABLE IF EXISTS access_host_identity_bindings");
@@ -271,9 +292,50 @@ function undoKnowledge(db: Db): void {
  * exactly as the product creates them, so a row planted below is a row the
  * real code would have written.
  */
+/** Undo migration 214: the enrollment columns and their index. */
+function undoDeviceEnrollment(db: Db): void {
+  db.exec("DROP INDEX IF EXISTS idx_devices_enrollment_public_key");
+  const added: Record<string, string[]> = {
+    devices: ["enrollment_public_key", "enrollment_method", "enrollment_sign_in", "enrolled_at"],
+    device_pairings: ["enrollment_public_key", "enrollment_method", "enrollment_sign_in"],
+    tokens: ["rotated_from"],
+  };
+  for (const [table, columns] of Object.entries(added)) {
+    const present = new Set(
+      db
+        .prepare<[], { name: string }>(`SELECT name FROM pragma_table_info('${table}')`)
+        .all()
+        .map((row) => row.name),
+    );
+    for (const column of columns)
+      if (present.has(column)) db.exec(`ALTER TABLE ${table} DROP COLUMN ${column}`);
+  }
+}
+
+/** Undo migration 217: the sign-in id columns and the revoked key table. */
+function undoStickyRevocation(db: Db): void {
+  db.exec("DROP TABLE revoked_device_keys");
+  db.exec("ALTER TABLE devices DROP COLUMN enrollment_sign_in_id");
+  db.exec("ALTER TABLE device_pairings DROP COLUMN enrollment_sign_in_id");
+}
+
 function windBack(db: Db): void {
-  db.exec("ALTER TABLE agent_messages DROP COLUMN author_json");
   undoHostAgentGrants(db);
+  db.exec("DROP TABLE source_device_archives");
+  db.exec("DROP TABLE forgotten_devices");
+  db.exec("ALTER TABLE sync_state DROP COLUMN last_error_device_id");
+  db.exec("DROP TABLE storage_cleanup_jobs");
+  db.exec("DROP TABLE storage_trim_job_cascades");
+  db.exec("DROP TABLE storage_trim_jobs");
+  db.exec("DROP TABLE storage_retention_bindings");
+  db.exec("DROP TRIGGER storage_source_incarnation_insert");
+  db.exec("DROP TABLE storage_source_incarnations");
+  db.exec("DROP INDEX idx_person_aliases_name_lower");
+  undoStickyRevocation(db);
+  db.exec("DROP INDEX idx_documents_id_document_type");
+  db.exec("DROP TABLE lab_features");
+  undoDeviceEnrollment(db);
+  db.exec("ALTER TABLE agent_messages DROP COLUMN author_json");
   undoInterest(db);
   undoDecisionAnchors(db);
   undoTaskSuggestions(db);
@@ -633,6 +695,19 @@ describe("an install several versions behind, upgrading", () => {
 
   test("the tail runs in order and lands on the head version", () => {
     seedOlderInstall((old) => {
+      expect(old.prepare("SELECT name FROM pragma_table_info('sync_state')").all()).not.toEqual(
+        expect.arrayContaining([{ name: "last_error_device_id" }]),
+      );
+      expect(
+        old
+          .prepare(
+            "SELECT name FROM sqlite_master WHERE name IN ('forgotten_devices', 'source_device_archives')",
+          )
+          .all(),
+      ).toEqual([]);
+      expect(
+        old.prepare("SELECT name FROM sqlite_master WHERE name='storage_cleanup_jobs'").get(),
+      ).toBeUndefined();
       expect(
         old.prepare("SELECT name FROM sqlite_master WHERE name='knowledge_nodes'").get(),
       ).toBeUndefined();
@@ -660,6 +735,23 @@ describe("an install several versions behind, upgrading", () => {
         .all()
         .map((row) => row.version);
       expect(recorded).toEqual(TAIL_VERSIONS);
+      expect(db.prepare("SELECT name FROM pragma_table_info('sync_state')").all()).toEqual(
+        expect.arrayContaining([{ name: "last_error_device_id" }]),
+      );
+      for (const table of ["forgotten_devices", "source_device_archives"]) {
+        expect(db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get()).toEqual({ n: 0 });
+      }
+      expect(db.prepare("SELECT COUNT(*) AS n FROM storage_cleanup_jobs").get()).toEqual({ n: 0 });
+      expect(
+        db
+          .prepare(
+            "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='storage_cleanup_jobs' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+          )
+          .all(),
+      ).toEqual([
+        { name: "idx_storage_cleanup_active_target" },
+        { name: "idx_storage_cleanup_recent" },
+      ]);
       expect(
         db.prepare("SELECT name FROM sqlite_master WHERE name='knowledge_nodes'").get(),
       ).toEqual({ name: "knowledge_nodes" });

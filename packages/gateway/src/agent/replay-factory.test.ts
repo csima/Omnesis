@@ -29,7 +29,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { createLogger, type AgentEvent } from "@omnesis/core";
 import { parseFixture, RoutingReplayBackend } from "@omnesis/agent";
-import { createDatabase } from "../db.js";
+import { createFreshTestDatabase } from "../testing/fresh-database.js";
 import { makeReplayBackendFactory } from "./replay-factory.js";
 import type { ChatBackend, ReplayScenario, TurnInput } from "@omnesis/agent";
 import type Database from "better-sqlite3";
@@ -84,7 +84,7 @@ function setup(): Harness {
   const dir = join(tmpRoot, "demos");
   mkdirSync(dir, { recursive: true });
   writeScenario(dir, "alpha", "alpha greeting");
-  const db = createDatabase(join(tmpRoot, "test.db"));
+  const db = createFreshTestDatabase(join(tmpRoot, "test.db"));
   return {
     db,
     dir,
@@ -300,9 +300,9 @@ describe("makeReplayBackendFactory — replay pacing", () => {
         for await (const event of backend(mode, "immediate").runTurn(input, controller.signal)) {
           events.push(event);
           if (event.type === "agent.text.delta") {
-            // Cancellation comes from another event-loop task, like an HTTP
-            // cancel request, rather than synchronously inside the consumer.
-            setTimeout(() => controller.abort(), 0);
+            // A queued event-loop task cancels before the next chunk's yield.
+            // Timer and immediate ordering differs between event-loop phases.
+            setImmediate(() => controller.abort());
           }
         }
       })();
