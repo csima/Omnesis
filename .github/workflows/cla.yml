@@ -19,8 +19,8 @@ jobs:
     # Only run on the signing comment or on pull-request events — skip unrelated comments.
     if: (github.event.comment.body == 'recheck' || github.event.comment.body == 'I have read the CLA Document and I hereby sign the CLA') || github.event_name == 'pull_request_target'
     env:
-      # Repo owner and bot accounts — never asked to sign.
-      BASE_ALLOWLIST: adrienconrath,*[bot]
+      # Repo owners and bot accounts — never asked to sign.
+      BASE_ALLOWLIST: adrienconrath,csima,*[bot]
     steps:
       # A signed author's coding-agent commits (Claude Code commits as `claude`)
       # count as the author's own; every other committer still signs. The script

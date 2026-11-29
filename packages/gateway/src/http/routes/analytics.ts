@@ -17,6 +17,12 @@ import { ScopedSqlDeniedError } from "../../analytics/sandbox-tables.js";
 import { validateJson } from "../validate.js";
 import { analyticsIngestBody, sqlBody } from "../schemas/index.js";
 import { BadRequestError, NotFoundError, ServiceUnavailableError } from "../errors.js";
+import {
+  assertCanonicalWebSourceIds,
+  filterCapturableVisits,
+  redactWebVisitRecords,
+} from "../../sources/web/ingest.js";
+import type { WebCapturePolicy } from "@omnesis/provider-web/capture-policy";
 import type { RouteApp } from "./types.js";
 import type { AnalyticsService } from "../services/AnalyticsService.js";
 import type { SourceService } from "../services/SourceService.js";
@@ -36,6 +42,8 @@ export interface AnalyticsRoutesDeps {
    * thread, on a read-only handle of the route's own.
    */
   ioGate?: Pick<IComputeScheduler, "sqliteQuery">;
+  /** The capture policy web visit rows are judged by on ingest. */
+  webCapturePolicy?: () => WebCapturePolicy | null;
 }
 
 /**
@@ -46,7 +54,7 @@ export function mountAnalyticsRoutes(
   app: RouteApp,
   deps: AnalyticsRoutesDeps,
 ): { close(): Promise<void> } {
-  const { db, analyticsService, sourceService } = deps;
+  const { db, analyticsService, sourceService, webCapturePolicy } = deps;
 
   // `/sql` runs the caller's query on an io worker, on a read-only connection
   // kept for it (`scheduler/io-sql-handlers.ts`): a scan of a large store takes
@@ -106,7 +114,7 @@ export function mountAnalyticsRoutes(
     ingestBodyLimit(ANALYTICS_INGEST_BODY_LIMIT_BYTES),
     validateJson(analyticsIngestBody),
     async (c) => {
-      const body = c.req.valid("json") as {
+      const raw = c.req.valid("json") as {
         tableName: string;
         records: Record<string, unknown>[];
         schema?: AnalyticsTableSchema;
@@ -121,10 +129,24 @@ export function mountAnalyticsRoutes(
         pendingPageId?: string;
         writeOrdinal?: number;
       };
-
       const auth = c.get("auth");
-      if (body.sourceId) enforceWriteScopeForSource(auth.scopes, body.sourceId);
+      // Scope first: a caller with no right to write the source is refused
+      // before any of its records are read.
+      if (raw.sourceId) enforceWriteScopeForSource(auth.scopes, raw.sourceId);
       else enforceBroadWriteScope(auth.scopes);
+      if (raw.sourceId) assertCanonicalWebSourceIds(auth.scopes, [raw.sourceId]);
+      // Web visit rows are redacted and judged against the capture policy here,
+      // as the backstop to the extension's own rules (see sources/web/ingest.ts).
+      const body = {
+        ...raw,
+        records: filterCapturableVisits(
+          raw.sourceId,
+          raw.tableName,
+          redactWebVisitRecords(raw.sourceId, raw.tableName, raw.records),
+          webCapturePolicy?.(),
+        ),
+      };
+
       const broadWriter = scopeSatisfies(auth.scopes, SCOPE_WRITE_ALL);
       if (body.schema && analyticsSchemaUsesDynamicColumns(body.schema) && !broadWriter) {
         throw new BadRequestError("Dynamic analytics schemas require write:* scope");

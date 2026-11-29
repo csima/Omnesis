@@ -91,7 +91,7 @@ struct ForgetDeviceConfirmation: View {
                 HStack(spacing: Theme.Spacing.sm) {
                     SourceIconView(sourceId: source.id, store: store, size: 22)
                         .accessibilityHidden(true)
-                    Text(store.sourceLabel(forSourceId: source.id) ?? humanName(for: source.type))
+                    Text(store.sourceLabel(forSourceId: source.id) ?? store.sourceDisplayName(forType: source.type))
                         .font(.subheadline)
                         .foregroundStyle(Theme.textPrimary)
                     Spacer(minLength: 0)

@@ -3069,7 +3069,8 @@
         "evals/universes/immich-sync/cast.json",
         "evals/universes/immich-sync/sources/immich/fake-corpus.json",
         "packages/providers/immich/src/document-event-profile.test.ts",
-        "packages/providers/immich/src/source.test.ts"
+        "packages/providers/immich/src/source.test.ts",
+        "packages/gateway/src/domain/merge/merge-judge.test.ts"
       ],
       "reason": "Reviewed deterministic output of the original fictional universe authoring modules; fictional cast/venue/product or public title-case prose, never personal corpus data."
     },
@@ -3183,6 +3184,7 @@
         "evals/universes/sacha-bellamy/sources/gmail/messages.json",
         "evals/universes/sacha-bellamy/sources/google-drive/files.json",
         "packages/collector/src/e2e/immich-sync.e2e.test.ts",
+        "packages/gateway/src/domain/merge/merge-judge.test.ts",
         "packages/providers/discord/src/normalizer.test.ts",
         "packages/providers/discord/src/source.test.ts",
         "packages/providers/granola/src/broker.test.ts",
@@ -5813,7 +5815,8 @@
         "evals/universes/handoff/cast.json",
         "evals/universes/partitioned/cast.json",
         "evals/universes/replicated/cast.json",
-        "packages/collector/src/e2e/granola.e2e.test.ts"
+        "packages/collector/src/e2e/granola.e2e.test.ts",
+        "packages/gateway/src/domain/merge/merge-judge.test.ts"
       ],
       "reason": "reviewed existing fixture"
     },
@@ -5845,6 +5848,7 @@
       "paths": [
         "evals/universes/loops-test-life/cast.json",
         "packages/collector/src/e2e/brain-bench/docs.ts",
+        "packages/gateway/src/domain/merge/merge-judge.test.ts",
         "packages/gateway/src/people.test.ts"
       ],
       "reason": "reviewed existing fixture"
@@ -7898,7 +7902,8 @@
         "packages/collector/src/e2e/agent-integration-connect.e2e.test.ts",
         "packages/collector/src/e2e/agent-integration-graduated.e2e.test.ts",
         "packages/collector/src/e2e/mcp-answer.e2e.test.ts",
-        "packages/collector/src/e2e/restart-durability.e2e.test.ts"
+        "packages/collector/src/e2e/restart-durability.e2e.test.ts",
+        "packages/collector/src/e2e/mcp-host-identity.e2e.test.ts"
       ],
       "reason": "reviewed: invented organisation in the synthetic privacy fixtures"
     },
@@ -13146,6 +13151,83 @@
       "value": "Jamie Lopez",
       "paths": ["packages/gateway/src/recordings/service.test.ts"],
       "reason": "Invented cast for recording participant tests; no personal-corpus provenance."
+    },
+    {
+      "value": "Cloudflare Access",
+      "paths": [
+        "packages/collector/src/auth-subprocess-env.test.ts",
+        "packages/collector/src/e2e/cloudflare-access.e2e.test.ts",
+        "packages/core/src/gateway-access-binding.test.ts",
+        "packages/core/src/gateway-access.test.ts",
+        "packages/gateway-client/src/gateway-access.test.ts",
+        "scripts/release/install-sh-collector.test.mjs"
+      ],
+      "reason": "Product name of Cloudflare's access-control service, not a person; the suites test the client's support for it."
+    },
+    {
+      "value": "Example Workshop",
+      "paths": [
+        "evals/universes/default/sources/slack/messages.json",
+        "evals/universes/e2e-minimal/sources/slack/messages.json",
+        "packages/providers/slack/src/bridge.test.ts",
+        "packages/providers/slack/src/provider.test.ts",
+        "packages/providers/slack/src/session.test.ts"
+      ],
+      "reason": "Invented Slack fixture name for the Slack source and its synthetic universes; fictional, never personal corpus data."
+    },
+    {
+      "value": "John Smith",
+      "paths": [
+        "evals/universes/default/sources/slack/messages.json",
+        "evals/universes/e2e-minimal/sources/slack/messages.json"
+      ],
+      "reason": "Invented Slack fixture name for the Slack source and its synthetic universes; fictional, never personal corpus data."
+    },
+    {
+      "value": "River Example",
+      "paths": [
+        "evals/universes/default/sources/slack/messages.json",
+        "evals/universes/e2e-minimal/sources/slack/messages.json"
+      ],
+      "reason": "Invented Slack fixture name for the Slack source and its synthetic universes; fictional, never personal corpus data."
+    },
+    {
+      "value": "Bad Request",
+      "paths": ["packages/providers/quo/src/client.test.ts"],
+      "reason": "reviewed: invented Quo fixture (made-up workspace name; Quo settings and HTTP status labels, not people)"
+    },
+    {
+      "value": "Workspace Settings",
+      "paths": ["packages/providers/quo/src/source.test.ts"],
+      "reason": "reviewed: invented Quo fixture (made-up workspace name; Quo settings and HTTP status labels, not people)"
+    },
+    {
+      "value": "Maya Reeves",
+      "paths": [
+        "packages/providers/quo/src/contact-names.test.ts",
+        "packages/providers/quo/src/normalizer.test.ts",
+        "packages/providers/quo/src/source.test.ts"
+      ],
+      "reason": "Invented Quo contact fixture from the CLAUDE.md example set; no corpus provenance."
+    },
+    {
+      "value": "Jamie Lopez",
+      "paths": [
+        "packages/providers/quo/src/contact-names.test.ts",
+        "packages/providers/quo/src/normalizer.test.ts",
+        "packages/providers/quo/src/source.test.ts"
+      ],
+      "reason": "Invented Quo contact fixture from the CLAUDE.md example set; no corpus provenance."
+    },
+    {
+      "value": "David Lin",
+      "paths": ["packages/providers/quo/src/contact-names.test.ts"],
+      "reason": "Invented Quo contact fixture from the CLAUDE.md example set; no corpus provenance."
+    },
+    {
+      "value": "Stellar Sound",
+      "paths": ["packages/providers/quo/src/contact-names.test.ts"],
+      "reason": "Invented Quo contact fixture from the CLAUDE.md example set; no corpus provenance."
     }
   ],
   "secretFixtures": [
@@ -13199,6 +13281,11 @@
       "path": "packages/cloud-relay/src/gateway-binding.test.ts",
       "kind": "private-key",
       "reason": "Synthetic PEM delimiters with invented non-key placeholder text verify rejection of mixed certificate and private-key input; contains no private key."
+    },
+    {
+      "path": "packages/providers/slack/src/provider.test.ts",
+      "kind": "slack-token",
+      "reason": "Invented Slack user token used to verify official-token credential handling; never a live credential."
     }
   ]
 }

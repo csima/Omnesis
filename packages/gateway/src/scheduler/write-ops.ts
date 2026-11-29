@@ -184,6 +184,8 @@ const WRITE_OP_DEFS: readonly WriteOpDef[] = [
   // finish is one fingerprint row. Neither parses metadata or runs regexes.
   { name: "db.applySourceUrlRecanonicalizationPage", priority: "background" },
   { name: "db.finishSourceUrlRecanonicalization", priority: "background" },
+  // Reader-planned web redaction: at most 50 indexed OCC updates per page.
+  { name: "db.applyWebRedactionPage", priority: "background" },
 
   // ── people.ts ──────────────────────────────────────────────────────
   { name: "people.findOrCreatePerson", priority: "realtime" },
@@ -350,6 +352,12 @@ const WRITE_OP_DEFS: readonly WriteOpDef[] = [
   { name: "access.connectionLevelSet", priority: "user" },
   { name: "access.deviceLevelSet", priority: "user" },
   { name: "access.principalRename", priority: "user" },
+  { name: "access.hostIdentityBind", priority: "user" },
+  { name: "access.hostIdentityUnbind", priority: "user" },
+  { name: "access.hostAgentGrantCreate", priority: "user" },
+  { name: "access.hostAgentGrantRevoke", priority: "user" },
+  { name: "access.hostAgentDefaultSet", priority: "user" },
+  { name: "access.hostAgentGrantSet", priority: "user" },
   { name: "access.revoke", priority: "user" },
   { name: "access.mcpInvocationAudit", priority: "user" },
   { name: "access.credentialUsageTouchBatch", priority: "background" },

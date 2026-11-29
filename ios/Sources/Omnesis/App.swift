@@ -77,6 +77,8 @@ public struct OmnesisApp: App {
                 RealtimeScrollDemoSurface()
             } else if Self.settingsPreview {
                 settingsPreviewRoot
+            } else if Self.homeAttentionPreview {
+                homeAttentionPreviewRoot
             } else if Self.accessAuthorizationPreview {
                 accessAuthorizationPreviewRoot
             } else if Self.agentReadingAnchorPreview {
@@ -169,11 +171,13 @@ public struct OmnesisApp: App {
 
     /// Resolves the `DEMO_AGENT_PREVIEW` launch environment to a seeded
     /// transcript, or `nil` for the normal app root. `tall` is a uniform
-    /// long conversation (bottom-fade visual check); `scroll-stress` mixes
+    /// long conversation (bottom-fade visual check); `timeline` adds Timeline
+    /// content to the rich transcript; `scroll-stress` mixes
     /// short and very tall turns to drive the scroll-to-bottom UI test.
     static var agentPreviewSeed: AppStore.AgentPreviewSeed? {
         switch ProcessInfo.processInfo.environment["DEMO_AGENT_PREVIEW"] {
         case "store": PreviewMocks.agentStoreTranscript
+        case "timeline": PreviewMocks.agentTimelineTranscript
         case "conversation-controls": PreviewMocks.agentConversationControls
         case "tall": PreviewMocks.agentTallTranscript
         case "scroll-stress", "scroll-stress-delayed": PreviewMocks.agentScrollStressTranscript
@@ -200,6 +204,26 @@ public struct OmnesisApp: App {
         #else
         EmptyView()
         #endif
+    }
+
+    /// `DEMO_HOME_PREVIEW=attention` boots the whole home shell over a
+    /// preview store with phone sources needing attention, so the top banner
+    /// can be checked against each section's own top controls in a real
+    /// process, on any display.
+    static var homeAttentionPreview: Bool {
+        ProcessInfo.processInfo.environment["DEMO_HOME_PREVIEW"] == "attention"
+    }
+
+    private var homeAttentionPreviewRoot: some View {
+        let store = AppStore.preview(
+            sources: PreviewMocks.sources,
+            statusSnapshot: PreviewMocks.statusSnapshot,
+            sourcePermissionHealth: PreviewMocks.sourcePermissionHealth
+        )
+        return HomeView()
+            .environment(store)
+            .environment(store.notificationRouter)
+            .environment(\.appearanceStore, store.appearance)
     }
 
     static var accessAuthorizationPreview: Bool {
@@ -338,6 +362,7 @@ private struct MenuRevealDemoRoot: View {
         }
         .environment(AppStore.preview())
         .environment(\.appearanceStore, AppearanceStore(mode: .dark))
+        .publishesFoldHinge()
     }
 
     private var listSurface: some View {
@@ -867,6 +892,14 @@ public final class AppStore {
     /// landed, or the source intentionally didn't publish one.
     public func sourceLabel(forSourceId sourceId: String) -> String? {
         adminCoord.sourceLabel(forSourceId: sourceId)
+    }
+
+    /// The name to show for a source type ("Quo" for `quo-messages`): the
+    /// label the gateway publishes for the type, else the built-in name an
+    /// older gateway relies on. Source names stay owned by each provider's
+    /// descriptor, so a new source needs no app change to be named.
+    public func sourceDisplayName(forType type: String) -> String {
+        adminCoord.sourceLabelByType[type] ?? humanName(for: type)
     }
 
     /// Provider-declared unit noun for a source ("emails", "messages",
@@ -1756,6 +1789,7 @@ public final class AppStore {
     /// preferences survive, matching an intentional re-pair.
     private func tearDownAfterPairingLoss(wipeBuffer: Bool) async {
         TranscriptionVocabularyCache.shared.clear()
+        clearDocumentPreviewCaches()
         adminCoord.stopAdmin()
         agentCoord.teardown()
         notesCoord.teardown()
@@ -1820,6 +1854,7 @@ public final class AppStore {
         let stagedRevocation = pairingCoord.stageUnpair()
         guard stagedRevocation != nil || pairingCoord.pairing == nil else { return }
         TranscriptionVocabularyCache.shared.clear()
+        clearDocumentPreviewCaches()
         adminCoord.stopAdmin()
         agentCoord.teardown()
         NotificationClaimCredentials.clear()
@@ -2596,16 +2631,20 @@ public final class AppStore {
             grouped[s.type, default: []].append(s)
         }
         return grouped
-            .map { SourceGroup(type: $0.key, sources: $0.value.sorted { $0.accountId < $1.accountId }) }
+            .map {
+                SourceGroup(
+                    type: $0.key,
+                    displayName: sourceDisplayName(forType: $0.key),
+                    sources: $0.value.sorted { $0.accountId < $1.accountId }
+                )
+            }
             .sorted { $0.displayName < $1.displayName }
     }
 
     public struct SourceGroup: Hashable {
         public let type: String
+        public let displayName: String
         public let sources: [SourceRecord]
-        public var displayName: String {
-            humanName(for: type)
-        }
     }
 
     // MARK: - Cross-coordinator orchestration
@@ -3358,6 +3397,7 @@ extension AppStore {
         connectionPath: GatewayConnectionPath? = nil,
         sourceIconByType: [String: String] = [:],
         sourceIconById: [String: String] = [:],
+        sourceLabelByType: [String: String] = [:],
         sourceUnitNameByType: [String: String] = PreviewMocks.agentSourceUnitNames,
         sourceBgColorByType: [String: String] = PreviewMocks.sourceBgColorByType,
         sourceAccentColorByType: [String: String] = PreviewMocks.sourceAccentColorByType,
@@ -3405,6 +3445,7 @@ extension AppStore {
             connectionPath: connectionPath,
             sourceIconByType: sourceIconByType,
             sourceIconById: sourceIconById,
+            sourceLabelByType: sourceLabelByType,
             sourceUnitNameByType: sourceUnitNameByType,
             sourceBgColorByType: sourceBgColorByType,
             sourceAccentColorByType: sourceAccentColorByType,
@@ -3522,6 +3563,10 @@ struct RootView: View {
 
     var body: some View {
         RootContent()
+            // Text follows the reader's size up to the third accessibility
+            // size; past it the dense screens, built in fixed point sizes,
+            // would truncate more than they gain.
+            .dynamicTypeSize(...DynamicTypeSize.accessibility3)
             // Shake-to-annotate (developer mode only): a hidden channel for filing
             // data-quality notes on the current entity for later engineering review.
             .developerAnnotationCapture()

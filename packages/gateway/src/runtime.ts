@@ -25,6 +25,7 @@ import {
   makeEvent,
   createLogger,
   experimentalEnabled,
+  GATEWAY_PREVIEW_STORE_FILE,
   loadManifest,
   primeSecretFileKeyCache,
   resolveWorkerEntry,
@@ -33,6 +34,9 @@ import {
 import { type OmnesisConfig } from "@omnesis/config";
 import { Ontology } from "@omnesis/watch";
 import { setActivityMarker } from "@omnesis/agent";
+import { DocumentPreviewStore } from "./previews/store.js";
+import { deletePreviewsSafely } from "./previews/service.js";
+import { scheduleOrphanPreviewSweep } from "./previews/orphan-sweep.js";
 import { cloudPairingIdentitySource } from "./http/services/CloudPairingConfiguration.js";
 import { dotEnvKeysAtBoot } from "./load-env.js";
 import {
@@ -45,11 +49,19 @@ import { DecisionClients } from "./inference/decision/decision-clients.js";
 import { ModelsDevDecisionCatalog } from "./models/models-dev-decisions.js";
 import { getDocumentTitlesAndSources, openReadOnlyDatabase } from "./db.js";
 import { createServer } from "./server.js";
+import { attachClientErrorResponses } from "./http/client-error.js";
 import { labFeatureEnabled } from "./lab/store.js";
 import { GATEWAY_VERSION } from "./version.js";
 import { ReleaseCheckService } from "./release-check/service.js";
 import { createReleaseCheckTask } from "./release-check/task.js";
 import { seedWebSourceMeta } from "./sources/web/source-meta.js";
+import {
+  WEB_PAGES_REDACTION_KEY,
+  WEB_VISITS_REDACTION_KEY,
+  WebRedactionBackfill,
+  redactStoredWebVisits,
+  webRedactionIsCurrent,
+} from "./sources/web/backfill.js";
 import { dictationFeatureStatus } from "./dictation/index.js";
 import { createVoiceSeparatorSource } from "./recordings/voices/loader.js";
 import { documentsAwaitingTranscription } from "./voice-notes/index.js";
@@ -469,6 +481,19 @@ export async function startGateway(boot: GatewayBootContext): Promise<void> {
   });
   const storagePosture = storageEncryptionPosture(storageEncryption.enabled);
   log[storagePosture.level](storagePosture.message);
+
+  // The document preview store. A store that will not open (a newer build's
+  // schema, a damaged file) leaves the gateway running without previews rather
+  // than refusing to start: nothing else depends on it.
+  const previewDbPath = join(configDir, GATEWAY_PREVIEW_STORE_FILE);
+  let previewStore: DocumentPreviewStore | undefined;
+  try {
+    previewStore = DocumentPreviewStore.open(previewDbPath, storageEncryption.previewDbKey);
+  } catch (err) {
+    log.error(
+      `The preview store could not be opened; previews are off: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
 
   // Indexer cycle / reconcile / reindex-missing cadences are resolved
   // further down against the loaded config (env > config > default) —
@@ -1311,6 +1336,30 @@ export async function startGateway(boot: GatewayBootContext): Promise<void> {
   };
   analyticsDb.onTemporalProjectionsMoved(relinkMovedTemporalProjections);
   relinkMovedTemporalProjections();
+  // Web pages and visits stored before ingest redacted them are redacted in the
+  // background with the shaped rules, a page per writer turn; a recorded rules
+  // version makes every later boot skip the pass.
+  void new WebRedactionBackfill({
+    isCurrent: () => webRedactionIsCurrent(db, WEB_PAGES_REDACTION_KEY),
+    plan: (cursor) => ioGate.planWebRedactionPage(cursor),
+    apply: (mutations, finishedKey) => writeGate.applyWebRedactionPage(mutations, finishedKey),
+  })
+    .run()
+    .catch((error: unknown) =>
+      log.warn(
+        `Redacting stored web pages failed: ${error instanceof Error ? error.message : String(error)}`,
+      ),
+    );
+  void redactStoredWebVisits(analyticsDb, {
+    isCurrent: () => webRedactionIsCurrent(db, WEB_VISITS_REDACTION_KEY),
+    markCurrent: async () => {
+      await writeGate.applyWebRedactionPage([], WEB_VISITS_REDACTION_KEY);
+    },
+  }).catch((error: unknown) =>
+    log.warn(
+      `Redacting stored page visits failed: ${error instanceof Error ? error.message : String(error)}`,
+    ),
+  );
   // Cross-store search hydration: a hit whose source declares a
   // `boundDocument` carries its co-described analytics row when the request sets
   // `includeBoundRow`. Wired here (not at pipeline construction) because the
@@ -1332,6 +1381,7 @@ export async function startGateway(boot: GatewayBootContext): Promise<void> {
     // function here keeps the backup service independent of boot ordering.
     watchDbPath: watchJournalPath(configDir),
     watchDbKeyHex: storageEncryption.watchDbKeyHex,
+    ...(previewStore ? { previewDbPath, previewDbKeyHex: storageEncryption.previewDbKeyHex } : {}),
     analyticsDbPath,
     analyticsBackup: (dest) => analyticsDb.backupTo(dest),
     minFreeDiskBytes: () => resolveRuntimeSettings(configStore.get()).minFreeDiskMb * 1024 * 1024,
@@ -1347,6 +1397,7 @@ export async function startGateway(boot: GatewayBootContext): Promise<void> {
     exportsDir,
     gatewayDbPath: DB_PATH,
     gatewayDbKeyHex: storageEncryption.mainDbKeyHex,
+    ...(previewStore ? { previewDbPath, previewDbKeyHex: storageEncryption.previewDbKeyHex } : {}),
     analyticsExport: (destDir) => analyticsDb.exportTablesToCsv(destDir),
   });
 
@@ -2785,6 +2836,7 @@ export async function startGateway(boot: GatewayBootContext): Promise<void> {
       indexDbPath,
       analyticsDbPath,
       watchDbPath: journal.path,
+      ...(previewStore ? { previewDbPath } : {}),
       transcriptsDir: cognitionTranscriptsDir(configDir),
       conversationsDir,
       modelsDir: MODELS_DIR,
@@ -2861,6 +2913,7 @@ export async function startGateway(boot: GatewayBootContext): Promise<void> {
   // The MCP address for agents on this computer, opened once the portal serves (below).
   let localMcp = new LocalMcpListener(null, { state: "starting" });
   const app = createServer(db, DB_PATH, {
+    previewStore,
     localMcp: () => localMcp.state(),
     portalSignals,
     onDoctorCleanupOwner: (owner) => {
@@ -3612,6 +3665,7 @@ export async function startGateway(boot: GatewayBootContext): Promise<void> {
   mountRealtimeRoutes(app, realtimeService, upgradeWebSocket);
 
   const server = boot.listener.server;
+  attachClientErrorResponses(server);
   scheduler.schedule(createTlsLifecycleTask(tlsLifecycle));
   if (tailscaleEmbed) {
     // The helper forwards to a private socket served by the same app, with the
@@ -3624,7 +3678,10 @@ export async function startGateway(boot: GatewayBootContext): Promise<void> {
         boot.listener.admitUpgrade(req, socket, () => {
           tailnetUpgrades.emit("upgrade", req, socket, head);
         }),
-      onServer: (tailnetServer) => httpShutdown.attach(tailnetServer),
+      onServer: (tailnetServer) => {
+        httpShutdown.attach(tailnetServer);
+        attachClientErrorResponses(tailnetServer);
+      },
     });
   }
   boot.signal.throwIfAborted();
@@ -3778,6 +3835,18 @@ export async function startGateway(boot: GatewayBootContext): Promise<void> {
           ? withSpendRecording(provider, recordCompleterSpend("token-identity"))
           : null;
       },
+      // The merge judge asks the decision model, which is not a Brain feature:
+      // it runs whenever an operator turns it on and a decision model is assigned.
+      getDecision: () => decisionService.get(),
+      getMergeJudgeMode: () => configStore.get().gateway?.backfill?.mergeCandidates?.judge ?? "off",
+      recordMergeJudgeSpend: (modelId, inputTokens) =>
+        recordDecisionSpend(
+          writeGate,
+          cognitionSpendDay(Date.now()),
+          "merge-judge",
+          modelId,
+          inputTokens,
+        ),
       readDb: db,
       backgroundWorkerNice: runtime.backgroundWorkerNice,
       ...(storageEncryption.mainDbKey ? { derivedStoreKey: storageEncryption.mainDbKey } : {}),
@@ -3997,8 +4066,10 @@ export async function startGateway(boot: GatewayBootContext): Promise<void> {
           indexerLifecycle.deleteDocumentsIndexBatch(ids, limit, sourceDeleted),
       ),
       analyticsDb,
-      cascadeCognitionFor: (documentIds) =>
-        cascadeCognitiveStateThroughGate(db, writeGate, documentIds),
+      cascadeCognitionFor: async (documentIds) => {
+        await cascadeCognitiveStateThroughGate(db, writeGate, documentIds);
+        await deletePreviewsSafely(previewStore, documentIds);
+      },
       getMinObservations: () =>
         resolveRuntimeSettings(configStore.get()).snapshotAbsenceMinObservations,
       getMinAgeMs: () => resolveRuntimeSettings(configStore.get()).snapshotAbsenceMinAgeMs,
@@ -4009,6 +4080,15 @@ export async function startGateway(boot: GatewayBootContext): Promise<void> {
   );
   const absenceSweepHandle = scheduleAfterRepairs(absenceSweepBundle.task);
   void absenceSweepHandle;
+
+  // The backstop behind every delete path's preview cascade: previews whose
+  // document is gone, left by a crash between the two deletes.
+  const stopOrphanPreviewSweep = previewStore
+    ? scheduleOrphanPreviewSweep(db, previewStore, {
+        firstDelayMs: 5 * 60 * 1000,
+        intervalMs: 6 * 60 * 60 * 1000,
+      })
+    : undefined;
   configStore.onChange((_before, _after, changedPaths) => {
     if (changedPaths.some((path) => path.startsWith("/gateway/snapshotAbsence"))) {
       scheduler.kickPeriodic(absenceSweepBundle.task.name);
@@ -4503,6 +4583,12 @@ export async function startGateway(boot: GatewayBootContext): Promise<void> {
       watchV2?.stop();
     } catch (err) {
       log.error(`watchV2.stop threw: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    try {
+      stopOrphanPreviewSweep?.();
+      previewStore?.close();
+    } catch (err) {
+      log.error(`previewStore.close threw: ${err instanceof Error ? err.message : String(err)}`);
     }
     try {
       indexDb.close();

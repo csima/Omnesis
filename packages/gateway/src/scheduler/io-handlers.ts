@@ -37,6 +37,7 @@ import {
 } from "../data/repositories/PersonRepository.js";
 import { getPersonDocuments } from "../data/repositories/DocumentPeopleRepository.js";
 import { listMergeRuleGroups, type MergeRuleGroupsOptions } from "../domain/merge/rule-groups.js";
+import { listMergeJudgeWork } from "../domain/merge/merge-judge.js";
 import { assemblePersonLookup } from "../domain/person-lookup.js";
 import { countMessagesByPerson, type MessageCountsQuery } from "../domain/message-counts.js";
 import { likeSearchDocuments } from "../search/like-search.js";
@@ -149,6 +150,7 @@ import {
   planSourceUrlRecanonicalization,
   type SourceUrlRecanonicalizationCursor,
 } from "../domain/SourceUrlRecanonicalization.js";
+import { planWebRedactionPage, type WebRedactionCursor } from "../sources/web/backfill.js";
 
 import {
   fetchTranscriptionVocabularyBatch,
@@ -184,6 +186,8 @@ export const ioHandlers = {
     specs: readonly UrlCanonicalizerSpec[],
     cursor?: SourceUrlRecanonicalizationCursor,
   ) => planSourceUrlRecanonicalization(db, specs, cursor),
+  "io.planWebRedactionPage": (db: Db, cursor?: WebRedactionCursor) =>
+    planWebRedactionPage(db, cursor),
   // Smallest non-trivial read op — proves the handle is usable.
   "io.countDocuments": (db: Db) => {
     const row = db.prepare("SELECT COUNT(*) AS n FROM documents").get() as
@@ -266,6 +270,10 @@ export const ioHandlers = {
     personId: string,
     options: { role?: string; limit?: number; offset?: number },
   ) => getPersonDocuments(db, personId, options),
+
+  // The merge judge's evidence packs: bounded per candidate, but they read
+  // documents and co-interactors of people who can sit on millions of them.
+  "io.mergeJudgeWork": (db: Db, limit: number) => listMergeJudgeWork(db, limit),
 
   // Person lookup (agent `lookup_people`). The same heavy `searchPeople` join
   // as browse, plus up to ~limit per-candidate follow-ups; on the main thread
