@@ -26,6 +26,7 @@ with tempfile.TemporaryDirectory(prefix="omnesis-built-identities-") as temporar
     elif mutation == "foreign":
         info["BGTaskSchedulerPermittedIdentifiers"][-1] = "org.example.other.backfill"
     info["OmnesisKeychainAccessGroup"] = f"EXAMPLE.{base}.notifications"
+    info["OmnesisSafariAccessGroup"] = f"EXAMPLE.{base}.safari"
     info["OmnesisGoogleClientID"] = "123-example.apps.googleusercontent.com"
     info["CFBundleURLTypes"] = [{"CFBundleURLSchemes": [
         "omnesis", "com.googleusercontent.apps.123-example"
@@ -42,6 +43,11 @@ with tempfile.TemporaryDirectory(prefix="omnesis-built-identities-") as temporar
             "CFBundleIdentifier": f"{base}.widgets",
             "NSLocalNetworkUsageDescription": "Connect to the paired gateway.",
         },
+        "PlugIns/OmnesisSafariExtension.appex": {
+            "CFBundleIdentifier": f"{base}.safari-extension",
+            "OmnesisSafariAccessGroup": info["OmnesisSafariAccessGroup"],
+            "NSLocalNetworkUsageDescription": "Connect to the paired gateway.",
+        },
         "Watch/OmnesisWatch.app": {
             "CFBundleIdentifier": f"{base}.watchkitapp",
             "WKCompanionAppBundleIdentifier": base,
@@ -55,6 +61,7 @@ with tempfile.TemporaryDirectory(prefix="omnesis-built-identities-") as temporar
         bundle.mkdir(parents=True, exist_ok=True)
         with (bundle / "Info.plist").open("wb") as stream:
             plistlib.dump(metadata, stream)
+    (app / "PlugIns/OmnesisSafariExtension.appex/manifest.json").write_text("{}")
     result = subprocess.run([
         sys.executable, str(root / "ios/scripts/verify-built-identities.py"),
         str(products), base,
