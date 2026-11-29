@@ -73,8 +73,14 @@ const PREFIX_EXPANSIONS = 32;
 const CHANGES_BATCH = 250;
 /** Time one query may spend catching up on changes before it declines instead. */
 const CHANGES_BUDGET_MS = 25;
-/** Past this many live delta postings a ranker declines until the next build — a memory bound. */
-const DELTA_MAX_POSTINGS = 2_000_000;
+/**
+ * Past this many live delta postings a ranker declines until the next build — a
+ * memory bound, at about 24 bytes a posting (some 200 MB per ranker when
+ * full). Every rebuild briefly holds a second index and reads the whole
+ * corpus, so the cap also sets how often a busy corpus rebuilds: at about 111
+ * postings a chunk, half of it is some 36k changed chunks.
+ */
+const DELTA_MAX_POSTINGS = 8_000_000;
 /**
  * Share of the delta cap at which a ranker asks for a rebuild. Half the cap
  * leaves the other half for the changes written while the rebuild runs: at
