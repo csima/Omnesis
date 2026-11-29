@@ -160,6 +160,7 @@ import {
   mountDocumentByIdRoute,
   mountSyncStateRoutes,
 } from "./http/routes/documents.js";
+import { mountMailRoutes } from "./http/routes/mail.js";
 import { mountDevAnnotationsRoutes } from "./http/routes/dev-annotations.js";
 import { mountWebCapturePolicyRoutes } from "./http/routes/web-capture-policy.js";
 import { WebCapturePolicyService } from "./sources/web/capture-policy.js";
@@ -2077,6 +2078,8 @@ export function createServer(
     indexDb: opts?.indexDb,
     ...(previewService ? { previews: previewService } : {}),
   });
+
+  mountMailRoutes(app, { db });
 
   // The capture policy every paired browser enforces (shared pause, excluded
   // domains, owned domains, the operator's own sites, privacy rules, pages

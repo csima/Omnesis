@@ -243,6 +243,6 @@ describe.skipIf(process.platform === "win32")("SearchWorkerPool shutdown", () =>
       behindIt.map((outcome) =>
         outcome.status === "rejected" ? (outcome.reason as Error).message : "ran",
       ),
-    ).toEqual(["search-worker shutting down", "search-worker shutting down"]);
+    ).toEqual(["search worker pool shut down", "search worker pool shut down"]);
   });
 });
