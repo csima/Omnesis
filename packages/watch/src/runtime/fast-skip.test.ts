@@ -14,6 +14,10 @@ function iso(offsetMs: number): string {
   return new Date(BASE_MS + offsetMs).toISOString();
 }
 
+function docUuid(n: number): string {
+  return `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
+}
+
 const ontology = Ontology.parse({
   fingerprint: "fast-skip",
   sources: [],
@@ -53,17 +57,20 @@ describe("WatchEngine fast-skip and batched cursor commits", () => {
     const journal: JournalEvent[] = [];
     let seq = 1;
     for (let i = 0; i < 500; i += 1) {
+      const docId = docUuid(i + 1);
       journal.push({
         seq: seq++,
         kind: "doc.event",
         occurredAt: iso(i * 10),
         observedAt: iso(i * 10),
         payload: {
-          docId: `cal-${i}`,
+          docId,
           sourceId: "google-calendar:alice@example.com",
+          providerId: "google-calendar",
           op: "updated",
           documentType: "event",
           title: "Sync",
+          semanticTime: iso(i * 10),
           people: [],
           metadata: { extra: {} },
           contentChanged: false,
@@ -75,7 +82,7 @@ describe("WatchEngine fast-skip and batched cursor commits", () => {
         kind: "doc.indexed",
         occurredAt: iso(i * 10 + 5),
         observedAt: iso(i * 10 + 5),
-        payload: { docId: `cal-${i}`, indexedAt: iso(i * 10 + 5) },
+        payload: { docId, eventIndexedAt: iso(i * 10 + 5) },
       });
     }
 
@@ -87,11 +94,13 @@ describe("WatchEngine fast-skip and batched cursor commits", () => {
       occurredAt: iso(matchAtMs),
       observedAt: iso(matchAtMs),
       payload: {
-        docId: "quo-1",
+        docId: docUuid(9999),
         sourceId: "quo-messages:acct-1",
+        providerId: "quo",
         op: "created",
         documentType: "conversation",
         title: "Inbound message",
+        semanticTime: iso(matchAtMs),
         people: [],
         metadata: { extra: { fromSelf: false } },
         contentChanged: true,
@@ -106,7 +115,7 @@ describe("WatchEngine fast-skip and batched cursor commits", () => {
         kind: "doc.indexed",
         occurredAt: iso(offset),
         observedAt: iso(offset),
-        payload: { docId: `cal-after-${i}`, indexedAt: iso(offset) },
+        payload: { docId: docUuid(10000 + i), eventIndexedAt: iso(offset) },
       });
     }
 
@@ -118,7 +127,7 @@ describe("WatchEngine fast-skip and batched cursor commits", () => {
       ontology,
       journal,
       timeReachedMs: BASE_MS + matchAtMs + 60_000,
-      analytics: { query: () => Promise.resolve([]) },
+      analytics: { query: () => Promise.resolve({ rows: [], truncated: false }) },
       lookupDocument: () => null,
       store,
       serializeWrites: async (work) => {
