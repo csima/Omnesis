@@ -127,7 +127,7 @@ describe("WatchEngine fast-skip and batched cursor commits", () => {
       ontology,
       journal,
       timeReachedMs: BASE_MS + matchAtMs + 60_000,
-      analytics: { query: () => Promise.resolve({ rows: [], truncated: false }) },
+      analytics: { query: () => Promise.resolve({ columns: [], rows: [], truncated: false }) },
       lookupDocument: () => null,
       store,
       serializeWrites: async (work) => {
