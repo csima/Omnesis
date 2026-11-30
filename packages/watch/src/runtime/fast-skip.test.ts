@@ -128,6 +128,8 @@ describe("WatchEngine fast-skip and batched cursor commits", () => {
       journal,
       timeReachedMs: BASE_MS + matchAtMs + 60_000,
       analytics: { query: () => Promise.resolve({ columns: [], rows: [], truncated: false }) },
+      judge: { judge: () => Promise.reject(new Error("judge should not run")) },
+      recall: { similarity: () => Promise.reject(new Error("recall should not run")) },
       lookupDocument: () => null,
       store,
       serializeWrites: async (work) => {
