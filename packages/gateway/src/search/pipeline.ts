@@ -64,7 +64,7 @@ import { buildFacets } from "./facets.js";
 import { mergeFilters } from "./filters.js";
 import { shouldBrowse } from "./browse.js";
 import { resolvePersonDocIds } from "./person-filter.js";
-import { parseQuery, pillTokenForRoles } from "./query-parser.js";
+import { literalQuery, parseQuery, pillTokenForRoles } from "./query-parser.js";
 import {
   directAgentProvenanceReads,
   type AgentProvenanceReads,
@@ -602,7 +602,7 @@ export class SearchPipeline {
     // when no tasks are in flight (quiet gateway).
     const inflightAtStart = this.inflightSummary?.() ?? [];
 
-    const parsed = parseQuery(query.text);
+    const parsed = query.literal ? literalQuery(query.text) : parseQuery(query.text);
     const effectiveText = parsed.text;
     const filters = mergeFilters(parsed.filters, query.filters);
     // Pipeline collects its own notices alongside the parser's so
