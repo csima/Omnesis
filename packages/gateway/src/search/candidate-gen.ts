@@ -95,6 +95,8 @@ export interface CandidateGenRequest {
   bm25Text: string;
   /** Escape literal terms and prefix-match the last one for typed previews. */
   prefixLastToken?: boolean;
+  /** The text is prose, not a typed query: the ranker scores it word by word, with no phrases. */
+  wordsOnly?: boolean;
   /** Whether an embedder is attached; the vector lane runs only when it is. */
   embedderPresent: boolean;
   /** Query embedding at the current model's dim; null ⇒ vector is skipped. */
@@ -211,6 +213,7 @@ export function runCandidateGen(
         documentIds: req.allowedDocumentIds,
         commonTokenThreshold: req.commonTokenThreshold,
         prefixLastToken: req.prefixLastToken,
+        wordsOnly: req.wordsOnly,
         ranker: res.lexicalRanker,
       },
     );

@@ -816,6 +816,7 @@ export class SearchPipeline {
         mode,
         bm25Text: effectiveText,
         prefixLastToken: options?.prefixLastToken,
+        ...(query.literal ? { wordsOnly: true } : {}),
         embedderPresent: !!this.embedder && !this.vectorUnavailableReason && !embedFailure,
         queryVector,
         ...(this.vectorUnavailableReason
