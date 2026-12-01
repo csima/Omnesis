@@ -1543,3 +1543,38 @@ async function waitUntil(predicate: () => Promise<boolean>): Promise<void> {
   }
   throw new Error("Timed out waiting for Codex runtime state.");
 }
+
+describe("Codex lane tool deadlines", () => {
+  it("extends only background tools and preserves the default for other lanes", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "omnesis-codex-lane-timeout-"));
+    const run = vi
+      .spyOn(CodexAppServerRuntime.prototype, "runTurn")
+      .mockImplementation(async function* () {
+        yield* [];
+      });
+    const service = new CodexRuntimeService({ configDir: dir });
+    try {
+      for (const lane of [undefined, "interactive", "inference", "background"] as const) {
+        for await (const event of service
+          .createBackend({ model: "gpt-example-frontier", lane })
+          .runTurn({
+            sessionId: "OMNESIS-E2E-TEST",
+            messageId: "OMNESIS-E2E-TEST",
+            userMessage: "OMNESIS-E2E-TEST",
+            systemPrompt: "",
+            history: [],
+            tools: [],
+          }))
+          void event;
+        expect(run.mock.lastCall?.[0].toolTimeoutMs).toBe(
+          lane === "background" ? 1_800_000 : 60_000,
+        );
+      }
+      expect(run).toHaveBeenCalledTimes(4);
+    } finally {
+      await service.dispose();
+      run.mockRestore();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});

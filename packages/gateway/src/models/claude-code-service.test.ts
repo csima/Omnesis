@@ -6,9 +6,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 
+import { ClaudeCodeRuntime } from "@omnesis/agent";
 import { ConfigStore } from "../config-store.js";
 import { AgentSetupConflictError, AgentSetupUnavailableError } from "./agent-assignment-setup.js";
 import { ClaudeCodeService } from "./claude-code-service.js";
@@ -333,5 +334,27 @@ describe("ClaudeCodeService lanes", () => {
       .map((e) => (e.payload as { delta: string }).delta)
       .join("");
     expect(text).toBe("Echo: Hi");
+  });
+});
+
+describe("lane tool deadlines", () => {
+  it("extends only background tools and preserves the default for other lanes", async () => {
+    const run = vi
+      .spyOn(ClaudeCodeRuntime.prototype, "runTurn")
+      .mockImplementation(async function* () {
+        yield* [];
+      });
+    const { service: svc } = service();
+    try {
+      for (const lane of [undefined, "interactive", "inference", "background"] as const) {
+        await collect(svc.createBackend({ model: "sonnet", lane }).runTurn(input()));
+        expect(run.mock.lastCall?.[0].toolTimeoutMs).toBe(
+          lane === "background" ? 1_800_000 : 60_000,
+        );
+      }
+      expect(run).toHaveBeenCalledTimes(4);
+    } finally {
+      run.mockRestore();
+    }
   });
 });
