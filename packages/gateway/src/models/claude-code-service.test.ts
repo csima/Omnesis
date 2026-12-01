@@ -6,13 +6,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 
 import { ConfigStore } from "../config-store.js";
 import { AgentSetupConflictError, AgentSetupUnavailableError } from "./agent-assignment-setup.js";
 import { ClaudeCodeService } from "./claude-code-service.js";
+import { BACKGROUND_TOOL_TIMEOUT_MS } from "./lane-tool-timeout.js";
 import type { AgentEvent } from "@omnesis/core";
+import { ClaudeCodeRuntime } from "@omnesis/agent";
 import type { ChatBackend, ToolHandle, TurnInput } from "@omnesis/agent";
 
 const fakeClaude = fileURLToPath(
@@ -319,6 +321,30 @@ describe("ClaudeCodeService lanes", () => {
     };
     await collect(svc.createBackend({ model: "sonnet" }).runTurn(input({ tools: [recurse] })));
     expect(depths.some((d) => /exceeds the limit 2/.test(d))).toBe(true);
+  });
+
+  it("gives a background turn's tools the background deadline and leaves the other lanes on the backend default", async () => {
+    const deadlines = new Map<string, number>();
+    const turn = vi
+      .spyOn(ClaudeCodeRuntime.prototype, "runTurn")
+      .mockImplementation(async function* (opts) {
+        deadlines.set(opts.input.messageId, opts.toolTimeoutMs);
+        yield* [];
+      });
+    const { service: svc } = service();
+    try {
+      for (const lane of ["background", "interactive", "inference"] as const)
+        await collect(
+          svc.createBackend({ model: "sonnet", lane }).runTurn(input({ messageId: lane })),
+        );
+      expect(Object.fromEntries(deadlines)).toEqual({
+        background: BACKGROUND_TOOL_TIMEOUT_MS,
+        interactive: 60_000,
+        inference: 60_000,
+      });
+    } finally {
+      turn.mockRestore();
+    }
   });
 
   it("runs inference turns as final-answer-only", async () => {
