@@ -123,4 +123,20 @@ describe("a deleted document", () => {
     expect(result.valid).toBe(false);
     expect(result.diagnostics.map((d) => d.code)).toContain("EVENT_OP_UNSUPPORTED");
   });
+
+  it("cannot be judged from a body that went with it", () => {
+    const definition = watching(["deleted"]);
+    const node = definition.watch.nodes[0] as Record<string, unknown>;
+    node["recall"] = { lexical: { terms: ["PLANNING"], match: "token" } };
+    node["judge"] = {
+      proposition: "The message says the planning session is cancelled.",
+      evidence: "body",
+      output_schema: {},
+    };
+    const result = validateWatch(definition, ontology);
+    expect(result.valid).toBe(false);
+    expect(result.diagnostics.map((d) => d.code)).toContain("EVENT_OP_UNSUPPORTED");
+    node["judge"] = { proposition: "The title names a planning session.", output_schema: {} };
+    expect(validateWatch(definition, ontology).valid).toBe(true);
+  });
 });
