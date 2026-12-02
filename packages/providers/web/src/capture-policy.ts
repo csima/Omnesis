@@ -67,6 +67,13 @@ export interface WebCapturePolicy extends Omit<WebCaptureSettings, "screenshots"
   updatedAt: string;
   /** Hosts a dedicated source already covers; the gateway aggregates them from the collector. */
   ownedDomains: string[];
+  /**
+   * Hosts of the operator's own tools — an agent host and the web apps its
+   * agents serve — that no browser captures, from the gateway's
+   * `webCapture.ownSites` setting. Each entry also covers its subdomains.
+   * Absent from older gateways, which read as none.
+   */
+  ownSites?: string[];
   rules: WebCaptureRules;
   /** External ids (SHA-256 of the normalized URL) of pages deleted with "never capture again". */
   removedPages: string[];
@@ -546,6 +553,7 @@ function pathIsSkipped(url: URL, host: string, policySegments: readonly string[]
 export type CaptureRefusal =
   | "invalid-url"
   | "gateway-host"
+  | "own-site"
   | "excluded-domain"
   | "owned-domain"
   | "built-in-domain"
@@ -558,9 +566,9 @@ export type CaptureVerdict = { allowed: true } | { allowed: false; reason: Captu
 /**
  * Judge one page URL against the policy. The gateway's own host is refused so
  * a browser never indexes the Omnesis portal into the corpus, and so are the
- * built-in mail, messaging and password-manager sites. A path that names a
- * sign-in, payment or credential flow, or carries a token of its own, is
- * refused whatever list the policy holds. `externalId` is
+ * operator's own sites and the built-in mail, messaging and password-manager
+ * sites. A path that names a sign-in, payment or credential flow, or carries a
+ * token of its own, is refused whatever list the policy holds. `externalId` is
  * the page's content-plane id when the caller has computed it; without it the
  * removed-pages check is skipped.
  */
@@ -577,6 +585,7 @@ export function judgeCaptureUrl(
   }
   const host = comparableHost(parsed.hostname);
   if (hostIsOwned(host, [context.gatewayHost])) return { allowed: false, reason: "gateway-host" };
+  if (hostIsOwned(host, policy.ownSites ?? [])) return { allowed: false, reason: "own-site" };
   if (hostIsOwned(host, policy.excludedDomains)) {
     return { allowed: false, reason: "excluded-domain" };
   }
@@ -630,6 +639,7 @@ export function isWebCapturePolicy(value: unknown): value is WebCapturePolicy {
     isPause(policy.pause) &&
     isStringArray(policy.excludedDomains) &&
     isStringArray(policy.ownedDomains) &&
+    (policy.ownSites === undefined || isStringArray(policy.ownSites)) &&
     isWebCaptureRules(policy.rules) &&
     isStringArray(policy.removedPages) &&
     typeof policy.removedPagesTruncated === "boolean" &&

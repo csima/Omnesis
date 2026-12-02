@@ -2091,13 +2091,15 @@ export function createServer(
   });
 
   // The capture policy every paired browser enforces (shared pause, excluded
-  // domains, owned domains, privacy rules, pages deleted for good).
+  // domains, owned domains, the operator's own sites, privacy rules, pages
+  // deleted for good).
   const webCapturePolicy = new WebCapturePolicyService({
     db,
     writeGate: w,
     sourceService,
     documentService,
     ownedDomains: getOwnedWebDomains,
+    ownSites: () => (opts?.configStore?.get() ?? opts?.config)?.webCapture?.ownSites,
     screenshotsAvailable: () => previewService !== undefined,
     onChanged: () => statusCache.bump(),
   });

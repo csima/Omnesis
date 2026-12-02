@@ -8580,6 +8580,8 @@ ${a.join("\n")}
     "access_token",
     "id_token",
     "refresh_token",
+    "session_token",
+    "csrf_token",
     "auth_token",
     "authtoken",
     "api_key",
@@ -8598,12 +8600,33 @@ ${a.join("\n")}
     "session_id",
     "jwt",
     "auth",
-    "authorization"
+    "authorization",
+    "x-goog-signature",
+    "x-goog-credential",
+    "x-goog-algorithm",
+    "x-goog-date",
+    "x-goog-expires",
+    "x-goog-signedheaders",
+    "googleaccessid"
   ]);
   function isCredentialParam(key, keys) {
     const lower = key.toLowerCase();
     if (CREDENTIAL_PARAMS.has(lower) || lower.startsWith("x-amz-")) return true;
     return (lower === "code" || lower === "state") && keys.has("code") && keys.has("state");
+  }
+  function stripFragmentCredentials(hash) {
+    const body = hash.slice(1);
+    const query = body.indexOf("?");
+    const [route, search] = query >= 0 ? [body.slice(0, query + 1), body.slice(query + 1)] : body.includes("=") && !body.includes("/") ? ["", body] : [body, ""];
+    if (!search) return hash;
+    const params = new URLSearchParams(search);
+    const keys = new Set([...params.keys()].map((key) => key.toLowerCase()));
+    const credentials = [...params.keys()].filter((key) => isCredentialParam(key, keys));
+    if (credentials.length === 0) return hash;
+    for (const key of credentials) params.delete(key);
+    const kept = params.toString();
+    const rebuilt = kept ? `${route}${kept}` : route.replace(/\?$/, "");
+    return rebuilt ? `#${rebuilt}` : "";
   }
   function normalizeUrl(url, canonicalizers) {
     try {
@@ -8618,6 +8641,7 @@ ${a.join("\n")}
         }
       }
       parsed.searchParams.sort();
+      if (parsed.hash) parsed.hash = stripFragmentCredentials(parsed.hash);
       if (!parsed.hash.includes("/")) {
         parsed.hash = "";
       }
@@ -9886,7 +9910,8 @@ ${a.join("\n")}
       String.raw`${from(B64URL)}github${US}pat${US}${tok("A-Za-z0-9_")}{22,}`,
       // AWS access key ids, long-term and temporary.
       String.raw`${from(ALNUM)}(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9])`,
-      // Stripe, Google API and GitLab keys, and Omnesis's own tokens.
+      // Agent host, Stripe, Google API and GitLab keys, and Omnesis's own tokens.
+      String.raw`${from(B64URL)}(?:ahk|bxt)${US}${tok(B64URL)}{16,}`,
       String.raw`${from(B64URL)}[sr]k${US}(?:live|test)${US}[A-Za-z0-9]{10,}`,
       String.raw`${from(B64URL)}whsec${US}[A-Za-z0-9]{20,}`,
       String.raw`${from(B64URL)}AIza${tok(B64URL)}{35}`,
@@ -10077,7 +10102,7 @@ ${a.join("\n")}
     "g"
   );
   var LONG_TOKEN_START = new RegExp(
-    String.raw`^(?:eyJ[A-Za-z0-9_\\-]{8,256}\.eyJ|gh[pousr]${US}|github${US}pat${US}|sk-(?:proj|svcacct|admin|ant)-|sk-[A-Za-z0-9]{20}|xox[abceoprs]-|xapp-|glpat-|ya29\.|hvs\.|AIza|npm${US}|hf${US}|pypi-AgEI|SG\.|dp\.(?:st|ct|sa|scim|audit)\.|lin${US}api${US}|ntn${US}|omn${US}|[sr]k${US}(?:live|test)${US}|whsec${US}|GOCSPX-)`
+    String.raw`^(?:eyJ[A-Za-z0-9_\\-]{8,256}\.eyJ|gh[pousr]${US}|github${US}pat${US}|sk-(?:proj|svcacct|admin|ant)-|sk-[A-Za-z0-9]{20}|xox[abceoprs]-|xapp-|glpat-|ya29\.|hvs\.|AIza|npm${US}|hf${US}|pypi-AgEI|SG\.|dp\.(?:st|ct|sa|scim|audit)\.|lin${US}api${US}|ntn${US}|omn${US}|(?:ahk|bxt)${US}|[sr]k${US}(?:live|test)${US}|whsec${US}|GOCSPX-)`
   );
   var BEARER_BEFORE = /(?:^|[^A-Za-z0-9])Bearer[ \t]+$/;
   function longTokenSpans(line) {

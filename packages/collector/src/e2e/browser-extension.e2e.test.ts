@@ -25,8 +25,8 @@ import { SyntheticE2EHarness } from "./synth-harness.js";
  * script watching a page and handing the capture to the service worker, the
  * worker surviving eviction with nothing lost, credentials on a page redacted
  * before it leaves the browser, the privacy rules that skip a page (sensitive
- * fields in the DOM and in open shadow roots, credential paths and built-in
- * sites) each named in the popup and capturing
+ * fields in the DOM and in open shadow roots, credential paths, built-in
+ * sites and the operator's own sites) each named in the popup and capturing
  * nothing, the options page and popup
  * editing the capture settings the gateway holds for every paired browser, a
  * real `captureVisibleTab` screenshot becoming a captured page's preview, a
@@ -90,6 +90,8 @@ function fixturePage(ordinal: string, extra = ""): string {
   return `<!doctype html><html><head><title>Field notes ${ordinal} (fictional)</title></head><body><main><h1>Field notes ${ordinal} (fictional)</h1><p>An invented observatory logbook entry with enough readable prose for the extractor to keep: a clear evening, a borrowed notebook, and a quiet walk back along the ridge.</p><p>These additional fictional sentences make extraction stable for the headless browser suite.</p>${extra}</main></body></html>`;
 }
 
+/** The operator's own tool, as `webCapture.ownSites` in the gateway's config. */
+const OWN_SITE_ORIGIN = "https://agents.example.test";
 /** A built-in password-manager site no source owns and no policy names. */
 const BUILT_IN_ORIGIN = "https://vault.bitwarden.com";
 
@@ -129,6 +131,7 @@ describe.skipIf(!browserAvailable)("Browser-capture extension in headless Chromi
       gatewayMode: "synthetic-experimental",
       labFeatures: { brain: true, tasks: true, watches: true },
       embedderBackend: "fake",
+      extraGatewayConfig: { webCapture: { ownSites: [new URL(OWN_SITE_ORIGIN).hostname] } },
     });
     await harness.start();
 
@@ -164,9 +167,11 @@ describe.skipIf(!browserAvailable)("Browser-capture extension in headless Chromi
         body: SPECIAL_PAGES[pathname] ?? fixturePage(ordinal),
       });
     });
-    await context.route(`${BUILT_IN_ORIGIN}/**`, (route) =>
-      route.fulfill({ status: 200, contentType: "text/html", body: fixturePage("elsewhere") }),
-    );
+    for (const origin of [OWN_SITE_ORIGIN, BUILT_IN_ORIGIN]) {
+      await context.route(`${origin}/**`, (route) =>
+        route.fulfill({ status: 200, contentType: "text/html", body: fixturePage("elsewhere") }),
+      );
+    }
     worker = context.serviceWorkers()[0] ?? (await context.waitForEvent("serviceworker"));
     baselineDocs = await webDocCount();
   }, 240_000);
@@ -425,7 +430,7 @@ describe.skipIf(!browserAvailable)("Browser-capture extension in headless Chromi
   );
 
   test(
-    "sensitive fields, credential paths and built-in sites are never captured",
+    "sensitive fields, credential paths, built-in sites and own sites are never captured",
     async () => {
       const cases: Array<[string, string]> = [
         [`${FIXTURE_ORIGIN}/notes-otp`, "Password, code or card field on this page"],
@@ -436,7 +441,10 @@ describe.skipIf(!browserAvailable)("Browser-capture extension in headless Chromi
           "Sign-in, payment or credentials page",
         ],
         [`${BUILT_IN_ORIGIN}/vault`, "Mail, messaging or password site"],
+        [`${OWN_SITE_ORIGIN}/browser`, "One of your own tools"],
       ];
+      const policy = (await harness.gatewayJson("/web-capture-policy")) as { ownSites: string[] };
+      expect(policy.ownSites).toEqual([new URL(OWN_SITE_ORIGIN).hostname]);
       const before = await webDocCount();
       for (const [url, label] of cases) {
         const article = await openPage(url);

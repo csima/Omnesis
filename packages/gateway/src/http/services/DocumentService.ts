@@ -74,7 +74,11 @@ import {
 import { epochScope, type SourceWriteEpochFence } from "../../source-write-epoch-fence.js";
 import { matchDocumentIdPrefix } from "../../data/like-prefix-seek.js";
 import { settleIndexCleanup, type IndexWriteGate } from "../../indexer/index-write-gate.js";
-import { partitionCapturableDocuments, redactWebDocuments } from "../../sources/web/ingest.js";
+import {
+  assertCanonicalWebSourceIds,
+  partitionCapturableDocuments,
+  redactWebDocuments,
+} from "../../sources/web/ingest.js";
 import { SourceSyncStateService } from "./SourceSyncStateService.js";
 import type { WebCapturePolicy } from "@omnesis/provider-web/capture-policy";
 import type { SourceDataRemovalService } from "./SourceDataRemovalService.js";
@@ -335,6 +339,7 @@ export class DocumentService {
     const seenTypes = new Set<string>();
     for (const d of docs) {
       if (!d.sourceId) continue;
+      assertCanonicalWebSourceIds(scopes, [d.sourceId]);
       const sourceType = sourceTypeOf(d.sourceId);
       if (seenTypes.has(sourceType)) continue;
       seenTypes.add(sourceType);

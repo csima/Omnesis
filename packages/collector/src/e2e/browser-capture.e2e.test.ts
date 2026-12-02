@@ -68,9 +68,11 @@ import { SyntheticE2EHarness } from "./synth-harness.js";
  *       off, is stored behind its page once they are on, is served back with
  *       its type and an ETag and named on the document, and is deleted with
  *       its page — deleted for good, or purged with an excluded domain;
- *   (10) the built-in mail, messaging and password-manager sites and
- *       credential paths are refused with no policy entry at all — by the
- *       browser's judge and again by the gateway on ingest;
+ *   (10) the operator's own sites, set once in the gateway's config, are in
+ *       the policy every browser reads, and the built-in mail, messaging and
+ *       password-manager sites and credential paths are refused with no
+ *       policy entry at all — by the browser's judge and again by the
+ *       gateway on ingest;
  *   (11) a page pushed with credentials in its text — by a browser that did
  *       not redact them — is stored with them redacted, on both planes.
  *
@@ -127,6 +129,9 @@ async function hashText(text: string): Promise<string> {
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
+/** The operator's own tools, as `webCapture.ownSites` in the gateway's config. */
+const OWN_SITES = ["agents.example.net", "apps.example.net"];
+
 /** Invented credentials, assembled at run time so no scanner matches this file. */
 const FAKE_GITHUB_TOKEN = ["gh", "p_", "Q7rT2mX9pL4vN8kB3cZ6wY1hJ5dF0sGaAbCd"].join("");
 const FAKE_JWT = [
@@ -145,7 +150,10 @@ describe("Browser-capture push path (spawned gateway)", () => {
   let browserProfile: { deviceId: string; label: string };
 
   beforeAll(async () => {
-    harness = new SyntheticE2EHarness({ gatewayMode: "stable" });
+    harness = new SyntheticE2EHarness({
+      gatewayMode: "stable",
+      extraGatewayConfig: { webCapture: { ownSites: OWN_SITES } },
+    });
     await harness.start();
     gatewayUrl = harness.gatewayUrl;
     gatewayLogPath = harness.getGatewayLogPath();
@@ -906,9 +914,18 @@ describe("Browser-capture push path (spawned gateway)", () => {
     expect(sibling?.version ?? null).not.toBe(nextVersion);
   });
 
-  test("(10) built-in sites and credential paths are refused with no policy entry", async () => {
+  test("(10) own sites come from the gateway's config; built-in sites and credential paths need no entry", async () => {
     const policy = await new CapturePolicyClient(gatewayUrl, webToken, nodeFetch).read();
+    expect(policy.ownSites).toEqual(OWN_SITES);
     const context = { gatewayHost: new URL(gatewayUrl).hostname, now: Date.now() };
+    expect(judgeCaptureUrl(policy, "https://agents.example.net/browser", context)).toEqual({
+      allowed: false,
+      reason: "own-site",
+    });
+    expect(judgeCaptureUrl(policy, "https://notes-app.apps.example.net/", context)).toEqual({
+      allowed: false,
+      reason: "own-site",
+    });
     // No source owns a password manager and the policy names none.
     expect(policy.ownedDomains).not.toContain("bitwarden.com");
     expect(policy.excludedDomains).not.toContain("bitwarden.com");

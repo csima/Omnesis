@@ -2,10 +2,10 @@
 (() => {
   // ../packages/core/src/url-normalize.ts
   function hostIsOwned(host, ownedDomains) {
-    const h = host.trim().toLowerCase();
+    const h = host.trim().toLowerCase().replace(/\.+$/, "");
     if (!h) return false;
     for (const raw of ownedDomains) {
-      const d = raw.trim().toLowerCase();
+      const d = raw.trim().toLowerCase().replace(/\.+$/, "");
       if (!d) continue;
       if (h === d || h.endsWith("." + d)) return true;
     }
@@ -301,6 +301,7 @@
     }
     const host = comparableHost(parsed.hostname);
     if (hostIsOwned(host, [context.gatewayHost])) return { allowed: false, reason: "gateway-host" };
+    if (hostIsOwned(host, policy.ownSites ?? [])) return { allowed: false, reason: "own-site" };
     if (hostIsOwned(host, policy.excludedDomains)) {
       return { allowed: false, reason: "excluded-domain" };
     }
@@ -340,7 +341,7 @@
   function isWebCapturePolicy(value) {
     if (typeof value !== "object" || value === null) return false;
     const policy = value;
-    return typeof policy.updatedAt === "string" && isPause(policy.pause) && isStringArray(policy.excludedDomains) && isStringArray(policy.ownedDomains) && isWebCaptureRules(policy.rules) && isStringArray(policy.removedPages) && typeof policy.removedPagesTruncated === "boolean" && isScreenshots(policy.screenshots);
+    return typeof policy.updatedAt === "string" && isPause(policy.pause) && isStringArray(policy.excludedDomains) && isStringArray(policy.ownedDomains) && (policy.ownSites === void 0 || isStringArray(policy.ownSites)) && isWebCaptureRules(policy.rules) && isStringArray(policy.removedPages) && typeof policy.removedPagesTruncated === "boolean" && isScreenshots(policy.screenshots);
   }
 
   // src/capture/content-hash.ts

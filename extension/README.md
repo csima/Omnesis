@@ -76,6 +76,7 @@ against a real gateway with a stand-in for the app.
   instead of finding the code spent.
 - **Capture policy.** The capture settings live on the gateway: `GET /web-capture-policy` serves the
   shared pause, the excluded domains, the page-screenshot switch, the hosts other sources own, the
+  operator's own sites (`webCapture.ownSites` in the gateway's config), the
   built-in privacy rules and the pages the user deleted for good. `judgeCaptureUrl` also applies
   rules no gateway can switch off: the built-in mail, messaging and password-manager sites
   (`BUILT_IN_SKIP_DOMAINS`, in force before any collector announces owned domains) and the

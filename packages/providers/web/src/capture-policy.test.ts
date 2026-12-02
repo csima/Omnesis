@@ -290,6 +290,23 @@ describe("judgeCaptureUrl", () => {
       reason: "excluded-domain",
     });
   });
+  it("refuses the operator's own sites and their subdomains, with or without a trailing dot", () => {
+    const p = policy({ ownSites: ["agents.example.net", "apps.example.net"] });
+    expect(judgeCaptureUrl(p, "https://agents.example.net/browser", context)).toEqual({
+      allowed: false,
+      reason: "own-site",
+    });
+    expect(judgeCaptureUrl(p, "https://notes-app.apps.example.net/", context)).toEqual({
+      allowed: false,
+      reason: "own-site",
+    });
+    expect(judgeCaptureUrl(p, "https://agents.example.net./x", context)).toEqual({
+      allowed: false,
+      reason: "own-site",
+    });
+    expect(judgeCaptureUrl(p, "https://example.net/", context).allowed).toBe(true);
+    expect(judgeCaptureUrl(policy(), "https://agents.example.net/", context).allowed).toBe(true);
+  });
   it("refuses everything while paused, and nothing once the pause lapsed", () => {
     expect(
       judgeCaptureUrl(policy({ pause: { until: null } }), "https://a.example/", context),
@@ -322,6 +339,12 @@ describe("isWebCapturePolicy", () => {
     expect(isWebCapturePolicy({ ...policy(), rules: {} })).toBe(false);
     expect(isWebCapturePolicy({ ...policy(), pause: { until: "soon" } })).toBe(false);
     expect(isWebCapturePolicy(null)).toBe(false);
+  });
+
+  it("accepts a policy without own sites from an older gateway, and rejects a malformed list", () => {
+    expect(isWebCapturePolicy(policy({ ownSites: ["agents.example.net"] }))).toBe(true);
+    expect(isWebCapturePolicy(policy())).toBe(true);
+    expect(isWebCapturePolicy({ ...policy(), ownSites: "agents.example.net" })).toBe(false);
   });
 
   it("accepts a policy with or without the screenshots block, and refuses a malformed one", () => {

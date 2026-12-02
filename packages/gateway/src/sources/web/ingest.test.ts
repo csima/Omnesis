@@ -7,7 +7,9 @@ import {
   DEFAULT_WEB_CAPTURE_RULES,
   type WebCapturePolicy,
 } from "@omnesis/provider-web/capture-policy";
+import { SCOPE_WRITE_ALL, SourceType, writeScope } from "@omnesis/types";
 import {
+  assertCanonicalWebSourceIds,
   filterCapturableVisits,
   partitionCapturableDocuments,
   redactWebDocuments,
@@ -105,6 +107,14 @@ describe("the web source type, whatever its account suffix", () => {
       await redactWebVisitRecords("web:alt", "Page_Visits", [{ title: `T ${TOKEN}` }]),
     ).toEqual([{ title: "T [redacted]" }]);
   });
+
+  it("refuses a web:<account> source id from a browser token, and lets a broad writer through", () => {
+    const browser = [writeScope(SourceType("web"))];
+    expect(() => assertCanonicalWebSourceIds(browser, ["web:alt"])).toThrow(/"web" source/);
+    expect(() => assertCanonicalWebSourceIds(browser, ["web"])).not.toThrow();
+    expect(() => assertCanonicalWebSourceIds(browser, ["gmail:a@example.com"])).not.toThrow();
+    expect(() => assertCanonicalWebSourceIds([SCOPE_WRITE_ALL], ["web:alt"])).not.toThrow();
+  });
 });
 
 describe("redaction of addresses and metadata", () => {
@@ -112,7 +122,7 @@ describe("redaction of addresses and metadata", () => {
     const page = doc("web", "Callback", "Nothing secret in the body.");
     page.metadata = {
       documentType: "webpage",
-      sourceUrl: "https://maya:hunter-two@app.example.com/cb?access_token=abc&tab=2",
+      sourceUrl: "https://maya:hunter-two@app.example.com/#/cb?access_token=abc&tab=2",
       tags: [`tag ${TOKEN}`],
       extra: { browserProfileLabel: `Work ${TOKEN}`, browserDeviceId: "d-1" },
       description: `Summary with ${TOKEN}`,
@@ -120,7 +130,7 @@ describe("redaction of addresses and metadata", () => {
     } as unknown as DocumentInput["metadata"];
     const [out] = await redactWebDocuments([page]);
     const metadata = out!.metadata as unknown as Record<string, unknown>;
-    expect(metadata.sourceUrl).toBe("https://app.example.com/cb?tab=2");
+    expect(metadata.sourceUrl).toBe("https://app.example.com/#/cb?tab=2");
     expect(metadata.tags).toEqual(["tag [redacted]"]);
     expect(metadata.documentType).toBe("webpage");
     expect(metadata.description).toBe("Summary with [redacted]");
@@ -154,6 +164,7 @@ describe("the capture policy on ingest", () => {
     pause: { until: null },
     excludedDomains: ["bank.example"],
     ownedDomains: ["notes.example"],
+    ownSites: ["agents.example.net"],
     rules: DEFAULT_WEB_CAPTURE_RULES,
     removedPages: [],
     removedPagesTruncated: false,
@@ -165,9 +176,10 @@ describe("the capture policy on ingest", () => {
     return page;
   }
 
-  it("refuses built-in sites, excluded and owned domains and credential paths, and ignores the pause", () => {
+  it("refuses built-in sites, own sites, excluded and owned domains and credential paths, and ignores the pause", () => {
     const refusedUrls = [
       "https://vault.bitwarden.com/#/vault",
+      "https://agents.example.net/browser",
       "https://online.bank.example/statements",
       "https://notes.example/page",
       "https://code.example.org/settings/tokens",

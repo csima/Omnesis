@@ -9,10 +9,11 @@ import {
   redactSecrets,
   redactShapedSecrets,
 } from "@omnesis/provider-web/redact-secrets";
-import { sourceTypeOf } from "@omnesis/types";
+import { SCOPE_ADMIN, SCOPE_WRITE_ALL, scopeSatisfies, sourceTypeOf } from "@omnesis/types";
 import { yieldToEventLoop } from "../../async-yield.js";
+import { ForbiddenError } from "../../http/errors.js";
 import { WEB_SOURCE_ID } from "../../web-dataset.js";
-import type { DocumentInput } from "@omnesis/types";
+import type { DocumentInput, Scope } from "@omnesis/types";
 
 const log = createLogger("gateway").child("web-ingest");
 
@@ -28,9 +29,9 @@ const PAGE_VISITS_TABLE = "page_visits";
  * again on ingest, before anything is stored or indexed:
  *
  * - a page or visit whose address the policy refuses (a built-in mail,
- *   messaging or password-manager app, an excluded or owned domain, a
- *   credential path or token link) is turned away the way a page deleted for
- *   good is. It is judged by the address it arrived with, before redaction
+ *   messaging or password-manager app, one of the operator's own sites, an
+ *   excluded or owned domain, a credential path or token link) is turned
+ *   away the way a page deleted for good is. It is judged by the address it arrived with, before redaction
  *   could hide the token that makes it a token link;
  * - every remaining web document's title, text, address, tags and extra
  *   metadata, and every visit row's title, address and browser label, are
@@ -51,9 +52,27 @@ export function isWebSourceId(sourceId: string | undefined): boolean {
 }
 
 /**
+ * Refuse a web-typed source id other than the one web source. The web source
+ * is single-instance, so `web:<account>` names nothing a browser may write;
+ * only a broad writer, which bypasses every source scope anyway, is let
+ * through.
+ */
+export function assertCanonicalWebSourceIds(
+  scopes: readonly Scope[],
+  sourceIds: Iterable<string>,
+): void {
+  if (scopeSatisfies(scopes, SCOPE_ADMIN) || scopeSatisfies(scopes, SCOPE_WRITE_ALL)) return;
+  for (const sourceId of sourceIds) {
+    if (isWebSourceId(sourceId) && sourceId !== WEB_SOURCE_ID) {
+      throw new ForbiddenError(`Forbidden: browser captures go to the "${WEB_SOURCE_ID}" source`);
+    }
+  }
+}
+
+/**
  * An address as it is stored: without a user or password, normalized (which
- * strips known credential query parameters) and redacted with the shaped
- * rules only — an address holds no assignments, and a path such as
+ * strips known credential parameters, in the fragment too) and redacted with
+ * the shaped rules only — an address holds no assignments, and a path such as
  * `/token=…/docs` must keep its shape.
  */
 function redactUrl(url: string): string {
@@ -111,16 +130,36 @@ function redactMetadata(
  * same object when nothing changed.
  */
 export function redactWebDocument(document: DocumentInput): DocumentInput {
+  return redactWebDocumentWith(document, redactSecrets, true);
+}
+
+/**
+ * Redact one web document that is already stored, for the stored-page pass
+ * (`backfill.ts`): with the shaped rules only, and at its stored length. The
+ * assignment and table rules judge a value by its look, which is right for a
+ * page arriving now and too loose to rewrite stored text that cannot be
+ * recovered; cutting it would lose text for the same reason. The same object
+ * when nothing changed.
+ */
+export function redactStoredWebDocument(document: DocumentInput): DocumentInput {
+  return redactWebDocumentWith(document, redactShapedSecrets, false);
+}
+
+function redactWebDocumentWith(
+  document: DocumentInput,
+  redact: (text: string) => string,
+  cap: boolean,
+): DocumentInput {
   if (!isWebSourceId(document.sourceId)) return document;
   const title =
     typeof document.title === "string"
-      ? redactSecrets(document.title.slice(0, MAX_CAPTURED_TITLE_CHARS))
+      ? redact(cap ? document.title.slice(0, MAX_CAPTURED_TITLE_CHARS) : document.title)
       : document.title;
   const content =
     typeof document.content === "string"
-      ? redactSecrets(capCapturedText(document.content))
+      ? redact(cap ? capCapturedText(document.content) : document.content)
       : document.content;
-  const metadata = redactMetadata(document.metadata, redactSecrets);
+  const metadata = redactMetadata(document.metadata, redact);
   if (title === document.title && content === document.content && metadata === document.metadata) {
     return document;
   }

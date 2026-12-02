@@ -1226,8 +1226,8 @@ omnesis.example.com {
           <li>pages in incognito or private windows, and any page that is not HTTPS;</li>
           <li>Chrome's own pages, the extension's own pages, and the gateway's portal;</li>
           <li>
-            pages on excluded domains, on sites a dedicated source covers, and pages deleted for
-            good;
+            pages on excluded domains, on sites a dedicated source covers, on your own sites, and
+            pages deleted for good;
           </li>
           <li>
             sign-in, single-sign-on, multi-factor and API-key pages, wherever the address names
@@ -1244,6 +1244,27 @@ omnesis.example.com {
             page component's shadow DOM.
           </li>
         </ul>
+        <p>
+          <strong>Your own sites.</strong> To keep the browser away from your own tools, such as an
+          agent host and the web apps its agents serve, list their hosts once on the gateway; each
+          entry also covers its subdomains, and every paired browser skips them. An entry is a host
+          name (a leading <code>*.</code> is allowed), a single-label LAN name, an IP address or a
+          pasted URL; the gateway refuses a configuration with an entry that names no host. A
+          browser cannot remove an entry.
+        </p>
+        <div class="term">
+          <div class="term-bar"><span></span><span></span><span></span></div>
+          <div class="term-body">
+            <p class="t-dim"># never capture your own tools, in any paired browser</p>
+            <p>
+              <span class="t-prompt">❯</span>
+              <span class="t-cmd"
+                >omnesis config set /webCapture/ownSites '["agents.example.com",
+                "apps.example.com"]'</span
+              >
+            </p>
+          </div>
+        </div>
         <p>
           Automatic capture sends the readable text as Markdown, the title, the URL, the visit time
           and how long the page was focused. Form values, drafts in editable fields, raw HTML and
@@ -1265,7 +1286,8 @@ omnesis.example.com {
           type, a reference, a path or a placeholder after a name, is left as it is. When a page
           arrives, the gateway redacts it again, its address and metadata included, and turns away a
           page the capture settings refuse or that has no web address, so a browser that missed
-          either cannot store the page.
+          either cannot store the page. After an upgrade, pages and visits already stored are
+          redacted once in the background, with the credential shapes only.
         </p>
         <p>
           The capture token can add pages but cannot search or read. The extension loads no remote
@@ -1385,6 +1407,10 @@ omnesis.example.com {
                 <td>
                   The page is in a mail, messaging or password-manager app, which is never captured.
                 </td>
+              </tr>
+              <tr>
+                <td>One of your own tools</td>
+                <td>The site is one of your own sites, set on the gateway.</td>
               </tr>
               <tr>
                 <td>Sign-in, payment or credentials page</td>

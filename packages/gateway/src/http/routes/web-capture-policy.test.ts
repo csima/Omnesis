@@ -34,6 +34,7 @@ import { getSource } from "../../data/repositories/SourceRepository.js";
 import { createToken } from "../../data/repositories/TokenRepository.js";
 import { redactWebVisitRecords } from "../../sources/web/ingest.js";
 import type { AnalyticsTableSchema } from "@omnesis/source-sdk";
+import type { OmnesisConfig } from "@omnesis/config";
 import type Database from "better-sqlite3";
 
 // The visit redaction runs as it does in production; the spy only records
@@ -154,6 +155,7 @@ describe("GET /web-capture-policy", () => {
       excludedDomains: [],
       screenshots: { enabled: false },
       ownedDomains: ["mail.example.com", "notes.example"],
+      ownSites: [],
       rules: DEFAULT_WEB_CAPTURE_RULES,
       removedPages: [],
       removedPagesTruncated: false,
@@ -517,6 +519,21 @@ describe("a browser token's reach", () => {
   });
 });
 
+describe("own sites", () => {
+  test("the operator's webCapture.ownSites are served normalized, and a bad entry is dropped", async () => {
+    app = createServer(db, undefined, {
+      analyticsDb,
+      config: {
+        webCapture: {
+          ownSites: ["Agents.Example.net", "https://apps.example.net/browser", "not a host"],
+        },
+      } as OmnesisConfig,
+    });
+    const policy = await policyFor(browserToken);
+    expect(policy.ownSites).toEqual(["agents.example.net", "apps.example.net"]);
+  });
+});
+
 describe("secret redaction on ingest", () => {
   /** Invented credential, assembled at run time so no scanner matches this file. */
   const token = ["gh", "p_", "Q7rT2mX9pL4vN8kB3cZ6wY1hJ5dF0sGaAbCd"].join("");
@@ -598,7 +615,40 @@ describe("the backstop on ingest", () => {
     record: { titleColumns: ["title", "url"], keyColumns: ["url", "visited_at"] },
   };
 
+  test("a browser token cannot write web:<account> documents or visits", async () => {
+    const page = { ...webPage("https://a.example/alt"), sourceId: "web:alt", title: `T ${token}` };
+    const docs = await call("/documents", browserToken, {
+      method: "POST",
+      body: JSON.stringify({ documents: [page] }),
+    });
+    expect(docs.status).toBe(403);
+    const visits = await call("/analytics/ingest", browserToken, {
+      method: "POST",
+      body: JSON.stringify({
+        tableName: "page_visits",
+        sourceId: "web:alt",
+        schema: visitsSchema,
+        records: [
+          { url: "https://a.example/alt", title: `T ${token}`, visited_at: "2026-01-15T10:00:00Z" },
+        ],
+      }),
+    });
+    expect(visits.status).toBe(403);
+    const cursorPage = await call("/documents/with-cursor", browserToken, {
+      method: "POST",
+      body: JSON.stringify({ providerId: "web", sourceId: "web:alt", cursor: {}, hasMore: false }),
+    });
+    expect(cursorPage.status).toBe(403);
+    expect(
+      db.prepare("SELECT COUNT(*) AS n FROM documents WHERE source_id LIKE 'web%'").get(),
+    ).toEqual({ n: 0 });
+  });
+
   test("pages and visits the capture policy refuses are turned away, named as suppressed", async () => {
+    app = createServer(db, undefined, {
+      analyticsDb,
+      config: { webCapture: { ownSites: ["agents.example.net"] } } as OmnesisConfig,
+    });
     expect(
       (
         await call("/web-capture-policy/excluded-domains", browserToken, {
@@ -609,6 +659,7 @@ describe("the backstop on ingest", () => {
     ).toBe(200);
     const refused = [
       "https://vault.bitwarden.com/vault",
+      "https://agents.example.net/browser",
       "https://online.bank.example/statements",
       "https://code.example.org/settings/tokens",
     ];
@@ -627,6 +678,11 @@ describe("the backstop on ingest", () => {
           {
             url: "https://online.bank.example/statements",
             title: "Statements",
+            visited_at: "2026-01-15T10:00:00Z",
+          },
+          {
+            url: "https://agents.example.net/browser",
+            title: "Agents",
             visited_at: "2026-01-15T10:00:00Z",
           },
           {

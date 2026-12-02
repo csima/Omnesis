@@ -33,7 +33,11 @@ import {
   ANALYTICS_TABLE_NOT_SHAREABLE,
   type AnalyticsService,
 } from "../services/AnalyticsService.js";
-import { filterCapturableVisits, redactWebVisitRecords } from "../../sources/web/ingest.js";
+import {
+  assertCanonicalWebSourceIds,
+  filterCapturableVisits,
+  redactWebVisitRecords,
+} from "../../sources/web/ingest.js";
 import type { WebCapturePolicy } from "@omnesis/provider-web/capture-policy";
 import type { RouteApp } from "./types.js";
 import type { SourceService } from "../services/SourceService.js";
@@ -169,6 +173,7 @@ export function mountAnalyticsRoutes(
       // before any of its records are read.
       if (raw.sourceId) enforceWriteScopeForSource(auth.scopes, raw.sourceId);
       else enforceBroadWriteScope(auth.scopes);
+      if (raw.sourceId) assertCanonicalWebSourceIds(auth.scopes, [raw.sourceId]);
       // Web visit rows are judged against the capture policy, by the address
       // they arrived with, and then redacted here, as the backstop to the
       // extension's own rules (see sources/web/ingest.ts).

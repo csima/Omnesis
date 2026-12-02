@@ -408,6 +408,7 @@ const EXPECTED_INVENTORY = [
   "/sources/*/params [object owned:Sources]",
   "/sources/*/syncInterval [duration]",
   "/telemetry/enabled [boolean]",
+  "/webCapture/ownSites [stringArray]",
 ];
 
 function inventoryLine(entry: { path: string; kind: string; ownedBy?: string }): string {
