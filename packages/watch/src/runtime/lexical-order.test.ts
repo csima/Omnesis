@@ -28,7 +28,7 @@ import { AnalyticsDatabase } from "../universe/analytics.js";
 import { analyticsDir, loadOntology } from "../universe/paths.js";
 import { validateWatch } from "../validator/validate.js";
 import { WatchEngine } from "./engine.js";
-import { ScriptedJudge, ScriptedRecall } from "./providers.js";
+import { ScriptedJudge, ScriptedRecall, type JudgeRequest } from "./providers.js";
 import { WatchStateStore } from "./state.js";
 import type { JournalEvent } from "../journal/event.js";
 import type { WatchTrace } from "./trace.js";
@@ -450,4 +450,67 @@ describe("an index event that outruns its own document", () => {
       analytics.close();
     }
   });
+});
+
+describe("source judge evidence contract", () => {
+  it.each([undefined, "portable", "body"] as const)(
+    "passes mode %s and the event revision to the provider",
+    async (evidenceMode) => {
+      const raw = {
+        watch: {
+          name: "body-contract",
+          firing_policy: "stays_active",
+          nodes: [
+            {
+              id: "document",
+              type: "source.document_event",
+              filter: { source: "gmail", event: ["created"] },
+              recall: { lexical: { terms: ["BUILD-TEST"], match: "token" } },
+              judge: {
+                proposition: "The build needs repair.",
+                output_schema: {},
+                ...(evidenceMode ? { evidence: evidenceMode } : {}),
+              },
+            },
+          ],
+          sink: { input: "document" },
+        },
+      };
+      const event = mail(1, "BUILD-TEST", 0);
+      if (event.kind !== "doc.event") throw new Error("fixture must be a document event");
+      const journal: JournalEvent[] = [
+        { ...event, payload: { ...event.payload, contentHash: "synthetic-revision" } },
+      ];
+      const requests: JudgeRequest[] = [];
+      const analytics = await AnalyticsDatabase.materialize(
+        ontology,
+        analyticsDir(),
+        "projections",
+      );
+      const store = new WatchStateStore();
+      try {
+        await new WatchEngine({
+          watch: watchDslSchema.parse(raw).watch,
+          ontology,
+          journal,
+          analytics,
+          store,
+          judge: {
+            judge: (request) => {
+              requests.push(request);
+              return { fired: false, output: {} };
+            },
+          },
+          recall: new ScriptedRecall([], 0),
+        }).run();
+        expect(requests).toHaveLength(1);
+        expect(requests[0]?.evidenceMode).toBe(evidenceMode);
+        expect(requests[0]?.documentRevision).toBe("synthetic-revision");
+        expect(requests[0]?.evidence).not.toHaveProperty("excerpt");
+      } finally {
+        store.close();
+        analytics.close();
+      }
+    },
+  );
 });

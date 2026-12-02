@@ -187,6 +187,8 @@ const recallSchema = z
 const judgeSchema = z
   .object({
     proposition: z.string().min(1),
+    /** Omitted keeps portable evidence; body requires a revision-fenced host read. */
+    evidence: z.enum(["portable", "body"]).optional(),
     output_schema: typedOutputSchema,
   })
   .strict();

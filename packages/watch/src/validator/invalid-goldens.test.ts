@@ -16,8 +16,9 @@
  *   breaking change and must show up as a diff.
  *
  * The corpus also pins something stronger than any individual case: **every**
- * declared diagnostic code must be reachable. A code nobody can trigger is a
- * lie in the API surface.
+ * declared validator diagnostic code must be reachable. Authoring-only codes
+ * are exercised by compiler/judge-contract.test.ts, because rejecting stored
+ * plans for those conditions would break compatibility.
  */
 
 import { readFileSync, readdirSync } from "node:fs";
@@ -26,7 +27,11 @@ import { describe, expect, it } from "vitest";
 
 import { loadOntology, universeDir } from "../universe/paths.js";
 import { UniverseDocumentFrequency } from "../universe/doc-frequency.js";
-import { WATCH_DIAGNOSTIC_CODES, type ValidationResult } from "./diagnostics.js";
+import {
+  COMPILER_ONLY_DIAGNOSTIC_CODES,
+  WATCH_DIAGNOSTIC_CODES,
+  type ValidationResult,
+} from "./diagnostics.js";
 import { validateWatch } from "./validate.js";
 
 const INVALID_DIR = join(universeDir(), "invalid");
@@ -184,14 +189,18 @@ describe("invalid-DSL goldens", () => {
     expect({ valid, diagnostics }).toEqual(expected);
   });
 
-  it("every declared diagnostic code is reachable", () => {
+  it("every declared validator diagnostic code is reachable", () => {
     const produced = new Set<string>();
     for (const name of names) {
       for (const d of validateWatch(read(name, ".json"), ontology, { docFrequency }).diagnostics) {
         produced.add(d.code);
       }
     }
-    const unreachable = WATCH_DIAGNOSTIC_CODES.filter((code) => !produced.has(code));
+    const compileOnly = new Set<string>(COMPILER_ONLY_DIAGNOSTIC_CODES);
+    expect([...produced].filter((code) => compileOnly.has(code))).toEqual([]);
+    const unreachable = WATCH_DIAGNOSTIC_CODES.filter(
+      (code) => !compileOnly.has(code) && !produced.has(code),
+    );
     expect(unreachable).toEqual([]);
   });
 

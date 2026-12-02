@@ -45,7 +45,7 @@ import {
   type CompilerContext,
 } from "./prompt.js";
 import type { LoopBacktest } from "../backtest/loop-backtest.js";
-import type { WatchDiagnostic } from "../validator/diagnostics.js";
+import type { ValidationResult, WatchDiagnostic } from "../validator/diagnostics.js";
 
 /**
  * When a validating watch is worth one more look.
@@ -323,9 +323,7 @@ export async function compile(
     }
 
     let document = stamp(parsed.watch, nlQuery, context.ontology.fingerprint);
-    const result = validateWatch(document, context.ontology, {
-      docFrequency: context.docFrequency,
-    });
+    const result = validateCandidate(document, context);
     attempts.push({
       turn,
       cause,
@@ -469,7 +467,7 @@ async function reviseOnce(
   }
 
   const document = stamp(parsed.watch, nlQuery, context.ontology.fingerprint);
-  const result = validateWatch(document, context.ontology, { docFrequency: context.docFrequency });
+  const result = validateCandidate(document, context);
   const attempt: CompileAttempt = {
     turn,
     cause: as.cause,
@@ -485,6 +483,43 @@ async function reviseOnce(
   // not pay for one of its own.
   const report = as.skipBacktest === true ? null : await replayFor(watch, options);
   return { attempt, usage: reply.usage, accepted: { watch, document, report } };
+}
+
+/** New authoring checks must not invalidate stored, previously accepted plans. */
+function validateCandidate(document: unknown, context: CompilerContext): ValidationResult {
+  const result = validateWatch(document, context.ontology, { docFrequency: context.docFrequency });
+  const parsed = watchDslSchema.safeParse(document);
+  if (!parsed.success) return result;
+  const diagnostics: WatchDiagnostic[] = [...result.diagnostics];
+  for (const [index, node] of parsed.data.watch.nodes.entries()) {
+    if (node.type === "llm" && node.mode === "investigation") {
+      diagnostics.push({
+        code: "LLM_INVESTIGATION_UNSUPPORTED",
+        severity: "error",
+        path: `/watch/nodes/${index}/mode`,
+        message:
+          "Investigation tools are not executed by this runtime. Use source.document_event judge.evidence body for document content, or refuse unsupported conditions.",
+        details: { nodeId: node.id },
+      });
+    }
+    const output =
+      node.type === "llm"
+        ? node.output_schema
+        : node.type === "source.document_event"
+          ? node.judge?.output_schema
+          : undefined;
+    if (output && Object.hasOwn(output, "decision")) {
+      diagnostics.push({
+        code: "JUDGE_OUTPUT_RESERVED",
+        severity: "error",
+        path: `/watch/nodes/${index}/${node.type === "llm" ? "" : "judge/"}output_schema/decision`,
+        message:
+          "decision is reserved for the judge provider's control verdict; declare another output name, such as matches.",
+        details: { field: "decision", nodeId: node.id },
+      });
+    }
+  }
+  return { ...result, valid: !diagnostics.some((d) => d.severity === "error"), diagnostics };
 }
 
 /**

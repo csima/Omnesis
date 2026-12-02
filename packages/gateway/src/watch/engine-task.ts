@@ -173,8 +173,8 @@ export interface WatchV2EngineOptions {
 
 /**
  * Read bounded body context only while the journaled document revision is
- * still current. Old events stay title-only rather than borrowing a newer
- * revision, and deleted or superseded events fall back to portable evidence.
+ * still current. Never borrow a newer revision. Without the body, portable
+ * propositions keep their evidence and explicit body propositions defer.
  */
 export function createJudgeEvidenceReader(
   db: Db,
@@ -192,8 +192,8 @@ export function createJudgeEvidenceReader(
     // One extra character says whether the SQL-level bound clipped the body;
     // the full value is never materialized in this process.
     const row = readDocument.get(MAX_JUDGE_EVIDENCE_CHARS + 1, documentId);
-    // A deletion or newer revision removes only the optional disambiguating
-    // body. The journaled title remains the portable evidence for this event.
+    // A deletion or newer revision removes body context. LiveJudge preserves
+    // portable judging, but defers a proposition that explicitly requires body.
     if (!row || row.content_hash !== request.documentRevision) {
       return Promise.resolve(request.evidence);
     }

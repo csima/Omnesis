@@ -314,17 +314,30 @@ is to find an undistinctive word somewhere in some text — refuse. And if the c
 be stated structurally instead, with a source, a document type, a declared metadata field
 or a person, state it that way: a filter fires deterministically and wakes no model.
 
-**Write the \`proposition\` against what the judge is given, which is exactly this:**
+**Choose the judge's evidence explicitly when the request needs document content.**
+
+With \`judge.evidence\` omitted or \`"portable"\`, write the proposition against:
 
     { "docId": "<the document's id>", "title": "<the document's title>" }
 
 The host may attach structural fields and a revision-fenced body excerpt so the judge can
-spot a misleading title. Those are disambiguating context only: the proposition must still
-be proved by the title above, so the same plan remains valid on every Watch host. Not the
-body, not the sender, not a date — a judgement that needs any of those cannot be made. So
-state the claim in title terms. The judge is told that missing or ambiguous evidence means
-no. Do not infer ownership, authorship, tenancy, or relationships from the document merely
-being in the operator's corpus.
+spot a misleading title. Those are disambiguating context only: portable mode still
+requires positive support from the title, so the same plan remains valid on every Watch host.
+
+When the request says a document's content or body says something, use
+\`judge.evidence: "body"\` on the \`source.document_event\` judge and state the actual
+content condition. Do not silently narrow a content condition to the title. Body mode
+allows positive support from a bounded excerpt of that event's document revision.
+A host unable to read that exact revision must defer without deciding; it must not fall
+back to the title or borrow a newer body. A truncated excerpt cannot prove absent text.
+Use semantic recall for a condition in the body: lexical recall matches only the title
+and cannot nominate a body-only mention by itself. Recall remains nomination, not proof.
+Do not use an \`llm\` investigation or invented document-reading tools for body access.
+
+The judge is told that missing or ambiguous evidence means no. Do not infer ownership,
+authorship, tenancy, or relationships from the document merely being in the operator's corpus.
+In every judge or \`llm\` \`output_schema\`, \`decision\` is reserved for the provider's
+control verdict. Use another name, such as \`matches\`, for a declared boolean output.
 
 In \`output_map\`, \`$e.<path>\` reads the event, \`$e.people[role=sender].personId\` reads a
 role, and \`$judge.<field>\` reads the judge's structured output.
@@ -449,19 +462,13 @@ structurally — this source, this person, this document type — and then judge
 better than one that judges every inbound email.
 
 Some requests have no narrow trip-wire at all: "wake me when something important
-happens" names no source, no document type and no person. Those are not automatically
-refusals. The escape hatch is an investigation-mode judgement on a slow recurring tick —
-a weekly review with read-only tools, a bounded budget and a collision mode that stops it
-piling up — which is expensive and says so, rather than a semantic match over every
-document, which is expensive and hides it.
-
-The line between that and the second judgement refusal above is what the request names.
-"Something important happens" names an *event* and leaves the filter vague: the
-investigation is right. "<a verdict on how the asker is doing overall>" names no event at
-all — it asks about a trajectory — and no tick can check it, so it is a refusal however
-much correlated data is lying around. Reach for the investigation when only the
-*trip-wire* is missing; refuse when the *data* is absent, and refuse when there is no
-**event** to hang a trip-wire on.
+happens" names no source, no document type and no person. This runtime does not execute
+investigation tools: \`llm\` nodes receive only their typed upstream evidence. Do not
+compile a recurring investigation or declare tools, scope, or a tool-call budget as a
+substitute for missing evidence. If no supported source and evidence can express the
+condition, refuse with \`unsupported_condition\`.
+"<a verdict on how the asker is doing overall>" names no event at all: refuse when there
+is no **event** to hang a trip-wire on.
 
 You will be told, after compiling, how often the procedural half fired and how often it
 would have reached a model; a watch that fires zero times over the whole journal is

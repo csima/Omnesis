@@ -18,7 +18,20 @@
 
 import type { ValueType } from "../dsl/value-type.js";
 
+/**
+ * Authoring-only diagnostics. Stored plans must remain valid, so validateWatch
+ * never emits these; compiler/judge-contract.test.ts proves their reachability.
+ */
+export const COMPILER_ONLY_DIAGNOSTIC_CODES = [
+  /** New compilations cannot shadow the judge provider's control verdict. */
+  "JUDGE_OUTPUT_RESERVED",
+  /** New compilations cannot rely on investigation tools the runtime does not execute. */
+  "LLM_INVESTIGATION_UNSUPPORTED",
+] as const;
+
+/** Shared vocabulary used by validation and compiler feedback. */
 export const WATCH_DIAGNOSTIC_CODES = [
+  ...COMPILER_ONLY_DIAGNOSTIC_CODES,
   // --- Shape -------------------------------------------------------------
   /** The JSON is not a watch: a zod schema failure, reported verbatim. */
   "DSL_SCHEMA_INVALID",

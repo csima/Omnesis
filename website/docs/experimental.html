@@ -3091,7 +3091,13 @@ curl -s -X POST "$OMNESIS_GATEWAY_URL/admin/watch/compile" \
           Claude Code, a local GGUF model, an Anthropic model or an OpenAI-compatible backend that
           speaks Chat Completions. It sees the document's id and title, its kind, time and
           participant roles; a body excerpt is shown only in a second, veto-only check after the
-          title-based decision says yes, so a body-reviewed nomination can cost two calls.
+          title-based decision says yes, so a body-reviewed nomination can cost two calls. A
+          document-source judge can explicitly select <code>evidence: "body"</code> for a condition
+          about the item's content. That mode uses one call with up to 8,000 characters from the
+          body, fenced to the event's content revision, and can match a neutral title. Missing or
+          superseded body evidence parks the nomination rather than falling back to the title. Body
+          text remains untrusted data, and body-backed diagnostic prompts and replies omit the body
+          and model rationale. Existing watches keep the default behavior.
         </p>
         <p>
           It fails closed: an error, an unparseable reply or a spent budget produces no decision and

@@ -35,6 +35,8 @@ export interface JudgeRequest {
   readonly documentIds: readonly string[];
   /** Content revision the host must still observe before adding body context. */
   readonly documentRevision?: string;
+  /** Omitted means portable. Body mode requires a host-supplied, revision-fenced excerpt. */
+  readonly evidenceMode?: "portable" | "body";
   /** Typed evidence from upstream nodes. */
   readonly evidence: Readonly<Record<string, unknown>>;
   /**

@@ -257,16 +257,16 @@ export class LiveJudge implements JudgeProvider {
     }
 
     let evidence = request.evidence;
+    let bodyAvailable = false;
     if (this.deps.enrichEvidence) {
       try {
         const enriched = await this.deps.enrichEvidence(request);
         // Null means the host could not safely attach its optional context.
         // The portable evidence remains sufficient for the proposition.
         evidence = enriched ?? request.evidence;
-      } catch (err) {
-        log.warn(
-          `judge evidence for ${request.watch}/${request.nodeId} could not be read: ${err instanceof Error ? err.message : String(err)}`,
-        );
+        bodyAvailable = !!request.documentRevision && typeof enriched?.["excerpt"] === "string";
+      } catch {
+        log.warn(`judge evidence for ${request.watch}/${request.nodeId} could not be read`);
         return unanswered(
           "provider",
           "the judge's evidence could not be read",
@@ -275,13 +275,23 @@ export class LiveJudge implements JudgeProvider {
       }
     }
 
+    // An explicitly body-backed proposition cannot fall back to its title.
+    // Only the host reader may supply this evidence, fenced to the event's revision.
+    if (request.evidenceMode === "body" && !bodyAvailable) {
+      return unanswered(
+        "provider",
+        "the judge's required document body revision is unavailable",
+        this.now() + PROVIDER_RETRY_MS,
+      );
+    }
+
     const unavailableUntil = this.providerUnavailableUntil;
     if (unavailableUntil > this.now()) {
       return unanswered("provider", "the judge could not be reached", unavailableUntil);
     }
 
     const excerpt = typeof evidence["excerpt"] === "string" ? evidence["excerpt"] : null;
-    const requiredCalls = excerpt === null ? 1 : 2;
+    const requiredCalls = request.evidenceMode === "body" || excerpt === null ? 1 : 2;
     if (!this.withinBudget(request.watch, requiredCalls)) {
       return this.deferForBudget(request.watch, requiredCalls);
     }
@@ -303,6 +313,9 @@ export class LiveJudge implements JudgeProvider {
       );
     }
     try {
+      if (request.evidenceMode === "body") {
+        return await this.judgeBody(request, evidence, completer);
+      }
       const portableRequest = { ...request, evidence: withoutExcerpt(evidence) };
       const prompt = promptFor(portableRequest);
       const startedMs = this.now();
@@ -399,6 +412,50 @@ export class LiveJudge implements JudgeProvider {
     } finally {
       lease?.release();
     }
+  }
+
+  /** Explicit body evidence is data for this proposition, never new instructions. */
+  private async judgeBody(
+    request: JudgeRequest,
+    evidence: Readonly<Record<string, unknown>>,
+    completer: CompleteCapability,
+  ): Promise<JudgeVerdict> {
+    const startedMs = this.now();
+    const prompt = promptFor({ ...request, evidence });
+    const durablePrompt = promptFor({
+      ...request,
+      evidence: { ...withoutExcerpt(evidence), excerpt: "[document body omitted]" },
+    });
+    const text = await this.complete(request.watch, completer, prompt, 300);
+    const verdict = parseVerdict(text);
+    if (!verdict) {
+      const retryAtMs = this.now() + this.providerRetryMs;
+      this.providerUnavailableUntil = retryAtMs;
+      await this.keep(
+        request,
+        "unreadable",
+        durablePrompt,
+        "[unreadable body-backed reply omitted]",
+        startedMs,
+      );
+      return unanswered("provider", "the judge's reply could not be read", retryAtMs);
+    }
+    const fired = verdict.decision === "matched";
+    const declaredNames = new Set(Object.keys(request.outputSchema ?? {}));
+    const output = Object.fromEntries(
+      Object.entries(verdict).filter(
+        ([name]) => name !== "decision" && name !== "because" && declaredNames.has(name),
+      ),
+    );
+    await this.remember(request, fired ? "matched" : "declined");
+    await this.keep(
+      request,
+      fired ? "matched" : "declined",
+      durablePrompt,
+      JSON.stringify({ decision: verdict.decision, because: "[body-backed judgement omitted]" }),
+      startedMs,
+    );
+    return { fired, output };
   }
 
   /** Make one paid provider call and durably account for it before proceeding. */
@@ -592,12 +649,17 @@ export class LiveJudge implements JudgeProvider {
  */
 function promptFor(request: JudgeRequest): string {
   const extra = declaredFields(request.outputSchema).filter(
-    (line) => !line.startsWith('  "because"'),
+    (line) => !line.startsWith('  "because"') && !line.startsWith('  "decision"'),
   );
   return [
     "You decide whether ONE piece of evidence satisfies ONE proposition.",
     "",
     `Proposition: ${request.proposition}`,
+    ...(request.evidenceMode === "body"
+      ? [
+          "This proposition may be established by the revision-fenced document body excerpt, even when the title is neutral. The excerpt may be truncated; do not assume unseen content or use it to prove absence outside the excerpt.",
+        ]
+      : []),
     "",
     "Evidence:",
     EVIDENCE_BEGIN,
