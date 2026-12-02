@@ -88,7 +88,12 @@ describe("the world the prefix describes", () => {
     expect(content).toContain('{ "docId": "<the document\'s id>", "title"');
     expect(content).toContain("disambiguating context only");
     expect(content).toContain("same plan remains valid on every Watch host");
-    expect(content).toContain("Do not infer ownership, authorship, tenancy, or relationships");
+    expect(content).toContain("Do not infer ownership,");
+    expect(content).toContain('judge.evidence: "body"');
+    expect(content).toContain("Do not silently narrow a content condition to the title");
+    expect(content).toContain("must defer without deciding");
+    expect(content).toContain("lexical recall matches only the title");
+    expect(content).toContain("does not execute\ninvestigation tools");
   });
 
   it("names every source, and says which can be matched semantically", () => {

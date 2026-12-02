@@ -1549,6 +1549,7 @@ export class WatchEngine {
       nodeId: node.id,
       key: SINGLETON_KEY,
       proposition: node.judge!.proposition,
+      ...(node.judge!.evidence ? { evidenceMode: node.judge!.evidence } : {}),
       documentIds: [document.docId],
       ...(document.contentHash ? { documentRevision: document.contentHash } : {}),
       // Keep the portable runtime's evidence structural. The hosted judge may
