@@ -139,6 +139,20 @@ export class SourceChecker {
         );
       });
     }
+    // The same holds for a judge told to prove its proposition from the body:
+    // the revision it would read went with the document, so it would defer
+    // for good.
+    if (node.judge?.evidence === "body") {
+      node.filter.event.forEach((op, i) => {
+        if (op !== "deleted") return;
+        this.ctx.diag.error(
+          "EVENT_OP_UNSUPPORTED",
+          `${path}/filter/event/${i}`,
+          `A deleted document has no body left to read, so a 'deleted' filter cannot be combined with a judge whose evidence is the body. Judge a deletion from its title, or match it structurally.`,
+          { op },
+        );
+      });
+    }
 
     const declaredTypes = this.declaredAcrossSources(sourceIds, (s) => s.profile.documentTypes);
     if (node.filter.documentType !== undefined && declaredTypes !== null) {
