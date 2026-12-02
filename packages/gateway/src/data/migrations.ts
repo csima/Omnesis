@@ -88,6 +88,7 @@ import { createTranscriptionVocabularyState } from "../transcribe/vocabulary/reb
 import { installTranscriptionVocabulary } from "../transcribe/vocabulary/storage.js";
 import { createNoteAgentTables } from "../brain/note-agent/storage.js";
 import { createNoteHandoffTables } from "../brain/note-agent/handoffs.js";
+import { markWebRedactionDue } from "../sources/web/backfill.js";
 import { addStorageAuthority } from "./migration-219-storage-authority.js";
 import { addHistoryCleanup } from "./migration-220-history-cleanup.js";
 import { migrateV152AccessGrants } from "./migration-152-access-grants.js";
@@ -5061,13 +5062,9 @@ export const MIGRATIONS: readonly Migration[] = [
   },
   {
     version: 224,
-    description: "unused — no-op, keeps the numbering of the host agent steps",
-    up() {
-      // A no-op. Another build already applied the host agent steps as 223
-      // and 225 with a step of its own at 224; leaving this slot empty lets a
-      // database migrated there open here at the same version, with every
-      // later migration still ahead of it. Kept for chain contiguity.
-    },
+    description:
+      "mark stored web pages and visits due a background redaction pass with the shaped rules",
+    up: markWebRedactionDue,
   },
   {
     version: 225,

@@ -103,7 +103,7 @@ const WOUND_BACK = [
   222,
   // 223 creates the host agent grant tables, which undoHostAgentGrants drops.
   223,
-  // 224 is a no-op.
+  // 224 marks stored web pages due a redaction pass; it repairs data, not shape.
   224,
   // 225 rebuilds the host agent grants that undoHostAgentGrants drops, so 223
   // recreates them in the shape 225 relaxes.
