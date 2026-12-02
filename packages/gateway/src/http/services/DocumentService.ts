@@ -62,7 +62,10 @@ import {
   countLiveDependentsForAnnotation,
   listLiveDependentsForAnnotation,
 } from "../../brain/storage/consumption-edges.js";
-import { cascadeCognitiveStateThroughGate } from "../../brain/cognitive-state-cascade.js";
+import {
+  cascadeDeletedDocuments,
+  type DeletedDocumentPreviews,
+} from "../../document-deletion-cascade.js";
 import {
   InvalidAnalyticsRecentCursorError,
   type AnalyticsDb,
@@ -71,11 +74,7 @@ import {
 import { epochScope, type SourceWriteEpochFence } from "../../source-write-epoch-fence.js";
 import { matchDocumentIdPrefix } from "../../data/like-prefix-seek.js";
 import { settleIndexCleanup, type IndexWriteGate } from "../../indexer/index-write-gate.js";
-import {
-  assertCanonicalWebSourceIds,
-  partitionCapturableDocuments,
-  redactWebDocuments,
-} from "../../sources/web/ingest.js";
+import { partitionCapturableDocuments, redactWebDocuments } from "../../sources/web/ingest.js";
 import { SourceSyncStateService } from "./SourceSyncStateService.js";
 import type { WebCapturePolicy } from "@omnesis/provider-web/capture-policy";
 import type { SourceDataRemovalService } from "./SourceDataRemovalService.js";
@@ -148,10 +147,10 @@ export interface DocumentServiceDeps {
   indexerWake?: () => void;
   onDocumentsUpserted?: (sourceId: string, count: number) => void;
   /**
-   * Removes what other stores keep per document (its preview) once the
-   * documents are deleted. Called on every delete path that yields ids.
+   * The preview store, whose rows go with their documents on every delete
+   * path here. Absent when the gateway runs without previews.
    */
-  onDocumentsDeleted?: (documentIds: readonly string[]) => Promise<void>;
+  previewStore?: DeletedDocumentPreviews;
   /**
    * Sub-batch size for the ingest before-state capture's event-loop yield
    * (`gateway.ingestYieldBatch`). Omitted in tests → DEFAULT_INGEST_YIELD_BATCH.
@@ -272,8 +271,9 @@ export class DocumentService {
    * collector re-sends the same page on its next scheduled sync once disk
    * frees (the source shows a transient error state meanwhile) — nothing is
    * lost. Inert when no `gatewayDbPath` / `minFreeDiskBytes` is wired.
+   * Preview uploads apply the same guard.
    */
-  private assertDiskSpace(): void {
+  assertDiskSpace(): void {
     this.deps.assertStorageCanGrow?.();
     const { gatewayDbPath, minFreeDiskBytes } = this.deps;
     if (!gatewayDbPath || minFreeDiskBytes === undefined) return;
@@ -335,7 +335,6 @@ export class DocumentService {
     const seenTypes = new Set<string>();
     for (const d of docs) {
       if (!d.sourceId) continue;
-      assertCanonicalWebSourceIds(scopes, [d.sourceId]);
       const sourceType = sourceTypeOf(d.sourceId);
       if (seenTypes.has(sourceType)) continue;
       seenTypes.add(sourceType);
@@ -466,14 +465,17 @@ export class DocumentService {
     // Pause ingestion under low disk before any write.
     this.assertDiskSpace();
 
-    // Captured web pages are redacted and judged against the capture policy
+    // Captured web pages are judged against the capture policy and redacted
     // again here, whichever route they came through, as the backstop to the
-    // extension's own rules. A refused page is answered like one deleted for
-    // good: named as suppressed, and not written.
-    const { kept: docs, refused } = partitionCapturableDocuments(
-      redactWebDocuments(this.applyMaxAgeCutoff(documents)),
+    // extension's own rules: judged first, by the address they arrived with,
+    // so redaction cannot hide a token link. A refused page is answered like
+    // one deleted for good: named as suppressed, and not written.
+    const judged = partitionCapturableDocuments(
+      this.applyMaxAgeCutoff(documents),
       this.deps.webCapturePolicy?.(),
     );
+    const refused = judged.refused;
+    const docs = await redactWebDocuments(judged.kept);
     this.assertDocumentBatchContracts(docs, streams, replicaVersionPolicies);
     const effectiveWriteEpochs: Record<string, number> = {};
     const rejectedSourceIds: string[] = [];
@@ -588,13 +590,18 @@ export class DocumentService {
   }
 
   /**
-   * Purge the cognitive state grounded on deleted documents. Wired at every
-   * document-delete path here that yields deleted ids (explicit deletes + sync
-   * reconcile); source removal runs the same cascade from `SourceService`.
+   * Run the deleted-documents cascade (cognitive state, then previews). Wired
+   * at every document-delete path here that yields deleted ids (explicit
+   * deletes + sync reconcile); source removal runs the same cascade from
+   * `SourceService`.
    */
   private async cascadeCognitionFor(deletedDocIds: readonly string[]): Promise<void> {
-    await cascadeCognitiveStateThroughGate(this.deps.db, this.deps.writeGate, deletedDocIds);
-    await this.deps.onDocumentsDeleted?.(deletedDocIds);
+    await cascadeDeletedDocuments(
+      this.deps.db,
+      this.deps.writeGate,
+      this.deps.previewStore,
+      deletedDocIds,
+    );
   }
 
   async deleteByIds(
@@ -939,10 +946,12 @@ export class DocumentService {
     }
     const documents =
       rawDocuments.length > 0
-        ? partitionCapturableDocuments(
-            redactWebDocuments(this.applyMaxAgeCutoff(rawDocuments)),
-            this.deps.webCapturePolicy?.(),
-          ).kept
+        ? await redactWebDocuments(
+            partitionCapturableDocuments(
+              this.applyMaxAgeCutoff(rawDocuments),
+              this.deps.webCapturePolicy?.(),
+            ).kept,
+          )
         : rawDocuments;
     this.assertDocumentBatchContracts(
       documents,

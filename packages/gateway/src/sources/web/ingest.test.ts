@@ -7,9 +7,7 @@ import {
   DEFAULT_WEB_CAPTURE_RULES,
   type WebCapturePolicy,
 } from "@omnesis/provider-web/capture-policy";
-import { SCOPE_WRITE_ALL, SourceType, writeScope } from "@omnesis/types";
 import {
-  assertCanonicalWebSourceIds,
   filterCapturableVisits,
   partitionCapturableDocuments,
   redactWebDocuments,
@@ -33,8 +31,25 @@ function doc(sourceId: string, title: string, content: string): DocumentInput {
 }
 
 describe("redactWebDocuments", () => {
-  it("redacts a web page's title and content and rehashes the redacted text", () => {
-    const [out] = redactWebDocuments([
+  it("lets other work run between large pages", async () => {
+    const body = "An invented paragraph of a long fictional report. ".repeat(5_000);
+    const pages = Array.from({ length: 40 }, (_, index) => doc("web", `Page ${index}`, body));
+    let ranBetween = 0;
+    let done = false;
+    const tick = (): void => {
+      if (done) return;
+      ranBetween += 1;
+      setImmediate(tick);
+    };
+    setImmediate(tick);
+    const out = await redactWebDocuments(pages);
+    done = true;
+    expect(out).toHaveLength(40);
+    expect(ranBetween).toBeGreaterThan(0);
+  });
+
+  it("redacts a web page's title and content and rehashes the redacted text", async () => {
+    const [out] = await redactWebDocuments([
       doc("web", `Token ${TOKEN}`, `Copy the deploy token ${TOKEN} into the fictional runner.`),
     ]);
     expect(out!.title).toBe("Token [redacted]");
@@ -42,78 +57,70 @@ describe("redactWebDocuments", () => {
     expect(out!.contentHash).toBe(computeContentHash(out!.content));
   });
 
-  it("returns an already-clean page as the same object, hash included", () => {
+  it("returns an already-clean page as the same object, hash included", async () => {
     const clean = doc("web", "Field notes", "A fictional logbook entry with nothing secret in it.");
     clean.contentHash = "client-hash";
-    const [out] = redactWebDocuments([clean]);
+    const [out] = await redactWebDocuments([clean]);
     expect(out).toBe(clean);
   });
 
-  it("keeps the client's hash when only the title changed", () => {
+  it("keeps the client's hash when only the title changed", async () => {
     const page = doc("web", `Token ${TOKEN}`, "Nothing secret in the body.");
     page.contentHash = "client-hash";
-    const [out] = redactWebDocuments([page]);
+    const [out] = await redactWebDocuments([page]);
     expect(out!.title).toBe("Token [redacted]");
     expect(out!.contentHash).toBe("client-hash");
   });
 
-  it("leaves every other source's documents exactly as written", () => {
+  it("leaves every other source's documents exactly as written", async () => {
     const note = doc("notes", `Token ${TOKEN}`, `The token is ${TOKEN}.`);
-    const [out] = redactWebDocuments([note]);
+    const [out] = await redactWebDocuments([note]);
     expect(out).toBe(note);
   });
 });
 
 describe("redactWebVisitRecords", () => {
-  it("redacts page titles in the web source's page_visits rows", () => {
+  it("redacts page titles in the web source's page_visits rows", async () => {
     const records = [{ url: "https://a.example/", title: `Token ${TOKEN}` }, { title: null }];
-    expect(redactWebVisitRecords("web", "page_visits", records)).toEqual([
+    expect(await redactWebVisitRecords("web", "page_visits", records)).toEqual([
       { url: "https://a.example/", title: "Token [redacted]" },
       { title: null },
     ]);
   });
 
-  it("leaves other tables and sources alone", () => {
+  it("leaves other tables and sources alone", async () => {
     const records = [{ title: `Token ${TOKEN}` }];
-    expect(redactWebVisitRecords("web", "other_table", records)).toBe(records);
-    expect(redactWebVisitRecords("health", "page_visits", records)).toBe(records);
-    expect(redactWebVisitRecords(undefined, "page_visits", records)).toBe(records);
+    expect(await redactWebVisitRecords("web", "other_table", records)).toBe(records);
+    expect(await redactWebVisitRecords("health", "page_visits", records)).toBe(records);
+    expect(await redactWebVisitRecords(undefined, "page_visits", records)).toBe(records);
   });
 });
 
 describe("the web source type, whatever its account suffix", () => {
-  it("redacts documents and visit rows of web:<account> too, and matches the table in any case", () => {
-    const [out] = redactWebDocuments([doc("web:alt", `Token ${TOKEN}`, `Body ${TOKEN}`)]);
+  it("redacts documents and visit rows of web:<account> too, and matches the table in any case", async () => {
+    const [out] = await redactWebDocuments([doc("web:alt", `Token ${TOKEN}`, `Body ${TOKEN}`)]);
     expect(out!.title).toBe("Token [redacted]");
     expect(out!.content).toBe("Body [redacted]");
-    expect(redactWebVisitRecords("web:alt", "Page_Visits", [{ title: `T ${TOKEN}` }])).toEqual([
-      { title: "T [redacted]" },
-    ]);
-  });
-
-  it("refuses a web:<account> source id from a browser token, and lets a broad writer through", () => {
-    const browser = [writeScope(SourceType("web"))];
-    expect(() => assertCanonicalWebSourceIds(browser, ["web:alt"])).toThrow(/"web" source/);
-    expect(() => assertCanonicalWebSourceIds(browser, ["web"])).not.toThrow();
-    expect(() => assertCanonicalWebSourceIds(browser, ["gmail:a@example.com"])).not.toThrow();
-    expect(() => assertCanonicalWebSourceIds([SCOPE_WRITE_ALL], ["web:alt"])).not.toThrow();
+    expect(
+      await redactWebVisitRecords("web:alt", "Page_Visits", [{ title: `T ${TOKEN}` }]),
+    ).toEqual([{ title: "T [redacted]" }]);
   });
 });
 
 describe("redaction of addresses and metadata", () => {
-  it("strips credentials from a page's address, tags and extra metadata", () => {
+  it("strips credentials from a page's address, tags and extra metadata", async () => {
     const page = doc("web", "Callback", "Nothing secret in the body.");
     page.metadata = {
       documentType: "webpage",
-      sourceUrl: "https://maya:hunter-two@app.example.com/#/cb?access_token=abc&tab=2",
+      sourceUrl: "https://maya:hunter-two@app.example.com/cb?access_token=abc&tab=2",
       tags: [`tag ${TOKEN}`],
       extra: { browserProfileLabel: `Work ${TOKEN}`, browserDeviceId: "d-1" },
       description: `Summary with ${TOKEN}`,
       people: [{ name: `Maker ${TOKEN}` }],
     } as unknown as DocumentInput["metadata"];
-    const [out] = redactWebDocuments([page]);
+    const [out] = await redactWebDocuments([page]);
     const metadata = out!.metadata as unknown as Record<string, unknown>;
-    expect(metadata.sourceUrl).toBe("https://app.example.com/#/cb?tab=2");
+    expect(metadata.sourceUrl).toBe("https://app.example.com/cb?tab=2");
     expect(metadata.tags).toEqual(["tag [redacted]"]);
     expect(metadata.documentType).toBe("webpage");
     expect(metadata.description).toBe("Summary with [redacted]");
@@ -125,8 +132,8 @@ describe("redaction of addresses and metadata", () => {
     expect(out!.contentHash).toBe(page.contentHash);
   });
 
-  it("strips credentials from a visit's address and browser label", () => {
-    const [row] = redactWebVisitRecords("web", "page_visits", [
+  it("strips credentials from a visit's address and browser label", async () => {
+    const [row] = await redactWebVisitRecords("web", "page_visits", [
       {
         url: "https://app.example.com/x?api_key=k&id=1",
         title: "Page",
@@ -147,7 +154,6 @@ describe("the capture policy on ingest", () => {
     pause: { until: null },
     excludedDomains: ["bank.example"],
     ownedDomains: ["notes.example"],
-    ownSites: ["agents.example.net"],
     rules: DEFAULT_WEB_CAPTURE_RULES,
     removedPages: [],
     removedPagesTruncated: false,
@@ -159,10 +165,9 @@ describe("the capture policy on ingest", () => {
     return page;
   }
 
-  it("refuses built-in sites, own sites, excluded and owned domains and credential paths, and ignores the pause", () => {
+  it("refuses built-in sites, excluded and owned domains and credential paths, and ignores the pause", () => {
     const refusedUrls = [
       "https://vault.bitwarden.com/#/vault",
-      "https://agents.example.net/browser",
       "https://online.bank.example/statements",
       "https://notes.example/page",
       "https://code.example.org/settings/tokens",
@@ -192,14 +197,17 @@ describe("the capture policy on ingest", () => {
 
   it("judges web:<account> pages too, and never another source's documents", () => {
     const { refused } = partitionCapturableDocuments(
-      [at("https://agents.example.net/a", "web:alt"), at("https://agents.example.net/b", "notes")],
+      [
+        at("https://online.bank.example/a", "web:alt"),
+        at("https://online.bank.example/b", "notes"),
+      ],
       policy,
     );
-    expect(refused.map((page) => page.externalId)).toEqual(["https://agents.example.net/a"]);
+    expect(refused.map((page) => page.externalId)).toEqual(["https://online.bank.example/a"]);
   });
 
   it("drops refused visit rows and keeps the rest", () => {
-    const rows = [{ url: "https://agents.example.net/x" }, { url: "https://blog.example.org/y" }];
+    const rows = [{ url: "https://online.bank.example/x" }, { url: "https://blog.example.org/y" }];
     expect(filterCapturableVisits("web", "page_visits", rows, policy)).toEqual([rows[1]]);
     expect(filterCapturableVisits("web", "other", rows, policy)).toBe(rows);
     expect(filterCapturableVisits("web", "page_visits", rows, null)).toEqual(rows);

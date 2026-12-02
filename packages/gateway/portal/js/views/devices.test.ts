@@ -17,6 +17,7 @@ const apiMocks = vi.hoisted(() => ({
   getDoctorReport: vi.fn(),
   listDevices: vi.fn(async () => ({ items: [] })),
   getAccessOverview: vi.fn(async () => ({ levels: [] })),
+  getWebCapturePolicy: vi.fn(async () => ({ screenshots: { enabled: false } })),
   listTokens: vi.fn(async () => ({ items: [] })),
   setDeviceAccessLevel: vi.fn(),
   pairDevice: vi.fn(),

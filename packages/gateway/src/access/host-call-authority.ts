@@ -124,7 +124,8 @@ export function intersectCapabilities(
     const rules = sets.map((set) => set.find((rule) => rule.capability === capability));
     if (rules.some((rule) => rule === undefined)) continue;
     const present = rules as AccessGrantCapability[];
-    const sources = present.slice(1).reduce<SourceRule>(intersectSources, present[0]!);
+    const first = normalized(present[0]!.sourceMode, present[0]!.sourceIds);
+    const sources = present.slice(1).reduce<SourceRule>(intersectSources, first);
     if (sources.sourceMode === "allowlist" && sources.sourceIds.length === 0) continue;
     if (capability !== "answer") {
       result.push({
@@ -141,6 +142,29 @@ export function intersectCapabilities(
     if (release) result.push({ capability, ...sources, ...release });
   }
   return result;
+}
+
+/**
+ * Whether `level` allows anything `ceiling` does not: a capability, a source
+ * or an Answer release the two do not share. A call gets only what both
+ * allow, so that part of the level never reaches one.
+ */
+export function exceedsCeiling(
+  level: readonly AccessGrantCapability[],
+  ceiling: readonly AccessGrantCapability[],
+): boolean {
+  return (
+    canonicalCapabilities(intersectCapabilities([ceiling, level])) !==
+    canonicalCapabilities(intersectCapabilities([level]))
+  );
+}
+
+function canonicalCapabilities(capabilities: readonly AccessGrantCapability[]): string {
+  return JSON.stringify(
+    [...capabilities]
+      .map((capability) => ({ ...capability, sourceIds: [...capability.sourceIds].sort() }))
+      .sort((left, right) => left.capability.localeCompare(right.capability)),
+  );
 }
 
 function intersectSources(left: SourceRule, right: SourceRule): SourceRule {

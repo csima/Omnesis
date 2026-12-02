@@ -1183,7 +1183,7 @@ describe("GmailSource", () => {
       gmail.users.messages.get = vi.fn(() => Promise.resolve({ data: msg }));
     }
 
-    test("emits structured addresses, raw labels and the operation id in extra", async () => {
+    test("emits structured addresses and raw labels in extra", async () => {
       serve(
         makeGmailMessage("msg-h", {
           internalDate: "1704067200000",
@@ -1194,7 +1194,6 @@ describe("GmailSource", () => {
             { name: "Cc", value: "carol@example.com" },
             { name: "Bcc", value: "alice@example.com" },
             { name: "Reply-To", value: "bob@example.com" },
-            { name: "X-Chief-Operation-Id", value: "op-7" },
           ],
         }),
       );
@@ -1205,10 +1204,32 @@ describe("GmailSource", () => {
       expect(extra.bccAddresses).toEqual(["alice@example.com"]);
       expect(extra.replyTo).toBe("bob@example.com");
       expect(extra.gmailLabels).toEqual(["INBOX", "UNREAD", "Label_123"]);
-      expect(extra.xChiefOperationId).toBe("op-7");
     });
 
-    test("leaves reply-to and the operation id out when the headers are absent", async () => {
+    test("keeps the message's non-transport headers in extra.rawHeaders", async () => {
+      serve(
+        makeGmailMessage("msg-raw", {
+          internalDate: "1704067200000",
+          labelIds: ["INBOX"],
+          from: "news@example.com",
+          to: "alice@example.com",
+          extraHeaders: [
+            { name: "List-Unsubscribe", value: "<mailto:unsub@example.com>" },
+            { name: "Precedence", value: "bulk" },
+            { name: "DKIM-Signature", value: "v=1; a=rsa-sha256; b=blob" },
+            { name: "Received", value: "from mail.example.com" },
+          ],
+        }),
+      );
+      const rawHeaders = (await source.sync(null)).documents[0].metadata.extra!
+        .rawHeaders as string[];
+      expect(rawHeaders).toContain("From: news@example.com");
+      expect(rawHeaders).toContain("List-Unsubscribe: <mailto:unsub@example.com>");
+      expect(rawHeaders).toContain("Precedence: bulk");
+      expect(rawHeaders.some((h) => /^(DKIM-Signature|Received):/.test(h))).toBe(false);
+    });
+
+    test("leaves reply-to out when the header is absent", async () => {
       serve(
         makeGmailMessage("msg-n", {
           internalDate: "1704067200000",
@@ -1218,7 +1239,6 @@ describe("GmailSource", () => {
       );
       const extra = (await source.sync(null)).documents[0].metadata.extra!;
       expect(extra).not.toHaveProperty("replyTo");
-      expect(extra).not.toHaveProperty("xChiefOperationId");
       expect(extra.ccAddresses).toEqual([]);
       expect(extra.bccAddresses).toEqual([]);
     });

@@ -35,7 +35,6 @@ const EXCLUSION_LABELS: Record<CaptureExclusionReason, string> = {
   "excluded-domain": "Excluded — this site is on your list",
   "owned-domain": "Covered by another source",
   "built-in-domain": "Mail, messaging or password site",
-  "own-site": "One of your own tools",
   "skipped-path": "Sign-in, payment or credentials page",
   "sensitive-field": "Password, code or card field on this page",
   "gateway-host": "This is your Omnesis gateway",

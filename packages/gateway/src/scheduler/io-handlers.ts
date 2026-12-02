@@ -36,8 +36,8 @@ import {
   type PersonSortBy,
 } from "../data/repositories/PersonRepository.js";
 import { getPersonDocuments } from "../data/repositories/DocumentPeopleRepository.js";
-import { listMergeRuleGroups, type MergeRuleGroupsOptions } from "../domain/merge/rule-groups.js";
 import { listMergeJudgeWork } from "../domain/merge/merge-judge.js";
+import { listMergeRuleGroups, type MergeRuleGroupsOptions } from "../domain/merge/rule-groups.js";
 import { assemblePersonLookup } from "../domain/person-lookup.js";
 import { countMessagesByPerson, type MessageCountsQuery } from "../domain/message-counts.js";
 import { likeSearchDocuments } from "../search/like-search.js";
@@ -150,7 +150,6 @@ import {
   planSourceUrlRecanonicalization,
   type SourceUrlRecanonicalizationCursor,
 } from "../domain/SourceUrlRecanonicalization.js";
-import { planWebRedactionPage, type WebRedactionCursor } from "../sources/web/backfill.js";
 
 import {
   fetchTranscriptionVocabularyBatch,
@@ -161,7 +160,6 @@ import { IO_READS } from "./io-read-ports.js";
 import type { SearchResultItem } from "../search/types.js";
 import type { IoIndexHandlers } from "./io-index-handlers.js";
 import type { IoJournalHandlers } from "./io-journal-handlers.js";
-import type { IoSqlHandlers } from "./io-sql-handlers.js";
 import type { UrlCanonicalizerSpec, TranscriptionContext } from "@omnesis/core";
 import type { ExtractedLinkBatchEntry } from "../domain/LinkExtraction.js";
 import type { ConversationRetentionFile } from "../agent/conversation-retention.js";
@@ -186,8 +184,6 @@ export const ioHandlers = {
     specs: readonly UrlCanonicalizerSpec[],
     cursor?: SourceUrlRecanonicalizationCursor,
   ) => planSourceUrlRecanonicalization(db, specs, cursor),
-  "io.planWebRedactionPage": (db: Db, cursor?: WebRedactionCursor) =>
-    planWebRedactionPage(db, cursor),
   // Smallest non-trivial read op — proves the handle is usable.
   "io.countDocuments": (db: Db) => {
     const row = db.prepare("SELECT COUNT(*) AS n FROM documents").get() as
@@ -273,7 +269,8 @@ export const ioHandlers = {
 
   // The merge judge's evidence packs: bounded per candidate, but they read
   // documents and co-interactors of people who can sit on millions of them.
-  "io.mergeJudgeWork": (db: Db, limit: number) => listMergeJudgeWork(db, limit),
+  "io.mergeJudgeWork": (db: Db, limit: number, skip: readonly string[]) =>
+    listMergeJudgeWork(db, limit, skip),
 
   // Person lookup (agent `lookup_people`). The same heavy `searchPeople` join
   // as browse, plus up to ~limit per-candidate follow-ups; on the main thread
@@ -522,7 +519,7 @@ export const ioHandlers = {
     nearDupFileLikeDocsSince(db, builtAtSec, fileLikeDocTypes),
 } as const;
 
-export type IoHandlers = typeof ioHandlers & IoJournalHandlers & IoSqlHandlers & IoIndexHandlers;
+export type IoHandlers = typeof ioHandlers & IoJournalHandlers & IoIndexHandlers;
 export type IoOpName = keyof IoHandlers;
 
 export type IoArgs<K extends IoOpName> = IoHandlers[K] extends (db: Db, ...rest: infer A) => unknown

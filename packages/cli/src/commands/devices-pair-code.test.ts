@@ -2,15 +2,17 @@
 // Copyright (c) 2026 Adrien Conrath
 
 /**
- * `devices pair --ttl/--json` and `pair --code-file`: the two pieces an
- * unattended install needs — a code that lives long enough to be handed over,
- * printed as something a script can read, and redeemed without ever being on
- * a command line.
+ * `devices pair --ttl` and `pair --code-file`: the two pieces an unattended
+ * install needs — a code that lives long enough to be handed over, printed
+ * (with `--json`) as something a script can read, and redeemed without ever
+ * being on a command line.
  */
 
+import { spawnSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 
 const directory = mkdtempSync(join(tmpdir(), "omnesis-pair-code-"));
@@ -81,25 +83,26 @@ describe("devices pair --ttl", () => {
   });
 });
 
-describe("devices pair --json", () => {
-  it("prints the gateway's pairing record, which the agent host's runner reads", async () => {
+describe("devices pair --ttl --json", () => {
+  it("prints the gateway's pairing record with the code and its later expiry, and nothing else", async () => {
     const expiresAt = Date.UTC(2026, 10, 1, 15, 30, 0);
-    vi.stubGlobal(
-      "fetch",
-      vi.fn().mockResolvedValue(Response.json({ pairingCode: CODE, scopes: ["read"], expiresAt })),
-    );
+    const record = { pairingCode: CODE, kind: "collector", scopes: ["read"], expiresAt };
+    const request = vi.fn().mockResolvedValue(Response.json(record));
+    vi.stubGlobal("fetch", request);
     vi.stubEnv("OMNESIS_TOKEN", `omn_${"a".repeat(32)}`);
     const lines: string[] = [];
     vi.spyOn(console, "log").mockImplementation((...args: unknown[]) => {
       lines.push(args.map(String).join(" "));
     });
     const pair = await sub("pair");
-    await pair.run({ args: { kind: "collector", json: true }, rawArgs: [], cmd: pair.cmd });
-    expect(JSON.parse(lines.join("\n"))).toEqual({
-      pairingCode: CODE,
-      scopes: ["read"],
-      expiresAt,
+    await pair.run({
+      args: { kind: "collector", ttl: "2h", json: true },
+      rawArgs: [],
+      cmd: pair.cmd,
     });
+    const body = JSON.parse((request.mock.calls[0]?.[1] as { body: string }).body) as unknown;
+    expect(body).toEqual({ kind: "collector", ttlMs: MAX_PAIRING_TTL_MS });
+    expect(JSON.parse(lines.join("\n"))).toEqual(record);
   });
 });
 
@@ -157,6 +160,25 @@ describe("pair --code-file", () => {
     const [url, init] = request.mock.calls.at(-1) as [string, { body: string }];
     expect(url).toBe("http://127.0.0.1:17699/devices/pair");
     expect((JSON.parse(init.body) as { pairingCode: string }).pairingCode).toBe(CODE);
+  });
+
+  it("reads the code from standard input for -", () => {
+    const module = fileURLToPath(new URL("./devices.ts", import.meta.url));
+    const script =
+      `const { readPairingCodeFile } = await import(${JSON.stringify(module)});` +
+      `process.stdout.write(JSON.stringify(readPairingCodeFile("-")));`;
+    const run = spawnSync(
+      process.execPath,
+      ["--import", "tsx", "--input-type=module", "--eval", script],
+      {
+        input: `  ${CODE}\n`,
+        encoding: "utf8",
+        env: { ...process.env, OMNESIS_CONFIG_DIR: join(directory, "stdin-config") },
+        timeout: 60_000,
+      },
+    );
+    expect(run.status, run.stderr).toBe(0);
+    expect(JSON.parse(run.stdout)).toBe(CODE);
   });
 
   it("refuses a code given both ways", async () => {

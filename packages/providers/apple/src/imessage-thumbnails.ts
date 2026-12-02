@@ -28,15 +28,15 @@ import type { RenderedDocumentPreview } from "@omnesis/source-sdk";
 const execFileAsync = promisify(execFile);
 
 /** Largest side of a thumbnail, in pixels. */
-const THUMBNAIL_SIZE = 512;
+export const THUMBNAIL_SIZE = 512;
 /** Largest side of a thumbnail made again because the first was too heavy. */
-const SMALLER_THUMBNAIL_SIZE = 384;
+export const SMALLER_THUMBNAIL_SIZE = 384;
 /** A thumbnail at or under this many bytes is kept as it is. */
 export const SMALL_ENOUGH_BYTES = 80 * 1024;
 /** The most the gateway keeps for one preview. */
 export const MAX_THUMBNAIL_BYTES = 512 * 1024;
 /** How long one tool may run before it is killed. */
-const THUMBNAIL_TOOL_TIMEOUT_MS = 20_000;
+export const THUMBNAIL_TOOL_TIMEOUT_MS = 20_000;
 const JPEG_QUALITY = "60";
 
 /** Run a tool to completion, rejecting on a non-zero exit or the deadline. */
@@ -54,7 +54,7 @@ export class ThumbnailTimeoutError extends Error {
   }
 }
 
-const runThumbnailCommand: ThumbnailCommandRunner = async (command, args, { timeoutMs }) => {
+export const runThumbnailCommand: ThumbnailCommandRunner = async (command, args, { timeoutMs }) => {
   try {
     await execFileAsync(command, args, {
       timeout: timeoutMs,

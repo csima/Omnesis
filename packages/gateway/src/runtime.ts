@@ -35,7 +35,7 @@ import { type OmnesisConfig } from "@omnesis/config";
 import { Ontology } from "@omnesis/watch";
 import { setActivityMarker } from "@omnesis/agent";
 import { DocumentPreviewStore } from "./previews/store.js";
-import { deletePreviewsSafely } from "./previews/service.js";
+import { cascadeDeletedDocuments } from "./document-deletion-cascade.js";
 import { scheduleOrphanPreviewSweep } from "./previews/orphan-sweep.js";
 import { cloudPairingIdentitySource } from "./http/services/CloudPairingConfiguration.js";
 import { dotEnvKeysAtBoot } from "./load-env.js";
@@ -49,19 +49,11 @@ import { DecisionClients } from "./inference/decision/decision-clients.js";
 import { ModelsDevDecisionCatalog } from "./models/models-dev-decisions.js";
 import { getDocumentTitlesAndSources, openReadOnlyDatabase } from "./db.js";
 import { createServer } from "./server.js";
-import { attachClientErrorResponses } from "./http/client-error.js";
 import { labFeatureEnabled } from "./lab/store.js";
 import { GATEWAY_VERSION } from "./version.js";
 import { ReleaseCheckService } from "./release-check/service.js";
 import { createReleaseCheckTask } from "./release-check/task.js";
 import { seedWebSourceMeta } from "./sources/web/source-meta.js";
-import {
-  WEB_PAGES_REDACTION_KEY,
-  WEB_VISITS_REDACTION_KEY,
-  WebRedactionBackfill,
-  redactStoredWebVisits,
-  webRedactionIsCurrent,
-} from "./sources/web/backfill.js";
 import { dictationFeatureStatus } from "./dictation/index.js";
 import { createVoiceSeparatorSource } from "./recordings/voices/loader.js";
 import { documentsAwaitingTranscription } from "./voice-notes/index.js";
@@ -111,7 +103,6 @@ import { createAbsenceSweepTask } from "./absence/task.js";
 import { createOwnershipRepairTask } from "./analytics/ownership-repair-task.js";
 import { createTemporalProjectionRelinker } from "./analytics/projection-relink.js";
 import { workerCoordinatedIndexWriteGate } from "./indexer/index-write-gate.js";
-import { cascadeCognitiveStateThroughGate } from "./brain/cognitive-state-cascade.js";
 import { resolveRelaySettings } from "./push/relay-settings.js";
 import { generateSelfSigned, tlsExtraHostNames } from "./tls.js";
 import { readHostNetwork } from "./host-network.js";
@@ -208,6 +199,7 @@ import {
   backfillOptsFromRuntime,
   resolveRuntimeSettings,
 } from "./runtime-settings.js";
+import { resolveSqlTimeoutMs, SqlQueryRunner } from "./sql-query-runner.js";
 import { PublicAddress } from "./public-address.js";
 import { SearchPipeline } from "./search/pipeline.js";
 import { SearchWorkerPool } from "./workers/search-pool.js";
@@ -643,6 +635,16 @@ export async function startGateway(boot: GatewayBootContext): Promise<void> {
   );
   await scheduler.start();
   complete("workers");
+  // The operator's own SQL (`POST /sql`) runs on threads of its own rather
+  // than the io pool: a query past its time limit is stopped by terminating its
+  // thread, which on a shared io worker would end other reads too.
+  const sqlQueryRunner = new SqlQueryRunner({
+    dbPath: DB_PATH,
+    ...(storageEncryption.mainDbKeyHex ? { keyHex: storageEncryption.mainDbKeyHex } : {}),
+    cacheSizeBytes: runtime.ioReadCacheSizeBytes,
+    backgroundWorkerNice: runtime.backgroundWorkerNice,
+    timeoutMs: () => resolveSqlTimeoutMs(configStore.get().gateway?.sql?.timeout),
+  });
 
   // One install-aware release lookup per gateway, kept out of spawned E2E
   // gateways so the test lane is hermetic even when the host has network access.
@@ -980,9 +982,7 @@ export async function startGateway(boot: GatewayBootContext): Promise<void> {
     ),
   );
   if (preparedIndex.reconciled.ran)
-    log.info(
-      `Index reconciled for gateway schema v${preparedIndex.reconciled.gatewaySchemaVersion}`,
-    );
+    log.info(`Index reconciled for gateway schema ${preparedIndex.reconciled.gatewaySchema}`);
   if (preparedIndex.scrubbed.sourceIds.length > 0)
     log.info(
       `Re-applied ${preparedIndex.scrubbed.sourceIds.length} pending source-index purges before search startup`,
@@ -991,6 +991,12 @@ export async function startGateway(boot: GatewayBootContext): Promise<void> {
 
   // Search pipeline (available immediately with BM25; embedder added later)
   const searchConfig = config.search as unknown as SearchConfig | undefined;
+  // How many changed postings each in-memory lexical ranker holds before it
+  // hands its queries to FTS5 until the next build. Read once: every ranker,
+  // on this thread and on each search worker, takes it from here.
+  const lexicalDeltaMaxPostings =
+    config.search?.lexicalIndex?.deltaMaxPostings ??
+    CONFIG_DEFAULTS.search.lexicalIndex.deltaMaxPostings;
 
   // Snapshot isolation for the search handle. When enabled, search SQL
   // runs against a dedicated read-only connection in a long-lived
@@ -1207,6 +1213,7 @@ export async function startGateway(boot: GatewayBootContext): Promise<void> {
       // Alerts start once the service below has published an index.
       onLexicalIndexAlert: (alert, worker) =>
         lexicalIndexService?.report(alert, `search worker ${worker}`),
+      lexicalDeltaMaxPostings,
     });
     searchWorkerPool = pool;
     searchPipeline.setSearchPool(pool);
@@ -1255,6 +1262,7 @@ export async function startGateway(boot: GatewayBootContext): Promise<void> {
           publish: (data) => {
             searchPipeline.setLexicalRanker(
               new LexicalIndex(data, {
+                maxDeltaPostings: lexicalDeltaMaxPostings,
                 onAlert: (alert) => lexicalIndexService?.report(alert, "main thread"),
               }),
             );
@@ -1343,30 +1351,6 @@ export async function startGateway(boot: GatewayBootContext): Promise<void> {
   };
   analyticsDb.onTemporalProjectionsMoved(relinkMovedTemporalProjections);
   relinkMovedTemporalProjections();
-  // Web pages and visits stored before ingest redacted them are redacted in the
-  // background with the shaped rules, a page per writer turn; a recorded rules
-  // version makes every later boot skip the pass.
-  void new WebRedactionBackfill({
-    isCurrent: () => webRedactionIsCurrent(db, WEB_PAGES_REDACTION_KEY),
-    plan: (cursor) => ioGate.planWebRedactionPage(cursor),
-    apply: (mutations, finishedKey) => writeGate.applyWebRedactionPage(mutations, finishedKey),
-  })
-    .run()
-    .catch((error: unknown) =>
-      log.warn(
-        `Redacting stored web pages failed: ${error instanceof Error ? error.message : String(error)}`,
-      ),
-    );
-  void redactStoredWebVisits(analyticsDb, {
-    isCurrent: () => webRedactionIsCurrent(db, WEB_VISITS_REDACTION_KEY),
-    markCurrent: async () => {
-      await writeGate.applyWebRedactionPage([], WEB_VISITS_REDACTION_KEY);
-    },
-  }).catch((error: unknown) =>
-    log.warn(
-      `Redacting stored page visits failed: ${error instanceof Error ? error.message : String(error)}`,
-    ),
-  );
   // Cross-store search hydration: a hit whose source declares a
   // `boundDocument` carries its co-described analytics row when the request sets
   // `includeBoundRow`. Wired here (not at pipeline construction) because the
@@ -2920,6 +2904,7 @@ export async function startGateway(boot: GatewayBootContext): Promise<void> {
   // The MCP address for agents on this computer, opened once the portal serves (below).
   let localMcp = new LocalMcpListener(null, { state: "starting" });
   const app = createServer(db, DB_PATH, {
+    sqlQueryRunner,
     previewStore,
     localMcp: () => localMcp.state(),
     portalSignals,
@@ -3215,6 +3200,7 @@ export async function startGateway(boot: GatewayBootContext): Promise<void> {
       return nowMs;
     },
     probeBackend: (key: string) => inferenceRegistry.probeBackend(key),
+    backendAttestation: (key, aopts) => inferenceRegistry.backendAttestation(key, aopts),
     verifyModel: (key, model, role, vopts) =>
       inferenceRegistry.verifyModel(key, model, role, vopts),
     vetAssignment: async (role, value, body) => {
@@ -3672,7 +3658,6 @@ export async function startGateway(boot: GatewayBootContext): Promise<void> {
   mountRealtimeRoutes(app, realtimeService, upgradeWebSocket);
 
   const server = boot.listener.server;
-  attachClientErrorResponses(server);
   scheduler.schedule(createTlsLifecycleTask(tlsLifecycle));
   if (tailscaleEmbed) {
     // The helper forwards to a private socket served by the same app, with the
@@ -3685,10 +3670,7 @@ export async function startGateway(boot: GatewayBootContext): Promise<void> {
         boot.listener.admitUpgrade(req, socket, () => {
           tailnetUpgrades.emit("upgrade", req, socket, head);
         }),
-      onServer: (tailnetServer) => {
-        httpShutdown.attach(tailnetServer);
-        attachClientErrorResponses(tailnetServer);
-      },
+      onServer: (tailnetServer) => httpShutdown.attach(tailnetServer),
     });
   }
   boot.signal.throwIfAborted();
@@ -3846,14 +3828,8 @@ export async function startGateway(boot: GatewayBootContext): Promise<void> {
       // it runs whenever an operator turns it on and a decision model is assigned.
       getDecision: () => decisionService.get(),
       getMergeJudgeMode: () => configStore.get().gateway?.backfill?.mergeCandidates?.judge ?? "off",
-      recordMergeJudgeSpend: (modelId, inputTokens) =>
-        recordDecisionSpend(
-          writeGate,
-          cognitionSpendDay(Date.now()),
-          "merge-judge",
-          modelId,
-          inputTokens,
-        ),
+      getMergeJudgeThresholds: () =>
+        configStore.get().gateway?.backfill?.mergeCandidates?.judgeThresholds,
       readDb: db,
       backgroundWorkerNice: runtime.backgroundWorkerNice,
       ...(storageEncryption.mainDbKey ? { derivedStoreKey: storageEncryption.mainDbKey } : {}),
@@ -4073,10 +4049,8 @@ export async function startGateway(boot: GatewayBootContext): Promise<void> {
           indexerLifecycle.deleteDocumentsIndexBatch(ids, limit, sourceDeleted),
       ),
       analyticsDb,
-      cascadeCognitionFor: async (documentIds) => {
-        await cascadeCognitiveStateThroughGate(db, writeGate, documentIds);
-        await deletePreviewsSafely(previewStore, documentIds);
-      },
+      cascadeCognitionFor: (documentIds) =>
+        cascadeDeletedDocuments(db, writeGate, previewStore, documentIds),
       getMinObservations: () =>
         resolveRuntimeSettings(configStore.get()).snapshotAbsenceMinObservations,
       getMinAgeMs: () => resolveRuntimeSettings(configStore.get()).snapshotAbsenceMinAgeMs,
@@ -4086,7 +4060,6 @@ export async function startGateway(boot: GatewayBootContext): Promise<void> {
     scheduler,
   );
   const absenceSweepHandle = scheduleAfterRepairs(absenceSweepBundle.task);
-  void absenceSweepHandle;
 
   // The backstop behind every delete path's preview cascade: previews whose
   // document is gone, left by a crash between the two deletes.
@@ -4096,6 +4069,7 @@ export async function startGateway(boot: GatewayBootContext): Promise<void> {
         intervalMs: 6 * 60 * 60 * 1000,
       })
     : undefined;
+  void absenceSweepHandle;
   configStore.onChange((_before, _after, changedPaths) => {
     if (changedPaths.some((path) => path.startsWith("/gateway/snapshotAbsence"))) {
       scheduler.kickPeriodic(absenceSweepBundle.task.name);
@@ -4315,6 +4289,7 @@ export async function startGateway(boot: GatewayBootContext): Promise<void> {
         `Route resource cleanup failed: ${error instanceof Error ? (error.stack ?? error.message) : String(error)}`,
       );
     }
+    await sqlQueryRunner.close();
     await ownedProcessShutdown.join(tlsCleanup);
     // A warm still scanning competes with the sidecar persist below for I/O and
     // the shutdown budget; its thread is throwaway, so stop it first — after the

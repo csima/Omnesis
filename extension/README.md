@@ -50,7 +50,15 @@ web-only pairing record under a placeholder origin, which is what
 `content-script.ts` already waits for, and drops the queue, the staged captures
 and the settings copy when the app is unpaired or paired to another gateway.
 
-`npm run build:safari -w extension` writes the bundle to
+Page screenshots follow the Chrome rules (`chrome/screenshot.ts`): the
+background shoots the front tab with `tabs.captureVisibleTab`, scales and
+encodes it with `OffscreenCanvas` or the background page's own canvas
+(`safari/screenshot.ts`; Safari encodes no WebP, so it is JPEG), and queues it
+as an ordinary `PUT /documents/preview` request behind its page. In both
+browsers a shot missed because the tab was not in view waits per tab and is
+tried again when the tab comes back into view (`chrome/screenshot-scheduler.ts`).
+
+`npm --prefix extension run build:safari` writes the bundle to
 `ios/Sources/OmnesisSafariExtension/Resources/`, where it is committed so an
 Xcode build needs no Node toolchain. `bundle.test.ts` rebuilds it and fails when
 the committed copy differs, so run the build after changing anything the Safari
@@ -67,12 +75,13 @@ against a real gateway with a stand-in for the app.
   after a timeout reuses a stored idempotency key, so the gateway replays the first redemption
   instead of finding the code spent.
 - **Capture policy.** The capture settings live on the gateway: `GET /web-capture-policy` serves the
-  shared pause, the excluded domains, the page-screenshot switch, the hosts other sources own, the operator's own sites
-  (`webCapture.ownSites` in the gateway's config), the built-in privacy rules and the pages the
-  user deleted for good. `judgeCaptureUrl` also applies rules no gateway can switch off: the
-  built-in mail, messaging and password-manager sites (`BUILT_IN_SKIP_DOMAINS`, in force before
-  any collector announces owned domains), the default credential path segments, Cloudflare Access
-  paths and token links, including in a fragment-routed path (`/#/settings/tokens`). The worker keeps a copy under `omnesis.capture.policy.v1`
+  shared pause, the excluded domains, the page-screenshot switch, the hosts other sources own, the
+  built-in privacy rules and the pages the user deleted for good. `judgeCaptureUrl` also applies
+  rules no gateway can switch off: the built-in mail, messaging and password-manager sites
+  (`BUILT_IN_SKIP_DOMAINS`, in force before any collector announces owned domains) and the
+  message pages of public sites (`BUILT_IN_SKIP_PAGES`), the default
+  credential path segments, Cloudflare Access paths and token links, including in a fragment-routed
+  path (`/#/settings/tokens`). The worker keeps a copy under `omnesis.capture.policy.v1`
   (15-minute TTL, refreshed on the drain alarm, on popup open and from each of its own edits) and
   captures nothing without one. Edits go through the worker to the gateway, so every paired browser
   shares them. The contract lives in `@omnesis/provider-web/capture-policy`.

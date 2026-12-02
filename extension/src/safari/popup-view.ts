@@ -7,7 +7,7 @@ import type { SafariPopupAck, SafariPopupMessage, SafariStatus } from "./message
 
 export const PAUSE_ONE_HOUR_MS = 60 * 60 * 1000;
 
-type PopupState = "loading" | "unpaired" | "capturing" | "paused" | "waiting" | "blocked";
+export type PopupState = "loading" | "unpaired" | "capturing" | "paused" | "waiting" | "blocked";
 
 /**
  * What the open page's own script says about itself: `absent` when Safari has
@@ -166,7 +166,7 @@ export function popupModel(
       headline: "This page is not captured",
       detail:
         page.reason === "sensitive-field"
-          ? "Pages with sign-in, verification or payment fields are never read."
+          ? "Pages with a password, code or card field are never read."
           : `Connected to ${status.gatewayHost}.`,
       ...capturing,
     };

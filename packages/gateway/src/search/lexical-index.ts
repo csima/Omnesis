@@ -77,16 +77,14 @@ const CHANGES_BATCH = 250;
 const CHANGES_BUDGET_MS = 25;
 /**
  * Past this many live delta postings a ranker declines until the next build — a
- * memory bound, at about 24 bytes a posting (some 200 MB per ranker when
- * full). Every rebuild briefly holds a second index and reads the whole
- * corpus, so the cap also sets how often a busy corpus rebuilds: at about 111
- * postings a chunk, half of it is some 36k changed chunks.
+ * memory bound. The operator setting `search.lexicalIndex.deltaMaxPostings`
+ * replaces it; this is its default.
  */
-const DELTA_MAX_POSTINGS = 8_000_000;
+export const DEFAULT_DELTA_MAX_POSTINGS = 2_000_000;
 /**
  * Share of the delta cap at which a ranker asks for a rebuild. Half the cap
  * leaves the other half for the changes written while the rebuild runs: at
- * about 111 postings a chunk the cap is about 18k changed chunks, and a build
+ * about 111 postings a chunk the default cap is about 18k changed chunks, and a build
  * of a 6M-chunk index takes about 11 minutes, so the old ranker keeps serving
  * through it at up to about 800 changed chunks a minute, and the new one
  * starts well under its cap.
@@ -121,7 +119,7 @@ export class LexicalIndex implements LexicalRanker {
     this.limits = {
       changesBatch: options.changesBatch ?? CHANGES_BATCH,
       changesBudgetMs: options.changesBudgetMs ?? CHANGES_BUDGET_MS,
-      maxDeltaPostings: options.maxDeltaPostings ?? DELTA_MAX_POSTINGS,
+      maxDeltaPostings: options.maxDeltaPostings ?? DEFAULT_DELTA_MAX_POSTINGS,
       deltaCompactMinRetired: options.deltaCompactMinRetired ?? DELTA_COMPACT_MIN_RETIRED,
       rebuildAtDeltaFraction: options.rebuildAtDeltaFraction ?? REBUILD_AT_DELTA_FRACTION,
     };

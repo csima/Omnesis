@@ -11,7 +11,6 @@ import {
   runMigrations,
   type MigrationProgress,
 } from "./data/migrations.js";
-import { rewindForkLineage } from "./data/fork-lineage.js";
 import { openEncryptedSqlite } from "./sqlite-encryption.js";
 
 // Re-export shared types so existing consumers keep working unchanged.
@@ -251,7 +250,6 @@ export function createDatabase(path: string, opts: GatewayDatabaseOptions = {}):
   // mode NONE online requires a full, exclusive VACUUM and can need roughly
   // twice the database's size in free space.
   runSchemaSetup(db);
-  rewindForkLineage(db);
   runDowngradeCompatCheck(db); // Per-source cursor reset on downgrade
   runMigrations(db, { onProgress: opts.onMigrationProgress });
   // Cross-table triggers must follow historical table rebuilds, whose renames

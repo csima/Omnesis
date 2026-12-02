@@ -1403,6 +1403,71 @@ warn_if_ffmpeg_missing() {
   warn "ffmpeg's download failed during this install, so voice notes can't be transcribed on this machine yet. Everything else works. To fetch it, run the installer again: curl -fsSL https://omnesis.dev/install.sh | sh"
 }
 
+# For a few minutes after a version is published, npm's registry can list it
+# in the package's metadata while the version's tarball still answers 404, and
+# a dependency's metadata can lag behind a release that requires its new
+# version (ETARGET). A global install resolves the newest dependency in each
+# caret range, so it meets this whenever one of them was published moments
+# earlier, and the same install succeeds once the registry catches up. npm
+# retries a dropped connection or a timeout on its own, but never a 404.
+#
+# The registry usually catches up within seconds, but npm's CDN keeps a 404
+# for a tarball for up to five minutes (it sends `cache-control: public,
+# max-age=300`). Once a 404 is in that cache, every attempt in the next five
+# minutes gets it again, even after the tarball arrives. The pauses below, one
+# after each failed attempt, start short for the common case and add up to
+# five and a half minutes, so the last attempt asks after any cached 404 has
+# expired. A version that really is missing still fails within about six
+# minutes, with npm's own error. packages/cli/src/update/npm-publish-lag.ts
+# waits the same pauses for `omnesis update`.
+NPM_PUBLISH_LAG_WAITS="30 60 120 120"
+# One attempt more than there are pauses.
+NPM_PUBLISH_LAG_ATTEMPTS=5
+
+# The pause in seconds after failed attempt $1, or nothing after the last.
+npm_publish_lag_wait() {
+  printf '%s\n' "$NPM_PUBLISH_LAG_WAITS" | awk -v attempt="$1" '{ print $attempt }'
+}
+
+# Whether the npm logs in directory $1 show a version the registry lists but
+# does not serve yet. packages/cli/src/update/npm-publish-lag.ts matches the
+# same lines for `omnesis update`.
+npm_publish_lag() {
+  cat "$1"/*.log 2>/dev/null | grep -Eq '404 Not Found - GET [^ ]+\.tgz|code ETARGET'
+}
+
+# `npm install -g` with its arguments in "$@", tried again while npm reports a
+# version it lists but does not serve yet. Any other failure returns npm's
+# exit code at once. The cause is read from the debug log npm writes into a
+# private directory, so the terminal keeps npm's output as it is. The logs are
+# kept after a failure that wrote them, where npm's error says they are.
+npm_install_global() {
+  NPM_LOG_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/omnesis-npm-logs.XXXXXX")" ||
+    fail "Could not create a private temporary directory for npm's logs."
+  NPM_INSTALL_ATTEMPT=1
+  while :; do
+    NPM_LOG_DIR="$NPM_LOG_ROOT/attempt-$NPM_INSTALL_ATTEMPT"
+    NPM_INSTALL_STATUS=0
+    npm install -g "$@" --logs-dir "$NPM_LOG_DIR" || NPM_INSTALL_STATUS=$?
+    if [ "$NPM_INSTALL_STATUS" = 0 ]; then
+      rm -rf "$NPM_LOG_ROOT"
+      return 0
+    fi
+    if ! npm_publish_lag "$NPM_LOG_DIR"; then
+      rmdir "$NPM_LOG_ROOT" 2>/dev/null || true
+      return "$NPM_INSTALL_STATUS"
+    fi
+    NPM_RETRY_WAIT="$(npm_publish_lag_wait "$NPM_INSTALL_ATTEMPT")"
+    if [ -z "$NPM_RETRY_WAIT" ]; then
+      warn "npm still could not download a version it lists after $NPM_PUBLISH_LAG_ATTEMPTS attempts. A version published in the last few minutes can do this; wait a few minutes and run the installer again."
+      return "$NPM_INSTALL_STATUS"
+    fi
+    warn "npm lists a version it does not serve yet, which happens for a few minutes after one is published (attempt $NPM_INSTALL_ATTEMPT of $NPM_PUBLISH_LAG_ATTEMPTS); retrying in ${NPM_RETRY_WAIT}s."
+    sleep "$NPM_RETRY_WAIT"
+    NPM_INSTALL_ATTEMPT=$((NPM_INSTALL_ATTEMPT + 1))
+  done
+}
+
 install_package() {
   ensure_writable_prefix
   PACKAGE_PREFIX="$(npm prefix -g)"
@@ -1457,7 +1522,7 @@ install_package() {
   fi
   info "Installing $SPEC globally (native modules fetch their own prebuilds here)..."
   # shellcheck disable=SC2046
-  npm install -g "$SPEC" $(npm_flags)
+  npm_install_global "$SPEC" $(npm_flags)
   OMNESIS_BIN="$PACKAGE_BIN_DIR/omnesis"
   [ -x "$OMNESIS_BIN" ] || fail "npm install succeeded but its direct omnesis binary is missing at $OMNESIS_BIN."
   package_entry_owned_by_prefix "$OMNESIS_BIN" "$PACKAGE_PREFIX" || \
@@ -1755,16 +1820,36 @@ function discardStaleClaim(candidate) {
   } catch {}
 }
 function releaseGuard(claim) { try { fs.unlinkSync(claim); } catch {} }
-function retire(expectedId, requireStale = false, observedUpdated = Number.POSITIVE_INFINITY) {
+function lockGeneration() {
+  try {
+    const stat = fs.lstatSync(lockDir);
+    return stat.isDirectory()
+      ? { dev: stat.dev, ino: stat.ino, birthtimeMs: stat.birthtimeMs, mtimeMs: stat.mtimeMs }
+      : null;
+  } catch { return null; }
+}
+function sameGeneration(a, b) {
+  return !!a && !!b && a.dev === b.dev && a.ino === b.ino && a.birthtimeMs === b.birthtimeMs;
+}
+// Retire the lock directory under the claim guard. A caller that judged the
+// lock stale passes what it observed: the directory, its owner and its age.
+// The guard then retires only that same directory with that same owner, still
+// stale, so a successor that replaced it in between, even one that has not
+// written its owner file yet, is never retired on an older observation.
+function retire(expectedId, stale = null, generation = stale?.generation) {
   const claim = claimGuard();
   if (!claim) return expectedId && readOwner()?.id !== expectedId ? "not-owner" : "busy";
   const owner = readOwner();
   if (expectedId && owner?.id !== expectedId) { releaseGuard(claim); return "not-owner"; }
-  const updated = owner ? Date.parse(owner.updatedAt) : observedUpdated;
-  const age = Date.now() - updated;
-  if (requireStale && ((Number.isFinite(updated) && age < staleMs) || (owner && (alive(owner) || groupAlive(owner))))) {
-    releaseGuard(claim);
-    return "busy";
+  if (generation && !sameGeneration(lockGeneration(), generation)) { releaseGuard(claim); return "busy"; }
+  if (stale) {
+    const updated = owner ? Date.parse(owner.updatedAt) : stale.updated;
+    const age = Date.now() - updated;
+    if ((owner?.id ?? null) !== stale.ownerId || (Number.isFinite(updated) && age < staleMs) ||
+        (owner && (alive(owner) || groupAlive(owner)))) {
+      releaseGuard(claim);
+      return "busy";
+    }
   }
   const retired = lockDir + ".retired-" + process.pid + "-" + crypto.randomUUID();
   try {
@@ -1777,7 +1862,8 @@ function retire(expectedId, requireStale = false, observedUpdated = Number.POSIT
     releaseGuard(claim);
     return expectedId && readOwner()?.id !== expectedId ? "not-owner" : "busy";
   }
-  fs.rmSync(retired, { recursive: true, force: true });
+  // The lock is free once renamed; a leftover retired directory is only litter.
+  try { fs.rmSync(retired, { recursive: true, force: true }); } catch {}
   return "retired";
 }
 if (command === "adopt") {
@@ -1837,10 +1923,12 @@ if (command !== "acquire" || !configDir || !value || !/^\d+$/.test(pidArg || "")
 fs.mkdirSync(configDir, { recursive: true, mode: 0o700 });
 function tryAcquire() {
   for (let attempt = 0; attempt < 3; attempt += 1) {
-    let created = false;
+    let made = false;
+    let created = null;
     try {
       fs.mkdirSync(lockDir, { mode: 0o700 });
-      created = true;
+      made = true;
+      created = lockGeneration();
       const now = new Date().toISOString();
       const pid = Number(pidArg);
       const owner = { version: 1, id: crypto.randomUUID(), owner: value, pid,
@@ -1849,18 +1937,25 @@ function tryAcquire() {
       process.stdout.write(owner.id);
       process.exit(0);
     } catch (error) {
-      if (error?.code !== "EEXIST") {
-        if (created) retire();
+      if (made) {
+        // A directory that vanished before it held its owner was retired by
+        // another process: contend again instead of failing.
+        if (error?.code === "ENOENT") continue;
+        if (created) retire(undefined, null, created);
         throw error;
       }
+      if (error?.code !== "EEXIST") throw error;
+      const generation = lockGeneration();
       const owner = readOwner();
-      let updated = Number.POSITIVE_INFINITY;
-      try { updated = owner ? Date.parse(owner.updatedAt) : fs.lstatSync(lockDir).mtimeMs; } catch {}
+      // Another process retired the lock between the two steps above: contend
+      // again rather than judge a directory that is no longer there.
+      if (!generation) continue;
+      const updated = owner ? Date.parse(owner.updatedAt) : generation.mtimeMs;
       const age = Date.now() - updated;
       if ((Number.isFinite(updated) && age < staleMs) || (owner && (alive(owner) || groupAlive(owner)))) {
         return { owner, exhausted: false };
       }
-      if (retire(owner?.id, true, updated) !== "retired") continue;
+      if (retire(owner?.id, { ownerId: owner?.id ?? null, updated, generation }) !== "retired") continue;
     }
   }
   return { owner: null, exhausted: true };
@@ -5251,8 +5346,10 @@ validate_access_flags() {
 # there is one.
 collector_save_access_token() {
   [ -n "$ACCESS_CLIENT_ID" ] || return 0
+  # The CLI installed is the latest release, which may predate the command;
+  # without it there is no way to send the token, so stop before pairing.
   "$OMNESIS_BIN" gateway --help 2>/dev/null | grep -q -- 'access-token' || \
-    fail "This Omnesis release cannot save a Cloudflare Access service token (it has no \`omnesis gateway access-token\`); install a newer one."
+    fail "The Omnesis release installed here cannot save a Cloudflare Access service token; nothing was paired. Install a release that has \`omnesis gateway access-token\`, or run the collector without --access-client-id."
   info "Saving the Cloudflare Access service token $ACCESS_CLIENT_ID..."
   "$OMNESIS_BIN" gateway access-token set --gateway-url "$PAIR_GATEWAY_URL" \
     --id "$ACCESS_CLIENT_ID" --secret-file "$ACCESS_CLIENT_SECRET_FILE" </dev/null || \
@@ -5266,13 +5363,12 @@ collector_pair() {
   # wait for the daemon below on its first poll; the redeem writes a fresh one
   # (naming the device and its gateway) and the daemon completes it.
   rm -f "$CONFIG_DIR/collector-pairing-state.json"
-  # The CLI this installed may be a release from before `pair --code-file`;
-  # that one takes the code as its argument.
+  set -- pair "$PAIR_CODE" --gateway-url "$PAIR_GATEWAY_URL"
+  # This installer is the newest, the CLI it installed may be an older release:
+  # one without `pair --code-file` takes the code as its argument.
   if "$OMNESIS_BIN" pair --help 2>/dev/null | grep -q -- '--code-file'; then
     write_pairing_code_tmp "$CONFIG_DIR"
     set -- pair --code-file "$PAIR_CODE_TMP" --gateway-url "$PAIR_GATEWAY_URL"
-  else
-    set -- pair "$PAIR_CODE" --gateway-url "$PAIR_GATEWAY_URL"
   fi
   if [ -n "$PAIR_FINGERPRINT" ]; then
     set -- "$@" --trust-fingerprint "$PAIR_FINGERPRINT"
@@ -8505,16 +8601,14 @@ docker_up() {
 # token lands in the collector's own config directory — the one the daemon
 # reads when it starts.
 docker_collector_pair() {
-  # The container reads the private copy as the daemon's user, which is not
-  # this one under root; the copy is then handed to that user alone.
-  # The collector image may be a release from before `pair --code-file`; that
-  # one takes the code as its argument.
+  set -- pair "$PAIR_CODE" --gateway-url "$PAIR_GATEWAY_URL"
+  # An image older than `pair --code-file` takes the code as its argument.
   if "$OMNESIS_BIN" pair --help 2>/dev/null | grep -q -- '--code-file'; then
+    # The container reads the private copy as the daemon's user, which is not
+    # this one under root; the copy is then handed to that user alone.
     write_pairing_code_tmp "$CONFIG_DIR/collector"
     docker_own_path "$PAIR_CODE_TMP"
     set -- pair --code-file "$PAIR_CODE_TMP" --gateway-url "$PAIR_GATEWAY_URL"
-  else
-    set -- pair "$PAIR_CODE" --gateway-url "$PAIR_GATEWAY_URL"
   fi
   if [ -n "$PAIR_FINGERPRINT" ]; then
     set -- "$@" --trust-fingerprint "$PAIR_FINGERPRINT"

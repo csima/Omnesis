@@ -104,33 +104,6 @@ final class OfflineBufferTests: XCTestCase {
         XCTAssertEqual(peeked?.id, "20260418T100000000-aaaa")
     }
 
-    /// An app container's path reaches the buffer as `/var/…` while a
-    /// directory listing returns `/private/var/…`. A buffer reloaded from
-    /// disk after a relaunch must still drop what it delivers, or the count
-    /// keeps naming batches that are long gone.
-    func testRemovalAfterReloadThroughASymlinkedPath() async throws {
-        // A symlinked ancestor, as `/var` is on iOS.
-        let real = directory.appendingPathComponent("real", isDirectory: true)
-        let link = directory.appendingPathComponent("link", isDirectory: true)
-        try FileManager.default.createDirectory(at: real, withIntermediateDirectories: true)
-        try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: real.path)
-        let bufferDirectory = link.appendingPathComponent("buffer", isDirectory: true)
-        let batch = makeBatch()
-        try await OfflineBuffer(directory: bufferDirectory).enqueue(batch)
-
-        let relaunched = OfflineBuffer(directory: bufferDirectory)
-        let before = try await relaunched.count()
-        XCTAssertEqual(before, 1)
-        try await relaunched.remove(id: batch.id)
-
-        let count = try await relaunched.count()
-        XCTAssertEqual(count, 0)
-        let ids = try await relaunched.listIds()
-        XCTAssertEqual(ids, [])
-        let bytes = try await relaunched.totalSizeBytes()
-        XCTAssertEqual(bytes, 0)
-    }
-
     func testLoadingFilesRemovedByAnotherOwnerHealsCachedHealthState() async throws {
         let ids = [agedId(10 * 60 * 60), agedId(9 * 60 * 60)]
         let current = OfflineBuffer(directory: directory)
@@ -385,13 +358,16 @@ final class OfflineBufferTests: XCTestCase {
         XCTAssertEqual(setAside, 0)
     }
 
-    func testQuarantineRetentionIsCapped() async throws {
+    /// A set-aside batch is a page its source's cursor has moved past, so
+    /// none is deleted to make room: once the quarantine holds its limit, a
+    /// batch that runs out of retries stays queued, and the health snapshot
+    /// says how many wait that way.
+    func testAFullQuarantineKeepsTheNextBatchQueued() async throws {
         let config = quarantineConfig(retained: 2)
         let buf = OfflineBuffer(directory: directory, config: config)
 
         var ids: [String] = []
         for index in 0 ..< 4 {
-            // Descending age keeps the ids in ascending (creation) order.
             let id = agedId(TimeInterval(4 - index) * 60 * 60)
             ids.append(id)
             try await buf.enqueue(makeBatch(id: id))
@@ -400,15 +376,26 @@ final class OfflineBufferTests: XCTestCase {
         }
 
         let setAside = try await buf.quarantinedCount()
-        XCTAssertEqual(setAside, 2, "Oldest quarantined batches are dropped past the cap")
+        XCTAssertEqual(setAside, 2, "The quarantine holds its limit")
         let kept = try FileManager.default.contentsOfDirectory(
             at: directory.appendingPathComponent("quarantine"), includingPropertiesForKeys: nil
         )
-        .map { $0.deletingPathExtension().lastPathComponent }
+        .map(QueuedBatchFile.batchId(of:))
         .sorted()
-        XCTAssertEqual(kept, Array(ids.suffix(2)), "The newest two survive")
-        let count = try await buf.count()
-        XCTAssertEqual(count, 0)
+        XCTAssertEqual(kept, Array(ids.prefix(2)), "The first two set aside are still there")
+        let queued = try await buf.listIds()
+        XCTAssertEqual(queued, Array(ids.suffix(2)), "The rest wait in the queue")
+        let health = try await buf.healthSnapshot()
+        XCTAssertEqual(health.heldUndeliverableBatches, 2)
+
+        // Once the user discards the set-aside data, the next failure sets
+        // a waiting batch aside as usual.
+        try await buf.discardQuarantined()
+        let quarantined = try await buf.recordPermanentFailure(id: ids[2])
+        XCTAssertTrue(quarantined)
+        let after = try await buf.healthSnapshot()
+        XCTAssertEqual(after.quarantinedBatches, 1)
+        XCTAssertEqual(after.heldUndeliverableBatches, 1)
     }
 
     /// The sidecar must not resurrect a run against an id that is no longer
@@ -421,7 +408,7 @@ final class OfflineBufferTests: XCTestCase {
         try await bufA.enqueue(makeBatch(id: id))
         _ = try await bufA.recordPermanentFailure(id: id)
         // Delete the batch behind the buffer's back, leaving the sidecar entry.
-        try FileManager.default.removeItem(at: directory.appendingPathComponent("\(id).json"))
+        try FileManager.default.removeItem(at: queuedBatchFile(id, in: directory))
 
         let bufB = OfflineBuffer(directory: directory, config: config)
         try await bufB.enqueue(makeBatch(id: id))

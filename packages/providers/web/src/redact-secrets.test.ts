@@ -26,8 +26,6 @@ const SHAPED: Array<[string, string]> = [
   ["a GitHub fine-grained token", join("github", "_pat_", FILLER)],
   ["an AWS access key id", join("AK", "IA", "EXAMPLE0FICTION1")],
   ["an AWS temporary key id", join("AS", "IA", "EXAMPLE0FICTION1")],
-  ["an agent host token", join("ah", "k_", FILLER.slice(0, 20))],
-  ["an agent host browser token", join("bx", "t_", FILLER.slice(0, 20))],
   ["a Stripe secret key", join("s", "k_", "live_", FILLER.slice(0, 16))],
   ["a Stripe restricted key", join("r", "k_", "test_", FILLER.slice(0, 16))],
   ["a Google API key", join("AI", "za", FILLER, "xyz")],
@@ -174,6 +172,32 @@ describe("redactSecrets", () => {
     expect(redactSecrets(`Use \`${token.slice(0, 12)}\`\`${token.slice(12)}\` here`)).toBe(
       `Use \`${REDACTED_SECRET}\` here`,
     );
+  });
+
+  it("leaves text without a secret exactly as it was, hidden characters and code spans included", () => {
+    const texts = [
+      // A family emoji joined by zero-width joiners.
+      "Fictional trip photos: \u{1F468}\u200d\u{1F469}\u200d\u{1F467} at the lake.",
+      // Persian, which needs the zero-width non-joiner to render correctly.
+      "\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645 \u0628\u0631\u0648\u0645",
+      // A soft hyphen, a word joiner and a byte-order mark.
+      "An extra\u00adordinarily long word\u2060here and a BOM \ufeff at the start.",
+      // Touching code spans that hold no credential.
+      "Run `npm``install` and then `start`.",
+    ];
+    for (const text of texts) {
+      expect(redactSecrets(text)).toBe(text);
+      expect(redactShapedSecrets(text)).toBe(text);
+    }
+  });
+
+  it("keeps the text around a split token as it was, and redacts the hidden characters inside it", () => {
+    const token = join("gh", "p_", FILLER, "AbCd");
+    const hidden = `${token.slice(0, 10)}\u200b${token.slice(10)}`;
+    const text = `Team\u00adwiki \u{1F468}\u200d\u{1F469}: ${hidden} done`;
+    const once = redactSecrets(text);
+    expect(once).toBe(`Team\u00adwiki \u{1F468}\u200d\u{1F469}: ${REDACTED_SECRET} done`);
+    expect(redactSecrets(once)).toBe(once);
   });
 
   it("redacts the whole of a bearer JWT, underscores included", () => {
@@ -400,38 +424,20 @@ const PATHOLOGICAL: Array<[string, (size: number) => string]> = [
 ];
 
 /**
- * Below this, a run says nothing about its growth: a quadratic pattern takes
- * seconds on these sizes, and a few milliseconds are scheduling noise.
+ * Redacting text twice changes nothing the first pass did not, on input built
+ * to make a pattern backtrack as on any other. Whether a pattern can
+ * backtrack exponentially is checked from its structure, in
+ * `redact-secrets.backtracking.test.ts`: a timing taken here would measure
+ * the host as much as the patterns.
  */
-const FLOOR_MS = 25;
-
-/** The fastest of three runs, which keeps a busy host's pauses out of the ratio. */
-function fastest(text: string): number {
-  let best = Infinity;
-  for (let i = 0; i < 3; i++) {
-    const started = performance.now();
-    redactSecrets(text);
-    best = Math.min(best, performance.now() - started);
-  }
-  return best;
+function expectStable(text: string, label?: string): void {
+  const once = redactSecrets(text);
+  expect(redactSecrets(once), label).toBe(once);
 }
 
-/**
- * Time grows with the text, not faster: four times the input may take at
- * most six times as long. An absolute budget flakes on a loaded host; a ratio
- * of the same input at two sizes does not, and a quadratic pattern shows as a
- * ratio near sixteen. The last term absorbs timer granularity and scheduling
- * noise on inputs that finish in a few milliseconds.
- */
-function expectLinear(build: (size: number) => string): void {
-  const small = fastest(build(N / 4));
-  const large = fastest(build(N));
-  expect(large).toBeLessThanOrEqual(Math.max(FLOOR_MS, 6 * small + 5));
-}
-
-describe("redactSecrets runs in linear time", () => {
+describe("redactSecrets on input built to make a pattern backtrack", () => {
   it.each(PATHOLOGICAL)("%s", (_label, build) => {
-    expectLinear(build);
+    expectStable(build(N));
   });
 
   /** Inputs built at random from the tokens the patterns are made of. */
@@ -491,7 +497,7 @@ describe("redactSecrets runs in linear time", () => {
     ")",
   ];
 
-  it("stays linear on 200 random token mixes", () => {
+  it("is stable on 200 random token mixes", () => {
     let seed = 0x5eed;
     const random = (): number => {
       seed = (seed * 1_103_515_245 + 12_345) & 0x7fffffff;
@@ -502,11 +508,8 @@ describe("redactSecrets runs in linear time", () => {
         { length: 4 + Math.floor(random() * 12) },
         () => TOKENS[Math.floor(random() * TOKENS.length)]!,
       ).join("");
-      const build = (size: number): string =>
-        unit.repeat(Math.ceil(size / unit.length)).slice(0, size);
-      const small = fastest(build(N / 8));
-      const large = fastest(build(N / 2));
-      expect(large, JSON.stringify(unit)).toBeLessThanOrEqual(Math.max(FLOOR_MS, 6 * small + 5));
+      const text = unit.repeat(Math.ceil(N / 2 / unit.length)).slice(0, N / 2);
+      expectStable(text, JSON.stringify(unit));
     }
   }, 120_000);
 });
@@ -547,6 +550,18 @@ describe("windows over long lines", () => {
       }
     },
   );
+
+  it("leaves an assigned value cut by a window boundary to the window that sees it whole", () => {
+    const tooLong = "Ab1".repeat(300);
+    const fits = join("Q7rT2", FILLER);
+    for (const at of [4096 - 100, 4096 - 8, 7680 - 40]) {
+      const pad = "x ".repeat(Math.floor(at / 2));
+      const long = `${pad}password=${tooLong} end`;
+      expect(redactSecrets(long)).toBe(long);
+      const short = `${pad}password=${fits} ${"y ".repeat(2000)}`;
+      expect(redactSecrets(short)).toBe(short.replace(fits, REDACTED_SECRET));
+    }
+  });
 
   it("redacts a long token at the very end of a long line", () => {
     const jwt = longJwt(3_000);

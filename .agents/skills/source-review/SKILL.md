@@ -271,6 +271,11 @@ local`). `link-widget` also needs `widgetOrigins` and `widgetRenderer`, or
   hangs until timeout. An OAuth redirect is built from
   `callbacks.publicBaseUrl` with `callbacks.flowId` as `state`, so a
   collector behind NAT still completes.
+- A source entry of a `defineProvider()` may declare its own `authType`,
+  `credentials`, `authenticate` and `cleanupCredentials` when its siblings
+  sign in differently; each replaces the provider's for that source only.
+  Check the entry's credentials are cleaned up by its own `cleanupCredentials`
+  and never by a sibling's.
 - No fixed local callback port. A second concurrent add of the same provider
   must not fail with an address-in-use error.
 - Credentials are written only through the shared secret-file helpers in
@@ -486,7 +491,10 @@ includeAudioTypes })` and the injected `extractAttachment`; no bespoke
   categorical columns carry `description` and `allowedValues` /
   `canonicalValues`; `boundDocument` keys equal the primary key as a set;
   `sharedDiscriminatorColumn` when sibling sources share a table, or one
-  source's removal drops the sibling's rows. Fixed schemas evolve
+  source's removal drops the sibling's rows and a sibling's deleting page is
+  refused with 409 `ANALYTICS_TABLE_NOT_SHAREABLE`. A device-hosted source's
+  schema (sent by the phone app) needs it as much as a collector's: a
+  synthetic twin and a real phone are two accounts. Fixed schemas evolve
   additively; `dynamicColumns: true` only when upstream users can reshape
   the table.
 

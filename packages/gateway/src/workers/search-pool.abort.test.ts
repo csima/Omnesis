@@ -18,8 +18,9 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { Worker } from "node:worker_threads";
 import { LogLevel, setLogFile, setLogLevel } from "@omnesis/core";
-import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { SearchWorkerPool } from "./search-pool.js";
 import type { CandidateGenRequest, CandidateGenResult } from "../search/candidate-gen.js";
@@ -36,6 +37,7 @@ const WORKER = new URL(
         case "call": {
           const text = msg.request.bm25Text;
           say("took " + text);
+          if (text.startsWith("crash")) process.exit(1);
           const ms = Number(text.split(":")[1] ?? 0);
           if (ms > 0) block(ms);
           const cancelled = Atomics.load(new Int32Array(msg.cancelled), 0) === 1;
@@ -124,23 +126,38 @@ describe("SearchWorkerPool — callers that give up", () => {
   });
 
   test("the next queued call runs as soon as a worker frees, past the withdrawn one", async () => {
-    const p = await start(1);
-    const first = p.candidateGen(call("first", 300));
-    await waitFor("the first call to start", logged("took first:300"));
-    const controller = new AbortController();
-    const abandoned = p.candidateGen(call("abandoned"), controller.signal);
-    const next = p.candidateGen(call("next"));
-    controller.abort(new Error("gone"));
-    await expect(abandoned).rejects.toThrow("gone");
+    // The spy passes every message through; `sent` reads back the calls the
+    // pool has handed a worker so far, in order.
+    const postMessage = vi.spyOn(Worker.prototype, "postMessage");
+    const sent = (): string[] =>
+      postMessage.mock.calls.flatMap(([msg]) => {
+        const m = msg as { type?: string; request?: { bm25Text?: string } };
+        return m.type === "call" && m.request?.bm25Text ? [m.request.bm25Text] : [];
+      });
+    try {
+      const p = await start(1);
+      const first = p.candidateGen(call("first", 300));
+      await waitFor("the first call to start", logged("took first:300"));
+      const controller = new AbortController();
+      const abandoned = p.candidateGen(call("abandoned"), controller.signal);
+      const next = p.candidateGen(call("next"));
+      controller.abort(new Error("gone"));
+      await expect(abandoned).rejects.toThrow("gone");
 
-    let firstAt = 0;
-    void first.then(() => (firstAt = Date.now()));
-    await next;
-    const nextAt = Date.now();
-    expect(firstAt).toBeGreaterThan(0);
-    expect(nextAt - firstAt).toBeLessThan(250);
-    expect(poolLog()).toContain("took next:0");
-    expect(poolLog()).not.toContain("took abandoned");
+      // The first call's answer frees the worker, and the pool hands it the
+      // next call in the same turn that settles the first: by the time the
+      // first caller hears back, `next` has already been sent and nothing is
+      // left waiting. A pool that deferred the hand-off to a later tick, or
+      // sent the withdrawn call, fails here rather than on a clock.
+      const sentWhenFirstSettled = await first.then(() => sent());
+      expect(sentWhenFirstSettled).toEqual(["first:300", "next:0"]);
+      expect(textOf(await next)).toBe("next:0");
+      expect(sent()).toEqual(["first:300", "next:0"]);
+      expect(poolLog()).toContain("took next:0");
+      expect(poolLog()).not.toContain("took abandoned");
+    } finally {
+      postMessage.mockRestore();
+    }
   });
 
   test("a queued call goes to whichever worker frees first, not behind a slow one", async () => {
@@ -192,6 +209,98 @@ describe("SearchWorkerPool — callers that give up", () => {
     expect(p.inflightCount).toBe(0);
     expect(textOf(await p.candidateGen(call("after")))).toBe("after:0");
     expect(poolLog()).not.toContain("took never");
+  });
+
+  test("aborts never terminate or strand a worker, and calls keep flowing through a burst of them", async () => {
+    const terminate = vi.spyOn(Worker.prototype, "terminate");
+    try {
+      const p = await start(2);
+      const workers = () =>
+        (p as unknown as { slots: Array<{ worker: Worker | null }> }).slots.map((s) => s.worker);
+      const before = workers();
+
+      const outcomes: Array<Promise<string>> = [];
+      const controllers: AbortController[] = [];
+      for (let i = 0; i < 12; i++) {
+        const controller = new AbortController();
+        controllers.push(controller);
+        outcomes.push(
+          p.candidateGen(call(`burst${i}`, 40), controller.signal).then(
+            (r) => textOf(r),
+            (err: Error) => `aborted ${err.message}`,
+          ),
+        );
+      }
+      // Give up on every other call: some are running, the rest still queued.
+      await waitFor("the first calls to start", logged("took burst1:40"));
+      controllers.forEach((c, i) => {
+        if (i % 2 === 1) c.abort(new Error(`gone ${i}`));
+      });
+
+      const results = await Promise.all(outcomes);
+      results.forEach((result, i) => {
+        expect(result).toBe(i % 2 === 1 ? `aborted gone ${i}` : `burst${i}:40`);
+      });
+      await waitFor("every worker to be free", () => p.inflightCount === 0);
+      expect(textOf(await p.candidateGen(call("after")))).toBe("after:0");
+      expect(textOf(await p.candidateGen(call("again")))).toBe("again:0");
+      expect(workers()).toEqual(before);
+      expect(terminate).not.toHaveBeenCalled();
+    } finally {
+      terminate.mockRestore();
+    }
+  });
+
+  test("a temporal reading whose caller gives up while it waits is withdrawn too", async () => {
+    const p = await start(1);
+    const running = p.candidateGen(call("first", 300));
+    await waitFor("the first call to start", logged("took first:300"));
+    const controller = new AbortController();
+    const reading = p.temporalIntent(
+      "budget last week",
+      { nowMs: 0, timeZone: "UTC" } as never,
+      controller.signal,
+    );
+    expect(p.inflightCount).toBe(2);
+    const reason = new Error("gone");
+    controller.abort(reason);
+    await expect(reading).rejects.toBe(reason);
+    expect(p.inflightCount).toBe(1);
+    await running;
+  });
+
+  test("a call queued when the pool is disposed is rejected and never sent", async () => {
+    const p = await start(1);
+    const running = p.candidateGen(call("first", 200));
+    await waitFor("the first call to start", logged("took first:200"));
+    const queued = p.candidateGen(call("queued"));
+    const disposed = p.dispose();
+    await expect(queued).rejects.toThrow("search worker pool shut down");
+    await disposed;
+    await running.catch(() => undefined);
+    expect(poolLog()).not.toContain("took queued");
+    pool = undefined;
+  });
+
+  test("a worker that dies fails its own call, and with no worker left the queued calls fail too", async () => {
+    const p = await start(1);
+    const crashing = p.candidateGen(call("crash", 100));
+    const queued = p.candidateGen(call("queued"));
+    await expect(crashing).rejects.toThrow();
+    await expect(queued).rejects.toThrow();
+    expect(p.inflightCount).toBe(0);
+    expect(poolLog()).not.toContain("took queued");
+  });
+
+  test("a call queued behind a dying worker waits for the worker still up", async () => {
+    const p = await start(2);
+    const slow = p.candidateGen(call("slow", 300));
+    await waitFor("the slow call to start", logged("took slow:300"));
+    const crashing = p.candidateGen(call("crash", 0));
+    const queued = p.candidateGen(call("queued"));
+    await expect(crashing).rejects.toThrow();
+    expect(textOf(await queued)).toBe("queued:0");
+    expect(textOf(await slow)).toBe("slow:300");
   });
 
   test("a call answered before its caller gives up is unaffected by a later abort", async () => {

@@ -17,7 +17,7 @@
  *   JWT's two encoded JSON segments, a private key's armour, a password in a
  *   URL or a `curl -u`, a connection-string key, an `Authorization` header
  *   with its scheme. They are precise, so they are also the rules applied to
- *   text already stored ({@link redactShapedSecrets}).
+ *   addresses ({@link redactShapedSecrets}).
  * - **Assignment** rules match a value assigned to one of a short list of
  *   credential names (`password`, `api_key`, `DB_PASSWORD`, `<password>`,
  *   `define('DB_PASSWORD', …)`) when the value itself looks like a credential.
@@ -45,6 +45,28 @@
 export const REDACTED_SECRET = "[redacted]";
 
 /**
+ * Longest captured page text, in characters. An infinite-scroll feed can
+ * render an unbounded amount of content; the extension truncates there, and
+ * the gateway does the same to a page from a client that did not, so
+ * redacting a page always costs a bounded amount.
+ */
+export const MAX_CAPTURED_TEXT_CHARS = 200_000;
+
+/** Longest captured page title, in characters, so redacting it is bounded too. */
+export const MAX_CAPTURED_TITLE_CHARS = 10_000;
+
+/**
+ * `text` cut to {@link MAX_CAPTURED_TEXT_CHARS}, at the last line break when
+ * that keeps most of it.
+ */
+export function capCapturedText(text: string): string {
+  if (text.length <= MAX_CAPTURED_TEXT_CHARS) return text;
+  const slice = text.slice(0, MAX_CAPTURED_TEXT_CHARS);
+  const lastBreak = slice.lastIndexOf("\n");
+  return (lastBreak > MAX_CAPTURED_TEXT_CHARS * 0.8 ? slice.slice(0, lastBreak) : slice).trimEnd();
+}
+
+/**
  * The extension hands over Markdown, and Markdown escapes some of the
  * characters credentials are made of: Turndown writes `ghp_x` in prose as
  * `ghp\_x`. So every pattern accepts a backslash before any character it
@@ -63,9 +85,9 @@ const ALNUM = "A-Za-z0-9";
 const B64URL_DOT = "A-Za-z0-9_.-";
 
 /** Longest piece of a line one pattern is run over. */
-export const WINDOW_CHARS = 4096;
+const WINDOW_CHARS = 4096;
 /** How far consecutive windows overlap; a token up to this long is seen whole in one of them. */
-export const WINDOW_OVERLAP = 512;
+const WINDOW_OVERLAP = 512;
 /** Characters before a window a pattern may look back at, so a lookbehind sees what precedes it. */
 const WINDOW_CONTEXT = 64;
 /** Longest private key body read after an armour line. */
@@ -75,7 +97,17 @@ const MAX_KEY_CHARS = 64 * 1024;
  * Characters a page can hide inside a token to break it up: zero-width
  * spaces and joiners, invisible operators and separators, the BOM, soft hyphens.
  */
-const HIDDEN_CHARACTERS = /[\u00AD\u200B-\u200D\u2060-\u2064\uFEFF]/g;
+const HIDDEN_CHARACTER = /[\u00AD\u200B-\u200D\u2060-\u2064\uFEFF]/;
+
+/** {@link HIDDEN_CHARACTER} for one UTF-16 code unit, without a regex per character. */
+function isHiddenCharacter(code: number): boolean {
+  return (
+    code === 0x00ad ||
+    (code >= 0x200b && code <= 0x200d) ||
+    (code >= 0x2060 && code <= 0x2064) ||
+    code === 0xfeff
+  );
+}
 
 /**
  * A chain of single-backtick code spans whose closing and opening ticks touch
@@ -101,10 +133,12 @@ const PRIVATE_KEY_END = String.raw`\\?-----END [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLO
 const KEY_SEPARATOR = String.raw`(?:[ \t]*(?:\r?\n[ \t>]*){1,2}|[ \t]+)`;
 /**
  * One line of key material: a base64 chunk of at least 16 characters, a
- * shorter one as the last before the end marker, PGP's `=XXXX` checksum
- * (Markdown-escaped or not), or an armour header.
+ * shorter one as the last before the end marker (which takes PGP's `=XXXX`
+ * checksum too), the checksum as Markdown escapes it (`\=XXXX`), or an armour
+ * header. No two alternatives read the same line, so the repeat over lines
+ * cannot backtrack exponentially.
  */
-const KEY_CHUNK = String.raw`(?:[A-Za-z0-9+/=]{16,}|[A-Za-z0-9+/=]{1,15}(?=${KEY_SEPARATOR}(?:\\?=[A-Za-z0-9+/]{4}${KEY_SEPARATOR})?${PRIVATE_KEY_END})|\\?=[A-Za-z0-9+/]{4}(?=${KEY_SEPARATOR}${PRIVATE_KEY_END})|(?:Proc-Type|DEK-Info|Version|Comment|Hash|Charset):[^\n]{0,200})`;
+const KEY_CHUNK = String.raw`(?:[A-Za-z0-9+/=]{16,}|[A-Za-z0-9+/=]{1,15}(?=${KEY_SEPARATOR}(?:\\?=[A-Za-z0-9+/]{4}${KEY_SEPARATOR})?${PRIVATE_KEY_END})|\\=[A-Za-z0-9+/]{4}(?=${KEY_SEPARATOR}${PRIVATE_KEY_END})|(?:Proc-Type|DEK-Info|Version|Comment|Hash|Charset):[^\n]{0,200})`;
 /**
  * A private key from its armour: key material only, then the end marker if
  * there is one. The body cannot contain prose, so a key with no end marker
@@ -142,8 +176,7 @@ const SHAPED_SECRET = new RegExp(
     String.raw`${from(B64URL)}github${US}pat${US}${tok("A-Za-z0-9_")}{22,}`,
     // AWS access key ids, long-term and temporary.
     String.raw`${from(ALNUM)}(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9])`,
-    // Agent host, Stripe, Google API and GitLab keys, and Omnesis's own tokens.
-    String.raw`${from(B64URL)}(?:ahk|bxt)${US}${tok(B64URL)}{16,}`,
+    // Stripe, Google API and GitLab keys, and Omnesis's own tokens.
     String.raw`${from(B64URL)}[sr]k${US}(?:live|test)${US}[A-Za-z0-9]{10,}`,
     String.raw`${from(B64URL)}whsec${US}[A-Za-z0-9]{20,}`,
     String.raw`${from(B64URL)}AIza${tok(B64URL)}{35}`,
@@ -255,7 +288,7 @@ const CREDENTIAL_ENV_NAME =
  * `_SECRET_KEY`. A name that only contains one (`token_endpoint`,
  * `secret_name`, `PRIVATE_KEY_FILE`) is not one.
  */
-export function namesCredential(identifier: string): boolean {
+function namesCredential(identifier: string): boolean {
   const name = identifier.replace(/\\/g, "");
   return (
     CREDENTIAL_NAMES.has(name.toLowerCase().replace(/-/g, "_")) || CREDENTIAL_ENV_NAME.test(name)
@@ -305,7 +338,7 @@ const EXAMPLE_PASSWORD =
  * A value that follows an explicit authorization scheme (`Basic dXNlcjpwYXNz`)
  * skips the shape tests: base64 of a short user and password can be all letters.
  */
-export function looksLikeCredential(raw: string, afterScheme = false): boolean {
+function looksLikeCredential(raw: string, afterScheme = false): boolean {
   const quoted = /^(["']).*\1$/.test(raw);
   const value = quoted ? raw.slice(1, -1) : raw.replace(/[;,)\]}`*]+$/, "");
   if (value.length < 8 || value.length > 512) return false;
@@ -364,24 +397,33 @@ const XML_ELEMENT = /<([A-Za-z][A-Za-z0-9_-]{0,63})>([^<\n]{1,512})<\/\1>/dg;
 /** A span of the line to replace, start inclusive and end exclusive. */
 type Span = [number, number];
 
-/** The value of a credential assignment that starts at `valueStart`, as a span, or null. */
-function assignedValueSpan(text: string, valueStart: number): Span | null {
+/**
+ * The value of a credential assignment that starts at `valueStart`, as a
+ * span, or null. When `text` is a window that `cut` short of its line's end,
+ * an unquoted value that runs to the window's end may go on past it, so it is
+ * left to the next window, which sees it whole.
+ */
+function assignedValueSpan(text: string, valueStart: number, cut: boolean): Span | null {
   ASSIGNED_VALUE.lastIndex = valueStart;
   const value = ASSIGNED_VALUE.exec(text)?.[0];
   if (!value || value.startsWith(REDACTED_SECRET) || !looksLikeCredential(value)) return null;
+  if (cut && valueStart + value.length === text.length && !/^(["']).*\1$/.test(value)) return null;
   const trailing = /^["']/.test(value) ? "" : (/[;,)\]}`*]+$/.exec(value)?.[0] ?? "");
   return [valueStart, valueStart + value.length - trailing.length];
 }
 
-/** Spans of credential values assigned to credential names in `text`. */
-function assignmentSpans(text: string, atLineStart: boolean): Span[] {
+/**
+ * Spans of credential values assigned to credential names in `text`, a window
+ * that may be `cut` short of its line's end.
+ */
+function assignmentSpans(text: string, atLineStart: boolean, cut: boolean): Span[] {
   const spans: Span[] = [];
   ASSIGNMENT.lastIndex = 0;
   for (let match = ASSIGNMENT.exec(text); match; match = ASSIGNMENT.exec(text)) {
     const valueStart = match.index + match[0].length;
     ASSIGNMENT.lastIndex = valueStart;
     if (!namesCredential(match[1]!)) continue;
-    const span = assignedValueSpan(text, valueStart);
+    const span = assignedValueSpan(text, valueStart, cut);
     if (span) {
       spans.push(span);
       ASSIGNMENT.lastIndex = span[1];
@@ -390,7 +432,7 @@ function assignmentSpans(text: string, atLineStart: boolean): Span[] {
   if (atLineStart) {
     const key = PROPERTIES_KEY.exec(text);
     if (key && namesCredential(key[1]!)) {
-      const span = assignedValueSpan(text, key[0].length);
+      const span = assignedValueSpan(text, key[0].length, cut);
       if (span) spans.push(span);
     }
   }
@@ -443,7 +485,7 @@ const LONG_TOKEN_RUN = new RegExp(
  * first characters only.
  */
 const LONG_TOKEN_START = new RegExp(
-  String.raw`^(?:eyJ[A-Za-z0-9_\\-]{8,256}\.eyJ|gh[pousr]${US}|github${US}pat${US}|sk-(?:proj|svcacct|admin|ant)-|sk-[A-Za-z0-9]{20}|xox[abceoprs]-|xapp-|glpat-|ya29\.|hvs\.|AIza|npm${US}|hf${US}|pypi-AgEI|SG\.|dp\.(?:st|ct|sa|scim|audit)\.|lin${US}api${US}|ntn${US}|omn${US}|(?:ahk|bxt)${US}|[sr]k${US}(?:live|test)${US}|whsec${US}|GOCSPX-)`,
+  String.raw`^(?:eyJ[A-Za-z0-9_\\-]{8,256}\.eyJ|gh[pousr]${US}|github${US}pat${US}|sk-(?:proj|svcacct|admin|ant)-|sk-[A-Za-z0-9]{20}|xox[abceoprs]-|xapp-|glpat-|ya29\.|hvs\.|AIza|npm${US}|hf${US}|pypi-AgEI|SG\.|dp\.(?:st|ct|sa|scim|audit)\.|lin${US}api${US}|ntn${US}|omn${US}|[sr]k${US}(?:live|test)${US}|whsec${US}|GOCSPX-)`,
 );
 const BEARER_BEFORE = /(?:^|[^A-Za-z0-9])Bearer[ \t]+$/;
 
@@ -484,7 +526,8 @@ function lineSpans(line: string, withAssignments: boolean): Span[] {
     const from = Math.max(0, start - WINDOW_CONTEXT);
     const window = line.slice(from, start + WINDOW_CHARS);
     const found = shapedSpans(window);
-    if (withAssignments) found.push(...assignmentSpans(window, start === 0));
+    const cut = start + WINDOW_CHARS < line.length;
+    if (withAssignments) found.push(...assignmentSpans(window, start === 0, cut));
     for (const [a, b] of found) {
       if (from + a >= start || start === 0) spans.push([from + a, from + b]);
     }
@@ -518,10 +561,10 @@ function replaceSpans(text: string, spans: Span[]): string {
   return out + text.slice(last);
 }
 
-/** Redact every private key, trying the key pattern only where an armour line starts. */
-function redactPrivateKeys(text: string): string {
-  if (!text.includes("-----BEGIN")) return text;
-  let out = "";
+/** The spans of every private key, trying the key pattern only where an armour line starts. */
+function privateKeySpans(text: string): Span[] {
+  const spans: Span[] = [];
+  if (!text.includes("-----BEGIN")) return spans;
   let last = 0;
   for (let at = text.indexOf("-----BEGIN"); at >= 0; at = text.indexOf("-----BEGIN", at + 1)) {
     if (at < last) continue;
@@ -530,39 +573,85 @@ function redactPrivateKeys(text: string): string {
     PRIVATE_KEY.lastIndex = 0;
     const match = PRIVATE_KEY.exec(piece);
     if (!match) continue;
-    out += text.slice(last, start) + REDACTED_SECRET;
     last = start + match[0].length;
+    spans.push([start, last]);
   }
-  return last === 0 ? text : out + text.slice(last);
+  return spans;
 }
 
-/** Join every chain of touching code spans into one span. */
-function mergeAdjacentCodeSpans(text: string): string {
-  if (!text.includes("``")) return text;
-  return text.replace(CODE_SPAN_CHAIN, (chain) => `\`${chain.slice(1, -1).replace(/``/g, "")}\``);
+/**
+ * `text` as the rules read it, with each of its characters' index in `text`:
+ * without the characters a page can hide inside a token, and with every
+ * chain of touching code spans joined into one. Only the rules read it; the
+ * text a page keeps is the original, with nothing but its secrets replaced.
+ */
+function visibleText(text: string): { visible: string; origin: number[] | null } {
+  // Most text holds neither, and is read as it is, with no index map.
+  if (!HIDDEN_CHARACTER.test(text) && !text.includes("``")) return { visible: text, origin: null };
+  let hiddenFree = "";
+  const kept: number[] = [];
+  for (let i = 0; i < text.length; i++) {
+    if (isHiddenCharacter(text.charCodeAt(i))) continue;
+    hiddenFree += text[i]!;
+    kept.push(i);
+  }
+  if (!hiddenFree.includes("``")) return { visible: hiddenFree, origin: kept };
+  // Inside a chain, every pair of touching ticks between two spans is dropped.
+  const dropped = new Set<number>();
+  CODE_SPAN_CHAIN.lastIndex = 0;
+  for (
+    let match = CODE_SPAN_CHAIN.exec(hiddenFree);
+    match;
+    match = CODE_SPAN_CHAIN.exec(hiddenFree)
+  ) {
+    const inner = match.index + 1;
+    const body = match[0].slice(1, -1);
+    for (let at = body.indexOf("``"); at >= 0; at = body.indexOf("``", at + 2)) {
+      dropped.add(inner + at);
+      dropped.add(inner + at + 1);
+    }
+  }
+  let visible = "";
+  const origin: number[] = [];
+  for (let i = 0; i < hiddenFree.length; i++) {
+    if (dropped.has(i)) continue;
+    visible += hiddenFree[i]!;
+    origin.push(kept[i]!);
+  }
+  return { visible, origin };
 }
 
-/** Strip the characters a page can hide inside a token, and join split code spans. */
-function visibleText(text: string): string {
-  return mergeAdjacentCodeSpans(text.replace(HIDDEN_CHARACTERS, ""));
-}
-
-/** Apply the line rules to every line of `text`, after its private keys. */
+/**
+ * Find every credential in `text` as the rules read it, and replace exactly
+ * those characters in `text` itself. A text with no credential comes back as
+ * it was, its hidden characters and code spans included, so a page that holds
+ * no secret is stored and hashed as sent.
+ */
 function redact(text: string, withAssignments: boolean): string {
-  const lines = redactPrivateKeys(visibleText(text)).split("\n");
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i]!;
-    if (line.length > 0) lines[i] = replaceSpans(line, lineSpans(line, withAssignments));
+  const { visible, origin } = visibleText(text);
+  const spans = privateKeySpans(visible);
+  let lineStart = 0;
+  for (const line of visible.split("\n")) {
+    if (line.length > 0) {
+      for (const [a, b] of lineSpans(line, withAssignments)) {
+        spans.push([lineStart + a, lineStart + b]);
+      }
+    }
+    lineStart += line.length + 1;
   }
-  return lines.join("\n");
+  if (spans.length === 0) return text;
+  if (!origin) return replaceSpans(text, spans);
+  return replaceSpans(
+    text,
+    spans.map(([a, b]): Span => [origin[a]!, origin[b - 1]! + 1]),
+  );
 }
 
 /**
  * Replace every credential recognised by its shape alone — vendor prefixes,
  * JWTs, private keys, URL and `curl -u` passwords, connection-string keys,
  * `Authorization` headers — with {@link REDACTED_SECRET}. These rules have no
- * false positives worth the name, so they are the ones applied to text
- * already stored and to addresses.
+ * false positives worth the name, so they are the ones applied to addresses.
  */
 export function redactShapedSecrets(text: string): string {
   if (!text) return text;
@@ -578,3 +667,16 @@ export function redactSecrets(text: string): string {
   if (!text) return text;
   return redact(text, true);
 }
+
+/**
+ * Every pattern built at run time, by name. A test checks each for
+ * exponential backtracking; it reads the regex literals from the source.
+ */
+export const COMPOSED_PATTERNS_FOR_TESTS: Readonly<Record<string, RegExp>> = {
+  PRIVATE_KEY,
+  SHAPED_SECRET,
+  AWS_SECRET,
+  ASSIGNMENT,
+  LONG_TOKEN_RUN,
+  LONG_TOKEN_START,
+};

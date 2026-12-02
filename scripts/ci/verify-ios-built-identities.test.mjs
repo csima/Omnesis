@@ -26,12 +26,12 @@ with tempfile.TemporaryDirectory(prefix="omnesis-built-identities-") as temporar
     elif mutation == "foreign":
         info["BGTaskSchedulerPermittedIdentifiers"][-1] = "org.example.other.backfill"
     info["OmnesisKeychainAccessGroup"] = f"EXAMPLE.{base}.notifications"
-    info["OmnesisSafariAccessGroup"] = f"EXAMPLE.{base}.safari"
     info["OmnesisGoogleClientID"] = "123-example.apps.googleusercontent.com"
     info["CFBundleURLTypes"] = [{"CFBundleURLSchemes": [
         "omnesis", "com.googleusercontent.apps.123-example"
     ]}]
     info["OmnesisCloudRelayURL"] = "https://relay.example.org"
+    info["OmnesisSafariAccessGroup"] = f"EXAMPLE.{base}.safari"
     bundles = {
         "": info,
         "PlugIns/OmnesisNotificationService.appex": {

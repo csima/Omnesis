@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 Adrien Conrath
 
+import { REQUEST_BODY_INCOMPLETE, REQUEST_BODY_INCOMPLETE_MESSAGE } from "./incomplete-body.js";
 import type { ServerType } from "@hono/node-server";
 import type { Duplex } from "node:stream";
 
@@ -13,8 +14,8 @@ import type { Duplex } from "node:stream";
  * no `clientError` listener Node writes a bare `400 Bad Request`. A client
  * cannot tell that from a verdict on its payload, and the phone gives up on a
  * batch that keeps drawing one. The body was never wrong, only incomplete, so
- * the answer is the one the request-body check in `validateJson` gives for
- * the same cause. Every other parser error keeps Node's own response.
+ * the answer is the 408 the app gives a body that stopped arriving (see
+ * `incomplete-body.ts`). Every other parser error keeps Node's own response.
  */
 export function attachClientErrorResponses(server: ServerType): void {
   server.on("clientError", (err: NodeJS.ErrnoException, socket: Duplex) => {
@@ -26,8 +27,8 @@ export function attachClientErrorResponses(server: ServerType): void {
 }
 
 const INCOMPLETE_BODY = JSON.stringify({
-  error: "Request body ended before it was complete",
-  code: "REQUEST_BODY_INCOMPLETE",
+  error: REQUEST_BODY_INCOMPLETE_MESSAGE,
+  code: REQUEST_BODY_INCOMPLETE,
 });
 
 function responseFor(code: string | undefined): string {

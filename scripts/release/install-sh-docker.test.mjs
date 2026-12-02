@@ -121,11 +121,13 @@ for ARG in "$@"; do
 done
 
 if [ "$SEEN" = 1 ]; then
-  # pair --help answers before anything is logged, as the real CLI's does.
-  if [ "\${CLI_ARGS# }" = "pair --help" ]; then
-    echo "  --code-file  Read the code from a file"
-    exit 0
-  fi
+  # pair --help answers before anything is logged, as the real CLI's does; a
+  # test can drop --code-file to stand in for an image from before it.
+  case "$CLI_ARGS" in
+    " pair --help")
+      [ -n "\${OMNESIS_TEST_PAIR_NO_CODE_FILE:-}" ] || echo "  --code-file  Read the code from a file"
+      exit 0 ;;
+  esac
   printf '%s\\n' "\${CLI_ARGS# }" >> "$OMNESIS_TEST_CALLS"
   # shellcheck disable=SC2086
   set -- $CLI_ARGS
@@ -2244,6 +2246,27 @@ describe("install.sh --docker --collector", () => {
     expect(readFileSync(run.wrapper, "utf8")).toContain("SERVICE='collector'");
     expect(run.docker.some((call) => call.includes("up -d collector"))).toBe(true);
     expect(run.docker.some((call) => call.includes("up -d gateway"))).toBe(false);
+  });
+
+  test("hands the container's CLI the code through an owner-only file it removes afterwards", () => {
+    const run = runInstaller("pair-code-file", CODED);
+    expect(run.status, run.output).toBe(0);
+    expect(run.pairCodeFiles).toEqual([{ mode: "-rw-------", code: PAIRING_CODE }]);
+    const pair = callStartingWith(run.rawCalls, "pair ");
+    expect(pair).not.toContain(PAIRING_CODE);
+    const copy = /--code-file (\S+)/.exec(pair)?.[1] ?? "";
+    expect(copy.startsWith(join(run.configDir, "collector", ".pairing-code."))).toBe(true);
+    expect(existsSync(copy)).toBe(false);
+  });
+
+  test("with an image from before `pair --code-file`, hands it the code as before", () => {
+    const run = runInstaller("pair-older-image", CODED, { OMNESIS_TEST_PAIR_NO_CODE_FILE: "1" });
+    expect(run.status, run.output).toBe(0);
+    expect(callStartingWith(run.calls, "pair ")).toBe(
+      `pair ${PAIRING_CODE} --gateway-url ${GATEWAY_URL} ` +
+        `--save ${join(run.configDir, "collector", "collector-token")}`,
+    );
+    expect(run.pairCodeFiles).toEqual([]);
   });
 
   test("a failed pairing starts nothing, and a first install leaves nothing it wrote", () => {

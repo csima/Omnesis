@@ -691,44 +691,6 @@ A backlog left in the WAL by an earlier gateway is likewise one uncapped copy;
 the gateway drains it at boot, when the migration handle closes, before the
 writer starts.
 
-The gateway can keep `sqlite_stat1` current (`data/planner-statistics.ts`, off
-unless `gateway.backfill.plannerStatistics.interval` is set): `PRAGMA optimize`
-names the tables that need analysis, the writer analyzes them one index at a
-time under an analysis limit, and a finished pass moves the schema cookie so
-read connections reload the statistics together. Statistics help, but they do
-not replace a pin: an install without the task has none, and an approximate
-analysis rates every key repeated more than the limit alike. Write a keyset
-cursor as a row value, `(ts, id) < (?, ?)`, never as `ts < ? OR (ts = ? AND
-id < ?)`: with statistics the planner splits that OR into a multi-index OR
-and sorts the whole match. For mixed directions, bound the leading column and
-exclude the cursor's tie: `ts <= ? AND NOT (ts = ? AND id <= ?)`.
-
-**A long read holds the WAL open.** The writer checkpoints between ops once
-about 2,000 frames wait and rewinds the WAL once it passes `journal_size_limit`
-(`workers/wal-checkpoint.ts`), but SQLite gives a checkpoint no frame limit, and
-a reader holding an old snapshot pins every frame written after it. A
-statement or open iterator that runs for a minute on an `omnesis.db` read
-handle therefore lets a minute of writes pile up uncopied, and the first
-checkpoint after it ends copies all of them in one writer hold. It also keeps
-the WAL from rewinding: the writer can rewind only at an instant when no reader
-is mid-statement, waits about 100 ms for one, then backs off, so back-to-back
-long scans let the WAL grow for as long as they last. Page a full-table read
-by keyset in separate statements rather than iterating it under one snapshot.
-Pages read different snapshots, so say why the combined result is still the
-one a single snapshot would give: an optimistic version the write path bumps
-and the apply path checks (`computeSourceStatsRow`), a value that changes only
-by publishing a new generation, re-read after the last page
-(`readLiveDfTable`), or an argument that the caller tolerates each row being
-read as of its own page (`listDocumentIds`). Where none holds, read in one
-transaction and say so. A `LIMIT` is no bound if no index matches its
-`ORDER BY`: the planner sorts the whole filtered set first, evaluating every
-selected column for every row. Name the index with `INDEXED BY`, as
-`fetchDateExtractionBatch` does, so that losing it is an error rather than a
-silent full sort.
-A backlog left in the WAL by an earlier gateway is likewise one uncapped copy;
-the gateway drains it at boot, when the migration handle closes, before the
-writer starts.
-
 **A new source is a new load.** A source that emits an unusual number of links,
 people or documents per item changes the arithmetic every consumer of that data
 assumed. Before enabling one, look at what it costs the writer.
@@ -1066,11 +1028,17 @@ Every HTTP route validates its body via a per-route zod schema in `packages/gate
 
 - Canonical: `packages/types/src/ids.ts`
 
-### `PRAGMA user_version` migrations
+### Numbered, then keyed migrations
 
-The SQLite schema is versioned via `PRAGMA user_version`; `data/migrations.ts` exports `LATEST_SCHEMA_VERSION` and a sequenced migration list. Migrations are idempotent and run on startup before the first sync. **Migrations are append-only, contiguous, and kept permanently** — with live users on differing schema versions, an install several versions behind must upgrade cleanly by replaying the full sequence, so a migration's slot is never removed. When a step's data transform later becomes obsolete (superseded by an admin recompute endpoint, or a source stops emitting the data it fixed), it is reduced to a **tombstone** — a no-op `up` whose description records why — rather than deleted, so the `user_version` chain stays gap-free. A contiguity test (`schema.migration.test.ts`) fails the build if the list ever develops a hole or its head drifts from `LATEST_SCHEMA_VERSION`.
+`omnesis.db`'s schema is migrated in two phases (`data/migrations.ts`). The **numbered chain** (`MIGRATIONS`) is versioned by `PRAGMA user_version` and closed at `LEGACY_SCHEMA_HEAD`: an install behind it replays the rest of the chain in order, as every earlier build did, and a contiguity test (`schema.migration.test.ts`) fails if the chain develops a hole or gains an entry. Once a database has run the whole chain it switches, in one transaction, to `user_version` = `KEYED_SCHEMA_VERSION` and an `applied_migrations` table. From then on every **keyed migration** (`KEYED_MIGRATIONS` in `data/keyed-migrations.ts`) it has not recorded runs in list order and is recorded by key. `KEYED_SCHEMA_VERSION` is far above any numbered version, so a build from before keyed migrations reads such a database as newer than itself and takes its own downgrade path.
 
-A standing migration-idempotency fixture guards the replay path: a checked-in **deterministic seed** (`packages/gateway/src/data/migration-idempotency-seed.ts`) materialises representative historical rows; the test (`migration-idempotency.test.ts`) boots it through the real `createDatabase` open path twice and asserts preservation and a no-op second boot. This is a partial-schema sentinel, not a complete released database. Keep its schema version tied to the shape it actually builds and at least three versions behind head; do not relabel old DDL merely to advance the number. When a migration changes a seeded table, extend the preservation assertions. Release-produced fixtures separately prove that a complete installed schema upgrades correctly.
+Every new migration is keyed, with a permanent key (`YYYY-MM-DD-short-name`) and an explicit `invalidatesSourceCursors`. A key is never reused, renamed or removed; an obsolete migration becomes a no-op **tombstone** under the same key. A migration ported from a fork or cherry-picked onto a release branch keeps its key, so a database that already ran it never runs it again under another name.
+
+A release cut from a branch, or a fork, can apply keyed migrations in an order `main` does not, so its databases reach `main`'s list with later migrations already applied. Each keyed migration must reach the same schema whichever of the others already ran — in particular, a table rebuild copies every column the table has rather than a fixed list. `scripts/release/released-migrations.json` records each release's migrations in its order (`npm run release -- version` writes it; `release -- sync-main` carries a patch's entry to `main`), and `migration-convergence.test.ts` replays every recorded order over a database the v0.6.0 release created and requires the schema and row counts of a straight upgrade. It also fails when a key a release applied has left `main`'s list.
+
+The downgrade check (`runDowngradeCompatCheck`) logs keys a database has that the running build does not know, and resets each source whose cursor row is stamped (`sync_state.cursor_compat_keys`) with a cursor-changing keyed migration the build does not know. Stores derived from `omnesis.db` compare `migrationGeneration` — the numbered version, or a digest of the applied keys — rather than `user_version`, which no longer moves.
+
+A standing migration-idempotency fixture guards the replay path: a checked-in **deterministic seed** (`packages/gateway/src/data/migration-idempotency-seed.ts`) materialises representative historical rows; the test (`migration-idempotency.test.ts`) boots it through the real `createDatabase` open path twice and asserts preservation and a no-op second boot. This is a partial-schema sentinel, not a complete released database. Keep its schema version tied to the shape it actually builds and at least three versions behind the numbered head; do not relabel old DDL merely to advance the number. Its first boot also runs every keyed migration, and its second boot must record nothing new. When a migration changes a seeded table, extend the preservation assertions. Release-produced fixtures separately prove that a complete installed schema upgrades correctly.
 
 - Canonical: `packages/gateway/src/data/migrations.ts`
 
@@ -1633,7 +1601,7 @@ When you set out to write code that matches one of the patterns above, open the 
 | Temporal projections + annotations | `packages/source-sdk/src/structured-source.ts` + `packages/gateway/src/enrichment/temporal/temporal-query-service.ts` |
 | Zod at boundary                    | `packages/gateway/src/http/schemas/admin.ts`                                                                          |
 | Validating branded IDs             | `packages/types/src/ids.ts`                                                                                           |
-| `PRAGMA user_version` migrations   | `packages/gateway/src/data/migrations.ts`                                                                             |
+| Numbered, then keyed migrations    | `packages/gateway/src/data/migrations.ts`                                                                             |
 | `assertNever`                      | `packages/core/src/utils.ts` (helper); `packages/gateway/src/workers/writer-worker.ts` (call site)                    |
 | Packaging & runtime duality        | `packages/core/src/worker-entry.ts` (helpers); `scripts/release/transform-manifest.mjs` (publish)                     |
 | Explicit E2E gateway mode          | `packages/collector/src/e2e/synth-harness.ts`                                                                         |
@@ -1690,7 +1658,7 @@ Every rule below is documented but not machine-checked. Reviewers are expected t
 | Portal tables use the shared `.portal-table-*` / `.portal-pill` primitives                                                                                                                                | this doc                                                                        |
 | Tests are mandatory for every fix/feature                                                                                                                                                                 | `CLAUDE.md` → "Tests are mandatory"                                             |
 | Doc updates land in the same PR as the code change — public docs are hand-written static pages under `website/docs/` (published at https://omnesis.dev/docs); there is no generated-docs CI gate          | `CLAUDE.md` → "Documentation maintenance"                                       |
-| Migrations are append-only, contiguous, and kept permanently (obsolete steps are tombstoned, never removed)                                                                                               | `CLAUDE.md` → "Database migrations" + `packages/gateway/src/data/migrations.ts` |
+| Migrations are kept permanently (obsolete steps are tombstoned, never removed); new ones are keyed and converge in any released order                                                                     | `CLAUDE.md` → "Database migrations" + `packages/gateway/src/data/migrations.ts` |
 | When you establish a new architectural pattern, add it to this doc                                                                                                                                        | this doc                                                                        |
 | A suite's hand-built dependency object carries `satisfies <Deps>`, and the suite is in the test typecheck lane                                                                                            | this doc Layer 1 + `packages/gateway/tsconfig.tests.json`                       |
 | Every `SyntheticE2EHarness` construction names the narrowest `gatewayMode` its suite requires                                                                                                             | this doc Layer 1 + `packages/collector/src/e2e/synth-harness.ts`                |

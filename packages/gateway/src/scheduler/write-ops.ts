@@ -184,8 +184,6 @@ const WRITE_OP_DEFS: readonly WriteOpDef[] = [
   // finish is one fingerprint row. Neither parses metadata or runs regexes.
   { name: "db.applySourceUrlRecanonicalizationPage", priority: "background" },
   { name: "db.finishSourceUrlRecanonicalization", priority: "background" },
-  // Reader-planned web redaction: at most 50 indexed OCC updates per page.
-  { name: "db.applyWebRedactionPage", priority: "background" },
 
   // ── people.ts ──────────────────────────────────────────────────────
   { name: "people.findOrCreatePerson", priority: "realtime" },
@@ -394,6 +392,7 @@ const WRITE_OP_DEFS: readonly WriteOpDef[] = [
   { name: "devices.consumePairing", priority: "user" },
   { name: "devices.redeemDevicePairing", priority: "user" },
   { name: "devices.rotateDeviceToken", priority: "user" },
+  { name: "devices.bindDeviceKey", priority: "user" },
   { name: "devices.revokePairing", priority: "user" },
   { name: "devices.redeemAgentIntegrationPairing", priority: "user" },
   { name: "devices.cleanupExpiredPairings", priority: "background" },
@@ -453,7 +452,7 @@ const WRITE_OP_DEFS: readonly WriteOpDef[] = [
   // work by construction.
   { name: "sources.markSourceCleanupDone", priority: "background" },
   { name: "sources.clearSourceRemoved", priority: "user" },
-  { name: "sources.clearSourceRemovedIfCleanupDone", priority: "user" },
+  { name: "sources.clearRemovedSourcesHostedBy", priority: "user" },
   // Collector boot push of every source type's document-event profile. One
   // small transaction over a table with one row per installed source type.
   { name: "sources.upsertDocumentProfiles", priority: "realtime" },
@@ -675,6 +674,9 @@ const WRITE_OP_DEFS: readonly WriteOpDef[] = [
   // The owner's enrolled voice: one row, one vector.
   { name: "recordings.setVoiceProfile", priority: "user" },
   { name: "recordings.deleteVoiceProfile", priority: "user" },
+  // Other people's enrolled voices: a household's few rows, one vector each.
+  { name: "recordings.setKnownVoice", priority: "user" },
+  { name: "recordings.deleteKnownVoices", priority: "user" },
   { name: "recordings.setTitle", priority: "user" },
   { name: "recordings.dismissSuggestion", priority: "user" },
   { name: "recordings.addParticipant", priority: "user" },
@@ -712,14 +714,13 @@ const WRITE_OP_DEFS: readonly WriteOpDef[] = [
   // hot path.
   { name: "nearDup.bumpAlgo", priority: "background", latencyBudgetMs: HEAVY_BUDGET_MS },
   // One pass over the four near-dup tables clearing rows for non-active
-  // algo versions. Bounded by `algoSweepChunkSize` per table per call, and
-  // skipped for `near_dup_df` when a primary-key seek shows no such rows —
-  // proving their absence any other way reads the whole table.
+  // algo versions. Bounded by `algoSweepChunkSize` per table per call; each
+  // delete seeks an index on the version, so a pass with nothing to clear
+  // reads no table, and the preempt token is checked between deletes.
   { name: "nearDup.algoSweepStep", priority: "background", latencyBudgetMs: HEAVY_BUDGET_MS },
   // One chunk of a superseded DF generation. A range on the primary key's
-  // own prefix, so unlike the stale-algo pass above it costs no table read
-  // — which is what lets the tick repeat it enough to keep up with
-  // rebuilds.
+  // own prefix, so it costs no table read — which is what lets the tick
+  // repeat it enough to keep up with rebuilds.
   {
     name: "nearDup.generationSweepStep",
     priority: "background",

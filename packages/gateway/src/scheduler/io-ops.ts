@@ -50,11 +50,7 @@ import type {
 } from "../data/repositories/AbsenceRepository.js";
 import type { LinkReconcileBatch, LinkStatsAggregation } from "../links.js";
 import type { LinkStats } from "../data/repositories/LinkStatsRepository.js";
-import type {
-  SqliteQueryRead,
-  SqliteQueryRequest,
-  SqliteTableStatsRow,
-} from "../sqlite-catalog.js";
+import type { SqliteTableStatsRow } from "../sqlite-catalog.js";
 import type { Scheduler } from "./scheduler.js";
 import type { PeopleDirectoryReader } from "../watch/people-directory.js";
 import type { JournalHistoryReader } from "../watch/journal-document.js";
@@ -100,7 +96,6 @@ import type {
   SourceUrlRecanonicalizationCursor,
   SourceUrlRecanonicalizationPlan,
 } from "../domain/SourceUrlRecanonicalization.js";
-import type { WebRedactionCursor, WebRedactionPlan } from "../sources/web/backfill.js";
 
 import type { VocabularySettings, VocabularyDocument } from "../transcribe/vocabulary/types.js";
 
@@ -121,8 +116,6 @@ export interface IoGate
     specs: readonly UrlCanonicalizerSpec[],
     cursor?: SourceUrlRecanonicalizationCursor,
   ): Promise<SourceUrlRecanonicalizationPlan>;
-  /** Read and redact the next page of stored web documents; see `sources/web/backfill.ts`. */
-  planWebRedactionPage(cursor?: WebRedactionCursor): Promise<WebRedactionPlan>;
   /**
    * The corpus month by month, split into what the lane has made of each
    * document. The hero picture of where the Brain stands — and a full grouped
@@ -137,8 +130,6 @@ export interface IoGate
   watchDocumentHistories: JournalHistoryReader;
   /** One catalog table's statistics, or null when it does not exist; see `computeSqliteTableStats`. */
   sqliteTableStats(tableName: string): Promise<SqliteTableStatsRow | null>;
-  /** The operator's SQL (`POST /sql`), on the worker's user-SQL handle; see `readSqliteQuery`. */
-  sqliteQuery(request: SqliteQueryRequest): Promise<SqliteQueryRead>;
   bootstrapCorpusByMonth(
     recencyFloor: string,
     todayIso: string,
@@ -194,7 +185,7 @@ export interface IoGate
     options: { role?: string; limit?: number; offset?: number },
   ): Promise<PersonDocumentEntry[]>;
   /** Pending merge candidates due a decision-model judgement, with their evidence packs. */
-  mergeJudgeWork(limit: number): Promise<MergeJudgeWork[]>;
+  mergeJudgeWork(limit: number, skip: readonly string[]): Promise<MergeJudgeWork[]>;
   /**
    * Person lookup for the agent's `lookup_people` tool. The same heavy join as
    * browse plus up to ~limit per-candidate follow-ups; it fires on nearly every
@@ -535,7 +526,6 @@ const COMPUTE_OP_DEFS: readonly IoOpDef[] = [
   { name: "io.echo", priority: "background" },
   { name: "io.collectorRosterSnapshot", priority: "background" },
   { name: "io.planSourceUrlRecanonicalization", priority: "background" },
-  { name: "io.planWebRedactionPage", priority: "background" },
   { name: "io.countDocuments", priority: "background" },
   // Heavy budget: this one is a corpus scan by nature, so the slow-op alarm
   // should fire on a genuine outlier rather than on every call.
@@ -578,9 +568,6 @@ const COMPUTE_OP_DEFS: readonly IoOpDef[] = [
   { name: "io.watchDocumentHistories", priority: "background" },
   // A catalog table's row count and MIN/MAX: one table walk per call.
   { name: "io.sqliteTableStats", priority: "background", latencyBudgetMs: HEAVY_BUDGET_MS },
-  // The operator's own SQL: someone is waiting on it, and it can be any
-  // query, so the alarm fires past the operator-tooling target of 5 s.
-  { name: "io.sqliteQuery", priority: "user", latencyBudgetMs: 5_000 },
   { name: "io.bootstrapBacklog", priority: "background", latencyBudgetMs: HEAVY_BUDGET_MS },
   {
     name: "io.bootstrapCorpusByMonth",
@@ -726,7 +713,6 @@ export function ioGateFromScheduler(scheduler: Scheduler): IoGate {
     collectorRosterSnapshot: () => call("io.collectorRosterSnapshot", []),
     planSourceUrlRecanonicalization: (specs, cursor) =>
       call("io.planSourceUrlRecanonicalization", [specs, cursor]),
-    planWebRedactionPage: (cursor) => call("io.planWebRedactionPage", [cursor]),
     countDocuments: () => call("io.countDocuments", []),
     bootstrapBacklog: (recencyFloor) => call("io.bootstrapBacklog", [recencyFloor]),
     knowledgeDiscoveryByMonth: (notBefore, excludedSources = []) =>
@@ -745,7 +731,6 @@ export function ioGateFromScheduler(scheduler: Scheduler): IoGate {
     watchPeopleDirectory: (knownHash) => call("io.watchPeopleDirectory", [knownHash]),
     watchDocumentHistories: (requests) => call("io.watchDocumentHistories", [[...requests]]),
     sqliteTableStats: (tableName) => call("io.sqliteTableStats", [tableName]),
-    sqliteQuery: (request) => call("io.sqliteQuery", [request]),
     bootstrapCorpusByMonth: (recencyFloor, todayIso) =>
       call("io.bootstrapCorpusByMonth", [recencyFloor, todayIso]),
     conversationCleanupCandidates: (files, cutoffMs) =>
@@ -754,7 +739,7 @@ export function ioGateFromScheduler(scheduler: Scheduler): IoGate {
       call("io.conversationRetentionCandidates", [files, cutoffMs]),
     browsePeople: (query, limit, options) => call("io.browsePeople", [query, limit, options]),
     personDocuments: (personId, options) => call("io.personDocuments", [personId, options]),
-    mergeJudgeWork: (limit) => call("io.mergeJudgeWork", [limit]),
+    mergeJudgeWork: (limit, skip) => call("io.mergeJudgeWork", [limit, skip]),
     lookupPeople: (query, limit, opts) => call("io.lookupPeople", [query, limit, opts]),
     messageCounts: (query) => call("io.messageCounts", [query]),
     enrichedMergeCandidates: (opts) => call("io.enrichedMergeCandidates", [opts]),

@@ -27,9 +27,9 @@ public enum SafariCaptureCredentials {
         public let generation: String?
         public let tlsMode: String
         public let fingerprint: String?
-        /// The gateway key a strict pairing pins in place of a certificate.
+        /// The gateway's public-key pin, for a pairing that pins the key.
         public let spkiFingerprint: String?
-        /// The gateway's home-network addresses, for a pairing that may use them.
+        /// The pairing's direct addresses on the home network, for a strict pairing.
         public let directCandidates: [GatewayDirectCandidate]?
 
         public init(
@@ -64,30 +64,33 @@ public enum SafariCaptureCredentials {
             switch PairingTlsMode(rawValue: tlsMode) {
             case .system:
                 return base
-            case .pinnedKeyStrict:
-                guard let spkiFingerprint, spkiFingerprint.count == 64, spkiFingerprint.allSatisfy(\.isHexDigit) else {
-                    return nil
-                }
-                return base
             case .pinnedLeaf, .pinnedLeafStrict:
-                guard let fingerprint, fingerprint.count == 64, fingerprint.allSatisfy(\.isHexDigit) else {
-                    return nil
-                }
-                return base
+                return Self.isPin(fingerprint) ? base : nil
+            case .pinnedKeyStrict:
+                return Self.isPin(spkiFingerprint) ? base : nil
             case .legacy, .none:
                 return nil
             }
         }
 
-        /// The route a strict pairing reaches its gateway by: the paired
-        /// address, and the home-network addresses when it has any.
-        var directRoute: GatewayDirectRoute? {
-            guard let base = baseURL, let mode = PairingTlsMode(rawValue: tlsMode) else { return nil }
-            if mode == .pinnedKeyStrict {
+        /// The route to the gateway's direct addresses, as the pairing's own
+        /// transport takes it for a strict pairing.
+        public var directRoute: GatewayDirectRoute? {
+            guard let base = URL(string: url) else { return nil }
+            switch PairingTlsMode(rawValue: tlsMode) {
+            case .pinnedKeyStrict:
                 return try? GatewayDirectRoute.maintained(origin: base, candidates: directCandidates ?? [])
+            case .pinnedLeafStrict:
+                guard let directCandidates else { return nil }
+                return try? GatewayDirectRoute(origin: base, candidates: directCandidates)
+            default:
+                return nil
             }
-            guard mode == .pinnedLeafStrict, let directCandidates else { return nil }
-            return try? GatewayDirectRoute(origin: base, candidates: directCandidates)
+        }
+
+        private static func isPin(_ value: String?) -> Bool {
+            guard let value else { return false }
+            return value.count == 64 && value.allSatisfy(\.isHexDigit)
         }
     }
 

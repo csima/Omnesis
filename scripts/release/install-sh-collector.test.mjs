@@ -16,7 +16,14 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import {
@@ -54,14 +61,16 @@ const PAIR_NAME = "field-station-collector";
 const CLI_SHIM = `#!/bin/sh
 shift 2>/dev/null || true
 # pair --help answers before anything is logged, as the real CLI's does; a
-# test can drop --name to stand in for a release from before it.
+# test can drop --name or --code-file to stand in for a release from before it.
 if [ "$1" = pair ] && [ "$2" = --help ]; then
   [ -n "$OMNESIS_TEST_PAIR_NO_NAME" ] || echo "  --name  Name this device"
-  [ -n "$OMNESIS_TEST_PAIR_NO_NAME" ] || echo "  --code-file  Read the code from a file"
+  [ -n "$OMNESIS_TEST_PAIR_NO_CODE_FILE" ] || echo "  --code-file  Read the code from a file"
   exit 0
 fi
+# Likewise \`gateway --help\`, which lists no access-token in a release before it.
 if [ "$1" = gateway ] && [ "$2" = --help ]; then
-  echo "  access-token  Cloudflare Access service tokens"
+  echo "  serve  Start the gateway daemon"
+  [ -n "$OMNESIS_TEST_NO_ACCESS_TOKEN" ] || echo "  access-token  The Cloudflare Access service token"
   exit 0
 fi
 printf '%s\\n' "$*" >> "$OMNESIS_TEST_CALLS"
@@ -106,6 +115,12 @@ case "$1" in
     fi
     mkdir -p "$HOME/.config/omnesis"
     printf 'fake-device-token\\n' > "$HOME/.config/omnesis/collector-token"
+    ;;
+  gateway)
+    if [ "$2" = access-token ] && [ -n "\${OMNESIS_TEST_ACCESS_TOKEN_SET_FAILS:-}" ]; then
+      echo "The Cloudflare Access client secret must be 1 to 1024 visible ASCII characters, with no spaces." >&2
+      exit 2
+    fi
     ;;
   service)
     if [ "$2" = install ] && [ -n "\${OMNESIS_TEST_COLLECTOR_ONLINE:-}" ]; then
@@ -177,7 +192,7 @@ describe("install.sh --collector: the happy path", () => {
     const run = runInstaller(
       "older-cli",
       [...CODED, "--gateway-url", GATEWAY_URL, "--trust-fingerprint", `sha256:${GATEWAY_FP}`],
-      { OMNESIS_TEST_PAIR_NO_NAME: "1" },
+      { OMNESIS_TEST_PAIR_NO_NAME: "1", OMNESIS_TEST_PAIR_NO_CODE_FILE: "1" },
     );
 
     expect(run.status, run.output).toBe(0);
@@ -510,6 +525,18 @@ describe("install.sh --collector: the pairing code from a file", () => {
     expectCodeOnNoCommandLine(run);
   });
 
+  test("with a CLI release from before `pair --code-file`, hands it the code it read as before", () => {
+    const run = runInstaller("code-file-older-cli", [...ROLE, "--code-file", codeFile("older")], {
+      OMNESIS_TEST_PAIR_NO_CODE_FILE: "1",
+    });
+    expect(run.status, run.output).toBe(0);
+    expect(callStartingWith(run.calls, "pair ")).toBe(
+      `pair ${PAIRING_CODE} --gateway-url ${GATEWAY_URL} ` +
+        `--save ${join(run.configDir, "collector-token")} --name ${PAIR_NAME}`,
+    );
+    expect(run.pairCodeFiles).toEqual([]);
+  });
+
   test("OMNESIS_PAIRING_CODE_FILE does the same", () => {
     const run = runInstaller("code-file-env", ROLE, {
       OMNESIS_PAIRING_CODE_FILE: codeFile("env"),
@@ -532,6 +559,18 @@ describe("install.sh --collector: the pairing code from a file", () => {
     const copy = /--code-file (\S+)/.exec(pair)?.[1] ?? "";
     expect(copy).toMatch(/\.pairing-code\.[A-Za-z0-9]{6,}$/);
     expect(copy).not.toMatch(/\.pairing-code\.\d+$/);
+    // Removed once the redeem returns.
+    expect(existsSync(copy)).toBe(false);
+  });
+
+  test("the private copy is removed when the redeem fails too", () => {
+    const run = runInstaller("code-file-pair-fails", [...ROLE, "--code", PAIRING_CODE], {
+      OMNESIS_TEST_PAIR_FAIL: "1",
+    });
+    expect(run.status).toBe(1);
+    const copy = /--code-file (\S+)/.exec(callStartingWith(run.rawCalls, "pair "))?.[1] ?? "";
+    expect(copy).not.toBe("");
+    expect(existsSync(copy)).toBe(false);
   });
 
   test("a file other users can read, an empty one, or two codes are refused", () => {
@@ -681,6 +720,60 @@ describe("install.sh --collector: a gateway behind Cloudflare Access", () => {
     expect(run.calls.join("\n")).not.toContain("fictional-access-secret");
   });
 
+  test("without the Access flags no service token is saved and pairing is unchanged", () => {
+    const run = runInstaller("no-access", [...CODED, "--gateway-url", GATEWAY_URL], {
+      OMNESIS_TEST_COLLECTOR_ONLINE: GATEWAY_URL,
+    });
+    expect(run.status, run.output).toBe(0);
+    expect(run.calls.some((call) => call.startsWith("gateway access-token"))).toBe(false);
+    expect(run.output).not.toContain("Cloudflare Access");
+    expect(callStartingWith(run.calls, "pair ")).toBe(
+      `pair --code-file <file> --gateway-url ${GATEWAY_URL} ` +
+        `--save ${join(run.configDir, "collector-token")} --name ${PAIR_NAME}`,
+    );
+  });
+
+  test("a CLI release without `gateway access-token` stops the install before pairing", () => {
+    const secret = secretFile("old-cli");
+    const run = runInstaller(
+      "access-old-cli",
+      [
+        ...CODED,
+        "--gateway-url",
+        ACCESS_URL,
+        "--access-client-id",
+        ACCESS_ID,
+        "--access-client-secret-file",
+        secret,
+      ],
+      { OMNESIS_TEST_NO_ACCESS_TOKEN: "1" },
+    );
+    expect(run.status).toBe(1);
+    expect(run.output).toContain("cannot save a Cloudflare Access service token");
+    expect(run.calls.some((call) => call.startsWith("gateway access-token"))).toBe(false);
+    expect(run.calls.some((call) => call.startsWith("pair "))).toBe(false);
+  });
+
+  test("a token the CLI refuses to save stops the install before pairing", () => {
+    const secret = secretFile("refused");
+    const run = runInstaller(
+      "access-save-fails",
+      [
+        ...CODED,
+        "--gateway-url",
+        ACCESS_URL,
+        "--access-client-id",
+        ACCESS_ID,
+        "--access-client-secret-file",
+        secret,
+      ],
+      { OMNESIS_TEST_ACCESS_TOKEN_SET_FAILS: "1" },
+    );
+    expect(run.status).toBe(1);
+    expect(run.output).toContain("Could not save the Cloudflare Access service token");
+    expect(run.calls.some((call) => call.startsWith("pair "))).toBe(false);
+  });
+
   test("half a token, no gateway URL, an unreadable file or no collector role is refused", () => {
     const refuse = (name, args, needle) => {
       const run = runInstaller(name, args);
@@ -716,6 +809,20 @@ describe("install.sh --collector: a gateway behind Cloudflare Access", () => {
         fixturePath("no-such-secret"),
       ],
       "is not a readable file",
+    );
+    refuse(
+      "access-docker",
+      [
+        ...CODED,
+        "--docker",
+        "--gateway-url",
+        ACCESS_URL,
+        "--access-client-id",
+        ACCESS_ID,
+        "--access-client-secret-file",
+        secret,
+      ],
+      "configure a native collector",
     );
     refuse(
       "access-no-role",

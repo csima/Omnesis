@@ -28,14 +28,14 @@ import { getDocumentCount, getSourceStats } from "./helpers.js";
  * Count the Documents an unstructured synth provider emits from its fixture
  * files under `<universe>/sources/<sourceType>/`: one parent Document per
  * fixture entry — in a bare entry array or in each entry array of a grouped
- * fixture — plus one child Document per attachment on that entry or on one
- * of the entry's `messages` (the providers map an attachment-bearing entry
- * to `[parentDoc, attachmentDoc]` — see each provider's fixtures.ts under
- * packages/providers-synth and packages/core/src/attachments.ts). This
- * equals the expected gateway `documentCount` after a full sync for
- * 1:1(+attachments) sources. Sources with 1:N fanout (notion-databases) or
- * zero-Document structured sources (apple-health, screen-time) are excluded
- * from the equality check below and don't use this helper.
+ * fixture — plus one child Document per attachment on that entry (the
+ * providers map an attachment-bearing entry to `[parentDoc, attachmentDoc]`
+ * — see each provider's fixtures.ts under packages/providers-synth and
+ * packages/core/src/attachments.ts). This equals the expected gateway
+ * `documentCount` after a full sync for 1:1(+attachments) sources. Sources
+ * with 1:N fanout (notion-databases) or zero-Document structured sources
+ * (apple-health, screen-time) are excluded from the equality check below
+ * and don't use this helper.
  */
 function fixtureEntryCount(sourceType: string): number {
   const universe = loadActiveUniverse();
@@ -45,22 +45,27 @@ function fixtureEntryCount(sourceType: string): number {
     const data = JSON.parse(readFileSync(join(dir, f), "utf-8")) as unknown;
     for (const entries of entryArrays(data)) {
       count += entries.length; // one parent Document per fixture entry
-      for (const entry of entries) {
-        const { attachments, messages } = entry as { attachments?: unknown; messages?: unknown };
-        count += attachmentCount(attachments); // one child Document per attachment
-        if (!Array.isArray(messages)) continue;
-        for (const message of messages) {
-          // A conversation entry carries its attachments on the message that sent them.
-          count += attachmentCount((message as { attachments?: unknown } | null)?.attachments);
-        }
-      }
+      for (const entry of entries) count += attachmentCount(entry);
     }
   }
   return count;
 }
 
-function attachmentCount(attachments: unknown): number {
-  return Array.isArray(attachments) ? attachments.length : 0;
+/**
+ * The attachments one fixture entry carries, each its own child Document:
+ * those on the entry itself, and those on its messages for a conversation
+ * entry (an iMessage day-chat's photos and PDFs).
+ */
+function attachmentCount(entry: unknown): number {
+  const { attachments, messages } = entry as { attachments?: unknown; messages?: unknown };
+  let count = Array.isArray(attachments) ? attachments.length : 0;
+  if (Array.isArray(messages)) {
+    for (const message of messages) {
+      const nested = (message as { attachments?: unknown }).attachments;
+      if (Array.isArray(nested)) count += nested.length;
+    }
+  }
+  return count;
 }
 
 /**
@@ -143,6 +148,9 @@ describe("Synthetic providers — full pipeline", () => {
       // Slack groups API-shaped fixture arrays into one daily conversation.
       "slack",
       "slack-session",
+      // Quo's one workspace fixture also lists its numbers and contacts, and
+      // texts it lists only once a test releases them.
+      "quo-messages",
       "strava-activities",
       // Finance structured sources emit documents only for transactions;
       // their accounts/balances/holdings fixture files feed DuckDB rows.

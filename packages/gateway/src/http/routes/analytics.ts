@@ -16,17 +16,27 @@ import { ANALYTICS_INGEST_BODY_LIMIT_BYTES, ingestBodyLimit } from "../body-limi
 import { ScopedSqlDeniedError } from "../../analytics/sandbox-tables.js";
 import { validateJson } from "../validate.js";
 import { analyticsIngestBody, sqlBody } from "../schemas/index.js";
-import { BadRequestError, NotFoundError, ServiceUnavailableError } from "../errors.js";
 import {
-  assertCanonicalWebSourceIds,
-  filterCapturableVisits,
-  redactWebVisitRecords,
-} from "../../sources/web/ingest.js";
+  BadRequestError,
+  GatewayTimeoutError,
+  HttpError,
+  NotFoundError,
+  ServiceUnavailableError,
+} from "../errors.js";
+import {
+  SqlQueryBusyError,
+  SqlQueryRunnerClosedError,
+  SqlQueryTimeoutError,
+  type SqlQueryRunner,
+} from "../../sql-query-runner.js";
+import {
+  ANALYTICS_TABLE_NOT_SHAREABLE,
+  type AnalyticsService,
+} from "../services/AnalyticsService.js";
+import { filterCapturableVisits, redactWebVisitRecords } from "../../sources/web/ingest.js";
 import type { WebCapturePolicy } from "@omnesis/provider-web/capture-policy";
 import type { RouteApp } from "./types.js";
-import type { AnalyticsService } from "../services/AnalyticsService.js";
 import type { SourceService } from "../services/SourceService.js";
-import type { IComputeScheduler } from "../services/ports.js";
 
 type Db = Database.Database;
 
@@ -38,13 +48,20 @@ export interface AnalyticsRoutesDeps {
   /** Authoritative push gate — rejects ingest for a removed/paused source. */
   sourceService: SourceService;
   /**
-   * The io read worker `/sql` runs on. Absent, the query runs on the main
-   * thread, on a read-only handle of the route's own.
+   * The worker threads `/sql` runs on, under its time limit. The gateway always
+   * passes one; absent (route tests), the query runs on the calling thread, on
+   * a read-only handle of the route's own, with no time limit.
    */
-  ioGate?: Pick<IComputeScheduler, "sqliteQuery">;
+  sqlQueryRunner?: Pick<SqlQueryRunner, "run">;
   /** The capture policy web visit rows are judged by on ingest. */
   webCapturePolicy?: () => WebCapturePolicy | null;
 }
+
+/** What to try when a query runs out of time. */
+const SQL_TIMEOUT_HINT =
+  "Narrow the query: filter on an indexed column, such as an exact source_id = '...' and a time " +
+  "range, instead of scanning whole tables with LIKE or json_each. The limit is gateway.sql.timeout " +
+  "(at most 60s).";
 
 /**
  * /sql + /analytics/* + /sqlite/* + /analytics/activity/:table.
@@ -56,15 +73,15 @@ export function mountAnalyticsRoutes(
 ): { close(): Promise<void> } {
   const { db, analyticsService, sourceService, webCapturePolicy } = deps;
 
-  // `/sql` runs the caller's query on an io worker, on a read-only connection
-  // kept for it (`scheduler/io-sql-handlers.ts`): a scan of a large store takes
+  // `/sql` runs the caller's query on a worker thread of its own, on a
+  // read-only connection (`sql-query-runner.ts`): a scan of a large store takes
   // seconds, and on the main thread those seconds would stop every request,
-  // timer and task the gateway has. The engine is the read-only gate: an
-  // INSERT / UPDATE / DELETE / DROP / ALTER / CREATE, however smuggled, fails
-  // with "attempt to write a readonly database"; see `runSqliteQuery`. Without
-  // a worker the query runs here on a read-only handle of the route's own, so
-  // a test harness's writable database cannot accept a write through `/sql`
-  // either.
+  // timer and task the gateway has. The worker is stopped when the query runs
+  // past its time limit. The engine is the read-only gate: an INSERT / UPDATE /
+  // DELETE / DROP / ALTER / CREATE, however smuggled, fails with "attempt to
+  // write a readonly database"; see `runSqliteQuery`. Without a runner the
+  // query runs here on a read-only handle of the route's own, so a test
+  // harness's writable database cannot accept a write through `/sql` either.
   let fallbackDb: Db | null = null;
   let closed = false;
   const readOnlyFallback = (): Db => {
@@ -96,14 +113,32 @@ export function mountAnalyticsRoutes(
   // `validateJson(sqlBody)` enforces shape (sql: required string, limit:
   // optional number) and surfaces the uniform validation envelope. The read
   // returns the body already serialized, or the engine's refusal, which
-  // answers 400 with its message.
+  // answers 400 with its message. A query past its time limit answers 504, and
+  // one refused because too many are running or waiting answers 503 with
+  // Retry-After, as a full io queue does.
   app.post("/sql", scope.admin(), validateJson(sqlBody), async (c) => {
     if (closed) throw new ServiceUnavailableError("Analytics routes are closed");
     const body = c.req.valid("json");
     const request = { sql: body.sql, limit: body.limit };
-    const read = deps.ioGate
-      ? await deps.ioGate.sqliteQuery(request)
-      : readSqliteQuery(readOnlyFallback(), request);
+    let read;
+    try {
+      read = deps.sqlQueryRunner
+        ? await deps.sqlQueryRunner.run(request)
+        : readSqliteQuery(readOnlyFallback(), request);
+    } catch (err) {
+      if (err instanceof SqlQueryTimeoutError) {
+        throw new GatewayTimeoutError(
+          err.queued ? `${err.message}. Retry shortly.` : `${err.message}. ${SQL_TIMEOUT_HINT}`,
+          { timeoutMs: err.timeoutMs },
+        );
+      }
+      if (err instanceof SqlQueryBusyError) {
+        c.header("Retry-After", "1");
+        throw new HttpError(503, "QUEUE_FULL", err.message);
+      }
+      if (err instanceof SqlQueryRunnerClosedError) throw new ServiceUnavailableError(err.message);
+      throw err;
+    }
     if ("error" in read) throw new BadRequestError(read.error);
     return c.body(read.json, 200, { "Content-Type": "application/json" });
   });
@@ -134,16 +169,15 @@ export function mountAnalyticsRoutes(
       // before any of its records are read.
       if (raw.sourceId) enforceWriteScopeForSource(auth.scopes, raw.sourceId);
       else enforceBroadWriteScope(auth.scopes);
-      if (raw.sourceId) assertCanonicalWebSourceIds(auth.scopes, [raw.sourceId]);
-      // Web visit rows are redacted and judged against the capture policy here,
-      // as the backstop to the extension's own rules (see sources/web/ingest.ts).
+      // Web visit rows are judged against the capture policy, by the address
+      // they arrived with, and then redacted here, as the backstop to the
+      // extension's own rules (see sources/web/ingest.ts).
       const body = {
         ...raw,
-        records: filterCapturableVisits(
+        records: await redactWebVisitRecords(
           raw.sourceId,
           raw.tableName,
-          redactWebVisitRecords(raw.sourceId, raw.tableName, raw.records),
-          webCapturePolicy?.(),
+          filterCapturableVisits(raw.sourceId, raw.tableName, raw.records, webCapturePolicy?.()),
         ),
       };
 
@@ -169,10 +203,11 @@ export function mountAnalyticsRoutes(
         throw new ServiceUnavailableError("Analytics DB not available");
       }
 
+      let cursorRow = "";
       try {
         // A scoped writer's epoch is read from its own cursor row, so its write
         // is fenced by the claim it holds and not by a sibling member's.
-        const cursorRow = body.sourceId ? sourceService.cursorRowFor(body.sourceId, auth) : "";
+        cursorRow = body.sourceId ? sourceService.cursorRowFor(body.sourceId, auth) : "";
         // A handoff source accepts no part of a page from a non-holder. Records,
         // schema evolution and explicit tombstones are just as authoritative as
         // its snapshot, so reject before anything reaches DuckDB.
@@ -261,6 +296,16 @@ export function mountAnalyticsRoutes(
         // above. Push clients treat an absent field as "no rejections".
         return c.json({ ...result, ...(deletionDeferred ? { deletionDeferred: true } : {}) });
       } catch (err) {
+        // A refusal that only the producer can resolve is the source's sync
+        // error until it does, whichever client sent the page.
+        if (
+          err instanceof HttpError &&
+          err.code === ANALYTICS_TABLE_NOT_SHAREABLE &&
+          body.sourceId
+        ) {
+          await sourceService.recordPushRefusal(body.sourceId, cursorRow, auth, err.message);
+          throw err;
+        }
         log.error(
           `Analytics ingest failed for ${body.tableName}: ${err instanceof Error ? err.message : String(err)}`,
         );

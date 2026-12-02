@@ -288,6 +288,7 @@ targets:
       - path: Sources/Omnesis/Pairing/PairingCredentialBundle.swift
       - path: Sources/Omnesis/Pairing/PairingTlsMode.swift
       - path: Sources/Omnesis/Pairing/PinnedSession.swift
+      - path: Sources/Omnesis/Transport/RouteHealingSession.swift
       - path: Sources/Omnesis/Pairing/PinnedTrustPlatformOperations.swift
       - path: Sources/Omnesis/Pairing/GatewayKeyFingerprint.swift
       - path: Sources/Omnesis/Transport/GatewayDirectRoute.swift
@@ -346,6 +347,7 @@ targets:
       - path: Sources/Omnesis/Tasks/TaskWidgetDeepLink.swift
       - path: Sources/Omnesis/Pairing/Keychain.swift
       - path: Sources/Omnesis/Pairing/PinnedSession.swift
+      - path: Sources/Omnesis/Transport/RouteHealingSession.swift
       - path: Sources/Omnesis/Pairing/PinnedTrustPlatformOperations.swift
       - path: Sources/Omnesis/Pairing/GatewayKeyFingerprint.swift
       - path: Sources/Omnesis/Transport/GatewayDirectRoute.swift
@@ -392,8 +394,7 @@ targets:
       - path: Sources/OmnesisSafariExtension/Resources
         buildPhase: resources
       # Dual-target members: the bridge, its request allow-list and the
-      # credential it reads, with the pairing's own Keychain, trust rule and
-      # route to the gateway.
+      # credential it reads, with the pairing's own Keychain and trust rule.
       - path: Sources/Omnesis/SafariCapture/SafariBridge.swift
       - path: Sources/Omnesis/SafariCapture/SafariBridgeRequest.swift
       - path: Sources/Omnesis/SafariCapture/SafariCaptureCredentials.swift
@@ -401,6 +402,7 @@ targets:
       - path: Sources/Omnesis/Pairing/Keychain.swift
       - path: Sources/Omnesis/Pairing/PairingTlsMode.swift
       - path: Sources/Omnesis/Pairing/PinnedSession.swift
+      - path: Sources/Omnesis/Transport/RouteHealingSession.swift
       - path: Sources/Omnesis/Pairing/PinnedTrustPlatformOperations.swift
       - path: Sources/Omnesis/Pairing/GatewayKeyFingerprint.swift
       - path: Sources/Omnesis/Transport/GatewayDirectRoute.swift

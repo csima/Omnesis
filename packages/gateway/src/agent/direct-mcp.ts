@@ -281,10 +281,6 @@ export class DirectMcpService {
     );
   }
 
-  private listSourcesHandle(authorization?: CorpusAuthorization): ToolHandle {
-    return createDirectListSourcesTool(() => this.sourceCoverage(authorization));
-  }
-
   private activeHandles(): readonly ToolHandle[] {
     return this.labEnabled
       ? withLabTools([...this.byName.values()], this.labEnabled)
@@ -296,6 +292,10 @@ export class DirectMcpService {
     return this.labEnabled
       ? LAB_FEATURES.map(({ id }) => `${id}:${Number(this.labEnabled!(id))}`).join("|")
       : "standalone";
+  }
+
+  private listSourcesHandle(authorization?: CorpusAuthorization): ToolHandle {
+    return createDirectListSourcesTool(() => this.sourceCoverage(authorization));
   }
 
   manifest(authorization?: CorpusAuthorization): readonly DirectMcpToolManifest[] {

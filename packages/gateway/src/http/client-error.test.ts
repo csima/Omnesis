@@ -1,18 +1,21 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 Adrien Conrath
 
+import { EventEmitter } from "node:events";
 import { connect } from "node:net";
 import { afterEach, describe, expect, test } from "vitest";
 import { Hono } from "hono";
 import { serve, type ServerType } from "@hono/node-server";
 import { attachClientErrorResponses } from "./client-error.js";
+import { REQUEST_BODY_INCOMPLETE, REQUEST_BODY_INCOMPLETE_MESSAGE } from "./incomplete-body.js";
 import type { AddressInfo } from "node:net";
 
 let server: ServerType | undefined;
 
 afterEach(async () => {
-  await new Promise((resolve) => server?.close(resolve));
+  const open = server;
   server = undefined;
+  if (open) await new Promise((resolve) => open.close(resolve));
 });
 
 async function listen(): Promise<number> {
@@ -78,5 +81,60 @@ describe("attachClientErrorResponses", () => {
     );
     expect(response.startsWith("HTTP/1.1 200 ")).toBe(true);
     expect(response).toContain('{"x":4}');
+  });
+});
+
+describe("the clientError answer for each parser error", () => {
+  /** The listener attached to a stand-in server, and a socket that records what it is sent. */
+  function harness(socketState: { writable?: boolean; headersSent?: boolean } = {}) {
+    const emitter = new EventEmitter();
+    attachClientErrorResponses(emitter as unknown as ServerType);
+    const written: string[] = [];
+    const destroyed: unknown[] = [];
+    const socket = {
+      writable: socketState.writable ?? true,
+      _httpMessage: socketState.headersSent === undefined ? undefined : { headersSent: true },
+      write: (chunk: string) => written.push(chunk),
+      destroy: (err: unknown) => destroyed.push(err),
+    };
+    const fire = (code: string | undefined) => {
+      const err = Object.assign(new Error("parse error"), code ? { code } : {});
+      emitter.emit("clientError", err, socket);
+      return { written, destroyed, err };
+    };
+    return fire;
+  }
+
+  test.each([
+    ["HPE_INVALID_EOF_STATE", 408],
+    ["HPE_HEADER_OVERFLOW", 431],
+    ["HPE_CHUNK_EXTENSIONS_OVERFLOW", 413],
+    ["ERR_HTTP_REQUEST_TIMEOUT", 408],
+    ["HPE_INVALID_METHOD", 400],
+    [undefined, 400],
+  ])("%s is answered %i and the socket is closed", (code, status) => {
+    const { written, destroyed, err } = harness()(code);
+    expect(written).toHaveLength(1);
+    expect(written[0]!.startsWith(`HTTP/1.1 ${status} `)).toBe(true);
+    expect(written[0]).toContain("Connection: close\r\n");
+    expect(destroyed).toEqual([err]);
+  });
+
+  test("the cut-off body's 408 carries the app's own envelope", () => {
+    const { written } = harness()("HPE_INVALID_EOF_STATE");
+    const body = written[0]!.split("\r\n\r\n")[1]!;
+    expect(JSON.parse(body)).toEqual({
+      error: REQUEST_BODY_INCOMPLETE_MESSAGE,
+      code: REQUEST_BODY_INCOMPLETE,
+    });
+    expect(written[0]).toContain(`Content-Length: ${Buffer.byteLength(body)}\r\n`);
+  });
+
+  test("nothing is written once a response has started, or to a socket that cannot take it", () => {
+    for (const state of [{ headersSent: true }, { writable: false }]) {
+      const { written, destroyed } = harness(state)("HPE_INVALID_EOF_STATE");
+      expect(written).toEqual([]);
+      expect(destroyed).toHaveLength(1);
+    }
   });
 });

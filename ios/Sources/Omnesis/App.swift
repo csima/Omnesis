@@ -562,7 +562,7 @@ public final class AppStore {
     @ObservationIgnored
     private let syncCoord: SyncCoordinator
     @ObservationIgnored
-    private let adminCoord: AdminCoordinator
+    let adminCoord: AdminCoordinator
     @ObservationIgnored
     private let agentCoord: AgentCoordinator
     @ObservationIgnored
@@ -781,10 +781,10 @@ public final class AppStore {
         syncCoord.oldestBufferedAge
     }
 
-    /// Batches set aside as undeliverable. See
-    /// `SyncCoordinator.quarantinedBatches`.
-    public var quarantinedBatches: Int {
-        syncCoord.quarantinedBatches
+    /// Batches that never reached the gateway. See
+    /// `SyncCoordinator.undeliveredBatches`.
+    public var undeliveredBatches: PushHealth.Undelivered {
+        syncCoord.undeliveredBatches
     }
 
     /// Where a user-triggered delivery retry is in its cycle. See
@@ -915,6 +915,21 @@ public final class AppStore {
 
     public var statusSnapshot: StatusSnapshot? {
         adminCoord.statusSnapshot
+    }
+
+    /// One chip per source type for the Search tab's filter row, by the same
+    /// rules as the portal: see `SearchSourceChip.build`.
+    var searchSourceChips: [SearchSourceChip] {
+        let labels = sourceLabelByType
+        return SearchSourceChip.build(
+            sources: sources,
+            documentsBySourceId: statusSnapshot?.documents.bySource,
+            experimentalEnabled: experimentalEnabled,
+            experimentalTypes: adminCoord.experimentalSourceTypes,
+            label: { type in
+                labels[type].flatMap { $0.isEmpty ? nil : $0 } ?? SearchSourceChip.fallbackLabel(type)
+            }
+        )
     }
 
     /// Whether the paired gateway runs in experimental mode. Drives the
@@ -1553,7 +1568,7 @@ public final class AppStore {
                 try await AdminClient(
                     baseURL: pairing.url,
                     token: pairing.token,
-                    session: OmnesisURLSession.shared
+                    session: OmnesisURLSession.client
                 ).reportPushHealth(deviceId: pairing.deviceId, status: health.gatewayStatus)
             } catch {
                 guard self.pairingCoord.pairing == pairing else { return }
@@ -1575,7 +1590,7 @@ public final class AppStore {
             let provisioner = NotificationClaimCredentialProvisioner(
                 pairing: pairing,
                 store: NotificationClaimCredentials.sharedKeychain(),
-                session: OmnesisURLSession.shared
+                session: OmnesisURLSession.client
             )
             do {
                 try await provisioner.ensure()
@@ -1842,6 +1857,12 @@ public final class AppStore {
         }
     }
 
+    /// Forget the pairing and stop all collection. Credentials, queued notes
+    /// and buffered uploads go; each phone source's switch, its Health
+    /// categories and the setup record stay with the device id they were
+    /// kept for, so the next pairing resumes them when the gateway gives this
+    /// phone the same device back and clears them otherwise
+    /// (`claimLocalSources(for:)`).
     public func unpair() async {
         pushRegistrationAttempts.invalidate()
         pushCallbackRequests.invalidate()
@@ -1864,26 +1885,24 @@ public final class AppStore {
         // actually cleared — notes are user-authored content, and a
         // failed clear (still paired) must not have pre-discarded them.
         notesCoord.teardownAndWipeQueue()
-        resetLocalSourceOptIns()
+        endLocalSourceWorkForUnpair()
         #if canImport(UserNotifications)
         // Drop any pending stale-sync reminder so the user doesn't
         // get nagged about an app they've intentionally stopped using.
         Task { await staleSyncReminder.cancelReminder() }
         #endif
-        await syncCoord.tearDownCollector()
+        // With no pairing left this stops every collector, HealthKit
+        // observer and background delivery, the Photos library observer and
+        // visit monitoring, whatever the source switches read.
+        await rebuildCollectorWithCurrentSources()
         #if os(iOS) && canImport(CoreLocation)
-        // Stop visit monitoring so the CLLocationManager doesn't keep
-        // running (and holding the Always-location indicator) after unpair,
-        // and wipe the durable buffer so a fresh pairing (whose sync cursor
-        // is gateway-side and starts empty) doesn't re-flush a previous
-        // session's places.
-        visitProvider?.stop()
-        visitProvider = nil
+        // Undelivered places are not kept on an unpaired phone. The gateway
+        // keeps the visits it received, and the source's cursor on the
+        // gateway is what a later pairing of this device resumes from.
         VisitStore().reset()
         #endif
         adminCoord.clearCaches()
         lastError = nil
-        localSourceOwner.deviceId = nil
         permissionHealthCoordinator.reset()
         relayPushConsentRequest = nil
         await retryPendingDeviceRevocation()
@@ -2377,7 +2396,7 @@ public final class AppStore {
     public func refreshSourcePermissionHealth() async {
         let pairing = pairingCoord.pairing
         let client = pairing.map {
-            AdminClient(baseURL: $0.url, token: $0.token, session: OmnesisURLSession.shared)
+            AdminClient(baseURL: $0.url, token: $0.token, session: OmnesisURLSession.client)
         }
         await permissionHealthCoordinator.refresh(
             sources: sourcePermissionHealthChecks(),
@@ -2663,7 +2682,7 @@ public final class AppStore {
                 current,
                 currentPairing: self?.pairingCoord.pairing,
                 notificationStore: NotificationClaimCredentials.sharedKeychain(),
-                publishWidget: TaskWidgetAppBridge.configure(pairing:)
+                publishExtensions: AppExtensionPairing.configure(pairing:)
             )
         }
         adminCoord.rebuildAdmin(pairing: pairing, hintRefresher: hintRefresher) { [weak self] admin, currentPairing in
@@ -2682,10 +2701,10 @@ public final class AppStore {
         notesCoord.rebuild(baseURL: pairing.url, token: pairing.token, deviceId: pairing.deviceId)
         // Deliver notes captured while unpaired / before this launch.
         Task { await self.notesCoord.drainPending() }
-        // Register on every fresh pair so a new pairing's device id gets the
-        // APNs token when notifications are already allowed — iOS re-fires
-        // `didRegister…` with the same (or rotated) token.
-        Task { await self.requestPushAndRegister() }
+        // Register push on every fresh pair (iOS re-fires `didRegister…`), and
+        // bind the device key so a later account sign-in finds this device;
+        // see `startPairingFollowUps`.
+        startPairingFollowUps(for: pairing)
     }
 
     /// Fresh route facts can update availability without replacing any consumer's authority or token.
@@ -2693,12 +2712,12 @@ public final class AppStore {
         _ current: Pairing,
         currentPairing: Pairing?,
         notificationStore: PairingStore,
-        publishWidget: (Pairing?) -> Void
+        publishExtensions: (Pairing?) -> Void
     ) throws {
         guard let currentPairing, currentPairing.sameAuthority(as: current),
               currentPairing.directCandidates == current.directCandidates else { return }
         try OmnesisURLSession.updateDirectCandidates(expected: current, candidates: current.directCandidates ?? [])
-        publishWidget(current)
+        publishExtensions(current)
         try? NotificationClaimCredentialProvisioner.updateDirectCandidates(pairing: current, store: notificationStore)
     }
 
@@ -3335,6 +3354,23 @@ extension AppStore {
     /// a pairing. Used by lifecycle regression tests.
     var pairingTransportRuntimeActiveForTesting: Bool {
         adminCoord.admin != nil || agentCoord.client != nil || syncCoord.core != nil
+    }
+
+    /// Whether anything still collects from the phone's sources: a collector,
+    /// HealthKit background delivery, the Photos library observer or visit
+    /// monitoring.
+    var localCollectionActiveForTesting: Bool {
+        var active = syncCoord.core != nil
+        #if canImport(HealthKit)
+        active = active || backgroundDelivery != nil
+        #endif
+        #if canImport(Photos)
+        active = active || photoLibraryObserver != nil
+        #endif
+        #if os(iOS) && canImport(CoreLocation)
+        active = active || visitProvider != nil
+        #endif
+        return active
     }
 
     /// Wait for the pairing transition `reload()` / `pair(raw:)` started to

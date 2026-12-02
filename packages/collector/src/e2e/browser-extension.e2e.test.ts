@@ -12,6 +12,7 @@ import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import { chromium, type BrowserContext, type Page, type Worker } from "playwright";
 import { DWELL_MS, MUTATION_DEBOUNCE_MS } from "@omnesis/extension/capture/lifecycle";
 import { TEST_EXTENSION_ID } from "@omnesis/extension/scripts/test-manifest";
+import { untilPageVisits } from "./page-visits.js";
 import { SyntheticE2EHarness } from "./synth-harness.js";
 
 /**
@@ -24,8 +25,8 @@ import { SyntheticE2EHarness } from "./synth-harness.js";
  * script watching a page and handing the capture to the service worker, the
  * worker surviving eviction with nothing lost, credentials on a page redacted
  * before it leaves the browser, the privacy rules that skip a page (sensitive
- * fields in the DOM and in open shadow roots, credential paths, built-in
- * sites and the operator's own sites) each named in the popup and capturing
+ * fields in the DOM and in open shadow roots, credential paths and built-in
+ * sites) each named in the popup and capturing
  * nothing, the options page and popup
  * editing the capture settings the gateway holds for every paired browser, a
  * real `captureVisibleTab` screenshot becoming a captured page's preview, a
@@ -89,8 +90,6 @@ function fixturePage(ordinal: string, extra = ""): string {
   return `<!doctype html><html><head><title>Field notes ${ordinal} (fictional)</title></head><body><main><h1>Field notes ${ordinal} (fictional)</h1><p>An invented observatory logbook entry with enough readable prose for the extractor to keep: a clear evening, a borrowed notebook, and a quiet walk back along the ridge.</p><p>These additional fictional sentences make extraction stable for the headless browser suite.</p>${extra}</main></body></html>`;
 }
 
-/** The operator's own tool, as `webCapture.ownSites` in the gateway's config. */
-const OWN_SITE_ORIGIN = "https://agents.example.test";
 /** A built-in password-manager site no source owns and no policy names. */
 const BUILT_IN_ORIGIN = "https://vault.bitwarden.com";
 
@@ -130,7 +129,6 @@ describe.skipIf(!browserAvailable)("Browser-capture extension in headless Chromi
       gatewayMode: "synthetic-experimental",
       labFeatures: { brain: true, tasks: true, watches: true },
       embedderBackend: "fake",
-      extraGatewayConfig: { webCapture: { ownSites: [new URL(OWN_SITE_ORIGIN).hostname] } },
     });
     await harness.start();
 
@@ -166,11 +164,9 @@ describe.skipIf(!browserAvailable)("Browser-capture extension in headless Chromi
         body: SPECIAL_PAGES[pathname] ?? fixturePage(ordinal),
       });
     });
-    for (const origin of [OWN_SITE_ORIGIN, BUILT_IN_ORIGIN]) {
-      await context.route(`${origin}/**`, (route) =>
-        route.fulfill({ status: 200, contentType: "text/html", body: fixturePage("elsewhere") }),
-      );
-    }
+    await context.route(`${BUILT_IN_ORIGIN}/**`, (route) =>
+      route.fulfill({ status: 200, contentType: "text/html", body: fixturePage("elsewhere") }),
+    );
     worker = context.serviceWorkers()[0] ?? (await context.waitForEvent("serviceworker"));
     baselineDocs = await webDocCount();
   }, 240_000);
@@ -194,42 +190,13 @@ describe.skipIf(!browserAvailable)("Browser-capture extension in headless Chromi
       .toBeGreaterThanOrEqual(expected);
   }
 
-  async function visitRows(): Promise<unknown[][]> {
-    const res = (await harness.gatewayJson("/analytics/sql", {
-      method: "POST",
-      body: JSON.stringify({
-        sql: "SELECT url, dwell_ms, browser_profile_label FROM page_visits ORDER BY visited_at",
-      }),
-    })) as { rows?: unknown[][] };
-    return res.rows ?? [];
-  }
-
-  async function waitForVisitRows(url: string): Promise<unknown[][]> {
-    const deadline = Date.now() + CAPTURE_WAIT_MS;
-    while (Date.now() < deadline) {
-      try {
-        const rows = await visitRows();
-        if (rows.some((row) => row[0] === url)) return rows;
-      } catch (error) {
-        if (
-          !(error instanceof Error) ||
-          !("status" in error) ||
-          error.status !== 400 ||
-          !("body" in error) ||
-          typeof error.body !== "string"
-        )
-          throw error;
-        const body = JSON.parse(error.body) as { code?: string; error?: string };
-        if (
-          body.code !== "BAD_REQUEST" ||
-          body.error?.toLowerCase() !==
-            "sql queries must be a single statement: catalog error: table with name page_visits does not exist!"
-        )
-          throw error;
-      }
-      await new Promise((resolve) => setTimeout(resolve, 500));
-    }
-    throw new Error(`Timed out waiting for page_visits analytics for ${url}`);
+  function waitForVisitRows(url: string): Promise<unknown[][]> {
+    return untilPageVisits(
+      harness,
+      "SELECT url, dwell_ms, browser_profile_label FROM page_visits ORDER BY visited_at",
+      (rows) => rows.some((row) => row[0] === url),
+      { timeoutMs: CAPTURE_WAIT_MS, intervalMs: 500 },
+    );
   }
 
   function currentWorker(): Promise<Worker> {
@@ -458,7 +425,7 @@ describe.skipIf(!browserAvailable)("Browser-capture extension in headless Chromi
   );
 
   test(
-    "sensitive fields, credential paths, built-in sites and own sites are never captured",
+    "sensitive fields, credential paths and built-in sites are never captured",
     async () => {
       const cases: Array<[string, string]> = [
         [`${FIXTURE_ORIGIN}/notes-otp`, "Password, code or card field on this page"],
@@ -469,10 +436,7 @@ describe.skipIf(!browserAvailable)("Browser-capture extension in headless Chromi
           "Sign-in, payment or credentials page",
         ],
         [`${BUILT_IN_ORIGIN}/vault`, "Mail, messaging or password site"],
-        [`${OWN_SITE_ORIGIN}/browser`, "One of your own tools"],
       ];
-      const policy = (await harness.gatewayJson("/web-capture-policy")) as { ownSites: string[] };
-      expect(policy.ownSites).toEqual([new URL(OWN_SITE_ORIGIN).hostname]);
       const before = await webDocCount();
       for (const [url, label] of cases) {
         const article = await openPage(url);

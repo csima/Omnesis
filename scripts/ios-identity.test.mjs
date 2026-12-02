@@ -571,15 +571,15 @@ describe("hosted iOS simulator preparation", () => {
     }
     // A booted phone can be missing from Xcode's destinations for a while;
     // xcodebuild then exits 70 before compiling anything.
-    const buildSteps = workflow.jobs["build-and-test"].steps;
-    const discover = buildSteps.findIndex((step) =>
+    const build = workflow.jobs["build-and-test"].steps;
+    const discover = build.findIndex((step) =>
       step.run?.includes("scripts/ci/wait-ios-destination.mjs"),
     );
     expect(discover).toBeGreaterThan(
-      buildSteps.findIndex((step) => step.run?.includes("scripts/ci/resolve-ios-packages.sh")),
+      build.findIndex((step) => step.run?.includes("scripts/ci/resolve-ios-packages.sh")),
     );
-    expect(discover).toBeLessThan(buildSteps.findIndex((step) => step.name === "lane [ios-build]"));
-    expect(buildSteps[discover].run).toContain('"$IOS_DESTINATION"');
+    expect(discover).toBeLessThan(build.findIndex((step) => step.name === "lane [ios-build]"));
+    expect(build[discover].run).toContain('"$IOS_DESTINATION"');
     const mobile = parse(read(".github/workflows/mobile-journeys.yml")).jobs;
     const journeys = mobile.ios.steps;
     expect(journeys.find((step) => step.name === "Prepare iPhone simulator").run).toContain(
@@ -1272,16 +1272,15 @@ def write(relative, info):
         plistlib.dump(info, stream)
 
 group = f"EXAMPLETEAM.{base}.notifications"
-safari_group = f"EXAMPLETEAM.{base}.safari"
 write("", {
     "CFBundleIdentifier": base,
     "BGTaskSchedulerPermittedIdentifiers": identifiers,
     "OmnesisKeychainAccessGroup": group,
-    "OmnesisSafariAccessGroup": safari_group,
     "NSLocalNetworkUsageDescription": "Connect to a fictional gateway.",
     "OmnesisGoogleClientID": "fixture.apps.googleusercontent.com",
     "CFBundleURLTypes": [{"CFBundleURLSchemes": ["omnesis", "com.googleusercontent.apps.fixture"]}],
     "OmnesisCloudRelayURL": "https://relay.example.com",
+    "OmnesisSafariAccessGroup": f"EXAMPLETEAM.{base}.safari",
 })
 for name, suffix in [("OmnesisNotificationService", "notification-service"), ("OmnesisWidgets", "widgets")]:
     write(f"PlugIns/{name}.appex", {
@@ -1291,7 +1290,7 @@ for name, suffix in [("OmnesisNotificationService", "notification-service"), ("O
     })
 write("PlugIns/OmnesisSafariExtension.appex", {
     "CFBundleIdentifier": f"{base}.safari-extension",
-    "OmnesisSafariAccessGroup": safari_group,
+    "OmnesisSafariAccessGroup": f"EXAMPLETEAM.{base}.safari",
     "NSLocalNetworkUsageDescription": "Connect to a fictional gateway.",
 })
 (Path(products) / "Omnesis.app/PlugIns/OmnesisSafariExtension.appex/manifest.json").write_text("{}")

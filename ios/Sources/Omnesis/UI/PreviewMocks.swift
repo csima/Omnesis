@@ -568,6 +568,20 @@ enum PreviewMocks {
         multiDeviceMode: "replicated",
         resyncModes: resyncModesBoth
     )
+    /// This phone's Photos source, as the sources list shows it.
+    static let sourceLocalPhotos = SourceRecord(
+        id: "photos:local",
+        type: "photos",
+        accountId: "local",
+        deviceId: "dev_iphone",
+        config: [:],
+        enabled: true,
+        createdAt: 0,
+        updatedAt: 0,
+        members: ["dev_iphone"],
+        multiDeviceMode: "partitioned",
+        resyncModes: resyncModesBoth
+    )
     static let sourceWhatsApp = SourceRecord(
         id: "whatsapp-messages:+15550100000",
         type: "whatsapp-messages",
@@ -638,6 +652,41 @@ enum PreviewMocks {
         sourceGmail, sourceAppleNotes, sourceAppleHealth,
         sourceWhatsApp, sourceStrava, sourceExpiring, sourceStale, sourceSharedVault,
     ]
+
+    // MARK: - Search source chips
+
+    /// A second invented Gmail account, so the chip row shows two accounts
+    /// folding into one "Gmail" chip.
+    static let sourceGmailSecond = SourceRecord(
+        id: "gmail:second@example.com",
+        type: "gmail",
+        accountId: "second@example.com",
+        deviceId: "dev_mac_mini"
+    )
+    static let searchChipSources: [SourceRecord] = sources + [sourceGmailSecond]
+    /// Display names as the fixture sources' descriptors would declare them;
+    /// `apple-notes` is left out to show the title-cased fallback.
+    static let searchChipLabelByType: [String: String] = [
+        "gmail": "Gmail",
+        "apple-health": "Apple Health",
+        "whatsapp-messages": "WhatsApp",
+        "strava-activities": "Strava",
+        "plaid": "Plaid",
+        "obsidian": "Obsidian",
+    ]
+    /// Invented counts: the second Gmail account lifts Gmail past Strava.
+    static let searchChipStatusSnapshot = StatusSnapshot(
+        documents: StatusSnapshot.Documents(
+            total: statusSnapshot.documents.total + 2400,
+            bySource: statusSnapshot.documents.bySource.merging(
+                [sourceGmailSecond.id: 2400], uniquingKeysWith: +
+            ),
+            unitCountBySource: nil
+        ),
+        dbSizeBytes: statusSnapshot.dbSizeBytes,
+        latestActivityBySource: statusSnapshot.latestActivityBySource,
+        experimental: false
+    )
 
     static let deviceNames: [String: String] = [
         "dev_mac_mini": "mac-mini",
@@ -866,6 +915,53 @@ enum PreviewMocks {
         progress: nil,
         startedAt: nil,
         lastSyncAt: ISO8601DateFormatter().string(from: Date().addingTimeInterval(-300)),
+        errorMessage: nil,
+        erroredAt: nil,
+        lastUpdated: Int64(Date().timeIntervalSince1970 * 1000)
+    )
+    /// A phone source walking a library it mostly sent already: every
+    /// photo it checks counts, against the library's size.
+    static let syncProgressDeterminate = SourceSyncStatus.Progress(
+        phase: "Checking your library", total: 5787, processed: 2340,
+        percentComplete: nil, message: nil
+    )
+    /// A list whose length the source cannot know: a running count.
+    static let syncProgressIndeterminate = SourceSyncStatus.Progress(
+        phase: "Reading motion activity", total: nil, processed: 1284,
+        percentComplete: nil, message: nil
+    )
+    /// A phase that has started and counted nothing yet.
+    static let syncProgressStarting = SourceSyncStatus.Progress(
+        phase: "Analysing new photos", total: 46, processed: 0,
+        percentComplete: nil, message: nil
+    )
+    /// The last item of a phase, just before the pass moves on or ends.
+    static let syncProgressFinishedPhase = SourceSyncStatus.Progress(
+        phase: "Reading health history", total: 84, processed: 84,
+        percentComplete: nil, message: nil
+    )
+    /// This phone's Photos source mid-walk.
+    static let syncStatusLocalPhotosWalking = SourceSyncStatus(
+        sourceId: "photos:local",
+        deviceId: "dev_iphone",
+        state: "syncing",
+        unitName: nil,
+        progress: syncProgressDeterminate,
+        startedAt: Int64(Date().addingTimeInterval(-90).timeIntervalSince1970 * 1000),
+        lastSyncAt: ISO8601DateFormatter().string(from: Date().addingTimeInterval(-600)),
+        errorMessage: nil,
+        erroredAt: nil,
+        lastUpdated: Int64(Date().timeIntervalSince1970 * 1000)
+    )
+    /// A phone motion-activity source with a running count only.
+    static let syncStatusLocalActivityCounting = SourceSyncStatus(
+        sourceId: "activity-segments:local",
+        deviceId: "dev_iphone",
+        state: "syncing",
+        unitName: nil,
+        progress: syncProgressIndeterminate,
+        startedAt: Int64(Date().addingTimeInterval(-5).timeIntervalSince1970 * 1000),
+        lastSyncAt: ISO8601DateFormatter().string(from: Date().addingTimeInterval(-3600)),
         errorMessage: nil,
         erroredAt: nil,
         lastUpdated: Int64(Date().timeIntervalSince1970 * 1000)

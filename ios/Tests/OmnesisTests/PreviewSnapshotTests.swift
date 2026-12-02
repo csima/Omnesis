@@ -1864,6 +1864,7 @@ final class PreviewSnapshotTests: XCTestCase {
         bufferedBatches: Int = 0,
         oldestBufferedAge: TimeInterval? = nil,
         quarantinedBatches: Int = 0,
+        heldUndeliverableBatches: Int = 0,
         retryPhase: PushHealth.RetryPhase = .idle,
         labelForSourceId: @escaping (String) -> String = { $0 }
     )
@@ -1874,7 +1875,7 @@ final class PreviewSnapshotTests: XCTestCase {
                     blockedSourceIds: blockedSourceIds,
                     bufferedBatches: bufferedBatches,
                     oldestBufferedAge: oldestBufferedAge,
-                    quarantinedBatches: quarantinedBatches,
+                    undelivered: PushHealth.Undelivered(setAside: quarantinedBatches, held: heldUndeliverableBatches),
                     labelForSourceId: labelForSourceId,
                     retryPhase: retryPhase,
                     onRetry: {},
@@ -1950,6 +1951,20 @@ final class PreviewSnapshotTests: XCTestCase {
         snapshot(
             pushHealthCanvas(quarantinedBatches: 1),
             name: "185-push-health-undelivered-single"
+        )
+    }
+
+    /// The set-aside space is full, so batches the gateway refuses wait in
+    /// the upload queue; the row says so and what frees them.
+    func testPushHealthBannerUndeliveredWithNoRoomToSetAside() {
+        snapshot(
+            pushHealthCanvas(
+                bufferedBatches: 4,
+                oldestBufferedAge: 60 * 60,
+                quarantinedBatches: 25,
+                heldUndeliverableBatches: 3
+            ),
+            name: "185a-push-health-undelivered-held"
         )
     }
 
@@ -2415,6 +2430,34 @@ final class PreviewSnapshotTests: XCTestCase {
         // retains only its own navigation chrome.
         let store = AppStore.preview(statusSnapshot: PreviewMocks.statusSnapshotExperimental)
         snapshot(SearchView(menuOpen: .constant(false)).environment(store), name: "10-search-empty")
+    }
+
+    /// The source chip row: two invented Gmail accounts fold into one chip,
+    /// chips run by document count, and the one the query names is filled.
+    private func searchWithSourceChips(_ query: String) -> some View {
+        SearchView(menuOpen: .constant(false), initialQuery: query)
+            .environment(AppStore.preview(
+                sources: PreviewMocks.searchChipSources,
+                statusSnapshot: PreviewMocks.searchChipStatusSnapshot,
+                sourceLabelByType: PreviewMocks.searchChipLabelByType
+            ))
+    }
+
+    func testSearchSourceChips() {
+        snapshot(searchWithSourceChips("invoice source:gmail"), name: "10c-search-source-chips")
+        snapshot(searchWithSourceChips(""), name: "10d-search-source-chips-none")
+    }
+
+    func testSearchSourceChipsLargeText() {
+        snapshot(
+            searchWithSourceChips("source:whatsapp-messages").environment(\.dynamicTypeSize, .accessibility2),
+            name: "10e-search-source-chips-large-text"
+        )
+    }
+
+    func testSearchSourceChipsWide() {
+        let view = searchWithSourceChips("invoice source:gmail source:apple-health")
+        snapshot(view, name: "10f-search-source-chips-ipad", size: CGSize(width: 1366, height: 1024))
     }
 
     func testSearchResults() {
@@ -8840,6 +8883,101 @@ final class PreviewSnapshotTests: XCTestCase {
         snapshot(view.environment(AppStore.preview()), name: "112c-add-backend-preset-grid")
     }
 
+    // MARK: - Confidential inference shield
+
+    /// The add-backend grid with the confidential Tinfoil preset: its name
+    /// carries the green shield, the ordinary presets carry none.
+    func testConfidentialAddBackendPresetGrid() {
+        let view = AddBackendSheet(presets: ConfidentialPreviewData.presets)
+        snapshot(view.environment(AppStore.preview()), name: "112i-confidential-add-backend-preset-grid")
+    }
+
+    /// The capability list with the agent on a confidential backend: the
+    /// shield follows "Tinfoil · deepseek-v4-1-flash" on the Agent card only.
+    func testConfidentialModelsCapabilityList() {
+        let view = NavigationStack {
+            ModelsContent(overview: ConfidentialPreviewData.overview())
+                .background(Theme.bgPrimary.ignoresSafeArea())
+                .navigationTitle("Models")
+                .navigationBarTitleDisplayMode(.inline)
+        }
+        snapshot(view.environment(AppStore.preview()), name: "111v-confidential-models-capability-list")
+    }
+
+    /// The Backends list: the confidential Tinfoil row beside ordinary ones.
+    func testConfidentialBackendsList() {
+        let view = NavigationStack {
+            BackendsContent(backends: ConfidentialPreviewData.backendRows(), presets: ConfidentialPreviewData.presets)
+                .background(Theme.bgPrimary.ignoresSafeArea())
+                .navigationTitle("Backends")
+                .navigationBarTitleDisplayMode(.inline)
+        }
+        snapshot(view.environment(AppStore.preview()), name: "112j-confidential-backends-list")
+    }
+
+    /// The picker's first pane: a confidential recent model and the
+    /// confidential Tinfoil tile in the backend grid.
+    func testConfidentialModelPickerRecentAndGrid() throws {
+        let view = try ModelPickerSheet(
+            cap: XCTUnwrap(ModelsPreviewData.capabilities.first { $0.role == "agent" }),
+            overview: ConfidentialPreviewData.overview(),
+            currentlyConfigured: true,
+            previewSelectedBackend: nil,
+            previewRecent: ConfidentialPreviewData.recentEntries()
+        )
+        snapshot(view.environment(AppStore.preview()), name: "111w-confidential-model-picker-recent-and-grid")
+    }
+
+    /// The picker's model list for the confidential backend.
+    func testConfidentialModelPickerModelList() throws {
+        let view = try ModelPickerSheet(
+            cap: XCTUnwrap(ModelsPreviewData.capabilities.first { $0.role == "agent" }),
+            overview: ConfidentialPreviewData.overview(),
+            currentlyConfigured: true,
+            previewSelectedBackend: "tinfoil"
+        )
+        snapshot(view.environment(AppStore.preview()), name: "111x-confidential-model-picker-model-list")
+    }
+
+    /// The Decision model's provider list with Tinfoil among the providers to add.
+    func testConfidentialDecisionProviderList() {
+        let view = NavigationStack { DecisionProviderList(overview: ConfidentialPreviewData.overview()) }
+        snapshot(view.environment(AppStore.preview()), name: "112k-confidential-decision-provider-list")
+    }
+
+    /// The shield at several text sizes, including a Dynamic Type style, and
+    /// the explanation bubble's content.
+    func testConfidentialShieldSizesAndExplanation() {
+        let view = VStack(alignment: .leading, spacing: Theme.Spacing.md) {
+            Text("Tinfoil")
+                .foregroundStyle(Theme.textPrimary)
+                .confidentialShield(true)
+                .font(.system(size: 15, weight: .semibold))
+            Text("Tinfoil · deepseek-v4-1-flash")
+                .foregroundStyle(Theme.textSecondary)
+                .confidentialShield(true)
+                .font(.system(size: 13))
+            Text("A confidential model with a name long enough that it must truncate before the shield")
+                .foregroundStyle(Theme.textSecondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .confidentialShield(true)
+                .font(.system(size: 13))
+            Text("Dynamic Type title")
+                .foregroundStyle(Theme.textPrimary)
+                .confidentialShield(true)
+                .font(.title)
+            ConfidentialShieldExplanation()
+                .background(Theme.bgSecondary)
+                .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.large))
+            Spacer(minLength: 0)
+        }
+        .padding(Theme.Spacing.lg)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(Theme.bgPrimary)
+        snapshot(view, name: "112l-confidential-shield-sizes", size: CGSize(width: 393, height: 420))
+    }
+
     func testBackendsServingChatAndDecisionModels() {
         // One list: each row says whether it serves chat models, decision
         // models or both; a decision-only row has no Test button.
@@ -9121,6 +9259,7 @@ final class PreviewSnapshotTests: XCTestCase {
         struct SafariCase {
             let status: SafariCaptureStatus
             var expanded = false
+            var outcome: SafariCaptureConfirmation?
             var height: CGFloat = 620
             let name: String
         }
@@ -9128,6 +9267,12 @@ final class PreviewSnapshotTests: XCTestCase {
             SafariCase(status: .ready, name: "ready"),
             SafariCase(status: .ready, expanded: true, height: 860, name: "whats-sent"),
             SafariCase(status: .preparing, name: "connecting"),
+            SafariCase(status: .blocked(.confirmWithPasskey), name: "confirm-with-passkey"),
+            SafariCase(status: .blocked(.confirmWithPasskey), outcome: .cancelled, name: "passkey-page-closed"),
+            SafariCase(status: .blocked(.confirmWithPasskey), outcome: .notConfirmed, name: "passkey-not-confirmed"),
+            SafariCase(status: .blocked(.stepUp(.required)), name: "passkey-on-older-gateway"),
+            SafariCase(status: .blocked(.stepUp(.unavailable)), name: "security-lock"),
+            SafariCase(status: .blocked(.gatewayUpdateNeeded), name: "gateway-update-needed"),
             SafariCase(status: .unpaired, name: "unpaired"),
         ]
         for safariCase in cases {
@@ -9135,7 +9280,8 @@ final class PreviewSnapshotTests: XCTestCase {
                 SafariCaptureSettingsSection(
                     pairing: nil,
                     status: safariCase.status,
-                    showsWhatsSent: safariCase.expanded
+                    showsWhatsSent: safariCase.expanded,
+                    outcome: safariCase.outcome
                 )
             }
             snapshot(
@@ -11400,5 +11546,80 @@ private struct VoiceScrollExpansionButton: UIViewRepresentable {
         @objc func activate() {
             action()
         }
+    }
+}
+
+// MARK: - Sync progress
+
+extension PreviewSnapshotTests {
+    /// The shared progress line in each state a running sync can be in.
+    func testSyncProgressLineStates() {
+        let view = VStack(alignment: .leading, spacing: 18) {
+            SyncProgressLine(progress: PreviewMocks.syncProgressDeterminate)
+            SyncProgressLine(progress: PreviewMocks.syncProgressIndeterminate)
+            SyncProgressLine(progress: PreviewMocks.syncProgressStarting)
+            SyncProgressLine(progress: PreviewMocks.syncProgressFinishedPhase)
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(Theme.bgPrimary)
+        snapshot(view, name: "280-sync-progress-line-states", size: CGSize(width: 393, height: 260))
+    }
+
+    /// Settings with this phone's sources mid-sync: Photos walking a library
+    /// it mostly sent already (a bar and "N of M"), Activity Segments with a
+    /// running count only, Apple Health done.
+    func testSettingsLocalSourcesProgress() {
+        let store = AppStore.preview(
+            statusesBySource: [
+                "apple-health:local": PreviewMocks.syncStatusLocalHealth,
+                "photos:local": PreviewMocks.syncStatusLocalPhotosWalking,
+                "activity-segments:local": PreviewMocks.syncStatusLocalActivityCounting,
+            ],
+            pairedDeviceId: "dev_iphone",
+            statusSnapshot: PreviewMocks.statusSnapshot,
+            indexStats: PreviewMocks.indexStats,
+            activitySegmentsEnabled: true,
+            photosEnabled: true,
+            photosAccess: .full
+        )
+        snapshot(
+            SettingsView(initialDestination: .root, previewData: true).environment(store),
+            name: "281-settings-local-sources-progress",
+            size: CGSize(width: 393, height: 2600)
+        )
+    }
+
+    /// The phone-setup outcome while Photos walks the library.
+    func testPhoneSetupOutcomeLibraryWalk() {
+        let host = PhoneSetupPreviewHost()
+        host.photosEnabled = true
+        host.statuses[PhotosSetupStep.sourceId] = PhoneSetupLiveStatus(PreviewMocks.syncStatusLocalPhotosWalking)
+        let coordinator = PhoneSetupPreview.coordinator(
+            host: host,
+            screen: .step(index: 0),
+            selection: [PhotosSetupStep.sourceId],
+            outcomes: [PhotosSetupStep.sourceId: .on]
+        )
+        phoneSetupSnapshot(coordinator, name: "282-phone-setup-outcome-library-walk")
+    }
+
+    /// The sources list and a phone source's detail while it walks its list.
+    func testSourcesPhoneSourceProgress() {
+        let store = AppStore.preview(
+            sources: [PreviewMocks.sourceGmail, PreviewMocks.sourceLocalPhotos],
+            statusesBySource: [
+                PreviewMocks.sourceGmail.id: PreviewMocks.syncStatusSyncing,
+                PreviewMocks.sourceLocalPhotos.id: PreviewMocks.syncStatusLocalPhotosWalking,
+            ],
+            deviceNames: PreviewMocks.deviceNames,
+            statusSnapshot: PreviewMocks.statusSnapshot,
+            indexStats: PreviewMocks.indexStats
+        )
+        snapshot(SourcesView(menuOpen: .constant(false)).environment(store), name: "283-sources-phone-source-progress")
+        snapshot(
+            NavigationStack { SourceDetailView(sourceId: PreviewMocks.sourceLocalPhotos.id) }.environment(store),
+            name: "284-source-detail-phone-source-progress"
+        )
     }
 }

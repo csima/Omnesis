@@ -25,7 +25,11 @@ import { randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import { createDatabase } from "../db.js";
 import { createLegacyBriefClaimsTables, createLegacyBriefTables } from "./legacy-brief-tables.js";
-import { CURSOR_COMPAT_SCHEMA_VERSION, LATEST_SCHEMA_VERSION } from "./migrations.js";
+import {
+  CURSOR_COMPAT_SCHEMA_VERSION,
+  LATEST_SCHEMA_VERSION,
+  LEGACY_SCHEMA_HEAD,
+} from "./migrations.js";
 import { retractAliasAssertions } from "./repositories/PersonAliasRepository.js";
 import type Database from "better-sqlite3";
 import type { Db } from "./types.js";
@@ -40,7 +44,7 @@ const BEFORE_TAIL = 171;
  * rather than as a property to check.
  */
 const TAIL_VERSIONS = Array.from(
-  { length: LATEST_SCHEMA_VERSION - BEFORE_TAIL },
+  { length: LEGACY_SCHEMA_HEAD - BEFORE_TAIL },
   (_, index) => BEFORE_TAIL + 1 + index,
 );
 
@@ -99,7 +103,7 @@ const WOUND_BACK = [
   222,
   // 223 creates the host agent grant tables, which undoHostAgentGrants drops.
   223,
-  // 224 re-redacts stored web pages; it repairs data, not shape.
+  // 224 is a no-op.
   224,
   // 225 rebuilds the host agent grants that undoHostAgentGrants drops, so 223
   // recreates them in the shape 225 relaxes.
@@ -169,7 +173,7 @@ function undoVocabulary(db: Db): void {
     db.exec("ALTER TABLE voice_note_transcriptions DROP COLUMN allow_vocabulary");
 }
 
-/** Undo migration 223: no agent host bindings and no host agent grants. */
+/** Undo migration 206: no agent host bindings and no host agent grants. */
 function undoHostAgentGrants(db: Db): void {
   db.exec("DROP TABLE IF EXISTS access_host_agent_grants");
   db.exec("DROP TABLE IF EXISTS access_host_identity_bindings");

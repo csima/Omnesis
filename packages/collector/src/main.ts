@@ -135,16 +135,6 @@ export function wsHeartbeatTimeoutMs(): number | undefined {
   return pairedGatewayRequestUrl() ? PAIRED_TRANSPORT_WS_HEARTBEAT_TIMEOUT_MS : undefined;
 }
 
-export interface GatewayUrlResolution {
-  url: string;
-  /**
-   * Where the URL came from: the paired transport's local endpoint, the
-   * operator's setting, the LAN, or the built-in default.
-   */
-  source: "paired" | "env" | "mdns" | "default";
-  fingerprint?: string;
-}
-
 /**
  * Resolve the gateway URL the collector should connect to.
  *
@@ -159,6 +149,16 @@ export interface GatewayUrlResolution {
  * trust flow as the first-sight fingerprint — a non-interactive collector on
  * a fresh host can then trust the discovered gateway without a TTY prompt.
  */
+export interface GatewayUrlResolution {
+  url: string;
+  /**
+   * Where the URL came from: this device's relay pairing, the operator's
+   * setting, the LAN, or the built-in default.
+   */
+  source: "paired" | "env" | "mdns" | "default";
+  fingerprint?: string;
+}
+
 export async function resolveGatewayUrl(): Promise<GatewayUrlResolution> {
   const paired = pairedGatewayRequestUrl();
   if (paired) return { url: paired, source: "paired" };
@@ -179,8 +179,7 @@ export async function resolveGatewayUrl(): Promise<GatewayUrlResolution> {
 /**
  * The gateway URLs the Cloudflare Access service token may be offered to:
  * only one the operator named. A gateway found over mDNS is whatever answered
- * on the LAN, and the paired transport's endpoint and the default are this
- * machine, which Access never fronts.
+ * on the LAN, and the default is this machine, which Access never fronts.
  */
 export function gatewayAccessTargets(resolution: GatewayUrlResolution): string[] {
   return resolution.source === "env" ? [resolution.url] : [];
@@ -719,9 +718,9 @@ export async function main() {
   try {
     await enableGatewayAccess(gatewayAccessTargets(resolution), configDir);
   } catch (err) {
+    ownedShutdown.observeFailure(err);
     log.error(`Cannot start: ${toErrorMessage(err)}`);
-    await new Promise<void>((resolve) => process.stderr.write("", () => resolve()));
-    process.exit(1);
+    return ownedShutdown.finish(1);
   }
 
   try {

@@ -20,16 +20,21 @@ import {
   MAX_MEDIA_BACKFILL_DAYS_PER_PASS,
 } from "./imessage.js";
 import { addContact, createAddressBook, renameContact } from "./testing/address-book-fixture.js";
+import { IMessageTranscriptCache } from "./imessage-transcript-cache.js";
+import { validateAppleIMessageSyncCursor, type AppleIMessageSyncCursor } from "./imessage-types.js";
+import { DayIndex, type IMessageDayIndexData } from "./imessage-day-index.js";
+import { legacySnapshot } from "./testing/imessage-legacy-snapshot.js";
 import type { AttachmentExtractFn, AudioTranscribeFn, ExtractionResult } from "@omnesis/core";
 import type { DocumentInput } from "@omnesis/types";
 import type { SyncCursor } from "@omnesis/source-sdk";
-import type { AppleIMessageSyncCursor } from "./imessage-types.js";
 import {
   existsSync,
+  statSync,
   mkdtempSync,
   rmSync,
   writeFileSync,
   mkdirSync,
+  readFileSync,
   truncateSync,
   utimesSync,
 } from "node:fs";
@@ -249,6 +254,24 @@ function insertAttachment(
     messageId,
     attId,
   );
+}
+
+/** The day records a cursor carries, by day-chat. */
+function dayRecords(cursor: SyncCursor): Map<string, string> {
+  const index = DayIndex.decode((cursor as { dayIndex?: IMessageDayIndexData }).dayIndex);
+  return new Map(index.keys().map((key) => [key, index.get(key)!]));
+}
+
+/**
+ * The cursor a release before the day index would hold at the same point:
+ * every day's full signature as that release computed it, and no index.
+ */
+function legacyCursor(
+  cursor: SyncCursor,
+  daySignatures: Record<string, string>,
+): AppleIMessageSyncCursor {
+  const { dayIndex: _dayIndex, ...rest } = cursor as AppleIMessageSyncCursor;
+  return { ...rest, lastSnapshotSignature: "legacy", lastDaySignatures: daySignatures };
 }
 
 describe("AppleIMessageSource", () => {
@@ -1515,6 +1538,51 @@ describe("AppleIMessageSource", () => {
     expect(r2.progress!.coverage).toBe("unknown");
   });
 
+  describe("progress across the pages of a cycle", () => {
+    // PAGE_SIZE is 500 rows as read; seeded in one transaction so each
+    // insert does not commit on its own.
+    const insertRange = (from: number, to: number) =>
+      testDb.transaction(() => {
+        for (let i = from; i <= to; i++) {
+          insertMessage(testDb, i, 1, {
+            text: `m${i}`,
+            handleId: 1,
+            date: DATE_2024_03_08_10AM + i * 60 * 1_000_000_000,
+          });
+        }
+      })();
+
+    test("processed is the cycle's running count of messages and restarts with the next cycle", async () => {
+      insertRange(1, 501);
+      // A message in two conversations is two rows as read but one message.
+      testDb.prepare("INSERT INTO chat_message_join (chat_id, message_id) VALUES (2, 1)").run();
+
+      const r1 = await source.sync(null);
+      expect(r1.hasMore).toBe(true);
+      expect(r1.progress).toMatchObject({ phase: "bootstrap", processed: 499, total: 501 });
+      const r2 = await source.sync(r1.cursor);
+      expect(r2.hasMore).toBe(false);
+      expect(r2.progress).toMatchObject({ processed: 501, total: 501 });
+      expect(r2.cursor.cycleProcessed).toBeUndefined();
+
+      insertRange(1001, 1501);
+      const i1 = await source.sync(r2.cursor);
+      expect(i1.progress).toMatchObject({ phase: "incremental", processed: 500, total: 501 });
+      const i2 = await source.sync(i1.cursor);
+      expect(i2.progress).toMatchObject({ phase: "incremental", processed: 501, total: 501 });
+    });
+
+    test("a cursor with a malformed cycleProcessed is accepted and counts from 0", async () => {
+      insertRange(1, 501);
+      const r1 = await source.sync(null);
+      const cursor = { ...r1.cursor, cycleProcessed: "many" };
+      expect(validateAppleIMessageSyncCursor(cursor)).not.toBeNull();
+
+      const r2 = await source.sync(cursor);
+      expect(r2.progress).toMatchObject({ processed: 1, total: 501 });
+    });
+  });
+
   test("handles messages with both text and attributedBody", async () => {
     // When both exist, text column takes precedence
     insertMessage(testDb, 1, 1, {
@@ -1806,6 +1874,202 @@ describe("AppleIMessageSource", () => {
         expect(children.find((d) => d.metadata.sourceUrl === url)?.externalId).toBe(id);
       }
       for (const child of children) expect(after.presentExternalIds).toContain(child.externalId);
+    });
+
+    describe("one attachment joined to several messages (a message to oneself)", () => {
+      // Messages stores a message sent to one's own number twice, a sent and a
+      // received copy, and joins both to the same attachment rows. Each file
+      // must still be exactly one child document, under one id, dated and
+      // linked by the first copy — the gateway refuses a page that carries
+      // two different documents under one id, and would refuse every retry.
+      const SELF = "+14085550199";
+      const SENT = DATE_2024_03_08_10AM;
+      const RECEIVED = DATE_2024_03_08_10AM + 2_000_000_000;
+
+      function insertSelfChat() {
+        insertHandle(testDb, 9, SELF);
+        insertChat(testDb, 9, SELF, { style: 45, handleIds: [9] });
+      }
+
+      /** A sent message and its received copy, both joined to the same attachment rows. */
+      function insertSelfMessagePair(
+        sentRowId: number,
+        files: Array<{ attId: number; path: string; mimeType: string; name: string }>,
+        opts: { sent?: number; received?: number } = {},
+      ) {
+        insertMessage(testDb, sentRowId, 9, {
+          text: "Notes for later",
+          isFromMe: true,
+          date: opts.sent ?? SENT,
+          hasAttachments: true,
+          guid: `self-sent-${sentRowId}`,
+        });
+        insertMessage(testDb, sentRowId + 1, 9, {
+          text: "Notes for later",
+          handleId: 9,
+          date: opts.received ?? RECEIVED,
+          hasAttachments: true,
+          guid: `self-received-${sentRowId}`,
+        });
+        for (const file of files) {
+          insertAttachment(testDb, file.attId, sentRowId, {
+            filename: file.path,
+            mimeType: file.mimeType,
+            transferName: file.name,
+            totalBytes: readFileSync(file.path).length,
+            guid: `att-guid-${file.attId}`,
+          });
+          testDb
+            .prepare(
+              "INSERT INTO message_attachment_join (message_id, attachment_id) VALUES (?, ?)",
+            )
+            .run(sentRowId + 1, file.attId);
+        }
+      }
+
+      function writeFile(name: string, body: string): string {
+        const path = join(attTmpDir, name);
+        writeFileSync(path, body);
+        return path;
+      }
+
+      /** What the gateway's page contract demands: no id carried twice. */
+      function expectOneDocumentPerId(documents: ReadonlyArray<{ externalId: string }>) {
+        const ids = documents.map((d) => d.externalId);
+        expect(ids.length).toBe(new Set(ids).size);
+      }
+
+      /**
+       * The snapshot lists exactly the documents written: no child is pruned
+       * for being missing from it, and no phantom id is kept.
+       */
+      function expectSnapshotListsExactlyTheDocuments(result: {
+        documents: ReadonlyArray<{ externalId: string }>;
+        presentExternalIds?: string[];
+      }) {
+        expect([...(result.presentExternalIds ?? [])].sort()).toEqual(
+          result.documents.map((d) => d.externalId).sort(),
+        );
+      }
+
+      function textExtractor() {
+        return vi.fn((data: Uint8Array) =>
+          Promise.resolve({ text: `Read: ${Buffer.from(data).toString()}`, truncated: false }),
+        );
+      }
+
+      test("five shared Markdown files become five children, one per file", async () => {
+        insertSelfChat();
+        const files = ["plan", "ideas", "todo", "draft", "log"].map((name, i) => ({
+          attId: 20 + i,
+          path: writeFile(`${name}.md`, `# ${name} body ${"x".repeat(i)}`),
+          mimeType: "text/markdown",
+          name: `${name}.md`,
+        }));
+        insertSelfMessagePair(10, files);
+
+        const extractText = textExtractor();
+        const result = await createAttSource(extractText as AttachmentExtractFn).sync(null);
+
+        expectOneDocumentPerId(result.documents);
+        const parent = result.documents.find((d) => d.metadata.documentType === "conversation")!;
+        const children = result.documents.filter((d) => d.metadata.documentType === "attachment");
+        expect(children.map((d) => d.title).sort()).toEqual([
+          "draft.md",
+          "ideas.md",
+          "log.md",
+          "plan.md",
+          "todo.md",
+        ]);
+        // Each file is read once, not once per copy.
+        expect(extractText).toHaveBeenCalledTimes(5);
+        for (const child of children) {
+          // Dated and linked by the sent copy, the first to carry it.
+          expect(child.sourceCreatedAt).toBe("2024-03-08T10:00:00.000Z");
+          expect(child.metadata.sourceUrl).toBe("messages://open?message-guid=self-sent-10");
+          expect(child.metadata.extra?.parentExternalId).toBe(parent.externalId);
+        }
+
+        // The parent lists each file once, and its markers name the children.
+        const infos = parent.metadata.extra?.attachments as Array<{
+          filename: string;
+          attachmentId?: string;
+        }>;
+        expect(infos.map((i) => i.filename).sort()).toEqual(children.map((d) => d.title).sort());
+        for (const child of children) {
+          const info = infos.find((i) => i.filename === child.title)!;
+          expect(child.externalId).toBe(`${parent.externalId}/att/${info.attachmentId}`);
+        }
+
+        expectSnapshotListsExactlyTheDocuments(result);
+      });
+
+      test("a shared photo is one media child, and a same-named distinct file keeps its own id", async () => {
+        insertSelfChat();
+        // Same name, size and type as the shared photo but a different file,
+        // sent later the same day: a genuine tie that must stay a second child.
+        const shared = writeFile("IMG_0001.HEIC", "photo-a");
+        mkdirSync(join(attTmpDir, "other"));
+        const distinct = join(attTmpDir, "other", "IMG_0001.HEIC");
+        writeFileSync(distinct, "photo-b");
+        insertSelfMessagePair(10, [
+          { attId: 30, path: shared, mimeType: "image/heic", name: "IMG_0001.HEIC" },
+        ]);
+        insertSelfMessagePair(
+          12,
+          [{ attId: 31, path: distinct, mimeType: "image/heic", name: "IMG_0001.HEIC" }],
+          { sent: DATE_2024_03_08_11AM, received: DATE_2024_03_08_11AM + 2_000_000_000 },
+        );
+
+        const noText = vi.fn(() =>
+          Promise.resolve({ text: "", truncated: false, noText: true as const }),
+        );
+        const attSource = createAttSource(noText as AttachmentExtractFn);
+        const first = await attSource.sync(null);
+
+        expectOneDocumentPerId(first.documents);
+        const photos = first.documents.filter((d) => d.metadata.documentType === "attachment");
+        expect(photos).toHaveLength(2);
+        const byMessage = new Map(photos.map((d) => [d.metadata.sourceUrl, d]));
+        expect(byMessage.get("messages://open?message-guid=self-sent-10")?.sourceCreatedAt).toBe(
+          "2024-03-08T10:00:00.000Z",
+        );
+        expect(byMessage.get("messages://open?message-guid=self-sent-12")?.sourceCreatedAt).toBe(
+          "2024-03-08T11:00:00.000Z",
+        );
+        expectSnapshotListsExactlyTheDocuments(first);
+
+        // Rendering the day again from scratch names every child the same.
+        const again = await createAttSource(noText as AttachmentExtractFn).sync(null);
+        expect(
+          again.documents
+            .filter((d) => d.metadata.documentType === "attachment")
+            .map((d) => d.externalId)
+            .sort(),
+        ).toEqual(photos.map((d) => d.externalId).sort());
+      });
+
+      test("a received copy on the next day carries its file on that day too", async () => {
+        // Copies either side of midnight belong to two day documents; each
+        // day lists the file under its own parent, so the ids differ.
+        insertSelfChat();
+        const file = writeFile("late.md", "# late");
+        insertSelfMessagePair(
+          10,
+          [{ attId: 40, path: file, mimeType: "text/markdown", name: "late.md" }],
+          { sent: DATE_2024_03_08_11AM, received: DATE_2024_03_09_10AM },
+        );
+
+        const result = await createAttSource(textExtractor() as AttachmentExtractFn).sync(null);
+
+        expectOneDocumentPerId(result.documents);
+        const children = result.documents.filter((d) => d.metadata.documentType === "attachment");
+        expect(children.map((d) => d.sourceCreatedAt).sort()).toEqual([
+          "2024-03-08T11:00:00.000Z",
+          "2024-03-09T10:00:00.000Z",
+        ]);
+        expectSnapshotListsExactlyTheDocuments(result);
+      });
     });
 
     test("snapshot reconciliation includes extracted attachment child documents", async () => {
@@ -2776,19 +3040,13 @@ describe("AppleIMessageSource", () => {
 
       const first = await source.sync(null);
       testDb.prepare("UPDATE message SET text = ? WHERE ROWID = 1").run("After upgrade");
-      const { lastDaySignatures: _lastDaySignatures, ...legacyCursor } = first.cursor as {
-        lastRowId: number;
-        lastSnapshotSignature?: string;
-        lastDaySignatures?: Record<string, string>;
-      };
+      const { dayIndex: _dayIndex, ...withoutSignatures } = first.cursor as AppleIMessageSyncCursor;
 
-      const second = await source.sync(legacyCursor);
+      const second = await source.sync(withoutSignatures);
       expect(second.documents).toHaveLength(1);
       expect(second.documents[0].content).toContain("After upgrade");
       expect(second.documents[0].content).not.toContain("Before upgrade");
-      expect(
-        (second.cursor as { lastDaySignatures?: Record<string, string> }).lastDaySignatures,
-      ).toBeDefined();
+      expect([...dayRecords(second.cursor).keys()]).toEqual(["+14085550123:2024-03-08"]);
     });
 
     test("group roster changes re-emit the changed day document without a new message ROWID", async () => {
@@ -2969,7 +3227,7 @@ describe("AppleIMessageSource", () => {
       const plain = await source.sync(null);
       const withBook = await named.sync(null);
       expect(withBook.documents[0].title).toBe("+15550100123 — 2026-11-20");
-      expect(withBook.cursor).toEqual(plain.cursor);
+      expect(dayRecords(withBook.cursor)).toEqual(dayRecords(plain.cursor));
     });
 
     test("a contact added or renamed later re-emits that chat's days on the next sync", async () => {
@@ -3100,7 +3358,11 @@ describe("AppleIMessageSource", () => {
     });
 
     function mediaSource(
-      opts: { configDir?: string; previews?: FakePreviewSink } = {},
+      opts: {
+        configDir?: string;
+        previews?: FakePreviewSink;
+        thumbnailsSwitchedOff?: boolean;
+      } = {},
     ): AppleIMessageSource {
       return new AppleIMessageSource(provider, {
         sourceId: "apple-imessage:test@icloud.com",
@@ -3108,6 +3370,7 @@ describe("AppleIMessageSource", () => {
         attachmentConfig: resolveAttachmentConfig({ extractAttachments: true }),
         extractAttachment: extract,
         configDir: opts.configDir,
+        thumbnailsSwitchedOff: opts.thumbnailsSwitchedOff,
         ...(opts.previews
           ? {
               previews: opts.previews,
@@ -3240,6 +3503,42 @@ describe("AppleIMessageSource", () => {
         expect(extract).toHaveBeenCalledTimes(5);
         expect(children(result.documents).map((d) => d.content)).toEqual(["Every page read"]);
         source.dispose();
+      });
+
+      test("a file's reading goes when its message or its whole day leaves Messages", async () => {
+        const [dayGone] = sendFiles(6, 1, { ext: "pdf", mimeType: "application/pdf" });
+        const [deleted, kept] = sendFiles(5, 2, { ext: "pdf", mimeType: "application/pdf" });
+        extract.mockResolvedValue({ text: "Invented boarding pass", truncated: false });
+        const source = mediaSource({ configDir: tmpDir });
+        const first = await source.sync(null);
+        expect(children(first.documents)).toHaveLength(3);
+
+        // The first file's message is deleted while its day stays, and the
+        // whole of the next day is deleted. The newest message stays, so the
+        // source carries on from its cursor.
+        for (const rowId of [100, 101]) {
+          testDb.prepare("DELETE FROM message_attachment_join WHERE message_id = ?").run(rowId);
+          testDb.prepare("DELETE FROM attachment WHERE ROWID = ?").run(rowId);
+          testDb.prepare("DELETE FROM chat_message_join WHERE message_id = ?").run(rowId);
+          testDb.prepare("DELETE FROM message WHERE ROWID = ?").run(rowId);
+        }
+        const second = await source.sync(first.cursor);
+        expect(parents(second.documents)).toEqual([dayKey(5)]);
+        source.dispose();
+
+        const { maxTextLength } = resolveAttachmentConfig({ extractAttachments: true });
+        const reading = (guid: string, path: string) => {
+          const { size, mtimeMs } = statSync(path);
+          return sidecar.getExtraction(guid, size, mtimeMs, maxTextLength);
+        };
+        const sidecar = new IMessageTranscriptCache(tmpDir);
+        try {
+          expect(reading("att-102", kept!)?.text).toBe("Invented boarding pass");
+          expect(reading("att-101", deleted!)).toBeUndefined();
+          expect(reading("att-100", dayGone!)).toBeUndefined();
+        } finally {
+          sidecar.close();
+        }
       });
 
       test("a resync keeps what files gave, across source instances", async () => {
@@ -3438,6 +3737,45 @@ describe("AppleIMessageSource", () => {
         source.dispose();
       });
 
+      test("thumbnails switched back on are filled in for media synced while they were off", async () => {
+        sendFiles(1);
+        const sink = fakePreviewSink();
+        const on = mediaSource({ previews: sink });
+        const bootstrap = await on.sync(null);
+        await sink.settled();
+        await new Promise((resolve) => setImmediate(resolve));
+        expect(sink.offers).toHaveLength(1);
+        on.dispose();
+
+        // Switched off: new photos sync without a thumbnail, and the cursor says so.
+        const off = mediaSource({ thumbnailsSwitchedOff: true });
+        sendFiles(2);
+        sendFiles(3);
+        const whileOff = await off.sync(bootstrap.cursor);
+        expect(parents(whileOff.documents)).toEqual([dayKey(2), dayKey(3)]);
+        expect((whileOff.cursor as AppleIMessageSyncCursor).thumbnailsOff).toBe(true);
+        const quietOff = await off.sync(whileOff.cursor);
+        expect(quietOff.documents).toEqual([]);
+        expect((quietOff.cursor as AppleIMessageSyncCursor).thumbnailsOff).toBe(true);
+        off.dispose();
+
+        // Back on: the next quiet pass re-renders the media days, and only the
+        // photos that have no thumbnail yet are offered.
+        const again = mediaSource({ previews: sink });
+        const result = await again.sync(quietOff.cursor);
+        await sink.settled();
+        await new Promise((resolve) => setImmediate(resolve));
+        expect(parents(result.documents)).toEqual([3, 2, 1].map(dayKey));
+        expect((result.cursor as AppleIMessageSyncCursor).thumbnailsOff).toBeUndefined();
+        expect(backfillOf(result.cursor)).toEqual({ version: IMESSAGE_MEDIA_RENDER_VERSION });
+        expect(sink.offers).toHaveLength(3);
+        expect(new Set(sink.offers.map((o) => o.externalId)).size).toBe(3);
+
+        const settled = await again.sync(result.cursor);
+        expect(settled.documents).toEqual([]);
+        again.dispose();
+      });
+
       test("nothing is backfilled while attachment extraction is off", async () => {
         for (let day = 1; day <= 3; day++) sendFiles(day);
         const off = new AppleIMessageSource(provider, {
@@ -3607,10 +3945,413 @@ describe("AppleIMessageSource write and read-state metadata", () => {
     expect(day?.metadata.extra?.unreadCount).toBe(0);
   });
 
+  /**
+   * A cursor as a release before message state existed left it: each day
+   * signature without its state part.
+   */
+  function preStateCursor(cursor: SyncCursor): SyncCursor {
+    const current = legacySnapshot(source, testDb).daySignatures;
+    const lastDaySignatures = Object.fromEntries(
+      Object.entries(current).map(([key, signature]) => [key, signature.replace(/~[0-9a-f]+/, "")]),
+    );
+    expect(lastDaySignatures).not.toEqual(current);
+    return legacyCursor(cursor, lastDaySignatures);
+  }
+
+  function seedDays(days: number): void {
+    for (let i = 0; i < days; i++) {
+      insertMessage(testDb, i + 1, 1, {
+        text: `Day ${i}`,
+        handleId: 1,
+        date: dateToImessageNs(new Date(Date.UTC(2026, 0, 1 + i, 9))),
+      });
+    }
+    testDb.prepare("UPDATE message SET is_read = 1, is_delivered = 1").run();
+  }
+
+  test("an upgraded cursor re-renders message state in bounded shares, newest first", async () => {
+    await open(true);
+    seedDays(203);
+    const first = await source.sync(null);
+    expect(first.documents).toHaveLength(203);
+
+    const second = await source.sync(preStateCursor(first.cursor));
+    expect(second.documents).toHaveLength(200);
+    expect(second.documents.map((d) => d.externalId.slice(-10)).sort()[0]).toBe("2026-01-04");
+    expect(second.presentExternalIds).toHaveLength(203);
+
+    const third = await source.sync(second.cursor);
+    expect(third.documents.map((d) => d.externalId.slice(-10)).sort()).toEqual([
+      "2026-01-01",
+      "2026-01-02",
+      "2026-01-03",
+    ]);
+
+    const fourth = await source.sync(third.cursor);
+    expect(fourth.documents).toEqual([]);
+    expect(fourth.presentExternalIds).toBeUndefined();
+    expect(dayRecords(fourth.cursor)).toEqual(dayRecords(first.cursor));
+  });
+
+  test("a message change is not held back by pending state re-renders", async () => {
+    await open(true);
+    seedDays(203);
+    const first = await source.sync(null);
+    const upgraded = preStateCursor(first.cursor);
+
+    testDb.prepare("UPDATE message SET text = ? WHERE ROWID = 1").run("Day 0, edited");
+    const second = await source.sync(upgraded);
+    // The changed day is the oldest, yet it goes first; restated days fill the
+    // rest of the run's share.
+    expect(second.documents).toHaveLength(200);
+    const oldest = second.documents.find((d) => d.externalId === "+15550100001:2026-01-01");
+    expect(oldest?.content).toContain("Day 0, edited");
+  });
+
+  test("a day with no message state keeps a content-only signature", async () => {
+    await open(false);
+    insertMessage(testDb, 1, 1, { text: "Ping", handleId: 1 });
+    testDb.exec("UPDATE chat SET guid = NULL");
+    const first = await source.sync(null);
+    const records = [...dayRecords(first.cursor).values()];
+    expect(records).toHaveLength(1);
+    expect(records[0]).toMatch(/^[0-9a-f]{8}-{8}$/);
+  });
+
   test("an RCS conversation keeps its service", async () => {
     await open(false);
     insertMessage(testDb, 1, 1, { text: "Hi", handleId: 1, service: "RCS" });
     const doc = (await source.sync(null)).documents[0];
     expect(doc.metadata.extra?.service).toBe("RCS");
   });
+});
+
+/**
+ * A long history in which many days change at once — Messages downloading or
+ * offloading attachment files touches every day that holds one — must be
+ * re-rendered in bounded shares across runs, end exactly where a fresh sync
+ * would, and leave the collector free to do other work while it runs.
+ */
+describe("AppleIMessageSource rebuilds of many days", () => {
+  const PEER = "+15550100001";
+  const SELF = "+15550100099";
+  /** More than two runs' share, so a rebuild takes three runs. */
+  const DAYS = 410;
+  const SELF_DAY = "2025-03-01";
+  const ALL_DAYS = DAYS + 1;
+  const SHARE = 200;
+
+  let tmpDir: string;
+  let filesDir: string;
+  let testDb: Db;
+  let provider: AppleProvider;
+  const instances = new Set<AppleIMessageSource>();
+
+  function dayDate(i: number): Date {
+    return new Date(Date.UTC(2024, 0, 1 + i, 9));
+  }
+
+  function newSource(): AppleIMessageSource {
+    const instance = new AppleIMessageSource(provider, {
+      sourceId: "apple-imessage:test@example.com",
+      providerId: "apple:test@example.com",
+      attachmentConfig: resolveAttachmentConfig({ extractAttachments: true }),
+      extractAttachment: ((data: Uint8Array) =>
+        Promise.resolve({
+          text: `Read: ${Buffer.from(data).toString()}`,
+          truncated: false,
+        })) as AttachmentExtractFn,
+    });
+    instances.add(instance);
+    return instance;
+  }
+
+  /**
+   * One long conversation with a file on every day and, on every third day, a
+   * reaction sent two days later; plus a message to oneself whose sent and
+   * received copies are joined to the same file.
+   */
+  function seedHistory(): void {
+    insertHandle(testDb, 1, PEER);
+    insertHandle(testDb, 9, SELF);
+    insertChat(testDb, 1, PEER, { style: 45, handleIds: [1] });
+    insertChat(testDb, 9, SELF, { style: 45, handleIds: [9] });
+    let rowId = 0;
+    let attId = 0;
+    const seed = testDb.transaction(() => {
+      for (let i = 0; i < DAYS; i++) {
+        const messageRowId = ++rowId;
+        insertMessage(testDb, messageRowId, 1, {
+          text: `Day ${i} plans`,
+          handleId: 1,
+          date: dateToImessageNs(dayDate(i)),
+          hasAttachments: true,
+          guid: `day-${i}`,
+        });
+        const path = join(filesDir, `note-${i}.txt`);
+        writeFileSync(path, `note ${i}`);
+        insertAttachment(testDb, ++attId, messageRowId, {
+          filename: path,
+          mimeType: "text/plain",
+          transferName: `note-${i}.txt`,
+          totalBytes: readFileSync(path).length,
+        });
+        if (i % 3 === 0) {
+          insertMessage(testDb, ++rowId, 1, {
+            isFromMe: true,
+            date: dateToImessageNs(new Date(dayDate(i).getTime() + 2 * 86_400_000)),
+            associatedMessageGuid: `p:0/day-${i}`,
+            associatedMessageType: 2000,
+            guid: `reaction-${i}`,
+          });
+        }
+      }
+      const selfPath = join(filesDir, "self.md");
+      writeFileSync(selfPath, "# reminders");
+      const sentAt = dateToImessageNs(new Date(`${SELF_DAY}T10:00:00Z`));
+      const sent = ++rowId;
+      insertMessage(testDb, sent, 9, {
+        text: "Notes for later",
+        isFromMe: true,
+        date: sentAt,
+        hasAttachments: true,
+        guid: "self-sent",
+      });
+      const received = ++rowId;
+      insertMessage(testDb, received, 9, {
+        text: "Notes for later",
+        handleId: 9,
+        date: sentAt + 2_000_000_000,
+        hasAttachments: true,
+        guid: "self-received",
+      });
+      insertAttachment(testDb, ++attId, sent, {
+        filename: selfPath,
+        mimeType: "text/markdown",
+        transferName: "self.md",
+        totalBytes: readFileSync(selfPath).length,
+      });
+      testDb
+        .prepare("INSERT INTO message_attachment_join (message_id, attachment_id) VALUES (?, ?)")
+        .run(received, attId);
+    });
+    seed();
+  }
+
+  /** Every attachment file rewritten in place, as a re-download leaves it. */
+  function touchEveryFile(): void {
+    const later = new Date(Date.now() + 60_000);
+    for (let i = 0; i < DAYS; i++) utimesSync(join(filesDir, `note-${i}.txt`), later, later);
+    utimesSync(join(filesDir, "self.md"), later, later);
+  }
+
+  /** What the gateway's page contract demands: no id carried twice. */
+  function expectOneDocumentPerId(documents: ReadonlyArray<DocumentInput>): void {
+    const ids = documents.map((d) => d.externalId);
+    expect(ids.length).toBe(new Set(ids).size);
+  }
+
+  function parents(documents: ReadonlyArray<DocumentInput>): DocumentInput[] {
+    return documents.filter((d) => d.metadata.documentType === "conversation");
+  }
+
+  /**
+   * Pages until the cycle is complete, then runs until one renders nothing, as
+   * the sync engine and the scheduler's ticks would. `latest` is what the
+   * gateway ends up holding: the document written last for each id.
+   */
+  async function syncUntilQuiet(source: AppleIMessageSource, cursor: SyncCursor | null) {
+    const runs: DocumentInput[][] = [];
+    const latest = new Map<string, DocumentInput>();
+    let current = cursor;
+    for (let call = 0; call < 20; call++) {
+      const result = await source.sync(current);
+      expectOneDocumentPerId(result.documents);
+      current = result.cursor;
+      if (!result.hasMore && result.documents.length === 0) {
+        expect(result.presentExternalIds).toBeUndefined();
+        return { runs, latest, cursor: result.cursor };
+      }
+      runs.push(result.documents);
+      for (const doc of result.documents) latest.set(doc.externalId, doc);
+    }
+    throw new Error("sync did not settle in 20 calls");
+  }
+
+  function byId(docs: Iterable<DocumentInput>): DocumentInput[] {
+    return [...docs].sort((a, b) => a.externalId.localeCompare(b.externalId));
+  }
+
+  function signatures(cursor: SyncCursor): Map<string, string> {
+    return dayRecords(cursor);
+  }
+
+  function dayKey(i: number): string {
+    return `${PEER}:${dayDate(i).toISOString().slice(0, 10)}`;
+  }
+
+  beforeEach(async () => {
+    tmpDir = mkdtempSync(join(tmpdir(), "apple-imessage-rebuild-"));
+    filesDir = join(tmpDir, "Attachments");
+    mkdirSync(filesDir);
+    const dbPath = join(tmpDir, "chat.db");
+    testDb = createTestDb(dbPath);
+    seedHistory();
+    provider = new AppleProvider({
+      notesDbPath: join(tmpDir, "nonexistent.sqlite"),
+      remindersDirPath: join(tmpDir, "nonexistent-dir"),
+      imessageDbPath: dbPath,
+      contactsDirPath: join(tmpDir, "nonexistent-address-book"),
+      accountId: "test@example.com",
+    });
+    await provider.initialize();
+    await provider.authenticate();
+  });
+
+  afterEach(async () => {
+    for (const instance of instances) instance.dispose();
+    instances.clear();
+    testDb.close();
+    await provider.disconnect();
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  test("a first sync over several pages renders each day once, then stays quiet", async () => {
+    const { runs, latest, cursor } = await syncUntilQuiet(newSource(), null);
+    // Two pages carry the messages. A day whose messages fall on both pages
+    // renders on each; no day renders again once the pages are done.
+    expect(runs).toHaveLength(2);
+    const rendered = runs.flatMap((docs) => parents(docs).map((d) => d.externalId));
+    const secondPage = new Set(parents(runs[1]).map((d) => d.externalId));
+    const onBothPages = new Set(
+      parents(runs[0])
+        .map((d) => d.externalId)
+        .filter((id) => secondPage.has(id)),
+    );
+    expect(rendered.length - onBothPages.size).toBe(ALL_DAYS);
+    expect(onBothPages.size).toBeLessThanOrEqual(2);
+    expect(parents([...latest.values()])).toHaveLength(ALL_DAYS);
+    expect(signatures(cursor).size).toBe(ALL_DAYS);
+
+    // A restarted collector — or an upgraded one — finds nothing to do.
+    const after = await newSource().sync(cursor);
+    expect(after.documents).toEqual([]);
+    expect(after.presentExternalIds).toBeUndefined();
+    expect(after.cursor).toEqual(cursor);
+  }, 120_000);
+
+  test("every file changing at once re-renders bounded shares, newest first, and ends where a fresh sync does", async () => {
+    const settled = await syncUntilQuiet(newSource(), null);
+    touchEveryFile();
+
+    const { runs, latest, cursor } = await syncUntilQuiet(newSource(), settled.cursor);
+
+    // Three runs of at most one share each, every day rendered exactly once.
+    expect(runs.map((docs) => parents(docs).length)).toEqual([SHARE, SHARE, ALL_DAYS - 2 * SHARE]);
+    const rendered = runs.flatMap((docs) => parents(docs).map((d) => d.externalId));
+    expect(new Set(rendered).size).toBe(ALL_DAYS);
+    // The first run takes the newest days.
+    const firstRun = parents(runs[0])
+      .map((d) => d.externalId.slice(-10))
+      .sort();
+    const all = rendered.map((id) => id.slice(-10)).sort();
+    expect(firstRun).toEqual(all.slice(ALL_DAYS - SHARE));
+
+    // What the gateway holds afterwards is what a fresh sync of the same
+    // history writes, reactions from later days and the shared file included.
+    const fresh = await syncUntilQuiet(newSource(), null);
+    const held = new Map([...settled.latest, ...latest]);
+    expect(byId(held.values())).toEqual(byId(fresh.latest.values()));
+    expect(signatures(cursor)).toEqual(signatures(fresh.cursor));
+    expect(held.get(dayKey(0))?.content).toContain("Loved");
+    const selfChildren = [...held.values()].filter(
+      (d) => d.metadata.documentType === "attachment" && d.title === "self.md",
+    );
+    expect(selfChildren).toHaveLength(1);
+  }, 180_000);
+
+  test("a cursor without day signatures renders every day once across bounded runs", async () => {
+    const settled = await syncUntilQuiet(newSource(), null);
+    const { dayIndex: _dayIndex, ...stripped } = settled.cursor as AppleIMessageSyncCursor;
+
+    const { runs, cursor } = await syncUntilQuiet(newSource(), stripped);
+    expect(runs.map((docs) => parents(docs).length)).toEqual([SHARE, SHARE, ALL_DAYS - 2 * SHARE]);
+    const rendered = runs.flatMap((docs) => parents(docs).map((d) => d.externalId));
+    expect(new Set(rendered).size).toBe(ALL_DAYS);
+    expect(signatures(cursor)).toEqual(signatures(settled.cursor));
+  }, 180_000);
+
+  test("a run reads each conversation's reactions once, however many of its days it renders", async () => {
+    const settled = await syncUntilQuiet(newSource(), null);
+    touchEveryFile();
+
+    const source = newSource();
+    const fetchRows = vi.spyOn(
+      source as unknown as { fetchMessageRows: (...args: unknown[]) => unknown },
+      "fetchMessageRows",
+    );
+    const result = await source.sync(settled.cursor);
+    expect(parents(result.documents)).toHaveLength(SHARE);
+    const reactionReads = fetchRows.mock.calls.filter(([, where]) =>
+      String(where).includes("associated_message_type >= 2000"),
+    );
+    // The long conversation's days and the note-to-self day: two conversations.
+    expect(reactionReads).toHaveLength(2);
+
+    // The next run reads them afresh: a reaction added since is not missed.
+    insertMessage(testDb, 10_000, 1, {
+      isFromMe: true,
+      date: dateToImessageNs(new Date()),
+      associatedMessageGuid: `p:0/day-${DAYS - 1}`,
+      associatedMessageType: 2001,
+      guid: "late-reaction",
+    });
+    const next = await source.sync(result.cursor);
+    expect(next.documents.find((d) => d.externalId === dayKey(DAYS - 1))?.content).toContain(
+      "Liked",
+    );
+  }, 180_000);
+
+  test("a long rebuild gives the event loop a turn before every day it renders", async () => {
+    // Without attachment extraction no day reads a file, so nothing else in
+    // rendering a day waits on I/O.
+    const textOnly = () => {
+      const instance = new AppleIMessageSource(provider, {
+        sourceId: "apple-imessage:test@example.com",
+        providerId: "apple:test@example.com",
+      });
+      instances.add(instance);
+      return instance;
+    };
+    const settled = await syncUntilQuiet(textOnly(), null);
+    touchEveryFile();
+
+    const source = textOnly();
+    let turns = 0;
+    let running = true;
+    const tick = () => {
+      turns++;
+      if (running) setImmediate(tick);
+    };
+    setImmediate(tick);
+    const turnsAtEachDay: number[] = [];
+    type DayReader = { fetchRenderableRowsForDay: (...args: unknown[]) => unknown };
+    const readDay = (AppleIMessageSource.prototype as unknown as DayReader)
+      .fetchRenderableRowsForDay;
+    vi.spyOn(source as unknown as DayReader, "fetchRenderableRowsForDay").mockImplementation(
+      function (this: unknown, ...args: unknown[]) {
+        turnsAtEachDay.push(turns);
+        return readDay.apply(this, args);
+      },
+    );
+    try {
+      await source.sync(settled.cursor);
+    } finally {
+      running = false;
+    }
+    expect(turnsAtEachDay.length).toBeGreaterThanOrEqual(SHARE);
+    for (let i = 1; i < turnsAtEachDay.length; i++) {
+      expect(turnsAtEachDay[i]).toBeGreaterThan(turnsAtEachDay[i - 1]);
+    }
+  }, 120_000);
 });

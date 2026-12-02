@@ -16,7 +16,14 @@ import { authorizeInteractiveAccess } from "../access/test-utils.js";
 import { createDatabase } from "../db.js";
 import { createHostAgentGrantTables } from "./migration-223-host-agent-grants.js";
 import { allowHostAgentDenials } from "./migration-225-host-agent-denials.js";
-import { LATEST_SCHEMA_VERSION } from "./migrations.js";
+import {
+  KEYED_MIGRATIONS,
+  KEYED_SCHEMA_VERSION,
+  LATEST_SCHEMA_VERSION,
+  LEGACY_SCHEMA_HEAD,
+  MIGRATIONS,
+  runMigrations,
+} from "./migrations.js";
 import type { Db } from "./types.js";
 
 const LIVE = "00000000-0000-4000-8000-0000000000a1";
@@ -325,6 +332,159 @@ describe("migration 225 replayed over a pre-225 install", () => {
         .run(live);
     } finally {
       upgraded.close();
+    }
+  });
+});
+
+describe("migrations 223 to 225 replayed over their own work", () => {
+  let dir: string;
+  let dbPath: string;
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "omnesis-mig-223-225-"));
+    dbPath = join(dir, `omnesis-${randomUUID()}.db`);
+  });
+  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+  // A database another build already took through both steps under other
+  // numbers is rewound to before them and replays them: every binding, grant,
+  // denial and default comes back as it was, and no audit row is added.
+  it("leaves every binding, grant, denial and default as it was", () => {
+    const db = createDatabase(dbPath);
+    const level = createAccessLevel(db, {
+      name: "Fictional reader",
+      rules: [{ capability: "direct", sources: { mode: "all", sourceIds: [] } }],
+      actorTokenId: "portal-token",
+    });
+    if (!level.ok) throw new Error(level.error);
+    const connectionId = authorizeInteractiveAccess(db, {
+      selection: {
+        kind: "new-connection",
+        name: "Fictional agent host",
+        level: { kind: "existing", levelId: level.value.id, expectedLevelRevision: 1 },
+      },
+      resource: "https://omnesis.example.org/mcp",
+      scope: defaultAuthorizationScope(),
+    }).principalId;
+    const bound = setHostIdentityBinding(db, {
+      connectionId,
+      issuer: "https://agents.example.com",
+      audience: "https://omnesis.example.org/mcp",
+      actorTokenId: "portal-token",
+    });
+    if (!bound.ok) throw new Error(bound.error);
+    const plant = db.prepare(
+      `INSERT INTO access_host_agent_grants (id, principal_id, person, agent, level_id, created_at)
+       VALUES (?, ?, 'maya@example.com', ?, ?, 1)`,
+    );
+    plant.run("grant-reader", connectionId, "instance:agent-a", level.value.id);
+    plant.run("grant-denied", connectionId, "instance:agent-b", null);
+    plant.run("grant-default", connectionId, "*", level.value.id);
+    const snapshot = (target: typeof db) => ({
+      bindings: target.prepare("SELECT * FROM access_host_identity_bindings").all(),
+      grants: target.prepare("SELECT * FROM access_host_agent_grants ORDER BY id").all(),
+      audit: target.prepare("SELECT COUNT(*) AS n FROM access_audit_events").get(),
+    });
+    const before = snapshot(db);
+    db.exec("DELETE FROM schema_migrations WHERE version > 222; PRAGMA user_version = 222");
+    db.close();
+
+    const replayed = createDatabase(dbPath);
+    try {
+      expect(replayed.pragma("user_version", { simple: true })).toBe(LATEST_SCHEMA_VERSION);
+      expect(levelRequired(replayed)).toBe(0);
+      expect(snapshot(replayed)).toEqual(before);
+    } finally {
+      replayed.close();
+    }
+  });
+});
+
+describe("a database another build took through 225 with its own step at 224", () => {
+  let dir: string;
+  let dbPath: string;
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "omnesis-mig-225-other-"));
+    dbPath = join(dir, `omnesis-${randomUUID()}.db`);
+  });
+  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+  // That build recorded its own description at 224 and holds the same host
+  // tables, at numbered version 225, from before keyed migrations. It opens
+  // here without replaying anything, switches to keyed migrations, and the
+  // next migration this build appends still runs on it.
+  it("opens without replaying, keeps its host access, and runs the next migration", () => {
+    const db = createDatabase(dbPath);
+    const level = createAccessLevel(db, {
+      name: "Fictional reader",
+      rules: [{ capability: "direct", sources: { mode: "all", sourceIds: [] } }],
+      actorTokenId: "portal-token",
+    });
+    if (!level.ok) throw new Error(level.error);
+    const connectionId = authorizeInteractiveAccess(db, {
+      selection: {
+        kind: "new-connection",
+        name: "Fictional agent host",
+        level: { kind: "existing", levelId: level.value.id, expectedLevelRevision: 1 },
+      },
+      resource: "https://omnesis.example.org/mcp",
+      scope: defaultAuthorizationScope(),
+    }).principalId;
+    const bound = setHostIdentityBinding(db, {
+      connectionId,
+      issuer: "https://agents.example.com",
+      audience: "https://omnesis.example.org/mcp",
+      actorTokenId: "portal-token",
+    });
+    if (!bound.ok) throw new Error(bound.error);
+    db.prepare(
+      `INSERT INTO access_host_agent_grants (id, principal_id, person, agent, level_id, created_at)
+       VALUES ('grant-denied', ?, 'maya@example.com', 'instance:agent-b', NULL, 1)`,
+    ).run(connectionId);
+    db.prepare("UPDATE schema_migrations SET description = ? WHERE version = 224").run(
+      "a step of the other build's own",
+    );
+    // Back to the other build's numbered state: no keyed migrations yet.
+    db.exec("DROP TABLE applied_migrations");
+    db.exec("ALTER TABLE sync_state DROP COLUMN cursor_compat_keys");
+    db.exec("PRAGMA user_version = 225");
+    const before = db.prepare("SELECT * FROM access_host_agent_grants ORDER BY id").all();
+    const numberedRunsBefore = db.prepare("SELECT version FROM schema_migrations").all();
+    db.close();
+
+    const reopened = createDatabase(dbPath);
+    try {
+      expect(LEGACY_SCHEMA_HEAD).toBe(225);
+      expect(reopened.pragma("user_version", { simple: true })).toBe(KEYED_SCHEMA_VERSION);
+      expect(reopened.prepare("SELECT version FROM schema_migrations").all()).toEqual(
+        numberedRunsBefore,
+      );
+      expect(reopened.prepare("SELECT * FROM access_host_agent_grants ORDER BY id").all()).toEqual(
+        before,
+      );
+      expect(
+        reopened
+          .prepare<[], { key: string }>("SELECT key FROM applied_migrations ORDER BY key")
+          .all()
+          .map((row) => row.key),
+      ).toEqual(KEYED_MIGRATIONS.map((m) => m.key).sort());
+      const ran: string[] = [];
+      runMigrations(reopened, {
+        keyed: [
+          ...KEYED_MIGRATIONS,
+          {
+            key: "2099-01-01-the-next-migration",
+            description: "the next migration",
+            invalidatesSourceCursors: false,
+            up: () => void ran.push("next"),
+          },
+        ],
+      });
+      expect(ran).toEqual(["next"]);
+      expect(reopened.pragma("user_version", { simple: true })).toBe(KEYED_SCHEMA_VERSION);
+    } finally {
+      reopened.close();
     }
   });
 });

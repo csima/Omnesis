@@ -595,8 +595,6 @@ export class SearchPipeline {
     options: Parameters<SearchPipeline["search"]>[2],
   ): Promise<SearchResponse> {
     const signal = options?.signal;
-    // The wait for a model or index publication may have outlasted the caller.
-    signal?.throwIfAborted();
     const startMs = Date.now();
     // Capture the scheduler's inflight state at search start so we can
     // attribute a slow search to whatever writer / background work was

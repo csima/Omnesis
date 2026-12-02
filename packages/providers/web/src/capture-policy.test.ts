@@ -8,7 +8,6 @@ import {
   isWebCapturePolicy,
   judgeCaptureUrl,
   normalizeCaptureDomain,
-  pathHasSkippedSegment,
   pathIsSecretLink,
   pauseActive,
   pauseRemainingMs,
@@ -62,19 +61,22 @@ describe("pause", () => {
   });
 });
 
-describe("pathHasSkippedSegment", () => {
-  it("matches whole segments only, case-insensitively, after decoding", () => {
-    const segments = ["login", "checkout"];
-    expect(pathHasSkippedSegment("/account/Login", segments)).toBe(true);
-    expect(pathHasSkippedSegment("/shop/check%6fut/step-2", segments)).toBe(true);
-    expect(pathHasSkippedSegment("/blog/login-tips-for-admins", segments)).toBe(false);
-    expect(pathHasSkippedSegment("/", segments)).toBe(false);
-    expect(pathHasSkippedSegment("/login", [])).toBe(false);
+describe("skipped path segments", () => {
+  const at = (path: string) =>
+    judgeCaptureUrl(policy(), `https://shop.example.org${path}`, {
+      gatewayHost: "omnesis.example.net",
+      now: NOW,
+    }).allowed;
+  it("match whole segments only, case-insensitively, after decoding", () => {
+    expect(at("/account/Login")).toBe(false);
+    expect(at("/shop/check%6fut/step-2")).toBe(false);
+    expect(at("/blog/login-tips-for-admins")).toBe(true);
+    expect(at("/")).toBe(true);
   });
-  it("matches a segment with a file extension by its stem", () => {
-    expect(pathHasSkippedSegment("/members/login.php", ["login"])).toBe(true);
-    expect(pathHasSkippedSegment("/members/.login", ["login"])).toBe(false);
-    expect(pathHasSkippedSegment("/members/logins.html", ["login"])).toBe(false);
+  it("match a segment with a file extension by its stem", () => {
+    expect(at("/members/login.php")).toBe(false);
+    expect(at("/members/.login")).toBe(true);
+    expect(at("/members/logins.html")).toBe(true);
   });
 });
 
@@ -200,12 +202,10 @@ describe("judgeCaptureUrl", () => {
     expect(judgeCaptureUrl(policy(), "https://vault.bitwarden.com/", context).allowed).toBe(false);
     expect(judgeCaptureUrl(policy(), "https://notbitwarden.com/", context).allowed).toBe(true);
     for (const host of [
-      "workspace.slack.com",
       "outlook.cloud.microsoft",
       "teams.live.com",
       "vault.bitwarden.eu",
       "my.1password.eu",
-      "discordapp.com",
       "mail.google.com.",
     ]) {
       expect(judgeCaptureUrl(policy(), `https://${host}/x`, context), host).toEqual({
@@ -226,6 +226,12 @@ describe("judgeCaptureUrl", () => {
       "https://www.instagram.com/direct/inbox/",
       "https://www.reddit.com/message/inbox",
       "https://chat.reddit.com/room/abc",
+      "https://example-team.slack.com/archives/C0123456789",
+      "https://example-team.slack.com/messages/general",
+      "https://app.slack.com/client/T0123/C0456",
+      "https://discord.com/channels/123/456",
+      "https://discordapp.com/channels/@me",
+      "https://www.fastmail.com/mail/Inbox",
     ]) {
       expect(judgeCaptureUrl(policy(), url, context), url).toEqual({
         allowed: false,
@@ -239,26 +245,50 @@ describe("judgeCaptureUrl", () => {
       judgeCaptureUrl(policy(), "https://www.linkedin.com/messaging-tips", context).allowed,
     ).toBe(true);
   });
-  it("refuses an owned or excluded host written with a trailing dot", () => {
-    const p = policy({ excludedDomains: ["bank.example"], ownSites: ["agents.example.net"] });
-    expect(judgeCaptureUrl(p, "https://online.bank.example./x", context).allowed).toBe(false);
-    expect(judgeCaptureUrl(p, "https://agents.example.net./x", context)).toEqual({
-      allowed: false,
-      reason: "own-site",
-    });
+  it("captures the public help, blog and developer pages of mail and messaging companies", () => {
+    for (const url of [
+      "https://api.slack.com/methods/chat.postMessage",
+      "https://slack.com/blog/productivity/fictional-team-rituals",
+      "https://slack.com/help/articles/123-Fictional-guide",
+      "https://discord.com/developers/docs/intro",
+      "https://discord.com/blog/fictional-update",
+      "https://proton.me/blog/fictional-post",
+      "https://proton.me/support/fictional-question",
+      "https://www.fastmail.com/blog/fictional-post/",
+    ]) {
+      expect(judgeCaptureUrl(policy(), url, context), url).toEqual({ allowed: true });
+    }
   });
-  it("refuses the operator's own sites and their subdomains", () => {
-    const p = policy({ ownSites: ["agents.example.net", "apps.example.net"] });
-    expect(judgeCaptureUrl(p, "https://agents.example.net/browser", context)).toEqual({
+  it("still refuses an account's own credential pages on documentation and code hosts", () => {
+    for (const url of [
+      "https://github.com/settings/tokens",
+      "https://docs.example.com/settings/api-keys",
+      "https://github.com/example-org/dashboard/settings/secrets/actions",
+    ]) {
+      expect(judgeCaptureUrl(policy(), url, context).allowed, url).toBe(false);
+    }
+  });
+  it("reads a section-picking query value, never a search for a credential word", () => {
+    for (const url of [
+      "https://example.com/settings?tab=api-keys",
+      "https://example.com/console?section=security_credentials",
+    ]) {
+      expect(judgeCaptureUrl(policy(), url, context).allowed, url).toBe(false);
+    }
+    for (const url of [
+      "https://example.com/search?q=sso",
+      "https://example.com/articles?topic=oauth",
+      "https://docs.example.com/find?query=mfa",
+    ]) {
+      expect(judgeCaptureUrl(policy(), url, context), url).toEqual({ allowed: true });
+    }
+  });
+  it("refuses an excluded host written with a trailing dot", () => {
+    const p = policy({ excludedDomains: ["bank.example"] });
+    expect(judgeCaptureUrl(p, "https://online.bank.example./x", context)).toEqual({
       allowed: false,
-      reason: "own-site",
+      reason: "excluded-domain",
     });
-    expect(judgeCaptureUrl(p, "https://notes-app.apps.example.net/", context)).toEqual({
-      allowed: false,
-      reason: "own-site",
-    });
-    expect(judgeCaptureUrl(p, "https://example.net/", context).allowed).toBe(true);
-    expect(judgeCaptureUrl(policy(), "https://agents.example.net/", context).allowed).toBe(true);
   });
   it("refuses everything while paused, and nothing once the pause lapsed", () => {
     expect(
@@ -293,12 +323,28 @@ describe("isWebCapturePolicy", () => {
     expect(isWebCapturePolicy({ ...policy(), pause: { until: "soon" } })).toBe(false);
     expect(isWebCapturePolicy(null)).toBe(false);
   });
-  it("accepts a policy without own sites from an older gateway, and rejects a malformed list", () => {
-    expect(isWebCapturePolicy(policy({ ownSites: ["agents.example.net"] }))).toBe(true);
-    const older: Partial<WebCapturePolicy> = policy();
-    delete older.ownSites;
-    expect(isWebCapturePolicy(older)).toBe(true);
-    expect(isWebCapturePolicy({ ...policy(), ownSites: "agents.example.net" })).toBe(false);
+
+  it("accepts a policy with or without the screenshots block, and refuses a malformed one", () => {
+    expect(isWebCapturePolicy(policy({ screenshots: { enabled: true } }))).toBe(true);
+    expect(isWebCapturePolicy({ ...policy(), screenshots: { enabled: "yes" } })).toBe(false);
+    expect(isWebCapturePolicy({ ...policy(), screenshots: null })).toBe(false);
+    expect(isWebCapturePolicy(policy({ screenshots: { enabled: false, available: false } }))).toBe(
+      true,
+    );
+    expect(
+      isWebCapturePolicy({ ...policy(), screenshots: { enabled: true, available: true } }),
+    ).toBe(false);
+  });
+});
+
+describe("screenshotsEnabled", () => {
+  it("is on only when the policy says so, and off for a gateway that predates the setting", () => {
+    expect(screenshotsEnabled(policy({ screenshots: { enabled: true } }))).toBe(true);
+    expect(screenshotsEnabled(policy({ screenshots: { enabled: false } }))).toBe(false);
+    expect(screenshotsEnabled(policy())).toBe(false);
+    expect(screenshotsEnabled(policy({ screenshots: { enabled: true, available: false } }))).toBe(
+      false,
+    );
   });
 });
 
@@ -328,6 +374,12 @@ const ORDINARY_PAGES = [
   "https://stackoverflow.com/questions/12345678/how-to-hash-a-password-in-node",
   "https://stackoverflow.com/questions/12345678/jwt-token-expired-error",
   "https://www.reddit.com/r/selfhosted/comments/abc123/best_password_manager/",
+  "https://www.reddit.com/r/PersonalFinanceCanada/",
+  "https://cloud.example.com/docs/authentication/api-keys",
+  "https://auth.example.com/docs/authenticate/login/passwordless",
+  "https://developer.example.com/docs/guides/mfa/enroll-a-factor",
+  "https://github.com/example-org/dashboard/tree/main/modules/api",
+  "https://www.reddit.com/r/NoStupidQuestions/comments/abc123/fictional_question/",
   "https://example.com/products/keyboard-keys",
   "https://example.com/shop/keys",
   "https://example.com/register-office/locations",
@@ -418,7 +470,6 @@ const CREDENTIAL_PAGES = [
   "https://example.com/invitations/accept/AbCdEf0123456789XyZ",
   "https://example.com/confirm-email/AbCdEf0123456789XyZ",
   "https://example.com/email/verify/AbCdEf0123456789XyZ",
-  "https://example.com/r/AbCdEf0123456789XyZ",
 ];
 
 describe("the path corpus", () => {
@@ -428,30 +479,5 @@ describe("the path corpus", () => {
   });
   it.each(CREDENTIAL_PAGES)("refuses the credential page %s", (url) => {
     expect(judgeCaptureUrl(policy(), url, context).allowed).toBe(false);
-  });
-});
-
-describe("the screenshots block", () => {
-  it("accepts a policy with or without the screenshots block, and refuses a malformed one", () => {
-    expect(isWebCapturePolicy(policy({ screenshots: { enabled: true } }))).toBe(true);
-    expect(isWebCapturePolicy({ ...policy(), screenshots: { enabled: "yes" } })).toBe(false);
-    expect(isWebCapturePolicy({ ...policy(), screenshots: null })).toBe(false);
-    expect(isWebCapturePolicy(policy({ screenshots: { enabled: false, available: false } }))).toBe(
-      true,
-    );
-    expect(
-      isWebCapturePolicy({ ...policy(), screenshots: { enabled: true, available: true } }),
-    ).toBe(false);
-  });
-});
-
-describe("screenshotsEnabled", () => {
-  it("is on only when the policy says so, and off for a gateway that predates the setting", () => {
-    expect(screenshotsEnabled(policy({ screenshots: { enabled: true } }))).toBe(true);
-    expect(screenshotsEnabled(policy({ screenshots: { enabled: false } }))).toBe(false);
-    expect(screenshotsEnabled(policy())).toBe(false);
-    expect(screenshotsEnabled(policy({ screenshots: { enabled: true, available: false } }))).toBe(
-      false,
-    );
   });
 });

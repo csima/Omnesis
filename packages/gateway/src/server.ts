@@ -124,7 +124,6 @@ import { EventService } from "./http/services/EventService.js";
 import { DocumentService } from "./http/services/DocumentService.js";
 import { SourceDataRemovalService } from "./http/services/SourceDataRemovalService.js";
 import { AnalyticsSourceModeTransitionAdoption } from "./http/services/AnalyticsSourceModeTransitionAdoption.js";
-import { cascadeCognitiveStateThroughGate } from "./brain/cognitive-state-cascade.js";
 import { PersonService } from "./http/services/PersonService.js";
 import { AnalyticsService } from "./http/services/AnalyticsService.js";
 import { StatusCache } from "./http/services/StatusCache.js";
@@ -160,12 +159,12 @@ import {
   mountDocumentByIdRoute,
   mountSyncStateRoutes,
 } from "./http/routes/documents.js";
-import { mountMailRoutes } from "./http/routes/mail.js";
 import { mountDevAnnotationsRoutes } from "./http/routes/dev-annotations.js";
 import { mountWebCapturePolicyRoutes } from "./http/routes/web-capture-policy.js";
 import { WebCapturePolicyService } from "./sources/web/capture-policy.js";
 import { registerWebPreviewAdmission } from "./sources/web/preview-admission.js";
-import { DocumentPreviewService, deletePreviewsSafely } from "./previews/service.js";
+import { DocumentPreviewService } from "./previews/service.js";
+import { cascadeDeletedDocuments } from "./document-deletion-cascade.js";
 import { createDeclaredPreviewAdmission } from "./previews/declared-admission.js";
 import { mountDocumentPreviewRoutes } from "./http/routes/document-previews.js";
 import { getOwnedWebDomains } from "./owned-web-domains.js";
@@ -232,6 +231,7 @@ import type { StorageAccounting } from "./storage/accounting.js";
 import type { StoragePressureManager } from "./storage/pressure.js";
 import type { SemanticSearchStatus } from "@omnesis/source-sdk";
 import type { DiskUsageSnapshot } from "@omnesis/core/doctor";
+import type { SqlQueryRunner } from "./sql-query-runner.js";
 import type { TlsLifecyclePort } from "./http/routes/admin/internals.js";
 import type { AgentCertificateTrust } from "./tls-lifecycle/agent-trust.js";
 import type { DocumentPreviewStore } from "./previews/store.js";
@@ -285,6 +285,11 @@ export function createServer(
      * writer-queue cost.
      */
     ioGate?: IComputeScheduler;
+    /**
+     * The worker threads the operator's `POST /sql` runs on, under its time
+     * limit. Absent (tests), the query runs on the calling thread.
+     */
+    sqlQueryRunner?: Pick<SqlQueryRunner, "run">;
     /**
      * Read worker for the status cache's periodic refresh and for the replica
      * ledger reads of an analytics page. Absent, they read on the main handle.
@@ -560,6 +565,11 @@ export function createServer(
     probeBackend?: (
       key: string,
     ) => Promise<{ status: "ok" | "reachable" | "unreachable"; models: string[]; reason?: string }>;
+    /** A confidential backend's enclave verification evidence — used by the attestation routes. */
+    backendAttestation?: (
+      key: string,
+      opts?: { fresh?: boolean },
+    ) => Promise<import("@omnesis/core").ConfidentialAttestationReport | undefined>;
     /** Behaviorally verify one (backend, model, role) — used by the verify route. */
     verifyModel?: (
       key: string,
@@ -1022,31 +1032,28 @@ export function createServer(
     !!opts?.pushTransport,
     opts?.ingestYieldBatch,
   );
+  // Every delete path below hands its deleted ids to the one deleted-documents
+  // cascade (cognitive state, then previews), including storage trimming.
+  const previewStore = opts?.previewStore;
+  const cascadeDeleted = (documentIds: readonly string[]): Promise<void> =>
+    cascadeDeletedDocuments(db, w, previewStore, documentIds);
   // One removal service for every multi-store wipe: the document routes'
   // source/provider wipes and SourceService's stream removals on detach,
   // move and per-device resync.
-  // A document's preview goes wherever the document goes: every delete path
-  // below hands its deleted ids here beside the cognitive-state cascade.
-  const previewStore = opts?.previewStore;
-  const deletePreviewsFor = (documentIds: readonly string[]): Promise<void> =>
-    deletePreviewsSafely(previewStore, documentIds);
   const sourceDataRemoval = new SourceDataRemovalService({
     db,
     writeGate: w,
     indexWriteGate,
     analyticsDb: opts?.analyticsDb,
     sourceWriteEpochFence,
-    cascadeCognitionFor: async (documentIds) => {
-      await cascadeCognitiveStateThroughGate(db, w, documentIds);
-      await deletePreviewsFor(documentIds);
-    },
+    cascadeCognitionFor: cascadeDeleted,
   });
   // Bound once the capture policy service exists below; it needs this service to purge.
   const webCapturePolicyRef: { current?: WebCapturePolicyService } = {};
   const documentService = new DocumentService({
     db,
     writeGate: w,
-    onDocumentsDeleted: deletePreviewsFor,
+    previewStore,
     events: eventService,
     webCapturePolicy: () => webCapturePolicyRef.current?.ingestPolicy() ?? null,
     ingestYieldBatch: opts?.ingestYieldBatch,
@@ -1410,6 +1417,7 @@ export function createServer(
     enrollment: () => opts?.cloudRelayManagement?.accountPairingIdentity?.()?.enrollment,
     enrollmentMethod: (deviceId) =>
       getDevice(db, deviceId as DeviceId)?.enrollment?.method ?? undefined,
+    deviceName: (deviceId) => getDevice(db, deviceId as DeviceId)?.name,
   });
 
   // ── Closure helpers shared across route modules ─────────────────────
@@ -1531,7 +1539,7 @@ export function createServer(
   const sourceService = new SourceService({
     db,
     writeGate: w,
-    onDocumentsDeleted: deletePreviewsFor,
+    previewStore,
     statusCache,
     wsServer: opts?.wsServer,
     syncStatus: opts?.syncStatus,
@@ -1638,7 +1646,7 @@ export function createServer(
           deleteIndex: indexWriteGate
             ? (ids) => indexWriteGate.deleteChunksByDocuments(ids)
             : undefined,
-          cascadeCognition: (ids) => cascadeCognitiveStateThroughGate(db, w, ids),
+          cascadeCognition: cascadeDeleted,
           acknowledge: (id, part) => w.acknowledgeAbsenceCascade(id, part),
         });
       },
@@ -1721,6 +1729,7 @@ export function createServer(
       getSystemInfo: opts.getSystemInfo,
       getInferenceOverview: opts.getInferenceOverview,
       probeBackend: opts.probeBackend,
+      ...(opts.backendAttestation ? { backendAttestation: opts.backendAttestation } : {}),
       verifyModel: opts.verifyModel,
       getCodexStatus: opts.getCodexStatus,
       refreshCodexStatus: opts.refreshCodexStatus,
@@ -2064,7 +2073,9 @@ export function createServer(
         db,
         store: previewStore,
         gatePush: (sourceIds, auth) => sourceService.gatePush(sourceIds, auth),
+        cursorRowFor: (sourceId, auth) => sourceService.cursorRowFor(sourceId, auth),
         streamFor: (sourceId, auth) => sourceService.streamFor(sourceId, auth),
+        assertDiskSpace: () => documentService.assertDiskSpace(),
         declared: createDeclaredPreviewAdmission({ db, descriptors: collectorDescriptors }),
       })
     : undefined;
@@ -2079,18 +2090,14 @@ export function createServer(
     ...(previewService ? { previews: previewService } : {}),
   });
 
-  mountMailRoutes(app, { db });
-
   // The capture policy every paired browser enforces (shared pause, excluded
-  // domains, owned domains, the operator's own sites, privacy rules, pages
-  // deleted for good).
+  // domains, owned domains, privacy rules, pages deleted for good).
   const webCapturePolicy = new WebCapturePolicyService({
     db,
     writeGate: w,
     sourceService,
     documentService,
     ownedDomains: getOwnedWebDomains,
-    ownSites: () => (opts?.configStore?.get() ?? opts?.config)?.webCapture?.ownSites,
     screenshotsAvailable: () => previewService !== undefined,
     onChanged: () => statusCache.bump(),
   });
@@ -2396,6 +2403,8 @@ export function createServer(
       keepAudioDays: () => opts.configStore?.get().inference?.recordings?.keepAudioDays ?? 0,
       // Read on every pass too: turning it off deletes the enrolled voice.
       selfVoice: () => opts.configStore?.get().inference?.recordings?.selfVoice ?? "off",
+      // And so is this one: turning it off deletes every voice of others.
+      knownVoices: () => opts.configStore?.get().inference?.recordings?.knownVoices ?? "off",
       conversationGapMs: () =>
         (opts.configStore?.get().inference?.recordings?.conversationGapSeconds ??
           DEFAULT_CONVERSATION_GAP_SECONDS) * 1000,
@@ -2420,6 +2429,14 @@ export function createServer(
         recordings.selfVoiceSettingChanged(setting).catch((err: unknown) => {
           log.warn(
             `Deleting the owner's voice failed: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        });
+      }
+      const known = after.inference?.recordings?.knownVoices ?? "off";
+      if (before.inference?.recordings?.knownVoices !== after.inference?.recordings?.knownVoices) {
+        recordings.knownVoicesSettingChanged(known).catch((err: unknown) => {
+          log.warn(
+            `Deleting the known voices failed: ${err instanceof Error ? err.message : String(err)}`,
           );
         });
       }
@@ -2542,8 +2559,8 @@ export function createServer(
     db,
     analyticsService,
     sourceService,
-    // Read-worker gate — runs `/sql` off the main event loop.
-    ioGate: opts?.ioGate,
+    // `/sql` runs on worker threads of its own, under its time limit.
+    ...(opts?.sqlQueryRunner ? { sqlQueryRunner: opts.sqlQueryRunner } : {}),
     webCapturePolicy: () => webCapturePolicy.ingestPolicy(),
   });
 
