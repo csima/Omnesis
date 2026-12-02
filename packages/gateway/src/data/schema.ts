@@ -64,6 +64,7 @@ import { createSourceMemberConfigContractTable } from "./repositories/SourceMemb
 import { createReplicaDeletionClaimsTable } from "./repositories/ReplicaDeletionClaimRepository.js";
 import { createDeviceDoctorRunsTable } from "./repositories/DeviceDoctorRunRepository.js";
 import { createAppliedMigrationsTable } from "./keyed-migrations.js";
+import { createDocumentDeletionsTable } from "./document-deletions.js";
 import type Database from "better-sqlite3";
 
 type Db = Database.Database;
@@ -741,6 +742,7 @@ function runSchemaSetupInTxn(db: Db): void {
         ON documents(provider_id, source_id, stream_id, partition_key, id)
     `);
   }
+  createDocumentDeletionsTable(db);
   db.exec(`
     CREATE TABLE IF NOT EXISTS snapshot_absence_cascade_outbox (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
