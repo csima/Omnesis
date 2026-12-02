@@ -24,6 +24,7 @@
 
 import { createHash } from "node:crypto";
 import { KEYED_SCHEMA_VERSION } from "./schema-version.js";
+import { createDocumentDeletionsTable } from "./document-deletions.js";
 import type { Db } from "./types.js";
 
 export interface KeyedMigration {
@@ -118,6 +119,14 @@ export const KEYED_MIGRATIONS: readonly KeyedMigration[] = [
       if (!hasColumn(db, "sync_state", "cursor_compat_keys")) {
         db.exec("ALTER TABLE sync_state ADD COLUMN cursor_compat_keys TEXT NOT NULL DEFAULT ''");
       }
+    },
+  },
+  {
+    key: "2026-12-02-document-deletions",
+    description: "record each document a sync deletes, for readers that hear of it afterwards",
+    invalidatesSourceCursors: false,
+    up(db) {
+      createDocumentDeletionsTable(db);
     },
   },
 ];
