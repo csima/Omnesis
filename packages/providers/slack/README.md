@@ -171,7 +171,7 @@ UI parity. No method moves a read marker.
 
 ## Message facts
 
-Every `slack_messages` row states four facts so a filter over single messages
+Every `slack_messages` row states five facts so a filter over single messages
 needs no text matching or member lookup:
 
 - `from_self`: the account's own user posted it.
@@ -182,6 +182,8 @@ needs no text matching or member lookup:
   from another organisation that the member list does not carry is not
   recognised.
 - `conversation_kind`: `dm`, `group-dm`, `channel` or `private-channel`.
+- `replies_to_self`: someone else replied in a thread after the account's own
+  user posted in it, as its root or as an earlier reply.
 
 One function builds a row from a message, whether the message was just read
 from Slack or rebuilt from its stored `raw`, so a rewritten day whose messages

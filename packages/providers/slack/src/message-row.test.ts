@@ -3,7 +3,7 @@
 
 import { describe, it, expect } from "vitest";
 import { CHANNEL, IDENTITY } from "./fake-slack.js";
-import { botUserIds, messageRow } from "./message-row.js";
+import { botUserIds, messageRow, selfThreadStarts } from "./message-row.js";
 import { messagesSchema } from "./schemas.js";
 import { messageSchema, slackTs } from "./types.js";
 import type { Conversation, Message, SlackUser } from "./types.js";
@@ -27,6 +27,7 @@ const row = (message: Partial<Message>, conversation: Conversation = CHANNEL) =>
     IDENTITY,
     OWNER,
     bots,
+    new Map(),
   );
 const facts = (r: Record<string, unknown>) => ({
   from_self: r.from_self,
@@ -116,7 +117,36 @@ describe("Slack message rows", () => {
       IDENTITY,
       OWNER,
       bots,
+      new Map(),
     );
     expect(JSON.stringify(stored)).toBe(JSON.stringify(fresh));
+  });
+  it("marks a reply from someone else only after the owner posted in the thread", () => {
+    const at = (minute: number) =>
+      slackTs(Date.parse(`2026-05-19T10:${String(minute).padStart(2, "0")}:00Z`));
+    const root = at(0);
+    const thread = [
+      { ts: root, user: "UOTHER0", text: "Draft agenda" },
+      { ts: at(1), thread_ts: root, user: "UOTHER0", text: "Any additions?" },
+      { ts: at(2), thread_ts: root, user: "USELF00", text: "Add the budget item" },
+      { ts: at(3), thread_ts: root, user: "UOTHER0", text: "Added" },
+      { ts: at(4), user: "UOTHER0", text: "Unrelated message" },
+    ].map((m) => messageSchema.parse(m));
+    const starts = selfThreadStarts(thread, IDENTITY);
+    expect(
+      thread.map((m) => messageRow(m, CHANNEL, DAY, IDENTITY, OWNER, bots, starts).replies_to_self),
+    ).toEqual([false, false, false, true, false]);
+  });
+  it("marks a reply in a thread the owner started", () => {
+    const root = slackTs(Date.parse("2026-05-19T11:00:00Z"));
+    const reply = slackTs(Date.parse("2026-05-19T11:05:00Z"));
+    const thread = [
+      { ts: root, user: "USELF00", text: "Who can cover Friday?" },
+      { ts: reply, thread_ts: root, user: "UOTHER0", text: "I can" },
+    ].map((m) => messageSchema.parse(m));
+    const starts = selfThreadStarts(thread, IDENTITY);
+    expect(
+      thread.map((m) => messageRow(m, CHANNEL, DAY, IDENTITY, OWNER, bots, starts).replies_to_self),
+    ).toEqual([false, true]);
   });
 });

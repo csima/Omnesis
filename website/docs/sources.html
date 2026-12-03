@@ -477,14 +477,15 @@ WHERE contains(m.text, '&lt;@' || m.self_id || '&gt;')
    );</pre>
         </div>
         <p>
-          Every <code>slack_messages</code> row also states four facts about its message, so a
+          Every <code>slack_messages</code> row also states five facts about its message, so a
           filter over single messages needs no text matching: <code>from_self</code> (you posted
           it), <code>mentions_self</code> (the text mentions you by ID; <code>@here</code>,
           <code>@channel</code>, <code>@everyone</code> and user-group mentions do not count),
-          <code>automated</code> (a bot or app user, Slackbot, or no user posted it) and
+          <code>automated</code> (a bot or app user, Slackbot, or no user posted it),
           <code>conversation_kind</code> (<code>dm</code>, <code>group-dm</code>,
-          <code>channel</code> or <code>private-channel</code>). A row stored before its table had
-          these columns holds NULL in them until its conversation day next changes. Compare with
+          <code>channel</code> or <code>private-channel</code>) and <code>replies_to_self</code>
+          (someone else replied in a thread after you posted in it). A row stored before its table
+          had these columns holds NULL in them until its conversation day next changes. Compare with
           <code>= false</code> and <code>= true</code> so that such a row matches neither.
         </p>
         <h3 id="slack-session">Slack session (experimental)</h3>

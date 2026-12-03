@@ -53,6 +53,12 @@ export const messagesSchema: AnalyticsTableSchema = {
       ...col("conversation_kind", "VARCHAR", "Kind of conversation the message is in", true),
       allowedValues: ["dm", "group-dm", "channel", "private-channel"],
     },
+    col(
+      "replies_to_self",
+      "BOOLEAN",
+      "Whether someone else replied in a thread after the account's own user posted in it",
+      true,
+    ),
   ],
   primaryKey: ["source_account_id", "conversation_id", "day", "ts"],
   deleteKey: ["source_account_id", "conversation_id", "day"],

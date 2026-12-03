@@ -5,7 +5,7 @@ import { createLogger, computeContentHash } from "@omnesis/core";
 import { syncPage } from "@omnesis/source-sdk";
 import { SyncError } from "@omnesis/types";
 import { SlackClient, AUTH_REMEDIATION } from "./client.js";
-import { botUserIds, messageRow } from "./message-row.js";
+import { botUserIds, messageRow, selfThreadStarts } from "./message-row.js";
 import { normalizeDay } from "./normalizer.js";
 import { readPositions } from "./read-positions.js";
 import { schemasFor } from "./schemas.js";
@@ -421,6 +421,7 @@ export class SlackSource {
     const analytics: TableWrite[] = [];
     if (changed) {
       const bots = botUserIds(users);
+      const selfThreads = selfThreadStarts(messages, identity);
       analytics.push({
         tableName: "slack_messages",
         deletedKeys: [{ source_account_id: owner, conversation_id: c.id, day }],
@@ -428,7 +429,7 @@ export class SlackSource {
       if (messages.length)
         analytics.push({
           tableName: "slack_messages",
-          records: messages.map((m) => messageRow(m, c, day, identity, owner, bots)),
+          records: messages.map((m) => messageRow(m, c, day, identity, owner, bots, selfThreads)),
         });
       analytics.push({
         tableName: "slack_days",
