@@ -169,6 +169,28 @@ actual displayed DM unread counts and mention badges must be compared within
 one cycle during Mac acceptance; synthetic arithmetic alone does not establish
 UI parity. No method moves a read marker.
 
+## Message facts
+
+Every `slack_messages` row states four facts so a filter over single messages
+needs no text matching or member lookup:
+
+- `from_self`: the account's own user posted it.
+- `mentions_self`: the text mentions the account's own user by ID (`<@U…>`).
+  `@here`, `@channel`, `@everyone` and user-group mentions do not count.
+- `automated`: a bot or app user posted it (`is_bot` in the member list, or
+  the `bot_message` subtype), Slackbot did, or it has no user author. A bot
+  from another organisation that the member list does not carry is not
+  recognised.
+- `conversation_kind`: `dm`, `group-dm`, `channel` or `private-channel`.
+
+One function builds a row from a message, whether the message was just read
+from Slack or rebuilt from its stored `raw`, so a rewritten day whose messages
+did not change produces identical rows. The gateway adds the columns to an
+existing table in place. A row already there holds NULL in them until its day
+is next rewritten, which happens only when that day's messages change. Compare
+with `= false` and `= true`: a NULL then matches neither, where `IS NOT TRUE`
+would take an unknown row for a match.
+
 ## Policy and rollout
 
 This uses the user's own session; workspace policies still apply and some

@@ -5,6 +5,7 @@ import { createLogger, computeContentHash } from "@omnesis/core";
 import { syncPage } from "@omnesis/source-sdk";
 import { SyncError } from "@omnesis/types";
 import { SlackClient, AUTH_REMEDIATION } from "./client.js";
+import { botUserIds, messageRow } from "./message-row.js";
 import { normalizeDay, referencedUsers } from "./normalizer.js";
 import { readPositions } from "./read-positions.js";
 import { schemasFor } from "./schemas.js";
@@ -13,7 +14,6 @@ import {
   conversationSchema,
   DAY,
   messageSchema,
-  permalink,
   slackTs,
   tsMs,
   userSchema,
@@ -457,6 +457,7 @@ export class SlackSource {
     const changed = hashes[0]?.hash !== hash;
     const analytics: TableWrite[] = [];
     if (changed) {
+      const bots = botUserIds(this.people!.users);
       analytics.push({
         tableName: "slack_messages",
         deletedKeys: [{ source_account_id: owner, conversation_id: c.id, day }],
@@ -464,19 +465,7 @@ export class SlackSource {
       if (messages.length)
         analytics.push({
           tableName: "slack_messages",
-          records: messages.map((m) => ({
-            source_account_id: owner,
-            conversation_id: c.id,
-            day,
-            ts: m.ts,
-            thread_ts: m.thread_ts ?? m.ts,
-            user_id: m.user ?? null,
-            text: m.text,
-            raw: JSON.stringify(m),
-            posted_at: new Date(tsMs(m.ts)).toISOString(),
-            source_url: permalink(identity, c.id, m.ts, m.thread_ts),
-            self_id: identity.user_id,
-          })),
+          records: messages.map((m) => messageRow(m, c, day, identity, owner, bots)),
         });
       analytics.push({
         tableName: "slack_days",
