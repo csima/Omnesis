@@ -11,6 +11,21 @@ export function botUserIds(users: readonly SlackUser[]): ReadonlySet<string> {
   return new Set(users.filter((u) => u.is_bot).map((u) => u.id));
 }
 
+/** For each thread the account's own user posted in, the timestamp of their first message there. */
+export function selfThreadStarts(
+  messages: readonly Message[],
+  identity: Identity,
+): ReadonlyMap<string, string> {
+  const starts = new Map<string, string>();
+  for (const m of messages) {
+    if (m.user !== identity.user_id) continue;
+    const thread = m.thread_ts ?? m.ts;
+    const known = starts.get(thread);
+    if (known === undefined || m.ts < known) starts.set(thread, m.ts);
+  }
+  return starts;
+}
+
 /**
  * The one builder of a `slack_messages` row. A day read from Slack and a day
  * rebuilt from stored `raw` both pass through here, so a rewritten day whose
@@ -23,13 +38,16 @@ export function messageRow(
   identity: Identity,
   owner: string,
   bots: ReadonlySet<string>,
+  selfThreads: ReadonlyMap<string, string>,
 ): Record<string, unknown> {
+  const thread = m.thread_ts ?? m.ts;
+  const selfStart = selfThreads.get(thread);
   return {
     source_account_id: owner,
     conversation_id: conversation.id,
     day,
     ts: m.ts,
-    thread_ts: m.thread_ts ?? m.ts,
+    thread_ts: thread,
     user_id: m.user ?? null,
     text: m.text,
     raw: JSON.stringify(m),
@@ -40,5 +58,7 @@ export function messageRow(
     mentions_self: mentionedUserIds(m.text).includes(identity.user_id),
     automated: !m.user || m.subtype === "bot_message" || m.user === SLACKBOT_ID || bots.has(m.user),
     conversation_kind: conversationKind(conversation),
+    replies_to_self:
+      m.user !== identity.user_id && thread !== m.ts && selfStart !== undefined && selfStart < m.ts,
   };
 }
