@@ -7,6 +7,7 @@ import { grantState, readGrant, StoredTokens } from "./credentials.js";
 import { kondoIcon } from "./icons.js";
 import { LINKEDIN_LID_PLATFORM } from "./normalizer.js";
 import { authenticate, cleanupCredentials, discoverAccounts, isMemberAccount } from "./provider.js";
+import { kondoMessagesSchema } from "./schema.js";
 import { KondoSource } from "./source.js";
 import { decodeKondoCursor, kondoStateSpec } from "./state.js";
 import { DEFAULT_HISTORY_DAYS } from "./types.js";
@@ -14,7 +15,8 @@ import type { DocumentEventProfile } from "@omnesis/source-sdk";
 
 export { KondoClient, READ_ONLY_TOOLS } from "./client.js";
 export { KondoSource } from "./source.js";
-export { normalizeChat, messageId } from "./normalizer.js";
+export { normalizeChat, normalizeChatDays, messageId } from "./normalizer.js";
+export { KONDO_MESSAGES_TABLE, kondoMessagesSchema } from "./schema.js";
 export { kondoStateSpec } from "./state.js";
 export type { KondoCursor } from "./state.js";
 
@@ -170,6 +172,7 @@ export default defineProvider<KondoContext>({
       description:
         "LinkedIn direct messages through Kondo's read-only MCP server — each chat's day as one searchable conversation, archived chats included",
       unitName: "conversations",
+      primaryCount: "documents",
       icon: kondoIcon,
       defaultSyncInterval: "15m",
       config: settings,
@@ -177,11 +180,12 @@ export default defineProvider<KondoContext>({
       contentRetention: "best-effort",
       selfIdentity: { aliasPrefix: LINKEDIN_LID_PLATFORM, accountPattern: "^[0-9]+$" },
       documentEventProfile: kondoDocumentProfile,
+      analyticsSchemas: [kondoMessagesSchema],
       contract: {
         apiVersion: 2,
         outputRevision: 1,
         state: kondoStateSpec,
-        requires: ["state-envelope", "typed-config"],
+        requires: ["state-envelope", "multi-table-batch", "tuple-deletes", "typed-config"],
       },
       // A chat's URL opens the whole conversation, while a document is one day
       // of it; no pattern can recover the day, so none is declared rather than
@@ -201,7 +205,9 @@ export default defineProvider<KondoContext>({
         return {
           icon: kondoIcon,
           ...(label ? { label } : {}),
+          analyticsSchemas: source.analyticsSchemas,
           sync: (cursor, opts) => source.sync(decodeKondoCursor(cursor), opts),
+          syncStructured: (cursor, opts) => source.syncStructured(decodeKondoCursor(cursor), opts),
         };
       },
     },

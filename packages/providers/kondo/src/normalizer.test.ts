@@ -4,7 +4,7 @@
 import { describe, expect, test } from "vitest";
 import { ProviderId, SourceId } from "@omnesis/types";
 import { JAMIE, MAYA, OWNER, OWNER_URN, msg } from "./fake-kondo.js";
-import { linkedinHandle, messageId, normalizeChat } from "./normalizer.js";
+import { linkedinHandle, messageId, normalizeChat, normalizeChatDays } from "./normalizer.js";
 import { parseChat } from "./types.js";
 import type { NormalizeContext } from "./normalizer.js";
 
@@ -248,6 +248,97 @@ describe("parseChat", () => {
 
   test("rejects a chat without a thread key", () => {
     expect(parseChat({ profileUrn: OWNER_URN, messages: [] })).toBeNull();
+  });
+});
+
+describe("normalizeChatDays — message facts", () => {
+  test("each day carries its document and one fact per message it counts", () => {
+    const days = normalizeChatDays(chat(), ctx);
+    expect(days.map((d) => d.document)).toEqual(normalizeChat(chat(), ctx));
+    expect(days.map((d) => [d.threadKey, d.day, d.isGroup])).toEqual([
+      ["thread-a", "2026-03-08", false],
+      ["thread-a", "2026-03-09", false],
+    ]);
+    const [incoming, outgoing] = days[0].messages;
+    expect(incoming).toEqual({
+      messageId: messageId("thread-a", chat().messages[0]),
+      postedAt: "2026-03-08T09:15:00.000Z",
+      fromSelf: false,
+      sender: MAYA.profileUrn,
+    });
+    expect(outgoing).toEqual({
+      messageId: messageId("thread-a", chat().messages[1]),
+      postedAt: "2026-03-08T09:40:00.000Z",
+      fromSelf: true,
+      sender: null,
+    });
+  });
+
+  test("a message with no text is not counted and gets no fact", () => {
+    const [day] = normalizeChatDays(
+      chat({
+        messages: [
+          msg(MAYA, "2026-03-08T09:15:00.000Z", "Hello"),
+          msg(MAYA, "2026-03-08T09:20:00.000Z", "   "),
+        ],
+      }),
+      ctx,
+    );
+    expect(day.document.metadata.extra?.messageCount).toBe(1);
+    expect(day.messages.map((m) => m.postedAt)).toEqual(["2026-03-08T09:15:00.000Z"]);
+  });
+
+  test("a message Kondo did not mark is neither the owner's nor someone else's", () => {
+    const [day] = normalizeChatDays(
+      chat({
+        messages: [{ sender: "Maya Reeves", time: "2026-03-08T09:15:00.000Z", text: "Hello" }],
+      }),
+      ctx,
+    );
+    expect(day.messages).toEqual([
+      expect.objectContaining({ fromSelf: null, sender: MAYA.profileUrn }),
+    ]);
+  });
+
+  test("in a group each sender is the member Kondo listed under that name", () => {
+    const [day] = normalizeChatDays(
+      chat({
+        participants: [OWNER, MAYA, JAMIE],
+        messages: [
+          msg(JAMIE, "2026-03-08T10:00:00.000Z", "Kickoff notes"),
+          msg(MAYA, "2026-03-08T10:05:00.000Z", "Thanks"),
+          { sender: "David Lin", self: false, time: "2026-03-08T10:10:00.000Z", text: "Hi all" },
+        ],
+      }),
+      ctx,
+    );
+    expect(day.isGroup).toBe(true);
+    expect(day.messages.map((m) => m.sender)).toEqual([JAMIE.profileUrn, MAYA.profileUrn, null]);
+  });
+
+  test("a name two members share identifies neither", () => {
+    const [day] = normalizeChatDays(
+      chat({
+        participants: [OWNER, MAYA, { ...MAYA, profileUrn: "100000008", profileUrl: null }],
+        messages: [msg(MAYA, "2026-03-08T10:00:00.000Z", "checking in on the budget review")],
+      }),
+      ctx,
+    );
+    expect(day.messages[0]).toMatchObject({ fromSelf: false, sender: null });
+  });
+
+  test("the one other person in a chat is the sender whatever the message is signed with", () => {
+    const unnamed = { fullName: "LinkedIn Member", profileUrn: "100000009" };
+    const signed = (self: boolean | undefined) =>
+      normalizeChatDays(
+        chat({
+          participants: [OWNER, unnamed],
+          messages: [{ self, time: "2026-03-08T10:00:00.000Z", text: "Hello" }],
+        }),
+        ctx,
+      )[0].messages[0];
+    expect(signed(false)).toMatchObject({ fromSelf: false, sender: "100000009" });
+    expect(signed(undefined)).toMatchObject({ fromSelf: null, sender: null });
   });
 });
 

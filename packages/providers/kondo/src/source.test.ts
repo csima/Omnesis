@@ -2,11 +2,13 @@
 // Copyright (c) 2026 Caleb Sima
 
 import { describe, expect, test } from "vitest";
+import { tableWrites } from "@omnesis/source-sdk";
 import { expectUnchangedUpstreamIsNoOp } from "@omnesis/source-sdk/testing";
 import { ProviderId, SourceId, SyncError } from "@omnesis/types";
 import { KondoClient, TAB_REMEDIATION } from "./client.js";
 import { MemoryTokens } from "./credentials.js";
 import { DAVID, FakeKondo, ISSUER, JAMIE, MAYA, OWNER, OWNER_URN, msg } from "./fake-kondo.js";
+import { kondoMessagesSchema } from "./schema.js";
 import { KondoSource } from "./source.js";
 import type { DocumentInput } from "@omnesis/types";
 import type { KondoCursor } from "./state.js";
@@ -342,5 +344,170 @@ describe("KondoSource — errors", () => {
     expect(docs.map((d) => d.externalId)).not.toContain("t-jamie:2026-03-07");
     expect(docs).toHaveLength(4);
     expect(src).toBeDefined();
+  });
+});
+
+type Row = Record<string, unknown>;
+
+/**
+ * Drive one whole cycle the way the engine drives a source that writes rows,
+ * holding every page to the shape the table depends on: a page that writes no
+ * day writes nothing, and one that does deletes those days and then writes
+ * their rows.
+ */
+async function rowCycle(
+  src: KondoSource,
+  cursor: KondoCursor | null,
+): Promise<{ docs: DocumentInput[]; rows: Row[]; cursor: KondoCursor }> {
+  const docs: DocumentInput[] = [];
+  const rows: Row[] = [];
+  let next = cursor;
+  for (let calls = 1; calls <= 200; calls++) {
+    const page = await src.syncStructured(next);
+    const written = page.documents ?? [];
+    const writes = tableWrites(page.analytics);
+    if (written.length === 0) {
+      expect(writes, "a page with no chat-day wrote rows").toEqual([]);
+    } else {
+      expect(writes.map((w) => w.tableName)).toEqual(["kondo_messages", "kondo_messages"]);
+      const [deletion, records] = writes;
+      expect(deletion.records).toBeUndefined();
+      expect(records.deletedKeys).toBeUndefined();
+      expect(
+        deletion.deletedKeys!.map((k) => `${String(k.thread_key)}:${String(k.day)}`).sort(),
+      ).toEqual(written.map((d) => d.externalId).sort());
+      for (const key of deletion.deletedKeys!) {
+        expect(Object.keys(key).sort()).toEqual([...kondoMessagesSchema.deleteKey!].sort());
+        expect(key.source_account_id).toBe(OWNER_URN);
+      }
+      rows.push(...records.records!);
+    }
+    docs.push(...written);
+    next = page.cursor;
+    if (!page.hasMore) return { docs, rows, cursor: next };
+  }
+  throw new Error("cycle did not finish");
+}
+
+const rowsOf = (rows: Row[], threadKey: string, day?: string): Row[] =>
+  rows.filter((r) => r.thread_key === threadKey && (day === undefined || r.day === day));
+
+describe("KondoSource — message rows", () => {
+  test("a message from someone else, one from the owner and one in a group chat each get a row", async () => {
+    const { rows } = await rowCycle(source(populated()), null);
+    expect(rowsOf(rows, "t-maya", "2026-03-08")).toEqual([
+      {
+        source_account_id: OWNER_URN,
+        message_id: expect.stringMatching(/^[0-9a-f]{24}$/),
+        thread_key: "t-maya",
+        day: "2026-03-08",
+        posted_at: "2026-03-08T09:00:00.000Z",
+        from_self: false,
+        conversation_kind: "dm",
+        sender: MAYA.profileUrn,
+      },
+      {
+        source_account_id: OWNER_URN,
+        message_id: expect.stringMatching(/^[0-9a-f]{24}$/),
+        thread_key: "t-maya",
+        day: "2026-03-08",
+        posted_at: "2026-03-08T09:30:00.000Z",
+        from_self: true,
+        conversation_kind: "dm",
+        sender: null,
+      },
+    ]);
+    expect(rowsOf(rows, "t-group")).toEqual([
+      expect.objectContaining({
+        day: "2026-03-06",
+        posted_at: "2026-03-06T08:00:00.000Z",
+        from_self: false,
+        conversation_kind: "group-dm",
+        sender: DAVID.profileUrn,
+      }),
+    ]);
+  });
+
+  test("a row holds the declared columns and nothing a person wrote or is called", async () => {
+    const { rows } = await rowCycle(source(populated()), null);
+    const columns = kondoMessagesSchema.columns.map((c) => c.name).sort();
+    for (const row of rows) expect(Object.keys(row).sort()).toEqual(columns);
+    expect(new Set(rows.map((r) => r.message_id)).size).toBe(rows.length);
+    const written = JSON.stringify(rows);
+    for (const words of [
+      OWNER.fullName,
+      MAYA.fullName,
+      JAMIE.fullName,
+      DAVID.fullName,
+      "quick question",
+      "Happy to help",
+      "Marathon",
+      "Studio Northstar",
+    ]) {
+      expect(written, words).not.toContain(words);
+    }
+  });
+
+  test("every written day has as many rows as its document counts messages", async () => {
+    const { docs, rows } = await rowCycle(source(populated()), null);
+    expect(docs).toHaveLength(5);
+    for (const doc of docs) {
+      const extra = doc.metadata.extra!;
+      const dayRows = rowsOf(rows, String(extra.threadKey), String(extra.date));
+      expect(dayRows, doc.externalId).toHaveLength(Number(extra.messageCount));
+      expect(dayRows.filter((r) => r.from_self === true)).toHaveLength(
+        Number(extra.selfMessageCount),
+      );
+    }
+    expect(rows).toHaveLength(6);
+    expect(rowsOf(rows, "t-ancient")).toEqual([]);
+  });
+
+  test("a day rendered again writes the rows it wrote before, and one more for the new message", async () => {
+    const fake = populated();
+    const src = source(fake);
+    const first = await rowCycle(src, null);
+    const before = rowsOf(first.rows, "t-maya", "2026-03-09");
+    expect(before).toHaveLength(1);
+
+    fake.post("t-maya", msg("self", "2026-03-09T18:00:00.000Z", "You're welcome"));
+    const second = await rowCycle(src, first.cursor);
+    expect(second.docs.map((d) => d.externalId)).toEqual(["t-maya:2026-03-09"]);
+    expect(second.rows).toHaveLength(2);
+    expect(JSON.stringify(second.rows[0])).toBe(JSON.stringify(before[0]));
+    expect(second.rows[1]).toMatchObject({
+      posted_at: "2026-03-09T18:00:00.000Z",
+      from_self: true,
+      sender: null,
+    });
+  });
+
+  test("a resync writes byte-identical rows", async () => {
+    const fake = populated();
+    const first = await rowCycle(source(fake), null);
+    const again = await rowCycle(source(fake), null);
+    expect(first.rows.length).toBeGreaterThan(0);
+    expect(JSON.stringify(again.rows)).toBe(JSON.stringify(first.rows));
+  });
+
+  test("a day before the data cutoff gets neither a document nor rows", async () => {
+    const { docs, rows } = await rowCycle(
+      source(populated(), { dataCutoff: "2026-03-08T00:00:00.000Z" }),
+      null,
+    );
+    expect(docs.map((d) => d.externalId).sort()).toEqual([
+      "t-maya:2026-03-08",
+      "t-maya:2026-03-09",
+    ]);
+    expect(
+      [...new Set(rows.map((r) => `${String(r.thread_key)}:${String(r.day)}`))].sort(),
+    ).toEqual(["t-maya:2026-03-08", "t-maya:2026-03-09"]);
+  });
+
+  test("the document path and the row path read the same pages", async () => {
+    const viaDocuments = await cycle(source(populated()), null);
+    const viaRows = await rowCycle(source(populated()), null);
+    expect(viaRows.docs).toEqual(viaDocuments.docs);
+    expect(viaRows.cursor).toEqual(viaDocuments.cursor);
   });
 });

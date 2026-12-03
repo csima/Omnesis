@@ -66,6 +66,24 @@ const ontology = Ontology.parse({
       primaryKey: ["source_account_id", "conversation_id", "day", "ts"],
       semanticTimeColumn: "posted_at",
     },
+    {
+      tableName: "kondo_messages",
+      displayName: "Kondo messages",
+      description: "One row per LinkedIn message read through Kondo",
+      sourceId: "kondo",
+      columns: [
+        { name: "source_account_id", type: "VARCHAR" },
+        { name: "message_id", type: "VARCHAR" },
+        { name: "thread_key", type: "VARCHAR" },
+        { name: "day", type: "VARCHAR" },
+        { name: "posted_at", type: "TIMESTAMPTZ" },
+        { name: "from_self", type: "BOOLEAN", nullable: true },
+        { name: "conversation_kind", type: "VARCHAR", allowedValues: ["dm", "group-dm"] },
+        { name: "sender", type: "VARCHAR", nullable: true },
+      ],
+      primaryKey: ["source_account_id", "message_id"],
+      semanticTimeColumn: "posted_at",
+    },
   ],
   people: [],
 });
@@ -164,8 +182,11 @@ const DIRECT = { conversation_id: "DEXAMPLE", conversation_kind: "dm", text: "Lu
 const emptyFixtures = mkdtempSync(join(tmpdir(), "omnesis-watch-message-facts-"));
 afterAll(() => rmSync(emptyFixtures, { recursive: true, force: true }));
 
-async function run(journal: JournalEvent[]): Promise<WatchTrace> {
-  const result = validateWatch(DEFINITION, ontology);
+async function run(
+  journal: JournalEvent[],
+  definition: { watch: unknown } = DEFINITION,
+): Promise<WatchTrace> {
+  const result = validateWatch(definition, ontology);
   expect(
     result.valid,
     `the definition must be one an owner could save: ${result.diagnostics.map((d) => `${d.code} ${d.message}`).join("; ")}`,
@@ -176,7 +197,7 @@ async function run(journal: JournalEvent[]): Promise<WatchTrace> {
   const store = await AnalyticsDatabase.materialize(ontology, emptyFixtures, "projections");
   try {
     return await new WatchEngine({
-      watch: watchDslSchema.parse(DEFINITION).watch,
+      watch: watchDslSchema.parse(definition).watch,
       ontology,
       journal,
       analytics: { query: (sql, values) => store.query(sql, values) },
@@ -274,5 +295,152 @@ describe("a watch on the messages meant for the owner", () => {
     ]);
     expect(texts(trace)).toEqual([DIRECT.text]);
     expect(trace.firings[0]?.payload.posted_at).toBe(minute(3));
+  });
+});
+
+/**
+ * A source whose rows carry no text at all: LinkedIn messages read through
+ * Kondo. The row says who sent the message and in what chat, which is enough
+ * to decide; the words stay in the chat's day document.
+ */
+const LINKEDIN_DEFINITION = {
+  watch: {
+    name: "linkedin-message-for-me",
+    firing_policy: "stays_active",
+    nodes: [
+      {
+        id: "message",
+        type: "source.analytics_row",
+        table: "kondo_messages",
+        op: ["inserted"],
+        predicate: "from_self = false AND posted_at >= TIMESTAMPTZ '2026-12-01T00:00:00Z'",
+        backfill: "ignore",
+        output_map: {
+          message_id: "$e.row.message_id",
+          thread_key: "$e.row.thread_key",
+          day: "$e.row.day",
+          sender: "$e.row.sender",
+          conversation_kind: "$e.row.conversation_kind",
+          posted_at: "$e.row.posted_at",
+        },
+      },
+    ],
+    sink: {
+      input: "message",
+      output_map: {
+        message_id: "$n.message.message_id",
+        thread_key: "$n.message.thread_key",
+        day: "$n.message.day",
+        sender: "$n.message.sender",
+        conversation_kind: "$n.message.conversation_kind",
+        posted_at: "$n.message.posted_at",
+      },
+    },
+  },
+};
+
+/** A LinkedIn message row reaching the journal. Defaults to one from the other person in a chat. */
+function linkedinMessage(seq: number, arrival: Arrival = {}): JournalEvent {
+  const postedAt = arrival.postedAt ?? minute(seq);
+  const pk = {
+    source_account_id: "100000001",
+    message_id: String(arrival.row?.message_id ?? seq.toString(16).padStart(24, "0")),
+  };
+  return {
+    seq,
+    kind: "analytics.row",
+    occurredAt: postedAt,
+    observedAt: minute(seq),
+    payload: {
+      op: arrival.op ?? "inserted",
+      table: "kondo_messages",
+      sourceId: "kondo:100000001",
+      pk,
+      row: {
+        thread_key: "thread-example",
+        day: postedAt.slice(0, 10),
+        posted_at: postedAt,
+        from_self: false,
+        conversation_kind: "dm",
+        sender: "100000002",
+        ...arrival.row,
+        ...pk,
+      },
+      ...(arrival.backfill === undefined ? {} : { backfill: arrival.backfill }),
+    },
+  };
+}
+
+const ids = (trace: WatchTrace): unknown[] => trace.firings.map((f) => f.payload.message_id);
+
+describe("a watch on each LinkedIn message someone else sent", () => {
+  const runLinkedin = (journal: JournalEvent[]) => run(journal, LINKEDIN_DEFINITION);
+
+  it("fires once per message, in a chat with one person or with several", async () => {
+    const trace = await runLinkedin([
+      linkedinMessage(1),
+      linkedinMessage(2, {
+        row: { thread_key: "thread-group", conversation_kind: "group-dm", sender: "100000003" },
+      }),
+    ]);
+    expect(trace.firings.map((f) => f.payload)).toEqual([
+      {
+        message_id: "000000000000000000000001",
+        thread_key: "thread-example",
+        day: "2026-12-03",
+        sender: "100000002",
+        conversation_kind: "dm",
+        posted_at: minute(1),
+      },
+      {
+        message_id: "000000000000000000000002",
+        thread_key: "thread-group",
+        day: "2026-12-03",
+        sender: "100000003",
+        conversation_kind: "group-dm",
+        posted_at: minute(2),
+      },
+    ]);
+  });
+
+  it("does not fire for the owner's own message", async () => {
+    const trace = await runLinkedin([
+      linkedinMessage(1, { row: { from_self: true, sender: null } }),
+    ]);
+    expect(trace.firings).toHaveLength(0);
+  });
+
+  it("does not fire for a message Kondo did not say who sent", async () => {
+    // NULL is not `false`: a message the source could not attribute is not
+    // read as someone else's.
+    const trace = await runLinkedin([
+      linkedinMessage(1, { row: { from_self: null, sender: null } }),
+    ]);
+    expect(trace.firings, "an unattributed message was read as a match").toHaveLength(0);
+  });
+
+  it("does not fire again when a day is written again", async () => {
+    // A chat-day's rows are deleted and rewritten with the day. An unchanged
+    // row never reaches the journal again; one that did change arrives as an
+    // update, which this watch does not subscribe to.
+    const trace = await runLinkedin([
+      linkedinMessage(1),
+      linkedinMessage(2, {
+        op: "updated",
+        postedAt: minute(1),
+        row: { message_id: "000000000000000000000001", conversation_kind: "group-dm" },
+      }),
+      linkedinMessage(3),
+    ]);
+    expect(ids(trace)).toEqual(["000000000000000000000001", "000000000000000000000003"]);
+  });
+
+  it("does not fire for a row a first sync replayed, or for an old message seen for the first time", async () => {
+    const trace = await runLinkedin([
+      linkedinMessage(1, { backfill: true }),
+      linkedinMessage(2, { postedAt: "2026-11-30T23:59:59.000Z" }),
+      linkedinMessage(3),
+    ]);
+    expect(ids(trace)).toEqual(["000000000000000000000003"]);
   });
 });

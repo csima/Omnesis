@@ -613,6 +613,15 @@ WHERE contains(m.text, '&lt;@' || m.self_id || '&gt;')
             the documents' tags.
           </li>
           <li>
+            <strong>Message rows.</strong> Beside the day documents, the
+            <code>kondo_messages</code> table holds one row per message with facts and ids only: its
+            chat's <code>thread_key</code> and <code>day</code>, <code>posted_at</code>,
+            <code>from_self</code>, <code>conversation_kind</code> (<code>dm</code> or
+            <code>group-dm</code>) and the <code>sender</code>'s LinkedIn member id, never the text
+            or a name. <code>from_self</code> is NULL for a message Kondo did not attribute, so
+            compare with <code>= false</code> and <code>= true</code>.
+          </li>
+          <li>
             <strong>What is not indexed.</strong> Attachments, and messages deleted on LinkedIn:
             Kondo reports neither, so a deleted message stays in its document. Each source reads one
             LinkedIn inbox.

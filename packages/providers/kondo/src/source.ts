@@ -13,6 +13,11 @@
  * message is re-emitted complete. The watermark moves only when the cycle has
  * read every chat it listed.
  *
+ * Beside each day's document the page writes one `kondo_messages` row per
+ * message the document counts. A day's rows are deleted and written again with
+ * the day, so the table holds what the document holds, and a row is built from
+ * the message alone, so a day read again writes the rows it wrote before.
+ *
  * One upstream step per `sync()` call — a status check, a listing page, or a
  * few chat reads — with the cursor handed back in between, so a cycle that
  * stops (the Kondo tab closed, the network went) resumes where it was.
@@ -30,13 +35,20 @@
 
 import { createLogger } from "@omnesis/core";
 import { applyDataCutoff, syncPage } from "@omnesis/source-sdk";
-import { SyncError } from "@omnesis/types";
+import { sourceAccountOf, SyncError } from "@omnesis/types";
 import { tabDisconnectedError } from "./client.js";
-import { normalizeChat } from "./normalizer.js";
+import { normalizeChatDays } from "./normalizer.js";
+import { KONDO_MESSAGES_TABLE, kondoMessagesSchema } from "./schema.js";
 import { DAY_MS, DEFAULT_HISTORY_DAYS, DEFAULT_TUNING, utcDay, WALKED_INBOXES } from "./types.js";
-import type { SyncOptions, SyncResult } from "@omnesis/source-sdk";
-import type { DocumentInput, ProviderId, SourceId } from "@omnesis/types";
+import type {
+  StructuredSyncResult,
+  SyncOptions,
+  SyncResult,
+  TableWrite,
+} from "@omnesis/source-sdk";
+import type { ProviderId, SourceId } from "@omnesis/types";
 import type { KondoClient } from "./client.js";
+import type { ChatDay } from "./normalizer.js";
 import type { KondoCursor, KondoPass } from "./state.js";
 import type { ChatRef, KondoTuning } from "./types.js";
 
@@ -55,6 +67,7 @@ export interface KondoSourceOptions {
 }
 
 export class KondoSource {
+  readonly analyticsSchemas = [kondoMessagesSchema];
   private readonly opts: KondoSourceOptions;
   private readonly tuning: KondoTuning;
   private readonly cutoffMs: number | undefined;
@@ -67,6 +80,14 @@ export class KondoSource {
   }
 
   async sync(cursor: KondoCursor | null, opts?: SyncOptions): Promise<SyncResult<KondoCursor>> {
+    const page = await this.syncStructured(cursor, opts);
+    return syncPage(page.documents ?? [], page.cursor, { hasMore: page.hasMore });
+  }
+
+  async syncStructured(
+    cursor: KondoCursor | null,
+    opts?: SyncOptions,
+  ): Promise<StructuredSyncResult<KondoCursor>> {
     try {
       return await this.step(cursor, opts?.signal);
     } catch (err) {
@@ -80,7 +101,7 @@ export class KondoSource {
   private async step(
     prior: KondoCursor | null,
     signal: AbortSignal | undefined,
-  ): Promise<SyncResult<KondoCursor>> {
+  ): Promise<StructuredSyncResult<KondoCursor>> {
     const cur: KondoCursor = structuredClone(prior ?? { v: 1 });
 
     if (!cur.pass) {
@@ -89,27 +110,69 @@ export class KondoSource {
       const floor = this.floorFor(cur.watermark);
       cur.pass = { floor, target: cur.watermark ?? floor, inbox: WALKED_INBOXES[0], pending: [] };
       log.info(`Cycle start: listing chats with activity after ${new Date(floor).toISOString()}`);
-      return syncPage([], cur, { hasMore: true });
+      return { documents: [], cursor: cur, hasMore: true };
     }
 
     const pass = cur.pass;
     if (pass.pending.length > 0) {
-      const docs = await this.readPending(pass, signal);
-      return syncPage(applyDataCutoff(docs, this.cutoffDate(), log, "chat-days"), cur, {
-        hasMore: true,
-      });
+      const days = await this.readPending(pass, signal);
+      const documents = applyDataCutoff(
+        days.map((d) => d.document),
+        this.cutoffDate(),
+        log,
+        "chat-days",
+      );
+      const kept = new Set(documents);
+      const analytics = this.messageWrites(days.filter((d) => kept.has(d.document)));
+      return { documents, ...(analytics.length ? { analytics } : {}), cursor: cur, hasMore: true };
     }
 
     if (pass.inbox) {
       await this.listPage(pass, signal);
-      return syncPage([], cur, { hasMore: true });
+      return { documents: [], cursor: cur, hasMore: true };
     }
 
     const covered = pass.target;
     delete cur.pass;
     cur.watermark = Math.max(cur.watermark ?? covered, covered);
     log.info(`Cycle complete: chats covered through ${new Date(cur.watermark).toISOString()}`);
-    return syncPage([], cur, { hasMore: false });
+    return { documents: [], cursor: cur, hasMore: false };
+  }
+
+  /**
+   * The rows of the days a page writes: each day deleted, then every row
+   * written. Two writes, because a write applies its deletions after its
+   * records.
+   */
+  private messageWrites(days: ChatDay[]): TableWrite[] {
+    if (days.length === 0) return [];
+    const account = sourceAccountOf(this.opts.sourceId);
+    const rows = new Map<string, Record<string, unknown>>();
+    for (const d of days) {
+      for (const m of d.messages) {
+        rows.set(m.messageId, {
+          source_account_id: account,
+          message_id: m.messageId,
+          thread_key: d.threadKey,
+          day: d.day,
+          posted_at: m.postedAt,
+          from_self: m.fromSelf,
+          conversation_kind: d.isGroup ? "group-dm" : "dm",
+          sender: m.sender,
+        });
+      }
+    }
+    return [
+      {
+        tableName: KONDO_MESSAGES_TABLE,
+        deletedKeys: days.map((d) => ({
+          source_account_id: account,
+          thread_key: d.threadKey,
+          day: d.day,
+        })),
+      },
+      { tableName: KONDO_MESSAGES_TABLE, records: [...rows.values()] },
+    ];
   }
 
   /** Where a new cycle starts: the last watermark, else the history window, never before the cutoff. */
@@ -193,10 +256,7 @@ export class KondoSource {
   }
 
   /** Read the next few queued chats and render their days from the floor's day on. */
-  private async readPending(
-    pass: KondoPass,
-    signal: AbortSignal | undefined,
-  ): Promise<DocumentInput[]> {
+  private async readPending(pass: KondoPass, signal: AbortSignal | undefined): Promise<ChatDay[]> {
     const client = this.opts.client;
     pass.labels ??= await client.listLabels(signal).catch((err: unknown) => {
       if (err instanceof SyncError && err.remediation) throw err;
@@ -206,7 +266,7 @@ export class KondoSource {
 
     const batch = pass.pending.slice(0, this.tuning.chatsPerCall);
     const fromDay = utcDay(pass.floor);
-    const docs: DocumentInput[] = [];
+    const days: ChatDay[] = [];
     for (let i = 0; i < batch.length; i += this.tuning.readBatchSize) {
       const refs = batch.slice(i, i + this.tuning.readBatchSize);
       const { chats, skipped } = await client.readChats(refs, signal);
@@ -221,22 +281,22 @@ export class KondoSource {
         if (chat.skippedMessages > 0) {
           log.warn(`Chat ${ref.threadKey}: skipped ${chat.skippedMessages} unreadable messages`);
         }
-        docs.push(...this.render(chat, ref, fromDay, pass.labels));
+        days.push(...this.render(chat, ref, fromDay, pass.labels));
       }
     }
     pass.pending.splice(0, batch.length);
-    if (docs.length > 0) log.info(`Read ${batch.length} chats → ${docs.length} chat-day documents`);
-    return docs;
+    if (days.length > 0) log.info(`Read ${batch.length} chats → ${days.length} chat-day documents`);
+    return days;
   }
 
   private render(
-    chat: Parameters<typeof normalizeChat>[0],
+    chat: Parameters<typeof normalizeChatDays>[0],
     ref: ChatRef,
     fromDay: string,
     labels: Record<string, string>,
-  ): DocumentInput[] {
+  ): ChatDay[] {
     try {
-      return normalizeChat(
+      return normalizeChatDays(
         chat,
         {
           providerId: this.opts.providerId,

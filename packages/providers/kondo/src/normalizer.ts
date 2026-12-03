@@ -105,6 +105,11 @@ interface Roster {
   others: string[];
   /** LinkedIn member ids of the other people in the chat, where Kondo sent them. */
   otherProfileIds: string[];
+  /**
+   * Member id by the name a message is signed with, for the other people Kondo
+   * listed. A name two of them share is `null`: it identifies neither.
+   */
+  memberIdByName: Map<string, string | null>;
   selfName?: string;
 }
 
@@ -124,6 +129,7 @@ function roster(chat: KondoChat, messages: KondoMessage[], ownerUrn: string | un
   const people: PersonMention[] = [];
   const others: string[] = [];
   const otherProfileIds: string[] = [];
+  const memberIdByName = new Map<string, string | null>();
   const seen = new Set<string>();
   let selfName: string | undefined;
   const selfLids = new Set<string>();
@@ -134,6 +140,14 @@ function roster(chat: KondoChat, messages: KondoMessage[], ownerUrn: string | un
       selfName ??= cleanPersonName(p.fullName ?? undefined);
       for (const lid of participantLids(p)) selfLids.add(lid);
       continue;
+    }
+    const signedAs = p.fullName?.trim();
+    if (signedAs && p.profileUrn) {
+      const known = memberIdByName.get(signedAs);
+      memberIdByName.set(
+        signedAs,
+        known === undefined || known === p.profileUrn ? p.profileUrn : null,
+      );
     }
     const name = personName(p.fullName);
     const lids = participantLids(p);
@@ -170,18 +184,61 @@ function roster(chat: KondoChat, messages: KondoMessage[], ownerUrn: string | un
   } else if (messages.some((m) => m.self === true)) {
     people.unshift({ role: "participant", isSelf: true });
   }
-  return { people, others, otherProfileIds, selfName };
+  return { people, others, otherProfileIds, memberIdByName, selfName };
 }
 
 /**
- * Render every UTC day of a chat from `fromDay` on (inclusive). Days that
- * render no message produce no document.
+ * What a `kondo_messages` row states about one message. Ids and facts only:
+ * no text and no name, so a day rendered again states the same thing.
  */
+export interface MessageFacts {
+  messageId: string;
+  /** ISO instant the message was sent. */
+  postedAt: string;
+  /** Kondo's own mark; `null` when it sent none, which is not the same as `false`. */
+  fromSelf: boolean | null;
+  /** LinkedIn member id of the sender; `null` for the owner, or when Kondo reported no id. */
+  sender: string | null;
+}
+
+/** One UTC day of a chat: its document, and the messages that document counts. */
+export interface ChatDay {
+  threadKey: string;
+  day: string;
+  isGroup: boolean;
+  document: DocumentInput;
+  messages: MessageFacts[];
+}
+
+function senderId(message: KondoMessage, people: Roster): string | null {
+  if (message.self === true) return null;
+  const signedAs = message.sender?.trim();
+  const named = signedAs ? people.memberIdByName.get(signedAs) : undefined;
+  if (named !== undefined) return named;
+  // A message Kondo marks as someone else's, in a chat with one other person,
+  // is that person's whatever it is signed with.
+  const alone = people.others.length <= 1 && people.otherProfileIds.length === 1;
+  return message.self === false && alone ? people.otherProfileIds[0] : null;
+}
+
+/** The document of every UTC day of a chat from `fromDay` on (inclusive). */
 export function normalizeChat(
   chat: KondoChat,
   ctx: NormalizeContext,
   fromDay?: string,
 ): DocumentInput[] {
+  return normalizeChatDays(chat, ctx, fromDay).map((d) => d.document);
+}
+
+/**
+ * Render every UTC day of a chat from `fromDay` on (inclusive). Days that
+ * render no message produce nothing.
+ */
+export function normalizeChatDays(
+  chat: KondoChat,
+  ctx: NormalizeContext,
+  fromDay?: string,
+): ChatDay[] {
   const unique = new Map<string, KondoMessage>();
   for (const m of chat.messages) unique.set(messageId(chat.threadKey, m), m);
   const messages = [...unique.values()].sort((a, b) => Date.parse(a.time) - Date.parse(b.time));
@@ -199,18 +256,32 @@ export function normalizeChat(
   const chatName = people.others.length > 0 ? people.others.join(", ") : "LinkedIn conversation";
   const labels = chat.labelKeys.map((k) => ctx.labels[k]).filter((n): n is string => !!n);
   const sourceUrl = chatUrl(chat.chatUrl);
-  const docs: DocumentInput[] = [];
+  const isGroup = people.others.length > 1;
+  const days: ChatDay[] = [];
   for (const [day, dayMessages] of byDay) {
-    const doc = renderDay(chat, day, dayMessages, {
+    const rendered = renderDay(chat, day, dayMessages, {
       ctx,
       people,
       chatName,
+      isGroup,
       labels,
       sourceUrl,
     });
-    if (doc) docs.push(doc);
+    if (!rendered) continue;
+    days.push({
+      threadKey: chat.threadKey,
+      day,
+      isGroup,
+      document: rendered.document,
+      messages: rendered.messages.map((m) => ({
+        messageId: messageId(chat.threadKey, m),
+        postedAt: new Date(m.time).toISOString(),
+        fromSelf: m.self ?? null,
+        sender: senderId(m, people),
+      })),
+    });
   }
-  return docs;
+  return days;
 }
 
 function renderDay(
@@ -221,10 +292,11 @@ function renderDay(
     ctx: NormalizeContext;
     people: Roster;
     chatName: string;
+    isGroup: boolean;
     labels: string[];
     sourceUrl?: string;
   },
-): DocumentInput | null {
+): { document: DocumentInput; messages: KondoMessage[] } | null {
   const rendered = messages
     .map((m) => {
       const text = (m.text ?? "").trim();
@@ -256,7 +328,7 @@ function renderDay(
   if (omitted > 0) lines.push("", `_… ${omitted} more messages not shown_`);
   const content = lines.join("\n");
 
-  return {
+  const document: DocumentInput = {
     providerId: shared.ctx.providerId,
     sourceId: shared.ctx.sourceId,
     externalId: chatDayExternalId(chat.threadKey, day),
@@ -272,7 +344,7 @@ function renderDay(
         threadKey: chat.threadKey,
         conversationId: chat.threadKey,
         chatName: shared.chatName,
-        isGroup: shared.people.others.length > 1,
+        isGroup: shared.isGroup,
         messageCount: rendered.length,
         participants: shared.people.others,
         labels: shared.labels,
@@ -292,4 +364,5 @@ function renderDay(
     sourceCreatedAt: new Date(rendered[0].message.time).toISOString(),
     sourceUpdatedAt: new Date(rendered[rendered.length - 1].message.time).toISOString(),
   };
+  return { document, messages: rendered.map((r) => r.message) };
 }

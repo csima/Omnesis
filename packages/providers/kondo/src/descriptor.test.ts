@@ -11,6 +11,7 @@ import { ProviderId, SourceId } from "@omnesis/types";
 import { KondoClient } from "./client.js";
 import { MemoryTokens } from "./credentials.js";
 import { FakeKondo, ISSUER, JAMIE, MAYA, OWNER, OWNER_URN, msg } from "./fake-kondo.js";
+import { kondoMessagesSchema } from "./schema.js";
 import { KondoSource } from "./source.js";
 import { kondoStateSpec } from "./state.js";
 import provider, { kondoDocumentProfile } from "./index.js";
@@ -139,6 +140,48 @@ describe("Kondo descriptor contract", () => {
     expect(b.accountId).toBe("100000002");
     expect(a.client).not.toBe(b.client);
     expect(await provider.credentialState!(a)).toEqual({ status: "never-connected" });
+  });
+
+  test("declares the message table and an instance that writes it, so the engine takes the row path", async () => {
+    expect(entry.analyticsSchemas).toEqual([kondoMessagesSchema]);
+    expect(entry.primaryCount).toBe("documents");
+    expect(kondoMessagesSchema).toMatchObject({
+      tableName: "kondo_messages",
+      primaryKey: ["source_account_id", "message_id"],
+      deleteKey: ["source_account_id", "thread_key", "day"],
+      sharedDiscriminatorColumn: "source_account_id",
+      semanticTimeColumn: "posted_at",
+    });
+    expect(kondoMessagesSchema.columns.map((c) => `${c.name} ${c.type}`)).toEqual([
+      "source_account_id VARCHAR",
+      "message_id VARCHAR",
+      "thread_key VARCHAR",
+      "day VARCHAR",
+      "posted_at TIMESTAMPTZ",
+      "from_self BOOLEAN",
+      "conversation_kind VARCHAR",
+      "sender VARCHAR",
+    ]);
+    expect(entry.contract?.requires).toEqual(
+      expect.arrayContaining(["multi-table-batch", "tuple-deletes"]),
+    );
+
+    const host = fakeProviderHost({ configDir: join(tmpdir(), `omnesis-kondo-${randomUUID()}`) });
+    const ctx = await provider.createContext!({
+      accountId: OWNER_URN,
+      providerId: ProviderId(`kondo:${OWNER_URN}`),
+      host,
+    });
+    const instance = await entry.create(
+      {
+        accountId: OWNER_URN,
+        providerId: ProviderId(`kondo:${OWNER_URN}`),
+        sourceId: SourceId(`kondo:${OWNER_URN}`),
+      },
+      ctx,
+    );
+    expect(instance.analyticsSchemas).toEqual([kondoMessagesSchema]);
+    expect(instance.syncStructured).toBeTypeOf("function");
   });
 
   test("the history setting defaults to a year and is the only setting", () => {
