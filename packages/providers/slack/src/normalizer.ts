@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Caleb Sima
 
 import { cleanPersonName, computeContentHash } from "@omnesis/core";
-import { conversationKind, permalink, tsMs } from "./types.js";
+import { conversationKind, mentionedUserIds, permalink, tsMs } from "./types.js";
 import type { DocumentInput, PersonMention, ProviderId, SourceId } from "@omnesis/types";
 import type { Conversation, Identity, Message, SlackUser } from "./types.js";
 
@@ -28,9 +28,11 @@ export function normalizeDay(
     "Slack participant";
   const people: PersonMention[] = [];
   const added = new Set<string>();
+  // One entry per person and role: someone who posted and was also mentioned carries both.
   const add = (id: string, role: "participant" | "mentioned"): void => {
-    if (added.has(id) || byId.get(id)?.is_bot) return;
-    added.add(id);
+    const key = `${role}:${id}`;
+    if (added.has(key) || byId.get(id)?.is_bot) return;
+    added.add(key);
     people.push({
       name: name(id),
       role,
@@ -42,8 +44,7 @@ export function normalizeDay(
     });
   };
   for (const m of messages) if (m.user) add(m.user, "participant");
-  for (const m of messages)
-    for (const match of m.text.matchAll(/<@([A-Z0-9]+)>/g)) add(match[1], "mentioned");
+  for (const m of messages) for (const id of mentionedUserIds(m.text)) add(id, "mentioned");
   const sorted = [...messages].sort((a, b) => a.ts.localeCompare(b.ts));
   // Replies follow their root, even when they were posted on a later UTC day.
   const roots = sorted.filter((m) => !m.thread_ts || m.thread_ts === m.ts);
