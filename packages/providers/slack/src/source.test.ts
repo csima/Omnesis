@@ -393,6 +393,51 @@ describe("Slack sync", () => {
       ),
     );
   });
+  it("writes each message's facts and rebuilds a stored day into the rows its first read wrote", async () => {
+    const h = harness();
+    h.server.conversations = [{ id: "DEXAMPLE", is_im: true, user: "UOTHER0" }];
+    h.server.users.push({ id: "UBUILD0", name: "build-notices", is_bot: true });
+    const day = midnight(NOW - 10 * DAY);
+    const root = {
+      ...msg(day + 3600_000, "Review for <@USELF00>"),
+      reply_count: 1,
+      latest_reply: slackTs(NOW - 9 * DAY),
+    };
+    const notice = { ts: slackTs(day + 3660_000), user: "UBUILD0", text: "Build passed" };
+    const own = { ts: slackTs(day + 3720_000), user: "USELF00", text: "On it" };
+    const reply = { ...msg(NOW - 9 * DAY, "First reply"), thread_ts: root.ts };
+    h.server.messages = [root, notice, own, reply];
+    const first = await cycle(h);
+    const rows = () =>
+      new Map(
+        (h.db.tables.get("slack_messages") ?? []).map((r) => [String(r.ts), JSON.stringify(r)]),
+      );
+    const before = rows();
+    const facts = (ts: string) => {
+      const r = JSON.parse(before.get(ts)!) as Record<string, unknown>;
+      return [r.from_self, r.mentions_self, r.automated, r.conversation_kind];
+    };
+    expect(facts(root.ts)).toEqual([false, true, false, "dm"]);
+    expect(facts(notice.ts)).toEqual([false, false, true, "dm"]);
+    expect(facts(own.ts)).toEqual([true, false, false, "dm"]);
+    expect(facts(reply.ts)).toEqual([false, false, false, "dm"]);
+    h.server.messages.push({ ...msg(NOW - 1000, "Late reply"), thread_ts: root.ts });
+    h.server.messages[0] = { ...root, latest_reply: slackTs(NOW - 1000), reply_count: 2 };
+    const calls = h.server.calls.length;
+    const second = await cycle(h, first.cursor);
+    expect(second.docs.map((d) => d.externalId)).toEqual(["DEXAMPLE:2026-05-10"]);
+    // The day's roots came from stored raw: nothing read its history again.
+    expect(
+      h.server.calls
+        .slice(calls)
+        .filter(
+          (c) => c.method === "conversations.history" && c.params.get("oldest") === slackTs(day),
+        ),
+    ).toHaveLength(0);
+    const after = rows();
+    expect(after.size).toBe(before.size + 1);
+    for (const [ts, json] of before) expect(after.get(ts), ts).toBe(json);
+  });
   it("does not expire old indexed history; daily 30-day reconciliation catches an older edit", async () => {
     const h = harness();
     const old = msg(NOW - 20 * DAY);
