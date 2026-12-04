@@ -79,6 +79,7 @@ import type {
   SyncResult,
   HistoryCoverage,
   SyncRun,
+  OriginalMessageRead,
 } from "@omnesis/source-sdk";
 import type { DocumentInput } from "@omnesis/types";
 
@@ -1254,6 +1255,24 @@ export class GmailSource {
       }
     }
     return new Date(Date.now() - GMAIL_HISTORY_RECOVERY_FALLBACK_MS).toISOString();
+  }
+
+  /**
+   * The message exactly as Gmail returns it for `format: "full"`: id, threadId,
+   * labelIds, internalDate, historyId, sizeEstimate and the payload with every
+   * header and part. One read, priced and paced like the sync's own fetch; a
+   * part whose body Gmail defers behind an `attachmentId` is left deferred, not
+   * fetched, so a reader that needs that body sees it is absent.
+   */
+  async getOriginalMessage(messageId: string): Promise<OriginalMessageRead> {
+    const res = await this.request("messagesGetFull", () =>
+      this.gmail.users.messages.get({ userId: "me", id: messageId, format: "full" }),
+    ).catch((error: unknown) => {
+      if (googleApiStatus(error) === 404) return null;
+      throw error;
+    });
+    if (res === null) return { status: "gone" };
+    return { status: "found", message: res.data };
   }
 
   private async fetchAndNormalize(messageId: string): Promise<Fetched> {

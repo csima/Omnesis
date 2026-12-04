@@ -216,7 +216,10 @@ export default defineProvider<GoogleContext>({
           extractAttachment: host?.extractAttachment,
           isTranscriptionVocabularyEnabled: host?.isTranscriptionVocabularyEnabled,
         });
-        return { sync: (cursor, opts) => source.sync(cursor, opts) };
+        return {
+          sync: (cursor, opts) => source.sync(cursor, opts),
+          readOriginalMessage: (externalId) => source.getOriginalMessage(externalId),
+        };
       },
     },
     {

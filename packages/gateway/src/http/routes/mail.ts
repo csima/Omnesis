@@ -1,19 +1,58 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 Adrien Conrath
 
-import { trySourceId } from "@omnesis/types";
+import { trySourceId, type DeviceId, type SourceId } from "@omnesis/types";
 import { documentsMetadataCodec } from "../../data/json-columns.js";
 import { getSyncState } from "../../data/repositories/SyncStateRepository.js";
-import { BadRequestError, NotFoundError } from "../errors.js";
+import {
+  BadGatewayError,
+  BadRequestError,
+  GatewayTimeoutError,
+  HttpError,
+  NotFoundError,
+  ServiceUnavailableError,
+} from "../errors.js";
 import { decodePageCursor, encodePageCursor } from "../pagination-cursor.js";
 import { scope } from "../scope.js";
 import type Database from "better-sqlite3";
 import type { RouteApp } from "./types.js";
+import type { DeviceWsServer } from "../../ws.js";
 
 type Db = Database.Database;
 
 export interface MailRoutesDeps {
   db: Db;
+  /**
+   * Reaches the device hosting a source for an on-demand original-message
+   * read. Absent (no WS server) means receipts are unavailable.
+   */
+  originalMessages?: {
+    deviceForSource(sourceId: SourceId): DeviceId | null | undefined;
+    sendCommand: DeviceWsServer["sendCommand"];
+  };
+}
+
+/** Version of the `/v1/mail/message/:id/receipt` body. */
+export const MAIL_RECEIPT_VERSION = 1;
+/** How long the gateway waits for the source's device to answer a receipt read. */
+export const ORIGINAL_MESSAGE_TIMEOUT_MS = 30_000;
+
+/**
+ * Map a failed receipt dispatch to a fixed answer. The device's error text is
+ * never echoed: it is the provider's business, not the caller's.
+ */
+function originalReadFailure(err: unknown): HttpError {
+  const text = err instanceof Error ? err.message : "";
+  if (/ not connected/.test(text)) {
+    return new ServiceUnavailableError("The device hosting this source is not connected");
+  }
+  if (/^command source\.mail\.original .* timed out/.test(text)) {
+    return new GatewayTimeoutError("The source did not answer in time");
+  }
+  if (/does not support original message reads$/.test(text)) {
+    return new HttpError(422, "UNSUPPORTED", "This source cannot read original messages");
+  }
+  return new BadGatewayError("The source could not read the original message");
 }
 
 type MailMode =
@@ -573,6 +612,64 @@ export function mountMailRoutes(app: RouteApp, deps: MailRoutesDeps): void {
       generatedAt: new Date().toISOString(),
       freshness: readFreshness(db, sourceId, maxLagSec),
       item,
+    });
+  });
+
+  // Original message receipt: the provider's own record of a message this
+  // source indexed, read now through the source's device. Every check that
+  // can fail without the provider runs before anything is dispatched, and no
+  // failure falls back to the indexed rendering.
+  app.get("/v1/mail/message/:id/receipt", scope.read(), async (c) => {
+    const sourceId = requireSourceParam(c.req.query("source"));
+    const externalId = c.req.param("id");
+    if (!externalId) throw new BadRequestError("Missing message id");
+    if (externalId.length > 1024) throw new BadRequestError("Invalid message id");
+
+    const row = db
+      .prepare<[string, string], { id: string; metadata: string }>(
+        `SELECT id, metadata FROM documents WHERE source_id = ? AND external_id = ? LIMIT 1`,
+      )
+      .get(sourceId, externalId);
+    if (!row) throw new NotFoundError(`Mail message not found: ${externalId}`);
+    const meta = documentsMetadataCodec.parseWithFallback(row.metadata, { rowId: row.id }) as
+      Record<string, unknown> | null | undefined;
+    if (meta?.documentType !== "email") {
+      throw new NotFoundError(`Mail message not found: ${externalId}`);
+    }
+
+    const reach = deps.originalMessages;
+    if (!reach) throw new ServiceUnavailableError("Original message reads are unavailable");
+    const deviceId = reach.deviceForSource(sourceId as SourceId);
+    if (!deviceId) throw new ServiceUnavailableError("No device hosts this source");
+
+    let answer;
+    try {
+      answer = await reach.sendCommand(
+        deviceId,
+        "source.mail.original",
+        { sourceId, externalId },
+        ORIGINAL_MESSAGE_TIMEOUT_MS,
+      );
+    } catch (err) {
+      throw originalReadFailure(err);
+    }
+    if (answer.sourceId !== sourceId || answer.externalId !== externalId) {
+      throw new BadGatewayError("The source answered for a different message");
+    }
+    if (answer.status === "gone") {
+      throw new NotFoundError(`Original message no longer exists: ${externalId}`);
+    }
+    const message = answer.message as { id?: unknown } | null | undefined;
+    if (!message || typeof message !== "object" || message.id !== externalId) {
+      throw new BadGatewayError("The source answered for a different message");
+    }
+    return c.json({
+      receiptVersion: MAIL_RECEIPT_VERSION,
+      source: sourceId,
+      externalId,
+      fetchedAt: new Date().toISOString(),
+      format: "full",
+      message: answer.message,
     });
   });
 

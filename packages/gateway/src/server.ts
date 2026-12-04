@@ -2079,7 +2079,17 @@ export function createServer(
     ...(previewService ? { previews: previewService } : {}),
   });
 
-  mountMailRoutes(app, { db });
+  mountMailRoutes(app, {
+    db,
+    ...(opts?.wsServer
+      ? {
+          originalMessages: {
+            deviceForSource,
+            sendCommand: opts.wsServer.sendCommand.bind(opts.wsServer),
+          },
+        }
+      : {}),
+  });
 
   // The capture policy every paired browser enforces (shared pause, excluded
   // domains, owned domains, the operator's own sites, privacy rules, pages

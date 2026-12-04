@@ -401,7 +401,20 @@ export interface SourceInstance<TCursor extends SyncCursor = SyncCursor> {
     values: Record<string, string>,
     callbacks?: ImportCallbacks,
   ): Promise<ImportSummary>;
+
+  /**
+   * Read one message's original provider record, on demand, by the external id
+   * the source indexed it under. Present only on mail sources whose provider
+   * can return the message as it holds it. The record comes back exactly as the
+   * provider answered: no rendering, parsing or follow-up reads, and nothing is
+   * stored. `gone` is the provider saying the message no longer exists; any
+   * other failure rejects.
+   */
+  readOriginalMessage?(externalId: string): Promise<OriginalMessageRead>;
 }
+
+/** What {@link SourceInstance.readOriginalMessage} answers. */
+export type OriginalMessageRead = { status: "found"; message: unknown } | { status: "gone" };
 
 // ---------------------------------------------------------------------------
 // Options passed to create()

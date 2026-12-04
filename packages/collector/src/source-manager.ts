@@ -39,6 +39,7 @@ import type {
   WidgetRendererSpec,
   ImportCallbacks,
   ImportSummary,
+  OriginalMessageRead,
 } from "@omnesis/source-sdk";
 import type { DocumentIngestionContext, MultiDeviceMode, ProviderType } from "@omnesis/types";
 import type { CollectorInternalConfig } from "./internal-config.js";
@@ -1003,6 +1004,20 @@ export class SourceManager {
       throw new Error(`Source ${sourceId} does not support history import`);
     }
     return registered.instance.importHistory(values, callbacks);
+  }
+
+  /**
+   * Read one message's original provider record from the source's live
+   * instance, under that instance's own credentials. Throws if the source isn't
+   * running here or can't read originals.
+   */
+  async readOriginalMessage(sourceId: string, externalId: string): Promise<OriginalMessageRead> {
+    const [registered] = this.engine.getSourcesById(sourceId);
+    if (!registered) throw new Error(`Source ${sourceId} is not running`);
+    if (!registered.instance.readOriginalMessage) {
+      throw new Error(`Source ${sourceId} does not support original message reads`);
+    }
+    return registered.instance.readOriginalMessage(externalId);
   }
 
   /**

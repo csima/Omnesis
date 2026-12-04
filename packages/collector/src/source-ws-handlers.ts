@@ -92,6 +92,9 @@ export function endedFlowOutcome(
 
 const log = createLogger("collector:source-ws");
 
+/** Largest original message record the collector sends the gateway. */
+export const ORIGINAL_MESSAGE_MAX_BYTES = 25 * 1024 * 1024;
+
 export interface SourceWsHandlerDeps {
   sourceManager: SourceManager;
   gateway: GatewayClient;
@@ -172,6 +175,7 @@ export function createSourceWsHandlers(deps: SourceWsHandlerDeps): SourceWsHandl
   register("auth.answer", (p) => handleAuthAnswer(p));
   register("import.begin", (p) => handleImportBegin(p));
   register("import.cancel", (p) => handleImportCancel(p));
+  register("source.mail.original", (p) => handleMailOriginal(p));
   register("credentials.status", () => handleCredentialsStatus());
   register("credentials.set", (p) => handleCredentialsSet(p));
   register("credentials.clear", (p) => handleCredentialsClear(p));
@@ -816,6 +820,24 @@ export function createSourceWsHandlers(deps: SourceWsHandlerDeps): SourceWsHandl
       log.info(`auth.cancel signalled subprocess for flow=${body.flowId}`);
     }
     return { ok: true };
+  }
+
+  // ── Original message — one on-demand provider read for the gateway ──
+  // The source reads with its own credentials; only the provider's record
+  // crosses the wire, answered for the ids that were asked about. Nothing of
+  // the record is logged.
+  async function handleMailOriginal(
+    body: WsRequestPayload<"source.mail.original">,
+  ): Promise<WsResponsePayload<"source.mail.original">> {
+    const { sourceId, externalId } = body;
+    const read = await sourceManager.readOriginalMessage(sourceId, externalId);
+    if (read.status === "gone") return { sourceId, externalId, status: "gone" };
+    const size = Buffer.byteLength(JSON.stringify(read.message) ?? "", "utf8");
+    if (size > ORIGINAL_MESSAGE_MAX_BYTES) {
+      log.warn(`source.mail.original: ${sourceId} record over ${ORIGINAL_MESSAGE_MAX_BYTES} bytes`);
+      throw new Error("original message too large");
+    }
+    return { sourceId, externalId, status: "found", message: read.message };
   }
 
   // ── History import — run source.importHistory() ──
