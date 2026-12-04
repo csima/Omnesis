@@ -41,9 +41,7 @@ describe("collector original message", () => {
       status: "found",
       message: { data: secret + "x".repeat(ORIGINAL_MESSAGE_MAX_BYTES) },
     });
-    const error = await handlers(read)
-      .handle(command())
-      .catch((e: Error) => e);
+    const error = await (handlers(read).handle(command()) as Promise<never>).catch((e: Error) => e);
     expect(error.message).toMatch(/original message too large/i);
     expect(error.message).not.toContain(secret);
   });

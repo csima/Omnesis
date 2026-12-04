@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (c) 2026 Adrien Conrath
+
 import { randomUUID } from "node:crypto";
 import { existsSync, unlinkSync } from "node:fs";
 import { Hono } from "hono";
@@ -6,6 +9,7 @@ import { SCOPE_READ } from "@omnesis/types";
 import { createFreshTestDatabase } from "../../testing/fresh-database.js";
 import { HttpError } from "../errors.js";
 import { mountMailRoutes } from "./mail.js";
+import type { AppEnv } from "./types.js";
 
 const source = "gmail:synthetic@example.com";
 const other = "gmail:other@example.com";
@@ -29,7 +33,7 @@ let db: ReturnType<typeof createFreshTestDatabase>;
 let path: string;
 let sendCommand: ReturnType<typeof vi.fn>;
 let deviceForSource: ReturnType<typeof vi.fn>;
-let app: Hono;
+let app: Hono<AppEnv>;
 
 function seed(sourceId = source, documentType = "email") {
   db.prepare(
@@ -47,7 +51,7 @@ function seed(sourceId = source, documentType = "email") {
   );
 }
 function mount(originalMessages: unknown = { sendCommand, deviceForSource }) {
-  app = new Hono();
+  app = new Hono<AppEnv>();
   app.use("*", async (c, next) => {
     c.set("auth", { authMethod: "bearer", deviceId: null, tokenId: null, scopes: [SCOPE_READ] });
     await next();
