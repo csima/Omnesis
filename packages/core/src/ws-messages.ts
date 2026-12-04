@@ -259,6 +259,30 @@ const sourceDebugResponse = z.object({
   status: z.unknown().nullable(),
 });
 
+/**
+ * One message's original provider record, read on demand from the source that
+ * indexed it (`readOriginalMessage`). The device answers for the ids it was
+ * asked about; `message` is the provider's record, unchanged, present exactly
+ * when it was found.
+ */
+const sourceMailOriginalRequest = z
+  .object({
+    sourceId: z.string().min(1),
+    externalId: z.string().min(1).max(1024),
+  })
+  .strict();
+const sourceMailOriginalResponse = z
+  .object({
+    sourceId: z.string().min(1),
+    externalId: z.string().min(1).max(1024),
+    status: z.enum(["found", "gone"]),
+    message: z.unknown().optional(),
+  })
+  .strict()
+  .refine((r) => (r.status === "found") === (r.message !== undefined && r.message !== null), {
+    message: "message is present exactly when status is found",
+  });
+
 const authBeginRequest = z.object({
   flowId: z.string().min(1),
   sourceType: z.string().min(1),
@@ -694,6 +718,7 @@ export const wsCommandSchemas = {
   "source.reauth-finalize": command(sourceReauthFinalizeRequest, sourceReauthFinalizeResponse),
   "source.sync": command(sourceSyncRequest, sourceSyncResponse),
   "source.debug": command(sourceDebugRequest, sourceDebugResponse),
+  "source.mail.original": command(sourceMailOriginalRequest, sourceMailOriginalResponse),
   "auth.begin": command(authBeginRequest, authBeginResponse),
   "auth.cancel": command(authCancelRequest, authCancelResponse),
   "auth.code": command(authCodeRequest, authCodeResponse),
