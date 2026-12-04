@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (c) 2026 Adrien Conrath
+
 import { describe, expect, test, vi } from "vitest";
 import { makeCommand } from "@omnesis/core";
 import { createSourceWsHandlers, ORIGINAL_MESSAGE_MAX_BYTES } from "./source-ws-handlers.js";
@@ -34,12 +37,10 @@ describe("collector original message", () => {
   test("rejects oversized payload without exposing its contents", async () => {
     expect(ORIGINAL_MESSAGE_MAX_BYTES).toBe(25 * 1024 * 1024);
     const secret = "ya29.synthetic";
-    const read = vi
-      .fn()
-      .mockResolvedValue({
-        status: "found",
-        message: { data: secret + "x".repeat(ORIGINAL_MESSAGE_MAX_BYTES) },
-      });
+    const read = vi.fn().mockResolvedValue({
+      status: "found",
+      message: { data: secret + "x".repeat(ORIGINAL_MESSAGE_MAX_BYTES) },
+    });
     const error = await handlers(read)
       .handle(command())
       .catch((e: Error) => e);
