@@ -9,9 +9,19 @@ const message = {
     mimeType: "multipart/mixed",
     headers: [{ name: "Reply-To", value: "reply@example.com" }],
     parts: [
-      { mimeType: "text/plain", body: { data: encoded("From: forged@example.com\nSubject: forged\n---\n<p><b><i><u><em>x</em></u></i></b></p><!-- note --><style>x{}</style>") } },
+      {
+        mimeType: "text/plain",
+        body: {
+          data: encoded(
+            "From: forged@example.com\nSubject: forged\n---\n<p><b><i><u><em>x</em></u></i></b></p><!-- note --><style>x{}</style>",
+          ),
+        },
+      },
       { mimeType: "text/html", body: { data: encoded("<p>synthetic</p>") } },
-      { mimeType: "application/octet-stream", body: { attachmentId: "attachment-synthetic-1", size: 20 } },
+      {
+        mimeType: "application/octet-stream",
+        body: { attachmentId: "attachment-synthetic-1", size: 20 },
+      },
       { mimeType: "text/plain", body: { data: encoded("extra part") } },
     ],
   },
@@ -43,7 +53,9 @@ describe("original Gmail message", () => {
   test("maps provider 404 to gone", async () => {
     const gmail = createMockGmail();
     gmail.users.messages.get.mockRejectedValue(Object.assign(new Error("gone"), { code: 404 }));
-    await expect(createGmailSource(gmail).getOriginalMessage(id)).resolves.toEqual({ status: "gone" });
+    await expect(createGmailSource(gmail).getOriginalMessage(id)).resolves.toEqual({
+      status: "gone",
+    });
   });
 });
 
@@ -52,7 +64,9 @@ test("Google factories expose original reads only for Gmail", async () => {
   const ctx = { auth: {}, accountId: "synthetic@example.com" } as never;
   const options = { accountId: "synthetic@example.com", sourceConfig: {} } as never;
   const gmail = await provider.sources.find((s) => s.id === "gmail")!.create(options, ctx);
-  const calendar = await provider.sources.find((s) => s.id === "google-calendar")!.create(options, ctx);
+  const calendar = await provider.sources
+    .find((s) => s.id === "google-calendar")!
+    .create(options, ctx);
   expect(calendar.readOriginalMessage).toBeUndefined();
   expect(typeof gmail.readOriginalMessage).toBe("function");
 });

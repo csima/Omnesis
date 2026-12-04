@@ -6,11 +6,25 @@ import { SourceManager } from "./source-manager.js";
 const sourceId = "gmail:synthetic@example.com";
 const externalId = "msg-synthetic-0001";
 const command = () => makeCommand("source.mail.original", { sourceId, externalId });
-const handlers = (readOriginalMessage: any) => createSourceWsHandlers({ sourceManager: { readOriginalMessage } as never, gateway: {} as never, emitEvent: () => {} });
+const handlers = (readOriginalMessage: any) =>
+  createSourceWsHandlers({
+    sourceManager: { readOriginalMessage } as never,
+    gateway: {} as never,
+    emitEvent: () => {},
+  });
 
 describe("collector original message", () => {
   test("dispatches and echoes request ids without changing the message", async () => {
-    const message = { id: externalId, payload: { headers: [{ name: "Reply-To", value: "reply@example.com" }], parts: [{ body: { data: "synthetic-body" } }, { body: { attachmentId: "synthetic-attachment" } }] } };
+    const message = {
+      id: externalId,
+      payload: {
+        headers: [{ name: "Reply-To", value: "reply@example.com" }],
+        parts: [
+          { body: { data: "synthetic-body" } },
+          { body: { attachmentId: "synthetic-attachment" } },
+        ],
+      },
+    };
     const read = vi.fn().mockResolvedValue({ status: "found", message });
     const result = await handlers(read).handle(command());
     expect(read).toHaveBeenCalledWith(sourceId, externalId);
@@ -20,8 +34,15 @@ describe("collector original message", () => {
   test("rejects oversized payload without exposing its contents", async () => {
     expect(ORIGINAL_MESSAGE_MAX_BYTES).toBe(25 * 1024 * 1024);
     const secret = "ya29.synthetic";
-    const read = vi.fn().mockResolvedValue({ status: "found", message: { data: secret + "x".repeat(ORIGINAL_MESSAGE_MAX_BYTES) } });
-    const error = await handlers(read).handle(command()).catch((e: Error) => e);
+    const read = vi
+      .fn()
+      .mockResolvedValue({
+        status: "found",
+        message: { data: secret + "x".repeat(ORIGINAL_MESSAGE_MAX_BYTES) },
+      });
+    const error = await handlers(read)
+      .handle(command())
+      .catch((e: Error) => e);
     expect(error.message).toMatch(/original message too large/i);
     expect(error.message).not.toContain(secret);
   });
@@ -29,12 +50,21 @@ describe("collector original message", () => {
   test("manager selects the running instance and rejects unsupported or missing sources", async () => {
     const read = vi.fn().mockResolvedValue({ status: "gone" });
     const getSourcesById = vi.fn().mockReturnValue([{ instance: { readOriginalMessage: read } }]);
-    const manager = new SourceManager({ getSourcesById } as never, {} as never, {} as never, { definitions: [], descriptors: [] });
-    await expect(manager.readOriginalMessage(sourceId, externalId)).resolves.toEqual({ status: "gone" });
+    const manager = new SourceManager({ getSourcesById } as never, {} as never, {} as never, {
+      definitions: [],
+      descriptors: [],
+    });
+    await expect(manager.readOriginalMessage(sourceId, externalId)).resolves.toEqual({
+      status: "gone",
+    });
     expect(read).toHaveBeenCalledWith(externalId);
     getSourcesById.mockReturnValue([{ instance: {} }]);
-    await expect(manager.readOriginalMessage(sourceId, externalId)).rejects.toThrow(`Source ${sourceId} does not support original message reads`);
+    await expect(manager.readOriginalMessage(sourceId, externalId)).rejects.toThrow(
+      `Source ${sourceId} does not support original message reads`,
+    );
     getSourcesById.mockReturnValue([]);
-    await expect(manager.readOriginalMessage(sourceId, externalId)).rejects.toThrow(`Source ${sourceId} is not running`);
+    await expect(manager.readOriginalMessage(sourceId, externalId)).rejects.toThrow(
+      `Source ${sourceId} is not running`,
+    );
   });
 });
