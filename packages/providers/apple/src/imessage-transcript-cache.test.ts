@@ -352,6 +352,199 @@ describe("IMessageTranscriptCache", () => {
     }
   });
 
+  /** A sidecar as written before a kept file reading named its day-chat, holding three readings. */
+  function sidecarWithoutReadingDays(): string {
+    tmpDir = mkdtempSync(join(tmpdir(), "imessage-transcripts-"));
+    const cacheDir = join(tmpDir, "apple-imessage");
+    mkdirSync(cacheDir, { recursive: true });
+    const path = join(cacheDir, "transcripts.db");
+    const db = new Database(path);
+    db.exec(`
+      CREATE TABLE transcripts (
+        attachment_guid TEXT PRIMARY KEY,
+        size INTEGER NOT NULL,
+        mtime_ms REAL,
+        transcript TEXT NOT NULL,
+        duration_sec REAL
+      );
+      CREATE TABLE extracted_texts (
+        attachment_guid TEXT PRIMARY KEY,
+        size INTEGER NOT NULL,
+        mtime_ms REAL NOT NULL,
+        max_text_length INTEGER NOT NULL,
+        result TEXT NOT NULL
+      );
+    `);
+    db.prepare("INSERT INTO transcripts VALUES (?, ?, ?, ?, ?)").run(
+      "clip",
+      12,
+      1234,
+      "Invented voice note",
+      3,
+    );
+    const keep = db.prepare("INSERT INTO extracted_texts VALUES (?, ?, ?, ?, ?)");
+    keep.run(
+      "scan",
+      2048,
+      1234,
+      50_000,
+      JSON.stringify({ text: "Invented receipt", truncated: false }),
+    );
+    keep.run(
+      "blank",
+      512,
+      99,
+      50_000,
+      JSON.stringify({ text: "", truncated: false, noText: true }),
+    );
+    keep.run("flyer", 300, 7, 50_000, JSON.stringify({ text: "Invented flyer", truncated: false }));
+    db.close();
+    return path;
+  }
+
+  /** What a plaintext sidecar holds: its schema, and the day each kept reading names. */
+  function sidecarContents(path: string): {
+    schema: unknown[];
+    readingDays: Record<string, string | null>;
+  } {
+    const db = new Database(path, { readonly: true });
+    try {
+      const days = db
+        .prepare("SELECT attachment_guid AS guid, day_key AS day FROM extracted_texts")
+        .all() as { guid: string; day: string | null }[];
+      return {
+        schema: db.prepare("SELECT name, sql FROM sqlite_master ORDER BY name").all(),
+        readingDays: Object.fromEntries(days.map((row) => [row.guid, row.day])),
+      };
+    } finally {
+      db.close();
+    }
+  }
+
+  test("opens a sidecar whose file readings name no day, keeps them, and gives each its day when that day is rendered", () => {
+    const path = sidecarWithoutReadingDays();
+    const otherDay = "+15550100200:2026-01-31";
+    const cache = new IMessageTranscriptCache(tmpDir);
+    try {
+      expect(cache.get("clip", 12, 1234)?.transcript).toBe("Invented voice note");
+      // Every reading is still served to the file it was read from.
+      expect(cache.getExtraction("scan", 2048, 1234, 50_000)?.text).toBe("Invented receipt");
+      expect(cache.getExtraction("blank", 512, 99, 50_000)?.noText).toBe(true);
+      expect(cache.getExtraction("flyer", 300, 7, 50_000)?.text).toBe("Invented flyer");
+      expect(cache.getExtraction("scan", 2049, 1234, 50_000)).toBeUndefined();
+
+      // A new reading is kept beside them, and a changed file replaces its old one.
+      cache.setExtraction("photo", DAY, 10, 1, 50_000, { text: "Invented sign", truncated: false });
+      cache.setExtraction("flyer", otherDay, 301, 8, 50_000, {
+        text: "Invented flyer, second print",
+        truncated: false,
+      });
+      expect(cache.getExtraction("photo", 10, 1, 50_000)?.text).toBe("Invented sign");
+      expect(cache.getExtraction("flyer", 301, 8, 50_000)?.text).toBe(
+        "Invented flyer, second print",
+      );
+
+      // Neither a day that holds other files nor a day that is gone touches
+      // a reading that names no day.
+      cache.retainExtractionsForDay(otherDay, ["flyer"]);
+      cache.forgetDay("+15550100300:2026-02-01");
+      cache.forgetDay("");
+      expect(cache.getExtraction("scan", 2048, 1234, 50_000)).toBeDefined();
+      expect(cache.getExtraction("blank", 512, 99, 50_000)).toBeDefined();
+
+      // The day holding the file is rendered: its reading now names that day.
+      cache.retainExtractionsForDay(DAY, ["scan", "photo"]);
+      expect(cache.getExtraction("scan", 2048, 1234, 50_000)?.text).toBe("Invented receipt");
+      expect(sidecarContents(path).readingDays).toEqual({
+        scan: DAY,
+        photo: DAY,
+        flyer: otherDay,
+        blank: null,
+      });
+
+      // From then on it goes when the day no longer holds its file.
+      cache.retainExtractionsForDay(DAY, ["photo"]);
+      expect(cache.getExtraction("scan", 2048, 1234, 50_000)).toBeUndefined();
+      expect(cache.getExtraction("photo", 10, 1, 50_000)).toBeDefined();
+      expect(cache.getExtraction("blank", 512, 99, 50_000)).toBeDefined();
+      // And a reading given its day goes with that day.
+      cache.retainExtractionsForDay(otherDay, ["flyer", "blank"]);
+      cache.forgetDay(otherDay);
+      expect(cache.getExtraction("blank", 512, 99, 50_000)).toBeUndefined();
+      expect(cache.getExtraction("flyer", 301, 8, 50_000)).toBeUndefined();
+    } finally {
+      cache.close();
+    }
+  });
+
+  test("reopening a sidecar whose file readings gained their day column changes nothing", () => {
+    const path = sidecarWithoutReadingDays();
+    new IMessageTranscriptCache(tmpDir).close();
+    const upgraded = sidecarContents(path);
+    expect(upgraded.readingDays).toEqual({ scan: null, blank: null, flyer: null });
+    expect(JSON.stringify(upgraded.schema)).toContain("extracted_texts_day");
+
+    const reopened = new IMessageTranscriptCache(tmpDir);
+    try {
+      expect(reopened.getExtraction("scan", 2048, 1234, 50_000)?.text).toBe("Invented receipt");
+    } finally {
+      reopened.close();
+    }
+    expect(sidecarContents(path)).toEqual(upgraded);
+  });
+
+  test("a new sidecar declares the day of a file reading as before, with no default", () => {
+    tmpDir = mkdtempSync(join(tmpdir(), "imessage-transcripts-"));
+    new IMessageTranscriptCache(tmpDir).close();
+    const db = new Database(join(tmpDir, "apple-imessage", "transcripts.db"), { readonly: true });
+    try {
+      const columns = db.prepare("PRAGMA table_info(extracted_texts)").all() as {
+        name: string;
+        notnull: number;
+        dflt_value: string | null;
+      }[];
+      expect(columns.map((c) => c.name)).toEqual([
+        "attachment_guid",
+        "day_key",
+        "size",
+        "mtime_ms",
+        "max_text_length",
+        "result",
+      ]);
+      expect(columns.find((c) => c.name === "day_key")).toMatchObject({
+        notnull: 1,
+        dflt_value: null,
+      });
+      expect(
+        db
+          .prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'extracted_texts' AND sql IS NOT NULL",
+          )
+          .all(),
+      ).toEqual([{ name: "extracted_texts_day" }]);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("an encrypted sidecar whose file readings name no day opens and keeps them", async () => {
+    sidecarWithoutReadingDays();
+    const path = await encryptedHome();
+    const cache = new IMessageTranscriptCache(tmpDir);
+    try {
+      expect(cache.getExtraction("scan", 2048, 1234, 50_000)?.text).toBe("Invented receipt");
+      cache.retainExtractionsForDay(DAY, []);
+      expect(cache.getExtraction("scan", 2048, 1234, 50_000)).toBeDefined();
+      cache.retainExtractionsForDay(DAY, ["scan"]);
+      cache.forgetDay(DAY);
+      expect(cache.getExtraction("scan", 2048, 1234, 50_000)).toBeUndefined();
+      expect(cache.getExtraction("blank", 512, 99, 50_000)?.noText).toBe(true);
+    } finally {
+      cache.close();
+    }
+    assertUnreadable(path);
+  });
+
   test("migrates legacy plaintext and discards interrupted staging files and their journals", async () => {
     tmpDir = mkdtempSync(join(tmpdir(), "imessage-transcripts-"));
     const old = new IMessageTranscriptCache(tmpDir);

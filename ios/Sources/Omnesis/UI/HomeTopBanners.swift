@@ -6,8 +6,8 @@ import SwiftUI
 import UIKit
 
 /// What sits above the home section: a waiting access request first, then devices
-/// waiting to pair, then the permission and notification problems. Each is one row in
-/// the section's top inset, so none of them covers the section.
+/// waiting to pair, then the permission and notification problems. Each is one row
+/// stacked above the section, so none of them covers the section.
 @available(iOS 17.0, *)
 struct HomeTopBanners: View {
     @Environment(AppStore.self) private var store
@@ -42,19 +42,26 @@ struct HomeTopBanners: View {
     }
 
     var body: some View {
+        let accessOffer = accessBannerState.offer(from: store.pendingAccessRequests, nowMillis: Int64(nowMillis))
+        let pairingOffer = pairingBannerState.offer(
+            from: pairingRequests.requests,
+            tailscale: pairingRequests.tailscaleRequests,
+            nowMillis: nowMillis
+        )
+        let showNotificationWarning = NotificationWarningDismissal.shouldShowWarning(
+            health: store.pushDeliveryHealth,
+            dismissed: store.notificationWarningDismissed
+        )
+        let showsAttention = !store.degradedSourcePermissions.isEmpty || showNotificationWarning
         VStack(spacing: 0) {
-            if let offer = accessBannerState.offer(from: store.pendingAccessRequests, nowMillis: Int64(nowMillis)) {
+            if let offer = accessOffer {
                 AccessPendingRequestBanner(
                     offer: offer,
                     onReview: { onReviewAccess(offer.newest) },
                     onDismiss: { accessBannerState.dismiss(store.pendingAccessRequests, nowMillis: Int64(nowMillis)) }
                 )
             }
-            if let offer = pairingBannerState.offer(
-                from: pairingRequests.requests,
-                tailscale: pairingRequests.tailscaleRequests,
-                nowMillis: nowMillis
-            ) {
+            if let offer = pairingOffer {
                 PairingRequestBanner(
                     offer: offer,
                     onReview: {
@@ -70,14 +77,10 @@ struct HomeTopBanners: View {
                     }
                 )
             }
-            let showNotificationWarning = NotificationWarningDismissal.shouldShowWarning(
-                health: store.pushDeliveryHealth,
-                dismissed: store.notificationWarningDismissed
-            )
             // Gateway push setup is explained in Settings → Notifications, not here:
             // it asks whoever runs the gateway to act, and a banner over every screen
             // hides the controls beneath it.
-            if !store.degradedSourcePermissions.isEmpty || showNotificationWarning {
+            if showsAttention {
                 AppAttentionBanner(
                     problems: store.degradedSourcePermissions,
                     notificationWarning: showNotificationWarning ? store.pushDeliveryHealth.warning : nil,
@@ -89,6 +92,13 @@ struct HomeTopBanners: View {
                     },
                     onDismissNotification: showNotificationWarning ? { store.dismissNotificationWarning() } : nil
                 )
+            }
+        }
+        // The banners own the status-bar strip above them while they show,
+        // so they read as attached to the top edge rather than floating.
+        .background {
+            if accessOffer != nil || pairingOffer != nil || showsAttention {
+                Theme.bgSecondary.ignoresSafeArea(edges: .top)
             }
         }
         .task(id: PairingWatch(

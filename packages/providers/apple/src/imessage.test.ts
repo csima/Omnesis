@@ -3483,6 +3483,7 @@ describe("AppleIMessageSource", () => {
         configDir?: string;
         previews?: FakePreviewSink;
         thumbnailsSwitchedOff?: boolean;
+        transcribeAudio?: AudioTranscribeFn;
       } = {},
     ): AppleIMessageSource {
       return new AppleIMessageSource(provider, {
@@ -3491,6 +3492,7 @@ describe("AppleIMessageSource", () => {
         attachmentConfig: resolveAttachmentConfig({ extractAttachments: true }),
         extractAttachment: extract,
         configDir: opts.configDir,
+        transcribeAudio: opts.transcribeAudio,
         thumbnailsSwitchedOff: opts.thumbnailsSwitchedOff,
         ...(opts.previews
           ? {
@@ -3657,6 +3659,79 @@ describe("AppleIMessageSource", () => {
         const sidecar = new IMessageTranscriptCache(tmpDir);
         try {
           expect(reading("att-102", kept!)?.text).toBe("Invented boarding pass");
+          expect(reading("att-101", deleted!)).toBeUndefined();
+          expect(reading("att-100", dayGone!)).toBeUndefined();
+        } finally {
+          sidecar.close();
+        }
+      });
+
+      test("a sidecar from before a reading named its day still opens, serves its readings and lets them go with their messages", async () => {
+        const pdf = { ext: "pdf", mimeType: "application/pdf" };
+        const [dayGone] = sendFiles(6, 1, pdf);
+        const [deleted, kept] = sendFiles(5, 2, pdf);
+        sendFiles(7, 1, pdf);
+        extract.mockResolvedValue({ text: "Invented boarding pass", truncated: false });
+        // The collector always wires speech-to-text, which opens the sidecar on every sync.
+        const transcribeAudio: AudioTranscribeFn = () => Promise.resolve({ text: "Invented clip" });
+        const earlier = mediaSource({ configDir: tmpDir, transcribeAudio });
+        const first = await earlier.sync(null);
+        earlier.dispose();
+        expect(extract).toHaveBeenCalledTimes(4);
+
+        // The sidecar as the earlier build wrote it: the same readings, naming no day.
+        const stored = new Database(join(tmpDir, "apple-imessage", "transcripts.db"));
+        stored.exec(
+          "DROP INDEX extracted_texts_day; ALTER TABLE extracted_texts DROP COLUMN day_key",
+        );
+        expect(stored.prepare("SELECT COUNT(*) AS n FROM extracted_texts").get()).toEqual({ n: 4 });
+        stored.close();
+
+        // A sync that reaches the newest message completes and reads no file again.
+        const source = mediaSource({ configDir: tmpDir, transcribeAudio });
+        const quiet = await source.sync(first.cursor);
+        expect(quiet.documents).toEqual([]);
+
+        // Two days are rendered again: their files' readings are reused.
+        sendText(5, "See you there");
+        sendText(6, "Safe travels");
+        const second = await source.sync(quiet.cursor);
+        expect(parents(second.documents).sort()).toEqual([dayKey(5), dayKey(6)]);
+        expect(children(second.documents).map((d) => d.content)).toEqual([
+          "Invented boarding pass",
+          "Invented boarding pass",
+          "Invented boarding pass",
+        ]);
+        expect(extract).toHaveBeenCalledTimes(4);
+
+        // A file arriving after the upgrade is read and kept beside them.
+        const [arrived] = sendFiles(8, 1, pdf);
+        const third = await source.sync(second.cursor);
+        expect(parents(third.documents)).toEqual([dayKey(8)]);
+        expect(extract).toHaveBeenCalledTimes(5);
+
+        // One file's message is deleted while its day stays, and the whole of
+        // another day (its file and its text) is deleted: each reading goes
+        // with its message.
+        for (const rowId of [100, 101, 105]) {
+          testDb.prepare("DELETE FROM message_attachment_join WHERE message_id = ?").run(rowId);
+          testDb.prepare("DELETE FROM attachment WHERE ROWID = ?").run(rowId);
+          testDb.prepare("DELETE FROM chat_message_join WHERE message_id = ?").run(rowId);
+          testDb.prepare("DELETE FROM message WHERE ROWID = ?").run(rowId);
+        }
+        const fourth = await source.sync(third.cursor);
+        expect(parents(fourth.documents)).toEqual([dayKey(5)]);
+        source.dispose();
+
+        const { maxTextLength } = resolveAttachmentConfig({ extractAttachments: true });
+        const sidecar = new IMessageTranscriptCache(tmpDir);
+        const reading = (guid: string, path: string) => {
+          const { size, mtimeMs } = statSync(path);
+          return sidecar.getExtraction(guid, size, mtimeMs, maxTextLength);
+        };
+        try {
+          expect(reading("att-102", kept!)?.text).toBe("Invented boarding pass");
+          expect(reading("att-106", arrived!)?.text).toBe("Invented boarding pass");
           expect(reading("att-101", deleted!)).toBeUndefined();
           expect(reading("att-100", dayGone!)).toBeUndefined();
         } finally {

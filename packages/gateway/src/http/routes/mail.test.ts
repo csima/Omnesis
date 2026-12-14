@@ -93,6 +93,74 @@ function seedSyncState(lastSyncedAt: string | null, lastError: string | null = n
   ).run(SOURCE, lastSyncedAt, lastError);
 }
 
+function seedCursor(cursor: Record<string, unknown>, resetCursor?: Record<string, unknown>): void {
+  db.prepare(
+    `INSERT INTO sync_state (source_id, device_id, cursor, reset_cursor, last_synced_at)
+     VALUES (?, '', ?, ?, ?)
+     ON CONFLICT(source_id, device_id) DO UPDATE SET cursor = excluded.cursor, reset_cursor = excluded.reset_cursor`,
+  ).run(
+    SOURCE,
+    JSON.stringify(cursor),
+    resetCursor ? JSON.stringify(resetCursor) : null,
+    new Date().toISOString(),
+  );
+}
+
+function draftMetadata(draftId: string, extra: Record<string, unknown> = {}) {
+  return {
+    documentType: "email",
+    tags: ["DRAFT"],
+    extra: {
+      isDraft: true,
+      draftId,
+      threadId: "199d000000000001",
+      direction: "sent",
+      unread: false,
+      archived: false,
+      starred: false,
+      fromAddress: "alice@example.com",
+      toAddresses: ["bob@example.com"],
+      ccAddresses: [],
+      bccAddresses: [],
+      gmailLabels: ["DRAFT"],
+      ...extra,
+    },
+  };
+}
+
+async function seedDraft(
+  externalId: string,
+  draftId: string,
+  extra: Record<string, unknown> = {},
+): Promise<void> {
+  await seedDoc({
+    externalId,
+    title: `Draft ${draftId}`,
+    content: `Subject: Draft ${draftId}\n\nBody of ${draftId}.`,
+    sourceCreatedAt: "2026-11-30T09:00:00.000Z",
+    metadata: draftMetadata(draftId, extra),
+  });
+}
+
+async function listDrafts(query = "") {
+  const res = await req(`/v1/mail?source=${encodeURIComponent(SOURCE)}&mode=drafts${query}`);
+  expect(res.status).toBe(200);
+  return (await res.json()) as {
+    paging: { hasMore: boolean; complete: boolean; nextCursor: string | null };
+    items: Array<{
+      externalId: string;
+      draftId: string | null;
+      isDraft: boolean;
+      gmailId: string | null;
+      xChiefOperationId: string | null;
+    }>;
+  };
+}
+
+async function draftById(id: string) {
+  return req(`/v1/mail/draft/${encodeURIComponent(id)}?source=${encodeURIComponent(SOURCE)}`);
+}
+
 beforeEach(() => {
   const id = randomUUID().slice(0, 8);
   dbPath = `/tmp/omnesis-mail-route-${id}.db`;
@@ -378,6 +446,7 @@ describe("GET /v1/mail routes", () => {
             "To: bob@example.com",
             "Subject: Budget review",
             "x-chief-operation-id:  op_raw_001 ",
+            "X-Chief-Operation-Id: op_raw_second_value",
           ],
         },
       },
@@ -438,6 +507,191 @@ describe("GET /v1/mail routes", () => {
       name: "X-Chief-Operation-Id",
       value: "op_old_only",
     });
+  });
+
+  test("finds drafts stored under gmail-draft:<id> when the cursor names no other identity", async () => {
+    seedCursor({
+      historyId: "4100",
+      phase: "incremental",
+      drafts: { "r-old-1": "199d0000000000a1" },
+    });
+    await seedDraft("gmail-draft:r-old-1", "r-old-1", { xChiefOperationId: "op_old_draft" });
+    await seedDraft("gmail-draft:r-old-2", "r-old-2");
+
+    const drafts = await listDrafts();
+    expect(drafts.items.map((item) => item.externalId)).toEqual([
+      "gmail-draft:r-old-1",
+      "gmail-draft:r-old-2",
+    ]);
+    expect(drafts.items[0]).toMatchObject({
+      draftId: "r-old-1",
+      xChiefOperationId: "op_old_draft",
+    });
+    expect(drafts.paging.complete).toBe(true);
+
+    for (const id of ["r-old-2", "gmail-draft:r-old-2"]) {
+      const res = await draftById(id);
+      expect(res.status).toBe(200);
+      const { item } = (await res.json()) as { item: { externalId: string; draftId: string } };
+      expect(item).toMatchObject({ externalId: "gmail-draft:r-old-2", draftId: "r-old-2" });
+    }
+    expect((await draftById("r-missing")).status).toBe(404);
+  });
+
+  test("finds drafts stored under a Gmail message id through the cursor's draft identities", async () => {
+    seedCursor({
+      e: 1,
+      v: 1,
+      m: 2,
+      s: SOURCE,
+      state: {
+        historyId: "4200",
+        phase: "incremental",
+        drafts: { "r-new-1": "199d0000000000b9", "r-new-2": "199d0000000000b2" },
+        draftExternalIds: { "r-new-1": "199d0000000000b1", "r-new-2": "199d0000000000b2" },
+      },
+    });
+    await seedDraft("199d0000000000b1", "r-new-1", {
+      rawHeaders: ["From: Alice <alice@example.com>", "X-Chief-Operation-Id: op_new_draft"],
+    });
+    await seedDraft("199d0000000000b2", "r-new-2");
+    await seedDoc({
+      externalId: "199d0000000000b3",
+      title: "Budget review",
+      content: "Subject: Budget review\n\nNumbers attached.",
+      sourceCreatedAt: "2026-11-30T08:00:00.000Z",
+      metadata: {
+        documentType: "email",
+        extra: { direction: "received", unread: false, archived: false, starred: false },
+      },
+    });
+
+    const drafts = await listDrafts();
+    expect(drafts.items).toEqual([
+      expect.objectContaining({
+        externalId: "199d0000000000b1",
+        draftId: "r-new-1",
+        isDraft: true,
+        gmailId: null,
+        xChiefOperationId: "op_new_draft",
+      }),
+      expect.objectContaining({ externalId: "199d0000000000b2", draftId: "r-new-2" }),
+    ]);
+
+    for (const id of ["r-new-1", "gmail-draft:r-new-1"]) {
+      const res = await draftById(id);
+      expect(res.status).toBe(200);
+      const { item } = (await res.json()) as { item: Record<string, unknown> };
+      expect(item).toMatchObject({
+        externalId: "199d0000000000b1",
+        draftId: "r-new-1",
+        isDraft: true,
+        xChiefOperationId: "op_new_draft",
+      });
+      expect(String(item.body)).toContain("Body of r-new-1.");
+    }
+    expect((await draftById("r-missing")).status).toBe(404);
+
+    const recent = await req(`/v1/mail?source=${encodeURIComponent(SOURCE)}&mode=inbox`);
+    const inbox = (await recent.json()) as { items: Array<{ externalId: string }> };
+    expect(inbox.items.map((item) => item.externalId)).not.toContain("199d0000000000b1");
+  });
+
+  test("lists drafts of both shapes once each, across pages, and ignores an identity that is not a draft", async () => {
+    seedCursor({
+      historyId: "4300",
+      phase: "incremental",
+      draftExternalIds: {
+        "r-old-1": "gmail-draft:r-old-1",
+        "r-new-1": "199d0000000000c1",
+        "r-new-2": "199d0000000000c2",
+        "r-held": "199d0000000000c3",
+        "r-twice": "199d0000000000c4",
+        "r-gone": "199d0000000000c9",
+      },
+    });
+    await seedDraft("gmail-draft:r-old-1", "r-old-1");
+    await seedDraft("gmail-draft:r-old-2", "r-old-2");
+    await seedDraft("199d0000000000c1", "r-new-1");
+    await seedDraft("199d0000000000c2", "r-new-2");
+    await seedDoc({
+      externalId: "199d0000000000c3",
+      title: "Sent before drafts were indexed",
+      content: "Subject: Sent before drafts were indexed\n\nPlain mail.",
+      sourceCreatedAt: "2026-11-30T08:00:00.000Z",
+      metadata: {
+        documentType: "email",
+        tags: ["SENT"],
+        extra: { direction: "sent", unread: false, archived: true, starred: false },
+      },
+    });
+    await seedDraft("199d0000000000c4", "r-twice");
+    await seedDraft("gmail-draft:r-twice", "r-twice");
+    await seedDraft("199d0000000000c5", "r-other");
+
+    const expected = [
+      "199d0000000000c1",
+      "199d0000000000c2",
+      "199d0000000000c4",
+      "gmail-draft:r-old-1",
+      "gmail-draft:r-old-2",
+    ];
+    const all = await listDrafts();
+    expect(all.items.map((item) => item.externalId)).toEqual(expected);
+    expect(all.items.map((item) => item.draftId)).toEqual([
+      "r-new-1",
+      "r-new-2",
+      "r-twice",
+      "r-old-1",
+      "r-old-2",
+    ]);
+    expect(all.paging).toMatchObject({ hasMore: false, complete: true, nextCursor: null });
+
+    const paged: string[] = [];
+    let cursor: string | null = null;
+    let pages = 0;
+    do {
+      const page = await listDrafts(
+        `&limit=2${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`,
+      );
+      paged.push(...page.items.map((item) => item.externalId));
+      cursor = page.paging.nextCursor;
+      expect(page.paging.hasMore).toBe(cursor !== null);
+      pages += 1;
+    } while (cursor !== null && pages < 10);
+    expect(paged).toEqual(expected);
+    expect(pages).toBe(3);
+
+    const twice = await draftById("r-twice");
+    expect(twice.status).toBe(200);
+    expect(((await twice.json()) as { item: { externalId: string } }).item.externalId).toBe(
+      "199d0000000000c4",
+    );
+    expect((await draftById("r-held")).status).toBe(404);
+    expect((await draftById("r-gone")).status).toBe(404);
+    expect((await draftById("r-other")).status).toBe(404);
+  });
+
+  test("keeps finding message-id drafts while a resync has emptied the cursor", async () => {
+    seedCursor({}, { historyId: "4400", draftExternalIds: { "r-new-1": "199d0000000000d1" } });
+    await seedDraft("199d0000000000d1", "r-new-1");
+    await seedDraft("gmail-draft:r-old-1", "r-old-1");
+
+    const drafts = await listDrafts();
+    expect(drafts.items.map((item) => item.externalId)).toEqual([
+      "199d0000000000d1",
+      "gmail-draft:r-old-1",
+    ]);
+    expect((await draftById("r-new-1")).status).toBe(200);
+
+    db.prepare("UPDATE sync_state SET cursor = ?, reset_cursor = ? WHERE source_id = ?").run(
+      "not json",
+      "[1]",
+      SOURCE,
+    );
+    expect((await listDrafts()).items.map((item) => item.externalId)).toEqual([
+      "gmail-draft:r-old-1",
+    ]);
   });
 
   test("paginates with opaque keyset cursors and reports staleness accurately", async () => {
@@ -522,6 +776,24 @@ describe("GET /v1/mail routes", () => {
           sql: "EXPLAIN QUERY PLAN SELECT id, source_id, external_id, title, metadata, source_created_at, source_updated_at, updated_at, source_url FROM documents WHERE source_id = ? AND external_id >= 'gmail-draft:' AND external_id < 'gmail-draft;' ORDER BY external_id ASC LIMIT ?",
           params: [SOURCE, 100],
           expectedIndex: "idx_documents_source_external_id",
+        },
+        {
+          name: "drafts range, continued",
+          sql: "EXPLAIN QUERY PLAN SELECT id, source_id, external_id, title, metadata, source_created_at, source_updated_at, updated_at, source_url FROM documents WHERE source_id = ? AND external_id > ? AND external_id < ? ORDER BY external_id ASC LIMIT ?",
+          params: [SOURCE, "gmail-draft:r-1", "gmail-draft;", 100],
+          expectedIndex: "idx_documents_source_external_id",
+        },
+        {
+          name: "drafts by identity",
+          sql: "EXPLAIN QUERY PLAN SELECT id, source_id, external_id, title, metadata, source_created_at, source_updated_at, updated_at, source_url FROM documents WHERE source_id = ? AND external_id IN (?,?,?)",
+          params: [SOURCE, "199a000000000001", "199a000000000002", "199a000000000003"],
+          expectedIndex: "idx_documents_source_external_id",
+        },
+        {
+          name: "draft identities",
+          sql: "EXPLAIN QUERY PLAN SELECT device_id, cursor, reset_cursor FROM sync_state WHERE source_id = ?",
+          params: [SOURCE],
+          expectedIndex: "sqlite_autoindex_sync_state_1",
         },
         {
           name: "thread lookup",

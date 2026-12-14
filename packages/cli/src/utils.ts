@@ -236,7 +236,9 @@ export async function gatewayFetch(path: string, init: RequestInit = {}): Promis
     "User-Agent": CLI_USER_AGENT,
   });
   new Headers(init.headers).forEach((value, name) => headers.set(name, value));
+  // Never followed: a 307 or 308 would resend the request to whatever it names.
   const res = await fetch(url, {
+    redirect: "manual",
     ...init,
     ...(paired ? { redirect: "error" as const } : {}),
     headers,

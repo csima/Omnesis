@@ -39,9 +39,11 @@ export function normalizeDay(
   const name = (id: string): string => known(id) ?? "Slack participant";
   const people: PersonMention[] = [];
   const added = new Set<string>();
+  // One entry per person and role: someone who posted and was also mentioned carries both.
   const add = (id: string, role: "participant" | "mentioned"): void => {
-    if (added.has(id) || byId.get(id)?.is_bot) return;
-    added.add(id);
+    const key = `${role}:${id}`;
+    if (added.has(key) || byId.get(id)?.is_bot) return;
+    added.add(key);
     const label = known(id);
     people.push({
       ...(label ? { name: label } : {}),

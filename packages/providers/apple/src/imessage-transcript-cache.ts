@@ -44,7 +44,10 @@
  * file's bytes, which a resync does not change. Each entry names the day-chat
  * whose message carried the file, so a day rendered again drops the entries
  * of files it no longer holds, and a day that no longer exists drops them all:
- * the text of a file deleted from Messages does not outlive it here.
+ * the text of a file deleted from Messages does not outlive it here. A sidecar
+ * from before an entry named its day keeps its entries without one: each is
+ * still served to the file it was read from, and the first render of the day
+ * holding that file gives it the day, from when it is dropped like any other.
  */
 
 import { chmodSync, mkdirSync } from "node:fs";
@@ -129,6 +132,7 @@ export class IMessageTranscriptCache {
   private forgetAllUnreadableStmt: Database.Statement;
   private getExtractionStmt: Database.Statement;
   private setExtractionStmt: Database.Statement;
+  private adoptExtractionDayStmt: Database.Statement;
   private retainExtractionDayStmt: Database.Statement;
   private forgetExtractionDayStmt: Database.Statement;
 
@@ -175,8 +179,17 @@ export class IMessageTranscriptCache {
         max_text_length INTEGER NOT NULL,
         result TEXT NOT NULL
       );
-      CREATE INDEX IF NOT EXISTS extracted_texts_day ON extracted_texts(day_key);
     `);
+      // A sidecar from before a file reading named its day-chat has the table
+      // without `day_key`. Its readings are kept with a NULL one, which no
+      // day's key equals, and the index is made only once the column is there.
+      const extractionColumns = this.db.prepare("PRAGMA table_info(extracted_texts)").all() as {
+        name: string;
+      }[];
+      if (!extractionColumns.some((c) => c.name === "day_key")) {
+        this.db.exec("ALTER TABLE extracted_texts ADD COLUMN day_key TEXT");
+      }
+      this.db.exec("CREATE INDEX IF NOT EXISTS extracted_texts_day ON extracted_texts(day_key)");
       // `unreadable_clips` holds every clip the gateway will not take; a
       // sidecar from before it held more than undecodable ones gains the reason.
       const rejectedColumns = this.db.prepare("PRAGMA table_info(unreadable_clips)").all() as {
@@ -266,6 +279,10 @@ export class IMessageTranscriptCache {
            mtime_ms = excluded.mtime_ms,
            max_text_length = excluded.max_text_length,
            result = excluded.result`,
+      );
+      this.adoptExtractionDayStmt = this.db.prepare(
+        `UPDATE extracted_texts SET day_key = ?
+         WHERE day_key IS NULL AND attachment_guid IN (SELECT value FROM json_each(?))`,
       );
       this.retainExtractionDayStmt = this.db.prepare(
         `DELETE FROM extracted_texts
@@ -495,9 +512,14 @@ export class IMessageTranscriptCache {
   /**
    * Keep only the named files' readings for a day, so the reading of a file
    * whose message left the chat is dropped when its day is rendered again.
+   * A named file's reading that names no day yet is given this one first.
    */
   retainExtractionsForDay(dayKey: string, attachmentGuids: readonly string[]): void {
-    this.retainExtractionDayStmt.run(dayKey, JSON.stringify(attachmentGuids));
+    const guids = JSON.stringify(attachmentGuids);
+    this.db.transaction(() => {
+      this.adoptExtractionDayStmt.run(dayKey, guids);
+      this.retainExtractionDayStmt.run(dayKey, guids);
+    })();
   }
 
   /** Close the underlying database. */

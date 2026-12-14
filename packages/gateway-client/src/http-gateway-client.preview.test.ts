@@ -100,6 +100,52 @@ describe("HttpGatewayClient.putDocumentPreview", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
+  test("a preview Cloudflare Access turned away is offered again, not settled as refused", async () => {
+    const client = new HttpGatewayClient("https://gateway.example.com", "test-key");
+    const fetchMock = vi.spyOn(globalThis, "fetch");
+
+    fetchMock.mockImplementationOnce((_input, init) => {
+      expect(init?.redirect).toBe("manual");
+      return Promise.resolve(
+        new Response(null, {
+          status: 302,
+          headers: {
+            location:
+              "https://fictional-team.cloudflareaccess.com/cdn-cgi/access/login/gateway.example.com",
+          },
+        }),
+      );
+    });
+    const redirected = await client.putDocumentPreview(upload);
+    expect(redirected.outcome).toBe("transient");
+    expect(redirected).toMatchObject({ reason: expect.stringContaining("Cloudflare Access") });
+
+    fetchMock.mockResolvedValueOnce(
+      new Response("<html><body>Forbidden</body></html>", {
+        status: 403,
+        headers: {
+          "content-type": "text/html",
+          "cf-ray": "8f0e1d2c3b4a5968-SJC",
+          "cf-access-domain": "gateway.example.com",
+        },
+      }),
+    );
+    expect((await client.putDocumentPreview(upload)).outcome).toBe("transient");
+
+    fetchMock.mockResolvedValueOnce(
+      Response.json(
+        { error: "forbidden", code: "FORBIDDEN" },
+        { status: 403, headers: { "cf-ray": "8f0e1d2c3b4a5968-SJC" } },
+      ),
+    );
+    expect(await client.putDocumentPreview(upload)).toEqual({
+      outcome: "refused",
+      status: 403,
+      code: "FORBIDDEN",
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
   test("a network failure is transient, not a throw", async () => {
     vi.spyOn(globalThis, "fetch").mockRejectedValue(new TypeError("fetch failed"));
     const client = new HttpGatewayClient("https://gateway.example.com", "test-key");
