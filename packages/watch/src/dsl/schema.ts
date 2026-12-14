@@ -162,18 +162,33 @@ const recallSchema = z
          * against the ontology, immune to corpus drift, and honest in the
          * approval interpretation — "I will also nominate any document
          * containing 'XR-4471'".
+         *
+         * Under `match: "regex"` each entry is a regular expression instead,
+         * read by the linear matcher in `runtime/pattern.ts`.
          */
         terms: z.array(z.string().min(1)).min(1),
         /**
          * What kind of term this is, which the validator holds you to.
          *
-         * Not a runtime branch: after normalization a padded substring search
-         * is whole-word matching for a one-word needle and adjacent-phrase
-         * matching for a longer one, so one test serves both. What `match`
-         * buys is a checkable claim — a term with a space declared `token` is
-         * a diagnostic rather than a silent reinterpretation.
+         * Between `token` and `phrase` it is not a runtime branch: after
+         * normalization a padded substring search is whole-word matching for a
+         * one-word needle and adjacent-phrase matching for a longer one, so one
+         * test serves both. What it buys is a checkable claim — a term with a
+         * space declared `token` is a diagnostic rather than a silent
+         * reinterpretation.
+         *
+         * `regex` is a third kind, carried by this field rather than by a
+         * field of its own so that everything else about the arm — exact
+         * firing, once per document, deletions matching the title alone —
+         * holds for patterns unchanged. A build that predates it refuses the
+         * value as it refuses any unknown one, so a stored regex watch is
+         * paused there as no longer valid; and since the patterns still sit in
+         * `terms`, anything that reads them as literals sees text that
+         * normalizes to an unlikely phrase, never an arm with nothing in it.
          */
-        match: z.enum(["token", "phrase"]),
+        match: z.enum(["token", "phrase", "regex"]),
+        /** The terms are the whole predicate; fire without a model, once per document. */
+        exact: z.boolean().optional(),
       })
       .strict()
       .optional(),
@@ -186,7 +201,11 @@ const recallSchema = z
 const judgeSchema = z
   .object({
     proposition: z.string().min(1),
-    /** Omitted keeps portable evidence; body requires a revision-fenced host read. */
+    /**
+     * Accepted and ignored, so a watch stored while the judge's evidence was
+     * a setting still validates. Every judge now receives the revision-matched
+     * body.
+     */
     evidence: z.enum(["portable", "body"]).optional(),
     output_schema: typedOutputSchema,
   })
@@ -220,10 +239,14 @@ const documentEventSourceSchema = z
     judge: judgeSchema.optional(),
   })
   .strict()
-  .refine((node) => node.recall === undefined || node.judge !== undefined, {
-    message: "a source with a recall block needs a judge: nomination is never firing",
-    path: ["judge"],
-  })
+  .refine(
+    (node) =>
+      node.recall === undefined || node.judge !== undefined || node.recall.lexical?.exact === true,
+    {
+      message: "a source with a recall block needs a judge: nomination is never firing",
+      path: ["judge"],
+    },
+  )
   .refine((node) => node.judge === undefined || node.recall !== undefined, {
     message: "a judge with nothing to judge: add a recall block or drop the judge",
     path: ["recall"],
@@ -605,6 +628,48 @@ const deliverySchema = z
             message: `a wake carries at most ${MAX_WAKE_BINDINGS} bindings`,
           })
           .optional(),
+      })
+      .strict(),
+    z
+      .object({
+        /**
+         * A connected app (an MCP client holding an access grant) is told the
+         * watch fired, through that connection's own event log.
+         *
+         * Written by the gateway for a watch a connection asked for, never by
+         * a compiler or by hand: the connection named here is the one that
+         * asked, and the event it receives carries identifiers and its own
+         * words, never corpus content.
+         */
+        kind: z.literal("mcp-event"),
+        /** The access grant the connection holds. */
+        connection: z.string().min(1).max(128),
+        /** The connection's own short name for the watch, when it gave one. */
+        label: z.string().min(1).max(200).optional(),
+        /**
+         * What the connection said it wants the watch for, shown to the owner
+         * when the watch is reviewed and read by the privacy reviewer.
+         */
+        purpose: z.string().min(1).max(500).optional(),
+        /**
+         * The agent that asked, when the connection is an agent host running
+         * many agents: the host's issuer, the person the agent acts for and
+         * the agent. The watch is that agent's alone, and every firing names
+         * it so the host can route it back.
+         */
+        agent: z
+          .object({
+            issuer: z.string().min(1).max(512),
+            person: z.string().min(1).max(320),
+            agent: z.string().min(1).max(64),
+          })
+          .strict()
+          .optional(),
+        /**
+         * The host's own name for the conversation the agent asked from,
+         * carried verbatim into every firing; nothing reads it.
+         */
+        thread: z.string().min(1).max(200).optional(),
       })
       .strict(),
   ])

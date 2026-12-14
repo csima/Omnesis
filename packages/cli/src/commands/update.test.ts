@@ -1,11 +1,23 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 Adrien Conrath
 
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { execFileSync } from "node:child_process";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { defineCommand, runCommand } from "citty";
+import { parse as parseYaml } from "yaml";
 import { describe, test, expect, vi, beforeEach, afterEach } from "vitest";
 import {
   acquireUpdateLock,
@@ -14,6 +26,7 @@ import {
   UpdateLockBusyError,
 } from "@omnesis/core";
 import * as core from "@omnesis/core";
+import { planDockerDaemonHomes, applyDockerDaemonHomes } from "../update/docker-home.js";
 import { UpdateProcessCleanupUncertainError } from "../update/process-cleanup.js";
 import { assertSourceNodeVersion } from "../update/source-node.js";
 import { npmRefusal } from "../update/build-tools.js";
@@ -328,6 +341,7 @@ function makeDeps(
   return {
     run: runner.run,
     checkSourceNode: vi.fn(async () => {}),
+    checkPackageNode: vi.fn(async () => {}),
     applyState: applyState.store,
     interruptions: new UpdateInterruptionRouter((code) => {
       throw new Error(`Unexpected update signal exit ${code}`);
@@ -370,6 +384,24 @@ const output = (): string => logged.join("\n");
 // ── updateNpmGlobal ─────────────────────────────────────────────────────
 
 describe("updateNpmGlobal", () => {
+  test("refuses an unsupported exact package target before backup, install or service changes", async () => {
+    const runner = fakeRunner([{ code: 0, stdout: "0.9.0\n" }]);
+    const deps = makeDeps(runner, {
+      roles: hostRoles({ gateway: supervised }),
+      checkPackageNode: vi.fn(async () => {
+        throw new CliError("unsupported runtime", EXIT_USER_ERROR);
+      }),
+    });
+    await expect(
+      updateNpmGlobal({ channel: "stable", dryRun: false, backup: true }, deps),
+    ).rejects.toThrow("unsupported runtime");
+    expect(deps.checkPackageNode).toHaveBeenCalledWith("0.9.0", undefined);
+    expect(deps.backup).not.toHaveBeenCalled();
+    expect(deps.restartService).not.toHaveBeenCalled();
+    expect(deps.confirm).not.toHaveBeenCalled();
+    expect(executed(runner)).toEqual([]);
+  });
+
   test("a gateway update takes no backup by default", async () => {
     const runner = fakeRunner([
       { code: 0, stdout: "0.3.0\n" },
@@ -410,12 +442,14 @@ describe("updateNpmGlobal", () => {
     ]);
     const confirm = vi.fn(() => Promise.resolve());
     const saveNewerSettings = vi.fn();
+    const checkPackageNode = vi.fn(async () => {});
     await updateNpmGlobal(
       { channel: "stable", dryRun: false },
-      makeDeps(runner, { confirm, saveNewerSettings }),
+      makeDeps(runner, { confirm, saveNewerSettings, checkPackageNode }),
     );
 
     expect(saveNewerSettings).not.toHaveBeenCalled();
+    expect(checkPackageNode).toHaveBeenCalledWith("0.3.0", undefined);
     expect(confirm).toHaveBeenCalledOnce();
     expect(runner.calls).toHaveLength(2);
     // The dist-tag resolves the target; the install pins it, so a tag that
@@ -718,7 +752,7 @@ describe("updateSourceCheckout", () => {
       const deps = makeDeps(runner, {
         checkSourceNode: vi.fn(async (_root, commit) => {
           expect(commit).toBe(targetSha.stdout.trim());
-          assertSourceNodeVersion({ engines: { node: ">=24.16.0 <25 || >=26.1.0" } }, version);
+          assertSourceNodeVersion({ engines: { node: ">=24.22.1 <25 || >=26.12.1" } }, version);
         }),
         stopService: vi.fn(async () => {}),
         prepareSourceLauncher: vi.fn(),
@@ -1542,6 +1576,217 @@ describe("executing a host's plan", () => {
     expect(executed(runner)).toContain("npm run build");
   });
 
+  test("a failed forward boundary prevents every target launch and finally revival", async () => {
+    const runner = fakeRunner(successfulUpdate);
+    const state = fakeApplyState();
+    const startService = vi.fn(async (_component: ServiceComponent) => {});
+    const stopService = vi.fn(async (_component: ServiceComponent) => {});
+    const restartService = vi.fn(async (_component: ServiceComponent) => {});
+    const deps = makeDeps(runner, {
+      roles: hostRoles({ gateway: supervised, collector: supervised }),
+      buildMemoryTight: () => true,
+      startService,
+      stopService,
+      restartService,
+      applyState: {
+        read: state.store.read,
+        write: (value) => {
+          if (value.phase === "runtime-starting") throw new Error("Boundary fsync refused");
+          state.store.write(value);
+        },
+      },
+    });
+    await expect(
+      updateSourceCheckout({ rootDir, edge: false, dryRun: false, backup: false }, deps),
+    ).rejects.toMatchObject({
+      exitCode: EXIT_FAILURE,
+      message: expect.stringContaining("No target role was started"),
+    });
+    expect(stopService.mock.calls.map(([component]) => component)).toEqual([
+      "collector",
+      "gateway",
+    ]);
+    expect(restartService).not.toHaveBeenCalled();
+    expect(startService).not.toHaveBeenCalled();
+    expect(executed(runner)).not.toContain(`git checkout --detach ${previousRef}`);
+    expect(JSON.parse(state.store.read()!)).toEqual(
+      completedSourceApplyState(rootDir, targetSha.stdout.trim()),
+    );
+  });
+
+  test("a target started at the durable runtime boundary retains its exact source attestation", async () => {
+    const fixture = realpathSync(mkdtempSync(join(tmpdir(), "omnesis-update-attestation-")));
+    const configDir = join(fixture, "config");
+    const checkout = join(fixture, "source");
+    const entry = join(checkout, "probe.mjs");
+    const statePath = join(configDir, "update-state.json");
+    mkdirSync(configDir);
+    mkdirSync(checkout);
+    const coreEntry = createRequire(import.meta.url).resolve("@omnesis/core");
+    writeFileSync(
+      entry,
+      `import { runningSourceCommit } from ${JSON.stringify(pathToFileURL(coreEntry).href)};
+const startedAt = performance.timeOrigin;
+process.stdout.write(JSON.stringify({ startedAt, commit: runningSourceCommit(process.argv[2], import.meta.url, startedAt) }));
+`,
+    );
+    const git = (...args: string[]) =>
+      execFileSync("git", ["-C", checkout, ...args], { encoding: "utf8" }).trim();
+    git("init", "-q", "-b", "main");
+    git("-c", "user.name=fixture", "-c", "user.email=fixture@example.org", "add", ".");
+    git(
+      "-c",
+      "user.name=fixture",
+      "-c",
+      "user.email=fixture@example.org",
+      "commit",
+      "-q",
+      "-m",
+      "fixture",
+    );
+    const actualTarget = git("rev-parse", "HEAD");
+    const runner = fakeRunner(
+      successfulUpdate.map((value) =>
+        value === targetSha ? { code: 0, stdout: actualTarget + "\n" } : value,
+      ),
+    );
+    let atBoot: { startedAt: number; commit: string | null } | undefined;
+    let boundary: unknown;
+    let boundaryModifiedAt = 0;
+    try {
+      await updateSourceCheckout(
+        { rootDir: checkout, edge: false, dryRun: false, backup: false },
+        makeDeps(runner, {
+          roles: hostRoles({ gateway: supervised }),
+          applyState: {
+            read: () => (existsSync(statePath) ? readFileSync(statePath, "utf8") : null),
+            write: (state) =>
+              core.atomicWriteFileSync(statePath, serializeUpdateApplyState(state), {
+                mode: 0o600,
+              }),
+          },
+          restartService: async () => {
+            boundary = JSON.parse(readFileSync(statePath, "utf8"));
+            boundaryModifiedAt = statSync(statePath).mtimeMs;
+            atBoot = JSON.parse(
+              execFileSync(process.execPath, ["--import", "tsx", entry, configDir], {
+                encoding: "utf8",
+                timeout: 10_000,
+              }),
+            );
+          },
+        }),
+      );
+      expect(boundary).toMatchObject({ phase: "runtime-starting", targetCommit: actualTarget });
+      expect(boundaryModifiedAt).toBeLessThan(atBoot!.startedAt);
+      expect(atBoot?.commit).toBe(actualTarget);
+      expect(JSON.parse(readFileSync(statePath, "utf8"))).toMatchObject({
+        phase: "complete",
+        commit: actualTarget,
+      });
+      // A later completion cannot retroactively give an older process a new identity.
+      expect(statSync(statePath).mtimeMs).toBeGreaterThanOrEqual(atBoot!.startedAt);
+      expect(
+        core.runningSourceCommit(configDir, pathToFileURL(entry).href, atBoot!.startedAt),
+      ).toBeNull();
+    } finally {
+      rmSync(fixture, { recursive: true, force: true });
+    }
+  });
+
+  test.each([
+    { backup: false, partialRestart: false },
+    { backup: true, partialRestart: false },
+    { backup: false, partialRestart: true },
+    { backup: true, partialRestart: true },
+  ])(
+    "post-start history is retained (backup=$backup, partialRestart=$partialRestart)",
+    async ({ backup, partialRestart }) => {
+      const configDir = mkdtempSync(join(tmpdir(), "omnesis-update-history-"));
+      const history = join(configDir, "run.json");
+      const original = { runId: "fictional-upgrade-run", attempt: 1, events: [] };
+      await core.ensureInstallRootKey({ backend: "file", configDir });
+      writeFileSync(history, JSON.stringify(original), { mode: 0o600 });
+      const runner = fakeRunner([...successfulUpdate, clean, clean, clean]);
+      const applyState = fakeApplyState();
+      let installed = previousRef;
+      let oldRoleStarted = false;
+      let oldReaderRecoveredContent: boolean | null = null;
+      const run: CommandRunner = async (spec, mode, options) => {
+        if (spec.command === "git" && spec.args[0] === "checkout") {
+          installed = spec.args.at(-1)!;
+        }
+        return runner.run(spec, mode, options);
+      };
+      const deps = makeDeps(
+        { run, calls: runner.calls },
+        {
+          roles: hostRoles({ gateway: supervised, collector: supervised }),
+          applyState: applyState.store,
+          restartService: vi.fn(async (component: ServiceComponent) => {
+            if (component !== "gateway") return;
+            if (installed === "v0.3.0") {
+              expect(JSON.parse(applyState.store.read()!).phase).toBe("runtime-starting");
+              await core.writeSecretTextFile(history, JSON.stringify(original), {
+                backend: "file",
+                configDir,
+              });
+              if (partialRestart) throw new Error("Candidate restart failed after publication");
+            } else {
+              oldRoleStarted = true;
+              // Previous transcript readers parsed JSON without decoding an envelope.
+              oldReaderRecoveredContent =
+                JSON.parse(readFileSync(history, "utf8")).runId === original.runId;
+            }
+          }),
+          awaitHealth: vi.fn(async () => {
+            if (installed === "v0.3.0") throw new Error("Candidate readiness failed");
+          }),
+        },
+      );
+      try {
+        await expect(
+          updateSourceCheckout({ rootDir, edge: false, dryRun: false, backup }, deps),
+        ).rejects.toMatchObject({ exitCode: EXIT_FAILURE });
+        expect(core.isEncryptedSecretFile(readFileSync(history, "utf8"))).toBe(true);
+        expect(JSON.parse(readFileSync(history, "utf8")).runId).not.toBe(original.runId);
+        if (partialRestart) expect(deps.awaitHealth).not.toHaveBeenCalled();
+        expect(
+          JSON.parse(
+            (await core.readSecretTextFile(history, { backend: "file", configDir })) ?? "null",
+          ),
+        ).toEqual(original);
+        expect(oldReaderRecoveredContent).not.toBe(true);
+        expect(oldRoleStarted).toBe(false);
+        expect(executed(runner)).not.toContain(`git checkout --detach ${previousRef}`);
+        expect(deps.restartService).toHaveBeenCalledExactlyOnceWith("gateway");
+        expect(output()).toMatch(/kept|forward/u);
+        expect(JSON.parse(applyState.store.read()!)).toMatchObject({
+          phase: "runtime-starting",
+          targetCommit: targetSha.stdout.trim(),
+        });
+      } finally {
+        core.clearSecretFileKeyCacheForTests();
+        rmSync(configDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  test("source forward-repair explains the retained format baseline on a rerun", async () => {
+    const state = fakeApplyState(
+      JSON.stringify({
+        ...activeSourceApplyState(rootDir, "applying", previousRef, "a".repeat(40)),
+        phase: "runtime-starting",
+      }),
+    );
+    await updateSourceCheckout(
+      { rootDir, edge: false, dryRun: false, backup: false },
+      makeDeps(fakeRunner(successfulUpdate), { applyState: state.store }),
+    );
+    expect(output()).toContain("target may have changed durable state");
+    expect(output()).toContain(previousRef);
+  });
+
   test("the collector restarts only after the gateway is healthy again", async () => {
     const order: string[] = [];
     const runner = fakeRunner(successfulUpdate);
@@ -1983,6 +2228,37 @@ describe("executing a host's plan", () => {
 
 // ── updateDocker ────────────────────────────────────────────────────────
 
+function managedDockerHomes(
+  path: string,
+  events: string[],
+): NonNullable<UpdateFlowDeps["dockerHomes"]> {
+  return {
+    plan: () =>
+      planDockerDaemonHomes(path, {
+        run: async () => {
+          const parsed = parseYaml(readFileSync(path, "utf8"));
+          const services = Object.fromEntries(
+            ["gateway", "collector"].map((name) => {
+              const service = parsed.services[name];
+              return [name, { image: service.image, user: service.user, tmpfs: service.tmpfs }];
+            }),
+          );
+          return { code: 0, stdout: JSON.stringify({ services }) };
+        },
+      }),
+    apply: (plan) => {
+      events.push("repair homes");
+      return applyDockerDaemonHomes(plan);
+    },
+  };
+}
+function managedComposeFixture(): string {
+  return readFileSync(
+    new URL("../update/fixtures/docker-compose-0.8.1.yml", import.meta.url),
+    "utf8",
+  );
+}
+
 describe("updateDocker", () => {
   /**
    * A compose project with both daemons and the updater this command runs as,
@@ -2078,6 +2354,66 @@ describe("updateDocker", () => {
     backup: true,
     ...over,
   });
+
+  test("repairs managed Docker homes before restarting containers during a normal update", async () => {
+    writeFileSync(composeFile, managedComposeFixture());
+    const events: string[] = [];
+    const runner = dockerRunner(events);
+    await updateDocker(
+      opts(),
+      dockerDeps(events, runner, { dockerHomes: managedDockerHomes(composeFile, events) }),
+    );
+    expect(events.indexOf("repair homes")).toBeGreaterThanOrEqual(0);
+    expect(events.indexOf("repair homes")).toBeLessThan(
+      events.indexOf(`docker compose -f ${composeFile} up -d --no-deps gateway`),
+    );
+    expect(readFileSync(composeFile, "utf8")).toContain("uid=12345,gid=23456,mode=0700,size=16m");
+  });
+
+  test("an already-current Docker update repairs and recreates only once without pulling images", async () => {
+    writeFileSync(composeFile, managedComposeFixture());
+    const events: string[] = [],
+      runner = dockerRunner(events);
+    const deps = dockerDeps(events, runner, {
+      latestDockerVersion: async () => "0.4.1",
+      applyState: fakeApplyState(
+        serializeUpdateApplyState(completedDockerApplyState(projectDir, "0.4.1")),
+      ).store,
+      dockerHomes: managedDockerHomes(composeFile, events),
+    });
+    await updateDocker(opts(), deps);
+    expect(events).toContain("repair homes");
+    expect(events).toContain(`docker compose -f ${composeFile} up -d --no-deps gateway`);
+    expect(events).toContain(`docker compose -f ${composeFile} up -d --no-deps collector`);
+    expect(events.some((event) => event.includes(" pull"))).toBe(false);
+    events.length = 0;
+    await updateDocker(opts(), deps);
+    expect(events).toEqual([]);
+  });
+
+  test.each([true, false])(
+    "an already-current home repair honors dry-run=%s and no-restart",
+    async (dryRun) => {
+      const original = managedComposeFixture();
+      writeFileSync(composeFile, original);
+      const events: string[] = [],
+        runner = dockerRunner(events);
+      await updateDocker(
+        opts({ dryRun }),
+        dockerDeps(events, runner, {
+          latestDockerVersion: async () => "0.4.1",
+          restart: false,
+          applyState: fakeApplyState(
+            serializeUpdateApplyState(completedDockerApplyState(projectDir, "0.4.1")),
+          ).store,
+          dockerHomes: managedDockerHomes(composeFile, events),
+        }),
+      );
+      expect(events.some((event) => event.includes(" up -d"))).toBe(false);
+      expect(readFileSync(composeFile, "utf8") === original).toBe(dryRun);
+      expect(events.includes("repair homes")).toBe(!dryRun);
+    },
+  );
 
   test("a gateway container update takes no backup by default", async () => {
     const events: string[] = [];
@@ -2423,6 +2759,27 @@ describe("updateDocker", () => {
         }),
       );
 
+    test("an already-current home repair checks socket access before changing homes or recreating", async () => {
+      writeFileSync(composeFile, managedComposeFixture());
+      const events: string[] = [],
+        runner = dockerRunner(events);
+      await expect(
+        updateDocker(
+          opts(),
+          dockerDeps(events, runner, {
+            latestDockerVersion: async () => "0.4.1",
+            applyState: fakeApplyState(
+              serializeUpdateApplyState(completedDockerApplyState(projectDir, "0.4.1")),
+            ).store,
+            dockerHomes: managedDockerHomes(composeFile, events),
+            dockerSocket: denied(),
+          }),
+        ),
+      ).rejects.toMatchObject({ exitCode: EXIT_FAILURE });
+      expect(events).toEqual([]);
+      expect(readFileSync(composeFile, "utf8")).not.toContain("tmpfs:");
+    });
+
     test("is refused before anything changes, and the updater given the socket's group", async () => {
       writeFileSync(composeFile, UPDATER, "utf8");
       const events: string[] = [];
@@ -2474,7 +2831,23 @@ describe("updateDocker", () => {
     });
   });
 
-  test("a gateway that never comes back is rolled back to the tag it was on", async () => {
+  test("container forward-repair explains the retained format baseline on a rerun", async () => {
+    const state = fakeApplyState(
+      JSON.stringify({
+        ...activeDockerApplyState(projectDir, "applying", "0.4.1", "0.4.0"),
+        phase: "runtime-starting",
+      }),
+    );
+    const events: string[] = [];
+    await updateDocker(
+      opts(),
+      dockerDeps(events, dockerRunner(events), { applyState: state.store }),
+    );
+    expect(output()).toContain("target may have changed durable state");
+    expect(output()).toContain("0.4.1");
+  });
+
+  test("a gateway that never comes back keeps the target tag for forward repair", async () => {
     const events: string[] = [];
     const runner = dockerRunner(events);
     let probed = 0;
@@ -2493,13 +2866,9 @@ describe("updateDocker", () => {
       `docker compose -f ${composeFile} --profile update pull --quiet`,
       `docker compose -f ${composeFile} up -d --no-deps gateway`,
       "awaitHealth 0.4.2",
-      "select 0.4.1",
-      `docker compose -f ${composeFile} --profile update pull --quiet`,
-      `docker compose -f ${composeFile} up -d --no-deps gateway`,
-      "awaitHealth 0.4.1",
     ]);
-    expect(readFileSync(envFile, "utf8")).toContain("OMNESIS_IMAGE_TAG=0.4.1");
-    expect(output()).toContain("0.4.1 is serving again.");
+    expect(readFileSync(envFile, "utf8")).toContain("OMNESIS_IMAGE_TAG=0.4.2");
+    expect(awaitHealth).toHaveBeenCalledTimes(1);
   });
 
   // Without a recorded tag there is no image to return to, and the containers
@@ -2555,7 +2924,7 @@ describe("updateDocker", () => {
       expect(saveNewerSettings).not.toHaveBeenCalled();
     });
 
-    test("an upgrade's rollback saves them, from either build, before the tag goes back", async () => {
+    test("a post-start failure retains the new settings and target tag", async () => {
       const events: string[] = [];
       const runner = dockerRunner(events, {
         line: `docker compose -f ${composeFile} up -d --no-deps gateway`,
@@ -2564,11 +2933,9 @@ describe("updateDocker", () => {
       await expect(
         updateDocker(opts(), dockerDeps(events, runner, { saveNewerSettings: saving(events) })),
       ).rejects.toBeInstanceOf(CliError);
-      const saved = events.indexOf("save settings 0.4.2 0.4.1");
-      expect(saved).toBeGreaterThan(
-        events.indexOf(`docker compose -f ${composeFile} --profile update pull --quiet`),
-      );
-      expect(events[saved + 1]).toBe("select 0.4.1");
+      expect(events).not.toContain("save settings 0.4.2 0.4.1");
+      expect(events).not.toContain("select 0.4.1");
+      expect(readFileSync(envFile, "utf8")).toContain("OMNESIS_IMAGE_TAG=0.4.2");
     });
 
     test("a downgrade that cannot save them changes nothing", async () => {
@@ -2680,7 +3047,11 @@ describe("updateDocker", () => {
     ]);
     // The baseline the health wait and a rollback use is the served tag, not the file's.
     expect(events).toContain("awaitHealth 0.4.2");
-    expect(state.writes.map((value) => value.phase)).toEqual(["applying", "complete"]);
+    expect(state.writes.map((value) => value.phase)).toEqual([
+      "applying",
+      "runtime-starting",
+      "complete",
+    ]);
     expect(state.writes.at(-1)).toEqual(completedDockerApplyState(projectDir, "0.4.2"));
   });
 
@@ -2729,7 +3100,11 @@ describe("updateDocker", () => {
     // the gateway answered on the new image.
     expect(events.indexOf("record applying")).toBeLessThan(events.indexOf("select 0.4.2"));
     expect(events.indexOf("record complete")).toBeGreaterThan(events.indexOf("awaitHealth 0.4.2"));
-    expect(state.writes.map((value) => value.phase)).toEqual(["applying", "complete"]);
+    expect(state.writes.map((value) => value.phase)).toEqual([
+      "applying",
+      "runtime-starting",
+      "complete",
+    ]);
     expect(state.writes[0]).toEqual(
       activeDockerApplyState(projectDir, "applying", "0.4.2", "0.4.1"),
     );
@@ -2758,7 +3133,11 @@ describe("updateDocker", () => {
     expect(exit).toHaveBeenCalledExactlyOnceWith(130);
     expect(readFileSync(envFile, "utf8")).toContain("OMNESIS_IMAGE_TAG=0.4.2");
     expect(events.filter((line) => line.endsWith(" pull --quiet"))).toHaveLength(1);
-    expect(state.writes.map((value) => value.phase)).toEqual(["applying", "complete"]);
+    expect(state.writes.map((value) => value.phase)).toEqual([
+      "applying",
+      "runtime-starting",
+      "complete",
+    ]);
     expect(state.writes.at(-1)).toEqual(completedDockerApplyState(projectDir, "0.4.2"));
   });
 
@@ -2812,7 +3191,7 @@ describe("updateDocker", () => {
     },
   );
 
-  test("an interrupt during the health wait rolls back too", async () => {
+  test("an interrupt during health preserves the target and its forward boundary", async () => {
     const exit = vi.fn();
     const router = new UpdateInterruptionRouter(exit);
     const state = fakeApplyState();
@@ -2838,13 +3217,9 @@ describe("updateDocker", () => {
       exitCode: 130,
       message: expect.stringContaining("interrupted by SIGINT"),
     });
-    expect(readFileSync(envFile, "utf8")).toContain("OMNESIS_IMAGE_TAG=0.4.1");
-    expect(events.filter((line) => line.endsWith(" pull --quiet"))).toHaveLength(2);
-    expect(state.writes.map((value) => value.phase)).toEqual([
-      "applying",
-      "rolling-back",
-      "complete",
-    ]);
+    expect(readFileSync(envFile, "utf8")).toContain("OMNESIS_IMAGE_TAG=0.4.2");
+    expect(events.filter((line) => line.endsWith(" pull --quiet"))).toHaveLength(1);
+    expect(state.writes.map((value) => value.phase)).toEqual(["applying", "runtime-starting"]);
   });
 
   test("the plan follows the compose project, not this host's service units", async () => {
@@ -3037,7 +3412,11 @@ describe("updateDocker", () => {
       expect(landed).toBe("0.4.2");
       expect(events).toContain("restart collector");
       expect(events).not.toContain("awaitHealth 0.4.2");
-      expect(state.writes.map((value) => value.phase)).toEqual(["applying", "complete"]);
+      expect(state.writes.map((value) => value.phase)).toEqual([
+        "applying",
+        "runtime-starting",
+        "complete",
+      ]);
       expect(state.writes.at(-1)).toEqual(completedDockerApplyState(projectDir, "0.4.2"));
 
       events.length = 0;
@@ -3060,7 +3439,7 @@ describe("updateDocker", () => {
           restartService: vi.fn(() => Promise.reject(new Error("exit 1"))),
         }),
       );
-      expect(state.writes.map((value) => value.phase)).toEqual(["applying"]);
+      expect(state.writes.map((value) => value.phase)).toEqual(["applying", "runtime-starting"]);
       expect(output()).toContain("The collector did not restart");
     });
   });
@@ -4161,7 +4540,7 @@ describe("rolling back a failed update", () => {
     expect(state.writes.map((value) => value.phase)).toEqual(["applying", "rolling-back"]);
   });
 
-  test("a signal during the source health wait rolls the checkout back", async () => {
+  test("a signal during source health preserves the target checkout", async () => {
     const exit = vi.fn();
     const router = new UpdateInterruptionRouter(exit);
     const state = fakeApplyState();
@@ -4184,31 +4563,23 @@ describe("rolling back a failed update", () => {
       exitCode: 130,
       message: expect.stringContaining("interrupted by SIGINT"),
     });
-    expect(executed(runner).slice(-3)).toEqual([
-      `git checkout --detach ${previousRef}`,
-      "npm ci",
-      "npm run build",
-    ]);
+    expect(executed(runner)).not.toContain(`git checkout --detach ${previousRef}`);
     expect(state.writes.map((value) => value.phase)).toEqual([
       "applying",
       "complete",
-      "rolling-back",
-      "complete",
+      "runtime-starting",
     ]);
     expect(exit).not.toHaveBeenCalled();
   });
 
   test("the build runs with the heap the policy sized for this machine, both ways", async () => {
     // A rollback rebuilds too, and the machine has not changed.
-    const runner = fakeRunner([...preflight, clean, clean, clean, ...rollback]);
+    const runner = fakeRunner([...preflight, clean, clean, { code: 1, stdout: "" }, ...rollback]);
     await expect(
       source(
         makeDeps(runner, {
           buildEnv: () => ({ NODE_OPTIONS: "--max-old-space-size=4096" }),
           roles: hostRoles({ gateway: supervised }),
-          awaitHealth: vi.fn((expected: string | null) =>
-            expected === "0.3.0" ? Promise.reject(new Error("never came up")) : Promise.resolve(),
-          ),
         }),
       ),
     ).rejects.toMatchObject({ message: expect.stringContaining("Rolled back") });
@@ -4338,7 +4709,7 @@ describe("rolling back a failed update", () => {
     ]);
   });
 
-  test("a gateway that never comes back is rolled back and restarted on the old build", async () => {
+  test("a gateway that never comes back keeps the target without restarting an older reader", async () => {
     const runner = fakeRunner([...preflight, clean, clean, clean, ...rollback]);
     const restartService = vi.fn((_component: ServiceComponent) => Promise.resolve());
     const awaitHealth = vi
@@ -4357,20 +4728,12 @@ describe("rolling back a failed update", () => {
       exitCode: EXIT_FAILURE,
       message: expect.stringContaining("did not come back"),
     });
-    expect(executed(runner).slice(-3)).toEqual([
-      `git checkout --detach ${previousRef}`,
-      "npm ci",
-      "npm run build",
-    ]);
-    // Restarted twice: once onto the new build, once back onto the old one.
-    expect(restartService).toHaveBeenCalledTimes(2);
-    expect(restartService).toHaveBeenLastCalledWith("gateway");
-    // The recovery wait demands the version being restored, so a new build
-    // that is somehow still answering cannot be read as a successful rollback.
-    expect(awaitHealth).toHaveBeenLastCalledWith("0.2.0");
+    expect(executed(runner)).not.toContain(`git checkout --detach ${previousRef}`);
+    expect(restartService).toHaveBeenCalledExactlyOnceWith("gateway");
+    expect(awaitHealth).toHaveBeenCalledExactlyOnceWith("0.3.0", expect.any(AbortSignal));
   });
 
-  test("a gateway that refuses to restart is rolled back too", async () => {
+  test("a partial gateway restart keeps the target installed", async () => {
     const runner = fakeRunner([...preflight, clean, clean, clean, ...rollback]);
     const restartService = vi
       .fn<(component: string) => Promise<void>>()
@@ -4379,11 +4742,8 @@ describe("rolling back a failed update", () => {
     await expect(
       source(makeDeps(runner, { roles: hostRoles({ gateway: supervised }), restartService })),
     ).rejects.toMatchObject({ message: expect.stringContaining("would not restart") });
-    expect(executed(runner).slice(-3)).toEqual([
-      `git checkout --detach ${previousRef}`,
-      "npm ci",
-      "npm run build",
-    ]);
+    expect(executed(runner)).not.toContain(`git checkout --detach ${previousRef}`);
+    expect(restartService).toHaveBeenCalledTimes(1);
   });
 
   test("the collector is never restarted when the gateway failed", async () => {
@@ -4400,11 +4760,9 @@ describe("rolling back a failed update", () => {
     expect(restartService).not.toHaveBeenCalledWith("collector");
   });
 
-  // The gateway that failed its health check had already opened the store, so
-  // its forward-only migrations may have run and the restored build meets a
-  // schema ahead of it. The operator has to be told, and pointed at the
-  // backup this same command took minutes earlier.
-  test("a rollback after the new build booted names the migrations and the backup", async () => {
+  // Readiness failure cannot prove the target left storage untouched. Keep
+  // its code and report forward repair instead of restoring an older reader.
+  test("a failed target health check names the forward-only recovery boundary", async () => {
     const runner = fakeRunner([...preflight, clean, clean, clean, ...rollback]);
     const awaitHealth = vi
       .fn<(expected: string | null) => Promise<void>>()
@@ -4412,12 +4770,13 @@ describe("rolling back a failed update", () => {
       .mockResolvedValue(undefined);
     await expect(
       source(makeDeps(runner, { roles: hostRoles({ gateway: supervised }), awaitHealth })),
-    ).rejects.toMatchObject({ exitCode: EXIT_FAILURE });
-    expect(output()).toContain("forward-only migrations");
-    expect(output()).toContain("omnesis restore");
+    ).rejects.toMatchObject({
+      exitCode: EXIT_FAILURE,
+      message: expect.stringContaining("forward-only state"),
+    });
   });
 
-  test("a gateway that refuses to restart names them too — it may have migrated and exited", async () => {
+  test("a partial restart also reports the forward-only recovery boundary", async () => {
     const runner = fakeRunner([...preflight, clean, clean, clean, ...rollback]);
     const restartService = vi
       .fn<(component: string) => Promise<void>>()
@@ -4425,8 +4784,10 @@ describe("rolling back a failed update", () => {
       .mockResolvedValue(undefined);
     await expect(
       source(makeDeps(runner, { roles: hostRoles({ gateway: supervised }), restartService })),
-    ).rejects.toMatchObject({ exitCode: EXIT_FAILURE });
-    expect(output()).toContain("forward-only migrations");
+    ).rejects.toMatchObject({
+      exitCode: EXIT_FAILURE,
+      message: expect.stringContaining("forward-only state"),
+    });
   });
 
   // A build that never ran cannot have migrated anything, so the note would
@@ -4910,7 +5271,7 @@ describe("applying the release's service definitions", () => {
     );
   });
 
-  test("a rollback puts the rewritten unit back and revives the previous build under it", async () => {
+  test("a failed target health check retains its rewritten unit", async () => {
     const home = mkdtempSync(join(tmpdir(), "omnesis-update-definitions-"));
     try {
       const path = systemdUnitPath(home, "gateway");
@@ -4967,10 +5328,10 @@ describe("applying the release's service definitions", () => {
         ),
       ).rejects.toMatchObject({ exitCode: EXIT_FAILURE });
 
-      expect(loaded).toEqual([current, previous]);
-      expect(readFileSync(path, "utf8")).toBe(previous);
+      expect(loaded).toEqual([current]);
+      expect(readFileSync(path, "utf8")).toBe(current);
       expect(restartService).not.toHaveBeenCalled();
-      expect(output()).toContain("Put back the gateway's previous service definition.");
+      expect(output()).not.toContain("Put back the gateway's previous service definition.");
     } finally {
       rmSync(home, { recursive: true, force: true });
     }
@@ -5721,7 +6082,7 @@ describe("handing the rest of an update to the build it installed", () => {
       ...over,
     });
 
-    test("runs no apply and writes no apply record: it restarts, waits, and restarts again", async () => {
+    test("runs no apply and records the target boundary before restarting", async () => {
       const events: string[] = [];
       const runner = fakeRunner([]);
       const applyState = fakeApplyState();
@@ -5741,7 +6102,11 @@ describe("handing the rest of an update to the build it installed", () => {
       await runUpdateContinuation(sourceOffer(), deps);
       expect(events).toEqual(["restart gateway", "awaitHealth 0.5.0", "restart collector"]);
       expect(runner.calls).toEqual([]);
-      expect(applyState.writes).toEqual([]);
+      expect(applyState.writes.map((value) => value.phase)).toEqual([
+        "runtime-starting",
+        "complete",
+      ]);
+      expect(applyState.writes.at(-1)).toEqual(completedSourceApplyState(rootDir, TARGET));
       expect(deps.backup).not.toHaveBeenCalled();
     });
 
@@ -5787,10 +6152,14 @@ describe("handing the rest of an update to the build it installed", () => {
         "awaitHealth 0.5.0",
         "restart collector",
       ]);
-      expect(applyState.writes).toEqual([completedDockerApplyState("/srv/omnesis", "0.5.0")]);
+      expect(applyState.writes.map((value) => value.phase)).toEqual([
+        "runtime-starting",
+        "complete",
+      ]);
+      expect(applyState.writes.at(-1)).toEqual(completedDockerApplyState("/srv/omnesis", "0.5.0"));
     });
 
-    test("a gateway that does not come back is rolled back exactly as a single run would", async () => {
+    test("a failed continuing target is retained exactly as in a single run", async () => {
       const clean = { code: 0, stdout: "" };
       const runner = fakeRunner([clean, clean, clean]);
       const applyState = fakeApplyState();
@@ -5810,19 +6179,15 @@ describe("handing the rest of an update to the build it installed", () => {
           }),
         ),
       ).rejects.toMatchObject({ exitCode: EXIT_FAILURE });
-      expect(executed(runner)).toEqual([
-        `git checkout --detach ${PREVIOUS}`,
-        "npm ci",
-        "npm run build",
-      ]);
+      expect(executed(runner)).toEqual([]);
       expect(applyState.writes).toEqual([
-        activeSourceApplyState(rootDir, "rolling-back", TARGET, PREVIOUS),
-        completedSourceApplyState(rootDir, PREVIOUS),
+        {
+          ...activeSourceApplyState(rootDir, "applying", TARGET, PREVIOUS),
+          phase: "runtime-starting",
+        },
       ]);
-      // The restored build is the one demanded back, not this build's own.
-      expect(awaitHealth).toHaveBeenLastCalledWith("0.4.10");
+      expect(awaitHealth).toHaveBeenCalledExactlyOnceWith("0.5.0", expect.any(AbortSignal));
       expect(restartService).not.toHaveBeenCalledWith("collector");
-      expect(output()).toContain("forward-only migrations");
     });
 
     test("a deferred copy that fails undoes the apply before anything restarted", async () => {
@@ -5869,11 +6234,12 @@ describe("handing the rest of an update to the build it installed", () => {
             backup,
           }),
         ),
-      ).rejects.toMatchObject({ exitCode: EXIT_FAILURE });
+      ).rejects.toMatchObject({
+        exitCode: EXIT_FAILURE,
+        message: expect.stringContaining("may already run the new build"),
+      });
       expect(backup).not.toHaveBeenCalled();
-      expect(output()).toContain("may already run the new build");
-      expect(output()).toContain("forward-only migrations may have run");
-      expect(executed(runner)).toContain("npm run build");
+      expect(executed(runner)).toEqual([]);
     });
   });
 });
@@ -6232,6 +6598,125 @@ describe("hand-over paths a single run never had", () => {
       await run;
       expect(readContinuation(configDir)?.state).toBe("accepted");
       expect(refreshDockerLauncher).toHaveBeenCalledWith(subject);
+    });
+
+    test("the target Docker updater repairs an old installer compose before its continuation recreates daemons", async () => {
+      const composeFile = join(configDir, "docker-compose.yml");
+      writeFileSync(composeFile, managedComposeFixture());
+      const subject = { ...dockerOffer().subject, composeFile, projectDir: configDir };
+      writeContinuation(configDir, doc({ subject, deferredBackup: null }));
+      const events: string[] = [];
+      const { run } = take({
+        detection: { method: "docker", composeFile, projectDir: configDir },
+        deps: {
+          roles: hostRoles({ gateway: supervised, collector: supervised }),
+          dockerHomes: managedDockerHomes(composeFile, events),
+          restartService: async (component) => {
+            expect(readFileSync(composeFile, "utf8")).toContain(
+              "uid=12345,gid=23456,mode=0700,size=16m",
+            );
+            events.push(`restart ${component}`);
+          },
+          awaitHealth: async () => {
+            events.push("health");
+          },
+        },
+      });
+      await run;
+      expect(events).toEqual(["repair homes", "restart gateway", "health", "restart collector"]);
+      expect(readContinuation(configDir)?.state).toBe("accepted");
+    });
+
+    test.each(["planning", "concurrent edit", "ownership refusal"])(
+      "the accepted Docker continuation rolls back a home repair %s failure before restarting",
+      async (failure) => {
+        const composeFile = join(configDir, "docker-compose.yml");
+        writeFileSync(composeFile, managedComposeFixture());
+        const subject = { ...dockerOffer().subject, composeFile, projectDir: configDir };
+        writeContinuation(configDir, doc({ subject, deferredBackup: null }));
+        const events: string[] = [];
+        let selected = subject.target;
+        const homes = managedDockerHomes(composeFile, events);
+        const { run } = take({
+          detection: { method: "docker", composeFile, projectDir: configDir },
+          deps: {
+            roles: hostRoles({ gateway: supervised, collector: supervised }),
+            dockerHomes: {
+              plan:
+                failure === "planning"
+                  ? async () => {
+                      throw new Error("compose resolution refused");
+                    }
+                  : homes.plan,
+              apply: (plan) => {
+                if (failure === "concurrent edit")
+                  writeFileSync(composeFile, "# concurrent owner edit\n");
+                if (failure === "ownership refusal") plan.uid += 1;
+                return homes.apply(plan);
+              },
+            },
+            select: async (tag) => {
+              selected = tag;
+              events.push(`select ${tag}`);
+            },
+            run: async (spec) => {
+              events.push([spec.command, ...spec.args].join(" "));
+              return { code: 0, stdout: "" };
+            },
+            restartService: async (component) => {
+              expect(selected).toBe("0.4.10");
+              events.push(`restart ${component} ${selected}`);
+            },
+          },
+        });
+        await expect(run).rejects.toMatchObject({ exitCode: EXIT_FAILURE });
+        expect(events).toContain("select 0.4.10");
+        expect(
+          events
+            .filter((event) => event.startsWith("restart "))
+            .every((event) => event.endsWith("0.4.10")),
+        ).toBe(true);
+        expect(events).toContain(`docker compose -f ${composeFile} --profile update pull --quiet`);
+        expect(readContinuation(configDir)?.state).toBe("accepted");
+        expect(readFileSync(composeFile, "utf8")).not.toContain("tmpfs:");
+      },
+    );
+
+    test("a signal during accepted Docker home planning cancels repair and restores the previous images", async () => {
+      const composeFile = join(configDir, "docker-compose.yml");
+      writeFileSync(composeFile, managedComposeFixture());
+      const subject = { ...dockerOffer().subject, composeFile, projectDir: configDir };
+      writeContinuation(configDir, doc({ subject, deferredBackup: null }));
+      const interruptions = new UpdateInterruptionRouter(() => {
+        throw new Error("unexpected default signal handler");
+      });
+      const selected: string[] = [];
+      const apply = vi.fn(() => "/unused/backup");
+      const { run } = take({
+        interruptions,
+        detection: { method: "docker", composeFile, projectDir: configDir },
+        deps: {
+          dockerHomes: {
+            plan: async (signal) => {
+              expect(signal).toBeInstanceOf(AbortSignal);
+              interruptions.dispatch("SIGTERM");
+              expect(signal?.aborted).toBe(true);
+              return null;
+            },
+            apply,
+          },
+          run: async () => ({ code: 0, stdout: "" }),
+          select: async (tag) => {
+            selected.push(tag);
+          },
+        },
+      });
+      const failure = await run.catch((error: unknown) => error);
+      expect(failure).toBeInstanceOf(CliError);
+      if (failure instanceof CliError) expect(failure.exitCode, failure.message).toBe(143);
+      expect(selected).toEqual(["0.4.10"]);
+      expect(apply).not.toHaveBeenCalled();
+      expect(readFileSync(composeFile, "utf8")).not.toContain("tmpfs:");
     });
 
     test("a source checkout's continuing build has no container launcher to refresh", async () => {

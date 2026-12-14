@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Adrien Conrath
 
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
+import { InMemoryTransport, McpServer } from "@modelcontextprotocol/server";
 import Database from "better-sqlite3";
 import { Hono } from "hono";
 import { z } from "zod";
@@ -11,25 +12,48 @@ import { buildBuiltinTools, UnsupportedSearchFilterError } from "@omnesis/agent"
 import { docRefSchema, type ToolResult } from "@omnesis/core";
 import { DirectMcpService, DIRECT_MCP_TOOL_NAMES } from "../../agent/direct-mcp.js";
 import { recordMcpToolInvocationAudit } from "../../access/store.js";
+import { AccessAuthorityChangedError } from "../../access/service.js";
 import { runSchemaSetup } from "../../data/schema.js";
 import {
   ANSWER_MCP_COMBINED_INSTRUCTIONS,
   ANSWER_MCP_INSTRUCTIONS,
+  ANSWER_ERROR_META_KEY,
+  ANSWER_PENDING_META_KEY,
+  answerOutputSchema,
+  askOmnesisInputSchema,
 } from "../../mcp/answer-server.js";
 import { errorResponse, GatewayTimeoutError, HttpError } from "../errors.js";
 import { strictRoute } from "../scope.js";
 import { DirectMcpExecutionBoundary } from "../../mcp/direct-execution-boundary.js";
 import { fixedPublicAddress } from "../../public-address.js";
-import { mountMcpStreamableRoutes } from "./mcp-streamable.js";
+import {
+  ConnectionWatchError,
+  type ConnectionWatchService,
+} from "../../subscriptions/connection-watches.js";
+import {
+  closeEventStream,
+  issueEventTicket,
+  openEventStream,
+  recordStreamDeliveries,
+  revokeEventTickets,
+} from "../../mcp/events/stream-store.js";
+import { AgentError } from "../../agent/service.js";
+import {
+  AnswerCapacityError,
+  AnswerTaskFailedError,
+  AnswerTaskInProgressError,
+  type AnswerService,
+} from "../../privacy/answer-service.js";
+import { mountMcpStreamableRoutes, type McpStreamableRoutesDeps } from "./mcp-streamable.js";
 import type { Db } from "../../data/types.js";
 import type { AppEnv, PrincipalOAuthAuthContext } from "./types.js";
 import type { DeviceId, Scope, TokenId } from "@omnesis/types";
 import type {
   AccessCapability,
+  WatchApprovalMode,
   AccessGrantCapability,
   McpToolInvocationAuditInput,
 } from "../../access/types.js";
-import type { AnswerService } from "../../privacy/answer-service.js";
 import type { AppendDirectAuditEventInput } from "../../privacy/store.js";
 import type { CorpusAuthorization } from "../../access/corpus-authorization.js";
 import type { ToolHandle } from "@omnesis/agent";
@@ -40,6 +64,7 @@ import type { OmnesisNotesRuntime, CaptureNoteInput } from "../../sources/omnesi
 const notesToken = "notes-token";
 const answerToken = "answer-token";
 const directToken = "direct-token";
+const scopedDirectToken = "scoped-direct-token";
 const restrictedDirectToken = "restricted-direct-token";
 const unreviewedAnswerToken = "unreviewed-answer-token";
 const bothToken = "both-token";
@@ -48,6 +73,8 @@ const agentAnswerToken = "agent-answer-token";
 const completionToken = "completion-token";
 const mixedCompletionToken = "mixed-completion-token";
 const readToken = "read-token";
+const watchesToken = "watches-token";
+const watchesPolicyToken = "watches-policy-token";
 const DEVICE_IDS: Record<string, DeviceId> = {
   [agentAnswerToken]: "22222222-2222-4222-8222-222222222222" as DeviceId,
   [completionToken]: "33333333-3333-4333-8333-333333333333" as DeviceId,
@@ -55,7 +82,10 @@ const DEVICE_IDS: Record<string, DeviceId> = {
   [readToken]: "44444444-4444-4444-8444-444444444444" as DeviceId,
 };
 
-function capability(capabilityValue: AccessCapability): AccessGrantCapability {
+function capability(
+  capabilityValue: AccessCapability,
+  watches: WatchApprovalMode = "off",
+): AccessGrantCapability {
   return {
     capability: capabilityValue,
     sourceMode: "all",
@@ -63,6 +93,7 @@ function capability(capabilityValue: AccessCapability): AccessGrantCapability {
     releaseMode: capabilityValue === "answer" ? "reviewed" : null,
     policyFamilyId: capabilityValue === "answer" ? "00000000-0000-4000-8000-000000000001" : null,
     policyRevision: capabilityValue === "answer" ? "default-revision" : null,
+    watches,
     privacyPolicy: capabilityValue === "answer" ? "default" : null,
   };
 }
@@ -94,6 +125,25 @@ const PRINCIPAL_AUTH: Record<string, PrincipalOAuthAuthContext> = {
   [notesToken]: principalAuth(notesToken, [capability("notes")]),
   [answerToken]: principalAuth(answerToken, [capability("answer")]),
   [directToken]: principalAuth(directToken, [capability("direct")]),
+  [scopedDirectToken]: principalAuth(scopedDirectToken, [
+    {
+      ...capability("direct"),
+      filterRevision: 1,
+      scopePolicies: [
+        {
+          sourceId: "fictional-mail:alpha",
+          audience: { accessLevel: "fictional-level", capability: "direct" },
+          rules: [
+            {
+              match: [{ capability: "membership", field: "extra.labelIds", id: "chosen" }],
+              action: "share",
+            },
+          ],
+          otherwise: "hide",
+        },
+      ],
+    },
+  ]),
   [restrictedDirectToken]: principalAuth(restrictedDirectToken, [
     {
       capability: "direct",
@@ -118,6 +168,8 @@ const PRINCIPAL_AUTH: Record<string, PrincipalOAuthAuthContext> = {
   ]),
   [bothToken]: principalAuth(bothToken, [capability("answer"), capability("direct")]),
   [noCapabilityToken]: principalAuth(noCapabilityToken, []),
+  [watchesToken]: principalAuth(watchesToken, [capability("answer", "ask")]),
+  [watchesPolicyToken]: principalAuth(watchesPolicyToken, [capability("answer", "policy")]),
   [agentAnswerToken]: principalAuth(
     agentAnswerToken,
     [capability("answer")],
@@ -129,6 +181,7 @@ function service(
   scopedHandles?: (authorization: CorpusAuthorization) => readonly ToolHandle[],
   canonicalOverrides: readonly ToolHandle[] = [],
   labEnabled?: LabEnabled,
+  scopeCapture?: ConstructorParameters<typeof DirectMcpService>[5],
 ): DirectMcpService {
   return new DirectMcpService(
     DIRECT_MCP_TOOL_NAMES.map(
@@ -150,6 +203,8 @@ function service(
     () => Promise.resolve({}),
     scopedHandles,
     labEnabled,
+    undefined,
+    scopeCapture,
   );
 }
 
@@ -163,6 +218,14 @@ function appFixture(
     recordDirectAuditEvent?: (input: AppendDirectAuditEventInput) => Promise<void>;
     isAgentIntegrationDevice?: (deviceId: DeviceId) => boolean;
     mcpResourceUrls?: readonly string[];
+    /** The watches a connection owns; with it, the MCP Events surface is offered too. */
+    connectionWatches?: ConnectionWatchService;
+    /** Whether the watches Lab feature is on; on unless a test turns it off. */
+    watchesEnabled?: boolean;
+    /** How each call's agent host identity resolves; unbound when absent. */
+    hostCalls?: McpStreamableRoutesDeps["hostCalls"];
+    /** A real event log in place of the inert one, for push-stream tests. */
+    mcpEvents?: McpStreamableRoutesDeps["mcpEvents"];
   } = {},
 ) {
   const app = strictRoute(new Hono<AppEnv>());
@@ -258,7 +321,9 @@ function appFixture(
       _options?: { waitSeconds?: number; signal?: AbortSignal },
     ) => answerResponse,
   );
+  const getPendingTask = vi.fn<AnswerService["getPendingTask"]>(() => null);
   const answerService = {
+    getPendingTask,
     answer,
     answerWithProfile,
     getResponse,
@@ -288,12 +353,30 @@ function appFixture(
     publicAddress: fixedPublicAddress("https://omnesis.test", options.mcpResourceUrls),
     recordMcpToolInvocation,
     recordDirectAuditEvent,
+    ...(options.hostCalls ? { hostCalls: options.hostCalls } : {}),
+    ...(options.connectionWatches
+      ? {
+          connectionWatches: () => options.connectionWatches,
+          // Only offered, never exercised here unless a test brings a real
+          // event log: it has its own tests.
+          mcpEvents:
+            options.mcpEvents ??
+            ({
+              db: new Database(":memory:"),
+              writer: {},
+              transport: {},
+              isEnabled: () => options.watchesEnabled ?? true,
+              admitVerification: () => true,
+            } as never),
+        }
+      : {}),
   });
   return {
     app,
     runtime,
     answer,
     answerWithProfile,
+    getPendingTask,
     getCompletion,
     getResponse,
     recordEgress,
@@ -303,21 +386,37 @@ function appFixture(
   };
 }
 
+/** Client capabilities that declare MCP Events in the published spelling. */
+const DECLARES_EVENTS = { extensions: { "io.modelcontextprotocol/events": {} } };
+/** The same declaration in the design-sketch spelling ChatGPT uses. */
+const DECLARES_EVENTS_SKETCH = { events: {} };
+
 async function connect(
   app: Hono<AppEnv>,
   token: string,
   protocolVersion: "2026-07-28" | "2025-11-25" = "2026-07-28",
+  capabilities?: Record<string, unknown>,
+  userAgent?: string,
+  requestUrl = "https://omnesis.test/mcp",
 ) {
-  const transport = new StreamableHTTPClientTransport(new URL("https://omnesis.test/mcp"), {
+  const transport = new StreamableHTTPClientTransport(new URL(requestUrl), {
     authProvider: { token: async () => token },
     onInsufficientScope: "throw",
-    fetch: (input, init) => app.fetch(new Request(input, init)),
+    fetch: (input, init) => {
+      const request = new Request(input, init);
+      if (userAgent) request.headers.set("User-Agent", userAgent);
+      return app.fetch(request);
+    },
   });
   const client =
     protocolVersion === "2026-07-28"
       ? new Client(
           { name: "http-route-test", version: "1.0.0" },
-          { versionNegotiation: { mode: { pin: protocolVersion } }, defaultCacheTtlMs: 0 },
+          {
+            versionNegotiation: { mode: { pin: protocolVersion } },
+            defaultCacheTtlMs: 0,
+            ...(capabilities ? { capabilities: capabilities as never } : {}),
+          },
         )
       : new Client(
           { name: "http-route-test", version: "1.0.0" },
@@ -444,7 +543,13 @@ describe("gateway-hosted Streamable HTTP MCP", () => {
   });
 
   it("refreshes the same client's Direct catalogue for rapid Lab changes, including instruction-only dependencies", async () => {
-    const flags = { brain: false, tasks: false, watches: false, recordings: false };
+    const flags = {
+      brain: false,
+      tasks: false,
+      watches: false,
+      recordings: false,
+      realtimeCalling: false,
+    };
     const direct = service(undefined, [], (id) => flags[id]);
     vi.spyOn(direct, "instructions").mockImplementation(
       async () => `Fictional direct instructions: watches=${flags.watches}`,
@@ -472,7 +577,13 @@ describe("gateway-hosted Streamable HTTP MCP", () => {
   });
 
   it("rebuilds a suspended Direct catalogue after Lab changes without another request", async () => {
-    const flags = { brain: true, tasks: true, watches: false, recordings: false };
+    const flags = {
+      brain: true,
+      tasks: true,
+      watches: false,
+      recordings: false,
+      realtimeCalling: false,
+    };
     const direct = service(undefined, [], (id) => flags[id]);
     let resolveOld!: (instructions: string) => void;
     const instructions = vi
@@ -501,7 +612,13 @@ describe("gateway-hosted Streamable HTTP MCP", () => {
   });
 
   it("keeps a fresh Direct catalogue cached when an older instruction load fails", async () => {
-    const flags = { brain: false, tasks: false, watches: false, recordings: false };
+    const flags = {
+      brain: false,
+      tasks: false,
+      watches: false,
+      recordings: false,
+      realtimeCalling: false,
+    };
     const direct = service(undefined, [], (id) => flags[id]);
     let rejectOld!: (error: Error) => void;
     const instructions = vi
@@ -597,6 +714,265 @@ describe("gateway-hosted Streamable HTTP MCP", () => {
       expect.objectContaining({ requireActiveAuthority: false }),
     );
   });
+
+  it.each(
+    [false, true].flatMap((pendingDeclared) => [
+      { pendingDeclared, code: "http_api_error", status: 503 },
+      { pendingDeclared, code: "anthropic_api_error", status: 500 },
+    ]),
+  )(
+    "describes a provider outage without changing settled error metadata ($code / pending: $pendingDeclared)",
+    async ({ pendingDeclared, code, status }) => {
+      const fixture = appFixture();
+      closeables.push(fixture.runtime);
+      const { client, transport } = await connect(fixture.app, answerToken);
+      closeables.push(client, transport);
+      fixture.answerWithProfile.mockRejectedValueOnce(
+        new AgentError(code, "Fictional private provider diagnostic", {
+          status,
+          code: "service_overloaded",
+        }),
+      );
+      const result = await client.callTool({
+        name: "ask_omnesis",
+        arguments: { question: "What is the fictional answer?", requestId: "overload-example" },
+        ...(pendingDeclared ? { _meta: { [ANSWER_PENDING_META_KEY]: true } } : {}),
+      });
+      expect(result.isError).toBe(true);
+      expect(result._meta?.[ANSWER_ERROR_META_KEY]).toEqual({
+        status: 400,
+        code: "BAD_REQUEST",
+      });
+      expect(JSON.stringify(result)).not.toContain("Fictional private provider diagnostic");
+      expect(JSON.stringify(result)).not.toContain("service_overloaded");
+      expect(JSON.stringify(result)).not.toContain("Answer capacity");
+      expect(result.content).toEqual([
+        {
+          type: "text",
+          text: "Omnesis could not complete this answer because its model provider is unavailable. No answer was released.",
+        },
+      ]);
+      expect(fixture.recordEgress).not.toHaveBeenCalled();
+      expect(fixture.answerWithProfile).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each([false, true])(
+    "reports a failed task without changing the status wire shape (%s)",
+    async (pendingDeclared) => {
+      const fixture = appFixture();
+      closeables.push(fixture.runtime);
+      const { client, transport } = await connect(fixture.app, answerToken);
+      closeables.push(client, transport);
+      fixture.getResponse.mockRejectedValueOnce(new AnswerTaskFailedError());
+      const result = await client.callTool({
+        name: "get_answer_status",
+        arguments: { taskId: "task-test" },
+        ...(pendingDeclared ? { _meta: { [ANSWER_PENDING_META_KEY]: true } } : {}),
+      });
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toBeUndefined();
+      expect(result._meta?.[ANSWER_ERROR_META_KEY]).toEqual({ status: 409, code: "CONFLICT" });
+      expect(JSON.stringify(result)).toContain("failed without releasing an answer");
+      expect(fixture.getPendingTask).not.toHaveBeenCalled();
+      expect(fixture.recordEgress).not.toHaveBeenCalled();
+      expect(fixture.answerWithProfile).not.toHaveBeenCalled();
+    },
+  );
+
+  it("keeps actual Answer capacity distinct from a provider outage", async () => {
+    const fixture = appFixture();
+    closeables.push(fixture.runtime);
+    const { client, transport } = await connect(fixture.app, answerToken);
+    closeables.push(client, transport);
+    fixture.answerWithProfile.mockRejectedValueOnce(new AnswerCapacityError());
+    const result = await client.callTool({
+      name: "ask_omnesis",
+      arguments: { question: "What is fictional?", requestId: "capacity-example" },
+    });
+    expect(result._meta?.[ANSWER_ERROR_META_KEY]).toEqual({ status: 503, code: "ANSWER_CAPACITY" });
+    expect(JSON.stringify(result)).toContain("Answer capacity");
+    expect(fixture.recordEgress).not.toHaveBeenCalled();
+  });
+
+  it("returns pending while generation is running, with a current-authority audit", async () => {
+    const fixture = appFixture();
+    closeables.push(fixture.runtime);
+    const { client, transport } = await connect(fixture.app, answerToken);
+    closeables.push(client, transport);
+    fixture.getResponse.mockResolvedValueOnce(null as never);
+    fixture.getPendingTask.mockReturnValueOnce({ status: "pending", taskId: "task-test" });
+    const pending = await client.callTool({
+      name: "get_answer_status",
+      arguments: { taskId: "task-test", waitSeconds: 1 },
+      _meta: { [ANSWER_PENDING_META_KEY]: true },
+    });
+    expect(pending.structuredContent).toEqual({ status: "pending", taskId: "task-test" });
+    expect(fixture.recordEgress).not.toHaveBeenCalled();
+    expect(fixture.getResponse).toHaveBeenCalledWith(
+      "task-test",
+      expect.any(String),
+      expect.objectContaining({ waitSeconds: 1, waitForGeneration: true }),
+    );
+    expect(fixture.recordMcpToolInvocation).toHaveBeenCalledWith(
+      expect.objectContaining({ tool: "get_answer_status", requireActiveAuthority: true }),
+    );
+  });
+
+  it("does not release a pending task receipt when authority changed", async () => {
+    const fixture = appFixture(service(), {
+      answer: async () => {
+        throw new AnswerTaskInProgressError("task-test");
+      },
+      recordMcpToolInvocation: async (input) => {
+        if (input.requireActiveAuthority) throw new AccessAuthorityChangedError();
+      },
+    });
+    closeables.push(fixture.runtime);
+    const { client, transport } = await connect(fixture.app, answerToken);
+    closeables.push(client, transport);
+    const pending = await client.callTool({
+      name: "ask_omnesis",
+      _meta: { [ANSWER_PENDING_META_KEY]: true },
+      arguments: { question: "What is the fictional answer?", requestId: "pending-revoked" },
+    });
+    expect(pending.isError).toBe(true);
+    expect(pending.structuredContent).toBeUndefined();
+    expect(JSON.stringify(pending)).not.toContain("task-test");
+    expect(fixture.recordEgress).not.toHaveBeenCalled();
+  });
+
+  it.each([answerToken, agentAnswerToken])(
+    "returns a durable pending receipt before a slow reviewed answer finishes for %s",
+    async (token) => {
+      const fixture = appFixture();
+      closeables.push(fixture.runtime);
+      const { client, transport } = await connect(fixture.app, token);
+      closeables.push(client, transport);
+      let finish!: () => void;
+      let started!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      const began = new Promise<void>((resolve) => {
+        started = resolve;
+      });
+      const implementation = fixture.answerWithProfile.getMockImplementation()!;
+      fixture.answerWithProfile.mockImplementation(async (request) => {
+        (request as { onTaskStarted: (taskId: string) => void }).onTaskStarted("task-test");
+        started();
+        await gate;
+        return implementation(request);
+      });
+      vi.useFakeTimers();
+      try {
+        const submission = client.callTool({
+          name: "ask_omnesis",
+          _meta: { [ANSWER_PENDING_META_KEY]: true },
+          arguments: { question: "What is the fictional answer?", requestId: "slow-unfiltered" },
+        });
+        await began;
+        await vi.advanceTimersByTimeAsync(30_000);
+        const pending = await submission;
+        expect(pending.isError).not.toBe(true);
+        expect(pending.structuredContent).toEqual({ status: "pending", taskId: "task-test" });
+        expect(fixture.recordEgress).not.toHaveBeenCalled();
+        expect(fixture.recordMcpToolInvocation).toHaveBeenCalledWith(
+          expect.objectContaining({ tool: "ask_omnesis", requireActiveAuthority: true }),
+        );
+        finish();
+        await gate;
+        vi.useRealTimers();
+        const released = await client.callTool({
+          name: "get_answer_status",
+          _meta: { [ANSWER_PENDING_META_KEY]: true },
+          arguments: { taskId: "task-test", waitSeconds: 1 },
+        });
+        expect(released.structuredContent).toMatchObject({ status: "released" });
+        expect(fixture.recordEgress).toHaveBeenCalledTimes(1);
+      } finally {
+        finish();
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it.each(
+    [answerToken, agentAnswerToken].flatMap((token) =>
+      [undefined, false, "true", 1].map((pendingMeta) => ({ token, pendingMeta })),
+    ),
+  )(
+    "keeps the synchronous contract without literal opt-in ($token / $pendingMeta)",
+    async ({ token, pendingMeta }) => {
+      const fixture = appFixture();
+      closeables.push(fixture.runtime);
+      const { client, transport } = await connect(fixture.app, token);
+      closeables.push(client, transport);
+      let finish!: () => void;
+      let started!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      const began = new Promise<void>((resolve) => {
+        started = resolve;
+      });
+      const implementation = fixture.answerWithProfile.getMockImplementation()!;
+      let completion: Promise<unknown> | undefined;
+      fixture.answerWithProfile.mockImplementation(async (request) => {
+        started();
+        await gate;
+        return implementation(request);
+      });
+      vi.useFakeTimers();
+      try {
+        let settled = false;
+        const submission = client
+          .callTool({
+            name: "ask_omnesis",
+            ...(pendingMeta === undefined
+              ? {}
+              : { _meta: { [ANSWER_PENDING_META_KEY]: pendingMeta } }),
+            arguments: { question: "What is the fictional answer?", requestId: "legacy-native" },
+          })
+          .then((result) => {
+            settled = true;
+            return result;
+          });
+        completion = submission;
+        await began;
+        expect(fixture.answerWithProfile.mock.calls[0]![0]).not.toHaveProperty("onTaskStarted");
+        await vi.advanceTimersByTimeAsync(30_000);
+        expect(settled).toBe(false);
+        expect(fixture.recordEgress).not.toHaveBeenCalled();
+        finish();
+        const reply = (await submission).structuredContent;
+        const legacyReleased = z
+          .object({
+            status: z.literal("released"),
+            workflowId: z.string(),
+            conversationId: z.string(),
+            taskId: z.string(),
+            releaseId: z.string(),
+            answer: z.string(),
+          })
+          .strict();
+        expect(legacyReleased.safeParse(reply).success).toBe(true);
+      } finally {
+        finish();
+        await completion?.catch(() => undefined);
+        vi.useRealTimers();
+      }
+      fixture.getResponse.mockResolvedValueOnce(null as never);
+      const runningStatus = await client.callTool({
+        name: "get_answer_status",
+        arguments: { taskId: "task-test", waitSeconds: 30 },
+        ...(pendingMeta === undefined ? {} : { _meta: { [ANSWER_PENDING_META_KEY]: pendingMeta } }),
+      });
+      expect(runningStatus.isError).toBe(true);
+      expect(runningStatus._meta?.[ANSWER_ERROR_META_KEY]).toMatchObject({ status: 409 });
+      expect(fixture.getPendingTask).not.toHaveBeenCalled();
+    },
+  );
 
   it("serves Answer with experimental mode disabled and preserves the released result", async () => {
     const { app, runtime, recordEgress, recordMcpToolInvocation } = appFixture();
@@ -724,6 +1100,773 @@ describe("gateway-hosted Streamable HTTP MCP", () => {
       expect(recordMcpToolInvocation).toHaveBeenCalledWith(
         expect.objectContaining({ requireActiveAuthority: true }),
       );
+    },
+  );
+
+  describe("watch tools and MCP Events for a connection", () => {
+    const WATCH_TOOLS = [
+      "create_watch",
+      "list_watches",
+      "get_watch",
+      "update_watch",
+      "delete_watch",
+    ];
+    const anyWatchService = {} as unknown as ConnectionWatchService;
+
+    async function toolsAndCapabilities(
+      token: string,
+      options: Parameters<typeof appFixture>[1] = {},
+      declared: Record<string, unknown> | null = DECLARES_EVENTS,
+      protocolVersion: "2026-07-28" | "2025-11-25" = "2026-07-28",
+      userAgent?: string,
+    ) {
+      const built = appFixture(service(), options);
+      closeables.push(built.runtime);
+      const { client, transport } = await connect(
+        built.app,
+        token,
+        protocolVersion,
+        declared ?? undefined,
+        userAgent,
+      );
+      closeables.push(client, transport);
+      const listed = (await client.listTools()).tools;
+      return {
+        tools: listed.map((tool) => tool.name),
+        inputProperties: Object.fromEntries(
+          listed.map((tool) => [
+            tool.name,
+            Object.keys((tool.inputSchema as { properties?: object }).properties ?? {}),
+          ]),
+        ),
+        capabilities: client.getServerCapabilities() as Record<string, unknown> | undefined,
+        instructions: client.getInstructions() ?? "",
+      };
+    }
+
+    it("offers the watch tools and the Events extension with watches on Answer and the Lab feature", async () => {
+      for (const token of [watchesToken, watchesPolicyToken]) {
+        const { tools, capabilities, instructions } = await toolsAndCapabilities(token, {
+          connectionWatches: anyWatchService,
+        });
+        expect(tools).toEqual(expect.arrayContaining(["ask_omnesis", ...WATCH_TOOLS]));
+        expect(capabilities?.["extensions"]).toEqual({ "io.modelcontextprotocol/events": {} });
+        expect(instructions).toContain("create_watch");
+      }
+    });
+
+    it("accepts the design-sketch declaration ChatGPT uses", async () => {
+      const { tools } = await toolsAndCapabilities(
+        watchesToken,
+        { connectionWatches: anyWatchService },
+        DECLARES_EVENTS_SKETCH,
+      );
+      expect(tools).toEqual(expect.arrayContaining(WATCH_TOOLS));
+    });
+
+    it("hides the tools from a client that declares no Events support, but still advertises Events", async () => {
+      const { tools, capabilities, instructions } = await toolsAndCapabilities(
+        watchesToken,
+        { connectionWatches: anyWatchService },
+        null,
+      );
+      expect(tools).toContain("ask_omnesis");
+      expect(tools).not.toEqual(expect.arrayContaining(["create_watch"]));
+      expect(capabilities?.["extensions"]).toEqual({ "io.modelcontextprotocol/events": {} });
+      expect(instructions).not.toContain("create_watch");
+      expect(instructions).not.toContain("Watches access is granted but currently unavailable");
+    });
+
+    it("offers the tools to ChatGPT, which delivers Events without declaring them, by its User-Agent", async () => {
+      for (const userAgent of ["openai-mcp/1.0.0", "openai-mcp/1.0.0 (Codex)"]) {
+        const { tools } = await toolsAndCapabilities(
+          watchesToken,
+          { connectionWatches: anyWatchService },
+          null,
+          "2026-07-28",
+          userAgent,
+        );
+        expect(tools).toEqual(expect.arrayContaining(WATCH_TOOLS));
+        expect(tools).not.toContain("get_watch_ticket");
+      }
+    });
+
+    it("offers the tools to the claude-code client, whose plugin holds a push stream, by its User-Agent", async () => {
+      const { tools } = await toolsAndCapabilities(
+        watchesToken,
+        { connectionWatches: anyWatchService },
+        null,
+        "2026-07-28",
+        "claude-code/2.1.334 (external, cli)",
+      );
+      expect(tools).toEqual(expect.arrayContaining([...WATCH_TOOLS, "get_watch_ticket"]));
+    });
+
+    it("offers get_watch_ticket to no client but the one whose plugin streams with it", async () => {
+      const declared = await toolsAndCapabilities(watchesToken, {
+        connectionWatches: anyWatchService,
+      });
+      expect(declared.tools).toEqual(expect.arrayContaining(WATCH_TOOLS));
+      expect(declared.tools).not.toContain("get_watch_ticket");
+    });
+
+    it.each([
+      { requestUrl: "https://omnesis.test/mcp", resource: "https://omnesis.test/mcp" },
+      {
+        requestUrl: "https://omnesis.test/mcp?tenant=fictional",
+        resource: "https://omnesis.test/mcp?tenant=fictional",
+      },
+      { requestUrl: "https://unconfigured.example.org/mcp", resource: null },
+    ])(
+      "binds an issued ticket to configured request resource $requestUrl",
+      async ({ requestUrl, resource }) => {
+        const asked: Array<{ grantId: string; watchId: string }> = [];
+        const built = appFixture(service(), {
+          connectionWatches: {
+            issueTicket: async (caller: { grantId: string }, watchId: string) => {
+              asked.push({ grantId: caller.grantId, watchId });
+              return { watchId, ticket: `omtk_${"c".repeat(43)}`, cursor: "c1_1_fictional" };
+            },
+          } as unknown as ConnectionWatchService,
+        });
+        closeables.push(built.runtime);
+        const { client, transport } = await connect(
+          built.app,
+          watchesToken,
+          "2026-07-28",
+          undefined,
+          "claude-code/2.1.334 (external, cli)",
+          requestUrl,
+        );
+        closeables.push(client, transport);
+        const result = await client.callTool({
+          name: "get_watch_ticket",
+          arguments: { watchId: "watch-7" },
+        });
+        if (resource === null) {
+          expect(result.isError).toBe(true);
+          expect(asked).toEqual([]);
+          return;
+        }
+        expect(result.isError, JSON.stringify(result)).not.toBe(true);
+        expect(asked).toEqual([{ grantId: expect.any(String), watchId: "watch-7" }]);
+        expect(result.structuredContent).toEqual({
+          watchId: "watch-7",
+          ticket: `omtk_${"c".repeat(43)}`,
+          cursor: "c1_1_fictional",
+          event: "omnesis.watch.fired",
+          resource,
+        });
+        expect(built.recordMcpToolInvocation).toHaveBeenCalledWith(
+          expect.objectContaining({ tool: "get_watch_ticket", subject: { watchId: "watch-7" } }),
+        );
+      },
+    );
+
+    it("does not treat an unknown User-Agent as able to receive Events", async () => {
+      const { tools } = await toolsAndCapabilities(
+        watchesToken,
+        { connectionWatches: anyWatchService },
+        null,
+        "2026-07-28",
+        "example-agent/2.0 (mentions openai-mcp/1.0)",
+      );
+      expect(tools).not.toEqual(expect.arrayContaining(["create_watch"]));
+    });
+
+    it("hides the tools from a client on an older revision, which cannot declare per request", async () => {
+      const { tools } = await toolsAndCapabilities(
+        watchesToken,
+        { connectionWatches: anyWatchService },
+        DECLARES_EVENTS,
+        "2025-11-25",
+      );
+      expect(tools).not.toEqual(expect.arrayContaining(["create_watch"]));
+    });
+
+    it("offers instructions and prefer on create_watch and update_watch only with the Lab feature", async () => {
+      const on = await toolsAndCapabilities(watchesToken, { connectionWatches: anyWatchService });
+      expect(on.inputProperties["create_watch"]).toEqual(
+        expect.arrayContaining(["instructions", "prefer"]),
+      );
+      expect(on.inputProperties["update_watch"]).toEqual(
+        expect.arrayContaining(["paused", "instructions", "prefer"]),
+      );
+      const off = await toolsAndCapabilities(watchesToken, {
+        connectionWatches: anyWatchService,
+        watchesEnabled: false,
+      });
+      for (const properties of Object.values(off.inputProperties)) {
+        expect(properties).not.toContain("instructions");
+        expect(properties).not.toContain("prefer");
+      }
+    });
+
+    it("offers neither while the Lab feature is off, and says Watches is unavailable", async () => {
+      const { tools, capabilities, instructions } = await toolsAndCapabilities(watchesToken, {
+        connectionWatches: anyWatchService,
+        watchesEnabled: false,
+      });
+      expect(tools).not.toEqual(expect.arrayContaining(["create_watch"]));
+      expect(capabilities?.["extensions"]).toBeUndefined();
+      expect(instructions).toContain("Watches access is granted but currently unavailable");
+    });
+
+    it("serves ask_omnesis without firingId or watch to a connection that cannot ask about firings", async () => {
+      // The base tool, registered alone: what a connection without Watches
+      // has always been served.
+      const reference = new McpServer({ name: "reference", version: "1" });
+      reference.registerTool(
+        "ask_omnesis",
+        { inputSchema: askOmnesisInputSchema, outputSchema: answerOutputSchema },
+        async () => ({ content: [] }),
+      );
+      const [serverSide, clientSide] = InMemoryTransport.createLinkedPair();
+      await reference.connect(serverSide);
+      const referenceClient = new Client({ name: "reference", version: "1" });
+      await referenceClient.connect(clientSide);
+      closeables.push(referenceClient, reference);
+      const base = (await referenceClient.listTools()).tools[0]!;
+
+      async function askOmnesis(token: string, options: Parameters<typeof appFixture>[1]) {
+        const built = appFixture(service(), options);
+        closeables.push(built.runtime);
+        const { client, transport } = await connect(
+          built.app,
+          token,
+          "2026-07-28",
+          DECLARES_EVENTS,
+        );
+        closeables.push(client, transport);
+        const tool = (await client.listTools()).tools.find((each) => each.name === "ask_omnesis")!;
+        return { tool, client, answer: built.answer };
+      }
+
+      const without = [
+        await askOmnesis(answerToken, {}),
+        await askOmnesis(watchesToken, {
+          connectionWatches: anyWatchService,
+          watchesEnabled: false,
+        }),
+      ];
+      for (const { tool, client, answer } of without) {
+        expect(tool.inputSchema).toStrictEqual(base.inputSchema);
+        expect(tool.outputSchema).toStrictEqual(base.outputSchema);
+        expect(Object.keys(tool.inputSchema.properties ?? {})).not.toContain("firingId");
+        // An argument the tool does not declare is refused before any run.
+        const refused = await client.callTool({
+          name: "ask_omnesis",
+          arguments: { question: "What landed?", requestId: "k", firingId: "sf-any" },
+        });
+        expect(refused.isError).toBe(true);
+        expect(answer).not.toHaveBeenCalled();
+      }
+
+      const { tool: withFirings } = await askOmnesis(watchesToken, {
+        connectionWatches: anyWatchService,
+      });
+      expect(Object.keys(withFirings.inputSchema.properties ?? {})).toContain("firingId");
+      expect(JSON.stringify(withFirings.outputSchema)).toContain('"watch"');
+    });
+
+    it("offers neither when Answer cannot run, since a firing is only explained by Answer", async () => {
+      const { tools, capabilities } = await toolsAndCapabilities(watchesToken, {
+        connectionWatches: anyWatchService,
+        answerAvailable: false,
+      });
+      expect(tools).not.toEqual(expect.arrayContaining(["create_watch"]));
+      expect(capabilities?.["extensions"]).toBeUndefined();
+    });
+
+    it("refuses an event subscription a bound connection's host sent without an identity, as it refuses a tool call", async () => {
+      const built = appFixture(service(), {
+        connectionWatches: anyWatchService,
+        hostCalls: { authorize: async () => ({ kind: "unidentified" }) },
+      });
+      closeables.push(built.runtime);
+      const send = async (method: string, params: Record<string, unknown>) => {
+        const response = await built.app.request("https://omnesis.test/mcp", {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${watchesToken}`,
+            "Content-Type": "application/json",
+            Accept: "application/json, text/event-stream",
+            "MCP-Protocol-Version": "2026-07-28",
+            "Mcp-Method": method,
+            ...(typeof params["name"] === "string" ? { "Mcp-Name": params["name"] } : {}),
+          },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method,
+            params: {
+              ...params,
+              _meta: {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientInfo": { name: "fixture-host", version: "1" },
+                "io.modelcontextprotocol/clientCapabilities": DECLARES_EVENTS,
+              },
+            },
+          }),
+        });
+        const text = await response.text();
+        const line = text.split("\n").find((entry) => entry.startsWith("data:"));
+        return JSON.parse(line ? line.slice(5) : text) as {
+          result?: Record<string, unknown>;
+          error?: { code: number; message: string };
+        };
+      };
+
+      const refusal =
+        "This connection is bound to an agent host, so every tool call needs the host's identity assertion.";
+      const subscribed = await send("events/subscribe", {
+        name: "omnesis.watch.fired",
+        arguments: {},
+        delivery: { mode: "webhook", url: "https://agents.example.com/hook" },
+      });
+      expect(subscribed.error).toMatchObject({ code: -32024, message: refusal });
+      const unsubscribed = await send("events/unsubscribe", {
+        name: "omnesis.watch.fired",
+        arguments: {},
+        delivery: { mode: "webhook", url: "https://agents.example.com/hook" },
+      });
+      expect(unsubscribed.error).toMatchObject({ code: -32024, message: refusal });
+      // The refusal is on the access ledger like a refused tool call.
+      expect(built.recordMcpToolInvocation).toHaveBeenCalledWith(
+        expect.objectContaining({ tool: "events/subscribe", outcome: "refused" }),
+      );
+      // Naming the event types, like listing tools, needs no identity.
+      expect((await send("events/list", {})).result?.["events"]).toHaveLength(1);
+    });
+
+    it("offers neither to a connection whose Answer rule has watches off", async () => {
+      const { tools, capabilities } = await toolsAndCapabilities(answerToken, {
+        connectionWatches: anyWatchService,
+      });
+      expect(tools).not.toEqual(expect.arrayContaining(["create_watch"]));
+      expect(capabilities?.["extensions"]).toBeUndefined();
+    });
+  });
+
+  describe("a delivery ticket", () => {
+    let db: Db;
+    let watchesOn: boolean;
+    let watchStands: boolean;
+    let token: string;
+
+    beforeEach(() => {
+      db = new Database(":memory:");
+      runSchemaSetup(db);
+      db.prepare(
+        "INSERT INTO access_principals (id, name, kind, created_at, updated_at) VALUES ('principal-t', 'events-agent', 'interactive', 0, 0)",
+      ).run();
+      db.prepare(
+        "INSERT INTO access_grants (id, principal_id, name, created_at, updated_at) VALUES ('grant-t', 'principal-t', 'Northstar', 0, 0)",
+      ).run();
+      db.prepare(
+        `INSERT INTO access_grant_capabilities
+           (grant_id, capability, source_mode, source_ids, release_mode, policy_family_id, watches)
+         VALUES ('grant-t', 'answer', 'all', '[]', 'unreviewed', NULL, 'ask')`,
+      ).run();
+      watchesOn = true;
+      watchStands = true;
+      token = issueEventTicket(db, {
+        grantId: "grant-t",
+        watchId: "watch-1",
+        agent: null,
+        now: Date.now(),
+      }).token;
+    });
+    afterEach(() => db.close());
+
+    function built() {
+      const fixture = appFixture(service(), {
+        connectionWatches: {
+          keepsStandingWatch: (_keeper: unknown, watchId: string) =>
+            watchStands && watchId === "watch-1",
+        } as unknown as ConnectionWatchService,
+        mcpEvents: {
+          db,
+          writer: {
+            openMcpEventStream: async (input) => openEventStream(db, input),
+            closeMcpEventStream: async (input) => closeEventStream(db, input),
+            recordMcpStreamDeliveries: async (input) => recordStreamDeliveries(db, input),
+            revokeMcpEventTickets: async (input) => revokeEventTickets(db, input),
+          } as never,
+          transport: {} as never,
+          isEnabled: () => watchesOn,
+          admitVerification: () => true,
+          streamTiming: {
+            pollMs: 10,
+            recheckMs: 10,
+            defaultHeartbeatMs: 1_000,
+            minHeartbeatMs: 1_000,
+            maxHeartbeatMs: 1_000,
+          },
+        },
+      });
+      closeables.push(fixture.runtime);
+      return fixture;
+    }
+
+    /** One request with the ticket, read until its first message. */
+    async function send(
+      app: Hono<AppEnv>,
+      method: string,
+      params: Record<string, unknown>,
+      bearer = token,
+    ): Promise<{ status: number; first: Record<string, unknown> | null }> {
+      const abort = new AbortController();
+      const response = await app.request("https://omnesis.test/mcp", {
+        method: "POST",
+        signal: abort.signal,
+        headers: {
+          Authorization: `Bearer ${bearer}`,
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+          "MCP-Protocol-Version": "2026-07-28",
+          "Mcp-Method": method,
+          ...(typeof params["name"] === "string" ? { "Mcp-Name": params["name"] } : {}),
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method,
+          params: {
+            ...params,
+            _meta: {
+              "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+              "io.modelcontextprotocol/clientInfo": { name: "omnesis-plugin", version: "1" },
+              "io.modelcontextprotocol/clientCapabilities": {},
+            },
+          },
+        }),
+      });
+      if (!response.headers.get("content-type")?.includes("text/event-stream")) {
+        return {
+          status: response.status,
+          first: (await response.json()) as Record<string, unknown>,
+        };
+      }
+      const reader = response.body!.getReader();
+      let text = "";
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        text += new TextDecoder().decode(value);
+        const line = text.split("\n").find((entry) => entry.startsWith("data:"));
+        if (line && text.includes("\n\n")) {
+          abort.abort();
+          await reader.cancel().catch(() => {});
+          return { status: response.status, first: JSON.parse(line.slice(5)) };
+        }
+      }
+      return { status: response.status, first: null };
+    }
+
+    it("opens events/stream for its own watch", async () => {
+      const { first } = await send(built().app, "events/stream", {
+        name: "omnesis.watch.fired",
+      });
+      expect(first).toMatchObject({ method: "notifications/events/active" });
+    });
+
+    it("cannot receive another watch, call a tool or ask anything", async () => {
+      const { app } = built();
+      const other = await send(app, "events/stream", {
+        name: "omnesis.watch.fired",
+        arguments: { watchId: "watch-2" },
+      });
+      expect(other.first).toMatchObject({ error: { code: -32024 } });
+      for (const [method, params] of [
+        ["tools/list", {}],
+        ["tools/call", { name: "ask_omnesis", arguments: { question: "Anything new?" } }],
+        ["events/subscribe", { name: "omnesis.watch.fired" }],
+      ] as const) {
+        const reply = await send(app, method, params);
+        expect(reply.first?.["error"], method).toBeDefined();
+        expect(reply.first?.["result"], method).toBeUndefined();
+      }
+    });
+
+    it("is refused once revoked, unknown, or while Watches is off", async () => {
+      const { app } = built();
+      watchesOn = false;
+      expect((await send(app, "events/stream", { name: "omnesis.watch.fired" })).status).toBe(403);
+      watchesOn = true;
+      revokeEventTickets(db, { scope: { kind: "all" }, reason: "watches_off", now: Date.now() });
+      expect((await send(app, "events/stream", { name: "omnesis.watch.fired" })).status).toBe(401);
+      expect(
+        (
+          await send(
+            app,
+            "events/stream",
+            { name: "omnesis.watch.fired" },
+            `omtk_${"b".repeat(43)}`,
+          )
+        ).status,
+      ).toBe(401);
+    });
+
+    it("answers not found once its watch has ended, and is then revoked", async () => {
+      const { app } = built();
+      watchStands = false;
+      const { first } = await send(app, "events/stream", { name: "omnesis.watch.fired" });
+      expect(first).toMatchObject({ error: { code: -32023 } });
+      expect(db.prepare("SELECT revoked_reason FROM mcp_event_tickets").all()).toEqual([
+        { revoked_reason: "watch_ended" },
+      ]);
+      expect((await send(app, "events/stream", { name: "omnesis.watch.fired" })).status).toBe(401);
+    });
+
+    it("is refused once its connection is revoked", async () => {
+      const { app } = built();
+      db.prepare("UPDATE access_grants SET revoked_at = 1 WHERE id = 'grant-t'").run();
+      const { first } = await send(app, "events/stream", { name: "omnesis.watch.fired" });
+      expect(first).toMatchObject({ error: { code: -32024 } });
+    });
+  });
+
+  describe("an Answer about a connection's watch firing", () => {
+    const authority = {
+      ownerId: "access-grant:watches-token-grant",
+      workflowId: "wf-firing",
+      watchId: "watch-fictional",
+      evidence: {
+        kind: "observation" as const,
+        firingEvidence: {
+          kind: "watch-v2" as const,
+          conditionSummary: "A fictional readout lands.",
+          firedAt: 1,
+        },
+      },
+    };
+    const releasedFiringAnswer = {
+      status: "released",
+      workflowId: "wf-firing",
+      conversationId: "conv-firing",
+      taskId: "task-test",
+      releaseId: "rel-firing",
+      answer: "Fictional firing answer.",
+    } as const;
+
+    function watches(overrides: Partial<Record<keyof ConnectionWatchService, unknown>> = {}) {
+      return {
+        authorizeFiringAnswer: vi.fn((_caller: unknown, firingId: string) => {
+          if (firingId !== "sf-mine") {
+            throw new ConnectionWatchError("not_found", "No such firing.");
+          }
+          return authority;
+        }),
+        conversationInWorkflow: vi.fn(
+          (conversationId: string, workflowId: string) =>
+            conversationId === "conv-firing" && workflowId === "wf-firing",
+        ),
+        firingTask: vi.fn((_caller: unknown, taskId: string) =>
+          taskId === "task-firing" ? { firingId: "sf-mine", ownerId: authority.ownerId } : null,
+        ),
+        finalizeFiringAnswerEgress: vi.fn(async () => ({
+          response: releasedFiringAnswer,
+          responseJson: JSON.stringify(releasedFiringAnswer),
+        })),
+        firingWatchContext: vi.fn((watchId: string) => ({
+          watchId,
+          label: "Readout",
+          purpose: "Keep the fictional ledger current.",
+          instructions: "Add the readout to the ledger and post a summary.",
+          prefer: "fresh_run" as const,
+        })),
+        ...overrides,
+      };
+    }
+
+    async function fixture(connection: ReturnType<typeof watches>) {
+      const built = appFixture(service(), {
+        connectionWatches: connection as unknown as ConnectionWatchService,
+      });
+      closeables.push(built.runtime);
+      const { client, transport } = await connect(
+        built.app,
+        watchesToken,
+        "2026-07-28",
+        DECLARES_EVENTS,
+      );
+      closeables.push(client, transport);
+      return { ...built, client };
+    }
+
+    it("runs in the firing's workflow under its owner, and releases through the firing's boundary", async () => {
+      const connection = watches();
+      const { client, answerWithProfile, recordEgress } = await fixture(connection);
+
+      const first = await client.callTool({
+        name: "ask_omnesis",
+        arguments: { question: "What landed?", requestId: "client-key-1", firingId: "sf-mine" },
+      });
+      const repeat = await client.callTool({
+        name: "ask_omnesis",
+        arguments: { question: "What landed?", requestId: "client-key-2", firingId: "sf-mine" },
+      });
+
+      expect(first.structuredContent).toMatchObject({
+        answer: "Fictional firing answer.",
+        // The watch's approved words come back with the answer, for a fresh run.
+        watch: {
+          watchId: "watch-fictional",
+          label: "Readout",
+          instructions: "Add the readout to the ledger and post a summary.",
+          prefer: "fresh_run",
+        },
+      });
+      expect(JSON.stringify(first.content)).toContain(
+        "Add the readout to the ledger and post a summary.",
+      );
+      expect(connection.firingWatchContext).toHaveBeenCalledWith("watch-fictional");
+      expect(repeat.structuredContent).toMatchObject({ answer: "Fictional firing answer." });
+      expect(answerWithProfile).toHaveBeenCalledTimes(2);
+      const [request] = answerWithProfile.mock.calls[0] as unknown as [Record<string, unknown>];
+      const [again] = answerWithProfile.mock.calls[1] as unknown as [Record<string, unknown>];
+      expect(request).toMatchObject({
+        ownerId: authority.ownerId,
+        workflowId: authority.workflowId,
+        subscriptionFiringId: "sf-mine",
+        firingEvidence: authority.evidence.firingEvidence,
+      });
+      // The client's key is not the firing ask's identity, so a repeat collapses.
+      expect(request.clientRequestId).toMatch(/^subscription_/);
+      expect(again.clientRequestId).toBe(request.clientRequestId);
+      expect(recordEgress).not.toHaveBeenCalled();
+      expect(connection.finalizeFiringAnswerEgress).toHaveBeenCalledWith(
+        expect.objectContaining({ grantId: "watches-token-grant" }),
+        expect.objectContaining({
+          firingId: "sf-mine",
+          taskId: "task-test",
+          mcpInvocationAudit: expect.objectContaining({
+            tool: "ask_omnesis",
+            requireActiveAuthority: true,
+          }),
+        }),
+      );
+    });
+
+    it("is not found for a firing this connection does not own", async () => {
+      const connection = watches();
+      const { client, answerWithProfile } = await fixture(connection);
+
+      const result = await client.callTool({
+        name: "ask_omnesis",
+        arguments: { question: "What landed?", requestId: "client-key", firingId: "sf-theirs" },
+      });
+
+      expect(result.isError).toBe(true);
+      expect(JSON.stringify(result)).toContain('"status":404');
+      expect(answerWithProfile).not.toHaveBeenCalled();
+      // A caller the firing's authority refuses never reads the watch's instructions.
+      expect(connection.firingWatchContext).not.toHaveBeenCalled();
+      expect(JSON.stringify(result)).not.toContain("ledger");
+    });
+
+    it("refuses a workflow or conversation that is not the firing's own", async () => {
+      const { client, answerWithProfile } = await fixture(watches());
+
+      for (const extra of [{ workflowId: "wf-elsewhere" }, { conversationId: "conv-elsewhere" }]) {
+        const result = await client.callTool({
+          name: "ask_omnesis",
+          arguments: { question: "What landed?", requestId: "k", firingId: "sf-mine", ...extra },
+        });
+        expect(result.isError).toBe(true);
+      }
+      expect(answerWithProfile).not.toHaveBeenCalled();
+    });
+
+    it("keeps the answer in when access is withdrawn before it is released", async () => {
+      const connection = watches({
+        finalizeFiringAnswerEgress: vi.fn(async () => {
+          throw new ConnectionWatchError(
+            "unavailable",
+            "This firing can no longer be asked about.",
+          );
+        }),
+      });
+      const { client } = await fixture(connection);
+
+      const result = await client.callTool({
+        name: "ask_omnesis",
+        arguments: { question: "What landed?", requestId: "k", firingId: "sf-mine" },
+      });
+
+      expect(result.isError).toBe(true);
+      expect(JSON.stringify(result)).not.toContain("Fictional firing answer.");
+      expect(JSON.stringify(result)).not.toContain("Fictional released answer.");
+    });
+
+    it("reads a firing-bound task's status under the firing's owner and boundary", async () => {
+      const connection = watches();
+      const { client, getResponse, recordEgress } = await fixture(connection);
+
+      const result = await client.callTool({
+        name: "get_answer_status",
+        arguments: { taskId: "task-firing" },
+      });
+
+      expect(result.structuredContent).toMatchObject({ answer: "Fictional firing answer." });
+      expect(getResponse).toHaveBeenCalledWith("task-firing", authority.ownerId);
+      expect(recordEgress).not.toHaveBeenCalled();
+      expect(connection.finalizeFiringAnswerEgress).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({ firingId: "sf-mine", taskId: "task-firing" }),
+      );
+    });
+  });
+  it.each(["audit", "transcript"] as const)(
+    "checks filtered Direct provenance after the final asynchronous %s write",
+    async (stage) => {
+      let current = true;
+      const assertCurrent = vi.fn(() => {
+        if (!current) throw new Error("Invented native facts changed.");
+      });
+      const invoke = vi.fn(() =>
+        Promise.resolve({
+          kind: "structured" as const,
+          resultType: "test.result",
+          data: { ok: true },
+        }),
+      );
+      const handle: ToolHandle = {
+        name: "search_many",
+        description: "Invented scoped read",
+        schema: z.object({ value: z.string() }),
+        invoke,
+      };
+      const direct = service(
+        () => [handle],
+        [],
+        undefined,
+        () => ({
+          observer: { recordDocuments() {}, markComplete() {} },
+          assertCurrent,
+        }),
+      );
+      const mutate = async () => {
+        await Promise.resolve();
+        current = false;
+      };
+      const { app, runtime } = appFixture(direct, {
+        ...(stage === "audit"
+          ? { recordMcpToolInvocation: mutate }
+          : { recordDirectAuditEvent: mutate }),
+      });
+      closeables.push(runtime);
+      const { client, transport } = await connect(app, scopedDirectToken);
+      closeables.push(client, transport);
+      const result = await client.callTool({
+        name: "search_many",
+        arguments: { value: "Invented query" },
+      });
+      expect(result.isError).toBe(true);
+      expect(JSON.stringify(result)).not.toContain('"ok":true');
+      expect(invoke).toHaveBeenCalledOnce();
+      expect(assertCurrent).toHaveBeenCalledOnce();
     },
   );
 
@@ -1581,5 +2724,210 @@ describe("gateway-hosted Streamable HTTP MCP", () => {
     const recovered = await connect(app, directToken);
     closeables.push(recovered.client, recovered.transport);
     expect(recovered.client.getInstructions()).toContain("Recovered fictional catalogue.");
+  });
+
+  describe("create_watch for a watch that exists, whatever happens after", () => {
+    const COMPILING = {
+      status: "compiling" as const,
+      requestId: "fictional-request-1",
+      watchId: "watch-compiling",
+    };
+
+    async function createWith(
+      options: Parameters<typeof appFixture>[1],
+      userAgent?: string,
+    ): Promise<{
+      result: Awaited<ReturnType<Client["callTool"]>>;
+      instructions: string;
+      recordMcpToolInvocation: ReturnType<typeof appFixture>["recordMcpToolInvocation"];
+    }> {
+      const built = appFixture(service(), options);
+      closeables.push(built.runtime);
+      const { client, transport } = await connect(
+        built.app,
+        watchesToken,
+        "2026-07-28",
+        DECLARES_EVENTS,
+        userAgent,
+      );
+      closeables.push(client, transport);
+      const result = await client.callTool({
+        name: "create_watch",
+        arguments: { condition: "A fictional invoice arrives.", requestId: "fictional-request-1" },
+      });
+      return {
+        result,
+        instructions: client.getInstructions() ?? "",
+        recordMcpToolInvocation: built.recordMcpToolInvocation,
+      };
+    }
+
+    it("answers with the compiling watch when the bearer expired while the create ran", async () => {
+      // The production failure: a create waits on its compile, the
+      // connection's short-lived access token expires meanwhile, and the
+      // ledger's live-authority check then refused the already-made watch's
+      // answer with a generic error, unlogged and unrecorded.
+      const { result, recordMcpToolInvocation } = await createWith({
+        connectionWatches: { start: async () => COMPILING } as unknown as ConnectionWatchService,
+        recordMcpToolInvocation: async (input) => {
+          if (input.requireActiveAuthority) throw new AccessAuthorityChangedError();
+        },
+      });
+
+      expect(result.isError, JSON.stringify(result)).not.toBe(true);
+      expect(result.structuredContent).toEqual({
+        ...COMPILING,
+        next: expect.stringContaining("get_watch (watchId watch-compiling)"),
+      });
+      expect(JSON.stringify(result.content)).toContain("Watch watch-compiling is compiling.");
+      expect(recordMcpToolInvocation).toHaveBeenCalledWith(
+        expect.objectContaining({
+          tool: "create_watch",
+          outcome: "ok",
+          requireActiveAuthority: false,
+          subject: { watchId: "watch-compiling", compiling: true },
+        }),
+      );
+    });
+
+    it("answers with the watch, and logs, when its call cannot be recorded at all", async () => {
+      const { result } = await createWith({
+        connectionWatches: { start: async () => COMPILING } as unknown as ConnectionWatchService,
+        recordMcpToolInvocation: async () => {
+          throw new Error("Fictional ledger outage.");
+        },
+      });
+
+      expect(result.isError, JSON.stringify(result)).not.toBe(true);
+      expect(result.structuredContent).toMatchObject({ watchId: "watch-compiling" });
+    });
+
+    it("records an unexpected failure before any watch exists as a failed call", async () => {
+      const { result, recordMcpToolInvocation } = await createWith({
+        connectionWatches: {
+          start: async () => {
+            throw new Error("Fictional writer failure.");
+          },
+        } as unknown as ConnectionWatchService,
+      });
+
+      expect(result.isError).toBe(true);
+      expect(JSON.stringify(result)).not.toContain("Fictional writer failure.");
+      expect(recordMcpToolInvocation).toHaveBeenCalledWith(
+        expect.objectContaining({ tool: "create_watch", outcome: "failed" }),
+      );
+    });
+
+    it("still releases a delivery ticket only while the call's authority holds", async () => {
+      const built = appFixture(service(), {
+        connectionWatches: {
+          issueTicket: async (_caller: unknown, watchId: string) => ({
+            watchId,
+            ticket: `omtk_${"d".repeat(43)}`,
+            cursor: "c1_1_fictional",
+          }),
+        } as unknown as ConnectionWatchService,
+        recordMcpToolInvocation: async (input) => {
+          if (input.requireActiveAuthority) throw new AccessAuthorityChangedError();
+        },
+      });
+      closeables.push(built.runtime);
+      const { client, transport } = await connect(
+        built.app,
+        watchesToken,
+        "2026-07-28",
+        undefined,
+        "claude-code/2.1.334 (external, cli)",
+      );
+      closeables.push(client, transport);
+      const result = await client.callTool({
+        name: "get_watch_ticket",
+        arguments: { watchId: "watch-7" },
+      });
+      expect(result.isError).toBe(true);
+      expect(JSON.stringify(result)).not.toContain("omtk_");
+    });
+
+    it("tells any client to follow the compile with get_watch, and only the plugin's session that its plugin follows it", async () => {
+      const generic = await createWith({
+        connectionWatches: { start: async () => COMPILING } as unknown as ConnectionWatchService,
+      });
+      const genericText = JSON.stringify(generic.result.content);
+      expect(genericText).toContain("get_watch");
+      expect(genericText).toContain("one to several minutes");
+      expect(genericText).not.toContain("plugin");
+      expect(generic.instructions).toContain("Check it with get_watch about once a minute");
+      expect(generic.instructions).not.toContain("plugin follows");
+      expect(generic.instructions).not.toContain("omnesis watches wait");
+
+      const plugin = await createWith(
+        {
+          connectionWatches: {
+            start: async () => COMPILING,
+          } as unknown as ConnectionWatchService,
+        },
+        "claude-code/2.1.334 (external, cli)",
+      );
+      expect(JSON.stringify(plugin.result.content)).toContain(
+        "The plugin follows compilation and approval automatically",
+      );
+      expect(plugin.instructions).toContain("the plugin follows its lifecycle");
+      expect(plugin.instructions).not.toMatch(/\bomnesis watch/u);
+    });
+  });
+
+  describe("a watch request the service cannot honour as asked", () => {
+    async function pauseFailingWith(error: ConnectionWatchError) {
+      const built = appFixture(service(), {
+        connectionWatches: {
+          setPaused: async () => {
+            throw error;
+          },
+        } as unknown as ConnectionWatchService,
+      });
+      closeables.push(built.runtime);
+      const { client, transport } = await connect(
+        built.app,
+        watchesToken,
+        "2026-07-28",
+        DECLARES_EVENTS,
+      );
+      closeables.push(client, transport);
+      return client.callTool({
+        name: "update_watch",
+        arguments: { watchId: "watch-fictional", paused: true },
+      });
+    }
+
+    it("tells the agent why, in the service's own sentence", async () => {
+      const result = await pauseFailingWith(
+        new ConnectionWatchError("conflict", "Only an approved watch can be paused or resumed."),
+      );
+      expect(result.isError).toBe(true);
+      const text = JSON.stringify(result.content);
+      expect(text).toContain("Only an approved watch can be paused or resumed.");
+      expect(text).not.toContain("requestId");
+    });
+
+    it("keeps the request id sentence for a request id that names another watch", async () => {
+      const result = await pauseFailingWith(
+        new ConnectionWatchError(
+          "request_conflict",
+          "This request id already names a different watch.",
+        ),
+      );
+      expect(result.isError).toBe(true);
+      expect(JSON.stringify(result.content)).toContain(
+        "This requestId already names a different watch. Use a new requestId.",
+      );
+    });
+
+    it("says a watch still compiling cannot change yet", async () => {
+      const result = await pauseFailingWith(
+        new ConnectionWatchError("compiling", "This watch is still compiling."),
+      );
+      expect(result.isError).toBe(true);
+      expect(JSON.stringify(result.content)).toContain("This watch is still compiling");
+    });
   });
 });

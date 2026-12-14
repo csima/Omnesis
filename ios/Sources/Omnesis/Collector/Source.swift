@@ -89,6 +89,8 @@ public struct PairingCapabilities: Codable, Equatable, Sendable {
     /// one that joined (`tailscale-joined`). Sent by every build; optional so a capability
     /// set from an older app still decodes.
     public var tailscaleJoinNotifications: Bool?
+    /// This app routes watch approvals through the shared private notification claim flow.
+    public var watchApprovalNotifications: Bool?
 
     /// Wire shape of ``tls``: `{"mode": "system" | "pinned-leaf" | "legacy"}`.
     public struct TLS: Codable, Equatable, Sendable {
@@ -127,7 +129,8 @@ public struct PairingCapabilities: Codable, Equatable, Sendable {
             syncLease: contracts.contains { $0.multiDeviceMode == .replicated },
             tls: tlsMode.map { TLS(mode: $0.rawValue) },
             pairingNotifications: true,
-            tailscaleJoinNotifications: true
+            tailscaleJoinNotifications: true,
+            watchApprovalNotifications: true
         )
     }
 
@@ -142,6 +145,7 @@ public struct PairingCapabilities: Codable, Equatable, Sendable {
         ]
         if let pairingNotifications { result["pairingNotifications"] = .bool(pairingNotifications) }
         if let tailscaleJoinNotifications { result["tailscaleJoinNotifications"] = .bool(tailscaleJoinNotifications) }
+        if let watchApprovalNotifications { result["watchApprovalNotifications"] = .bool(watchApprovalNotifications) }
         if let hostname { result["hostname"] = .string(hostname) }
         if let version { result["version"] = .string(version) }
         if let suggestedName { result["suggestedName"] = .string(suggestedName) }
@@ -279,6 +283,13 @@ public protocol OmnesisSource: Sendable {
     /// pass — and so every short background wake — starts with what matters
     /// most rather than wherever an interrupted pass left off.
     func beginPass(cursor: SyncCursor?) -> SyncCursor?
+
+    /// What a pass that completed with `cursor` can say about the history
+    /// the gateway holds for this source, published beside the completed
+    /// status. A source whose first read of its history spans many passes
+    /// says how far it has got, so a source the gateway already calls up to
+    /// date is not read as holding everything. `nil` is the healthy answer.
+    func coverage(afterPass cursor: SyncCursor?) async -> CollectorCore.CoverageClaim?
 }
 
 extension OmnesisSource {
@@ -290,6 +301,10 @@ extension OmnesisSource {
 
     public func beginPass(cursor: SyncCursor?) -> SyncCursor? {
         cursor
+    }
+
+    public func coverage(afterPass _: SyncCursor?) async -> CollectorCore.CoverageClaim? {
+        nil
     }
 
     public var multiDeviceMode: SourceMultiDeviceMode {

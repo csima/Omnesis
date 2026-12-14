@@ -8,7 +8,7 @@
 #
 # What it does, in order:
 #   1. Detect OS/arch (macOS + Linux; everything else gets an honest refusal).
-#   2. Ensure Node >= 24; source builds need >=24.16 <25 or >=26.1.
+#   2. Ensure Node >=24.22.1 <25 or >=26.12.1.
 #      Uses Homebrew on macOS, NodeSource via apt/dnf on Linux, or the
 #      distro's own Node 24 LTS package via pacman on Arch Linux.
 #   3. Install the `omnesis` CLI from the newest stable source tag. `--method
@@ -898,25 +898,17 @@ find_brew() {
   return 1
 }
 
-# Source installs resolve development dependencies with a narrower Node range
-# than the compiled runtime. Keep this aligned with the root package engines.
+# Both the published runtime and source tooling must satisfy mandatory
+# production dependencies. Keep this aligned with the root package engines.
 node_install_compatible() {
   CHECK_NODE="${1:-node}"
   command -v "$CHECK_NODE" >/dev/null 2>&1 || return 1
-  if [ "${NODE_INSTALL_REQUIREMENT:-runtime}" = source ]; then
-    "$CHECK_NODE" -e 'const version = process.versions.node; const [major, minor] = version.split(".").map(Number); process.exit(/^\d+\.\d+\.\d+$/.test(version) && ((major === 24 && minor >= 16) || (major === 26 && minor >= 1) || major > 26) ? 0 : 1)' 2>/dev/null
-  else
-    [ "$("$CHECK_NODE" -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)" -ge 24 ]
-  fi
+  "$CHECK_NODE" -e 'const version = process.versions.node; const [major, minor, patch] = version.split(".").map(Number); process.exit(/^\d+\.\d+\.\d+$/.test(version) && ((major === 24 && (minor > 22 || (minor === 22 && patch >= 1))) || (major === 26 && (minor > 12 || (minor === 12 && patch >= 1))) || major > 26) ? 0 : 1)' 2>/dev/null
 }
 
 ensure_node() {
   NODE_INSTALL_REQUIREMENT="${1:-runtime}"
-  if [ "$NODE_INSTALL_REQUIREMENT" = source ]; then
-    NODE_INSTALL_RANGE=">=24.16.0 <25 || >=26.1.0 (source development dependencies)"
-  else
-    NODE_INSTALL_RANGE=">=24"
-  fi
+  NODE_INSTALL_RANGE=">=24.22.1 <25 || >=26.12.1"
   if node_install_compatible; then
     # A source install checks twice, for the runtime and then for the build;
     # the same Node is reported once.
@@ -938,11 +930,13 @@ ensure_node() {
       info "Using Homebrew's node@24 at $NODE_PREFIX"
     elif [ -x "$NODE_PREFIX/bin/node" ]; then
       info "Upgrading Node 24 via Homebrew..."
-      "$BREW" upgrade node@24
+      "$BREW" upgrade node@24 || \
+        fail "Homebrew could not upgrade Node 24 on this Mac. Install Node $NODE_INSTALL_RANGE from https://nodejs.org, ensure node and npm select it on PATH, and re-run. Homebrew may not provide a compatible bottle for this Mac."
       NODE_PREFIX="$("$BREW" --prefix node@24)"
     else
       info "Installing Node 24 via Homebrew..."
-      "$BREW" install node@24
+      "$BREW" install node@24 || \
+        fail "Homebrew could not install Node 24 on this Mac. Install Node $NODE_INSTALL_RANGE from https://nodejs.org, ensure node and npm select it on PATH, and re-run. Homebrew may not provide a compatible bottle for this Mac."
       NODE_PREFIX="$("$BREW" --prefix node@24)"
     fi
     # node@24 is keg-only. This script puts it on PATH for itself; the omnesis
@@ -1628,7 +1622,9 @@ try {
   ) {
     const candidate = state.phase === "complete"
       ? state.commit
-      : ["applying", "rolling-back"].includes(state.phase)
+      : state.phase === "runtime-starting"
+        ? state.targetCommit
+        : ["applying", "rolling-back"].includes(state.phase)
         ? state.lastCompletedCommit
         : null;
     if (/^[0-9a-f]{40}$/.test(candidate)) commit = candidate;
@@ -2055,6 +2051,47 @@ daemon_recovery() {
 EOF
 }
 
+render_source_current_node_selection() {
+  cat <<'EOF'
+# Prefer a supported Node, including Homebrew's keg-only Node 24.
+omnesis_node_supported() {
+  "$1" -e 'const v=process.versions.node; const [a,b,c]=v.split(".").map(Number); process.exit(/^\d+\.\d+\.\d+$/.test(v) && ((a===24 && (b>22 || (b===22 && c>=1))) || (a===26 && (b>12 || (b===12 && c>=1))) || a>26) ? 0 : 1)' >/dev/null 2>&1
+}
+if ! omnesis_node_supported node; then
+  for HOMEBREW_NODE_PREFIX in "${HOMEBREW_PREFIX:-}" /opt/homebrew /usr/local /home/linuxbrew/.linuxbrew; do
+    if [ -n "$HOMEBREW_NODE_PREFIX" ] && omnesis_node_supported "$HOMEBREW_NODE_PREFIX/opt/node@24/bin/node"; then
+      PATH="$HOMEBREW_NODE_PREFIX/opt/node@24/bin:$PATH"
+      export PATH
+      break
+    fi
+  done
+fi
+if ! omnesis_node_supported node; then
+  printf '%s\n' "Omnesis requires Node >=24.22.1 <25 or >=26.12.1. Upgrade Node, select it on PATH, and retry. No update has been started." >&2
+  exit 1
+fi
+EOF
+}
+
+render_source_legacy_node_selection() {
+  cat <<'EOF'
+# Homebrew installs node@24 keg-only. When the caller's PATH has no Node 24 or
+# newer, run that keg instead.
+case "$(node --version 2>/dev/null)" in
+  v2[4-9].*|v[3-9][0-9].*|v[1-9][0-9][0-9].*) ;;
+  *)
+    for HOMEBREW_NODE_PREFIX in "${HOMEBREW_PREFIX:-}" /opt/homebrew /usr/local /home/linuxbrew/.linuxbrew; do
+      if [ -n "$HOMEBREW_NODE_PREFIX" ] && [ -x "$HOMEBREW_NODE_PREFIX/opt/node@24/bin/node" ]; then
+        PATH="$HOMEBREW_NODE_PREFIX/opt/node@24/bin:$PATH"
+        export PATH
+        break
+      fi
+    done
+    ;;
+esac
+EOF
+}
+
 render_source_wrapper() {
   SOURCE_ROOT="$1"
   SOURCE_DEPENDENCY_KIND=f
@@ -2073,9 +2110,27 @@ render_source_wrapper() {
 OMNESIS_RUNTIME_MODE="${OMNESIS_RUNTIME_MODE-production}"
 export OMNESIS_RUNTIME_MODE
 '
+  # The legacy bootstrap must remain byte-identical to its released owner.
+  # Installation selects a supported Node before either renderer is used.
+  SOURCE_NODE_SELECTION="$(render_source_current_node_selection)"
+  SOURCE_FORWARD_PHASE_PARSER='  else if (state.phase === "runtime-starting" && exactCommit.test(state.targetCommit) && exactCommit.test(state.lastCompletedCommit)) {
+    process.stdout.write(state.phase + String.fromCharCode(10) + state.targetCommit);
+  }
+'
+  SOURCE_FORWARD_PHASE_GUARD="$(cat <<'SOURCE_FORWARD_GUARD_EOF'
+  elif [ "$UPDATE_PHASE" = "runtime-starting" ]; then
+    CURRENT_COMMIT="$(git -C "$SOURCE_ROOT" rev-parse HEAD 2>/dev/null || true)"
+    if [ "$CURRENT_COMMIT" != "$UPDATE_LAST_COMPLETED" ]; then
+      printf '%s\n' "The target may have written forward-only state. Restore the target checkout and repair forward; automatic rollback is refused." >&2
+      exit 1
+    fi
+SOURCE_FORWARD_GUARD_EOF
+)
+"
   case "${2:-current}" in
     current) ;;
     legacy)
+      SOURCE_NODE_SELECTION="$(render_source_legacy_node_selection)"
       SOURCE_DEPENDENCY_KIND=x
       SOURCE_DEPENDENCY_PATH=node_modules/.bin/tsx
       SOURCE_CLI_COMMAND='"$SOURCE_ROOT/node_modules/.bin/tsx"'
@@ -2084,6 +2139,8 @@ export OMNESIS_RUNTIME_MODE
       UPDATE_REFUSAL_GUARD='[ "${1:-}" != "update" ]'
       DAEMON_RECOVERY_FUNCTION=""
       SOURCE_RUNTIME_AUTHORITY=""
+      SOURCE_FORWARD_PHASE_PARSER=""
+      SOURCE_FORWARD_PHASE_GUARD=""
       ;;
     *) return 1 ;;
   esac
@@ -2095,20 +2152,7 @@ export OMNESIS_RUNTIME_MODE
 SOURCE_ROOT=$SOURCE_ROOT_LITERAL
 DEFAULT_CONFIG_DIR=$CONFIG_DIR_LITERAL
 UPDATE_LOCK_HELPER=$UPDATE_LOCK_HELPER_LITERAL
-# Homebrew installs node@24 keg-only. When the caller's PATH has no Node 24 or
-# newer, run that keg instead.
-case "\$(node --version 2>/dev/null)" in
-  v2[4-9].*|v[3-9][0-9].*|v[1-9][0-9][0-9].*) ;;
-  *)
-    for HOMEBREW_NODE_PREFIX in "\${HOMEBREW_PREFIX:-}" /opt/homebrew /usr/local /home/linuxbrew/.linuxbrew; do
-      if [ -n "\$HOMEBREW_NODE_PREFIX" ] && [ -x "\$HOMEBREW_NODE_PREFIX/opt/node@24/bin/node" ]; then
-        PATH="\$HOMEBREW_NODE_PREFIX/opt/node@24/bin:\$PATH"
-        export PATH
-        break
-      fi
-    done
-    ;;
-esac
+${SOURCE_NODE_SELECTION}
 ${SOURCE_RUNTIME_AUTHORITY}RUNTIME_CONFIG_DIR="\${OMNESIS_CONFIG_DIR:-\$DEFAULT_CONFIG_DIR}"
 UPDATE_LOCK_ACQUIRED=0
 UPDATE_LOCK_HANDOFF=0
@@ -2181,7 +2225,7 @@ try {
   const exactCommit = /^[0-9a-f]{40}$/;
   if (state?.version !== 1 || state?.method !== "source" || state?.rootDir !== rootDir) throw new Error();
   if (state.phase === "complete" && exactCommit.test(state.commit)) process.stdout.write("complete" + String.fromCharCode(10) + state.commit);
-  else if (["applying", "rolling-back"].includes(state.phase) && exactCommit.test(state.targetCommit) && exactCommit.test(state.lastCompletedCommit)) {
+${SOURCE_FORWARD_PHASE_PARSER}  else if (["applying", "rolling-back"].includes(state.phase) && exactCommit.test(state.targetCommit) && exactCommit.test(state.lastCompletedCommit)) {
     process.stdout.write(state.phase + String.fromCharCode(10) + state.lastCompletedCommit);
   } else throw new Error();
 } catch { process.stdout.write("invalid"); }
@@ -2196,7 +2240,7 @@ try {
   if [ "\$UPDATE_PHASE" = "complete" ]; then
     CURRENT_COMMIT="\$(git -C "\$SOURCE_ROOT" rev-parse HEAD 2>/dev/null || true)"
     if [ "\$CURRENT_COMMIT" != "\$UPDATE_LAST_COMPLETED" ]; then UPDATE_PHASE="mismatch"; fi
-  fi
+${SOURCE_FORWARD_PHASE_GUARD}  fi
 }
 update_unfinished() {
   [ "\$UPDATE_PHASE" = "applying" ] || [ "\$UPDATE_PHASE" = "rolling-back" ] || [ "\$UPDATE_PHASE" = "mismatch" ]
@@ -6652,6 +6696,7 @@ docker_compose_gateway_service() {
   [ "$DOCKER_COMBINED" = 1 ] || printf '    init: true\n'
   printf '    cap_drop: [ALL]\n    security_opt: ["no-new-privileges:true"]\n'
   printf '    user: "%s:%s"\n' "$DOCKER_DAEMON_UID" "$DOCKER_DAEMON_GID"
+  docker_compose_writable_home
   if [ "$DOCKER_NETWORK" = host ]; then
     printf '    network_mode: host\n'
   else
@@ -6732,6 +6777,14 @@ docker_compose_shared_folders() {
   printf '      # shared-folders:end\n'
 }
 
+# Dependencies such as smart-whisper create caches under HOME on import. The
+# host uid need not own the image's home; keep these disposable caches private
+# to each daemon while models and credentials stay in the config mount.
+docker_compose_writable_home() {
+  printf '    tmpfs:\n'
+  printf '      - /home/omnesis:uid=%s,gid=%s,mode=0700,size=16m\n' "$DOCKER_DAEMON_UID" "$DOCKER_DAEMON_GID"
+}
+
 # The home of this account on this host, for the CLI and the collector in the
 # containers: a path the operator types with `~` means this home, not the
 # container's. Left out for a home the compose file cannot carry plainly.
@@ -6784,6 +6837,7 @@ docker_compose_collector_service() {
   fi
   printf '    init: true\n    cap_drop: [ALL]\n    security_opt: ["no-new-privileges:true"]\n'
   printf '    user: "%s:%s"\n' "$DOCKER_DAEMON_UID" "$DOCKER_DAEMON_GID"
+  docker_compose_writable_home
   if [ "$DOCKER_NETWORK" = host ]; then
     printf '    network_mode: host\n'
   else
@@ -8723,6 +8777,7 @@ print_docker_banner() {
     print_docker_collector_banner
     return 0
   fi
+  print_mac_server_guidance
   echo ""
   printf ''"$C_BOLD"''"$C_GREEN"'Omnesis is running in Docker.'"$C_RESET"'\n'
   echo ""
@@ -9307,6 +9362,23 @@ print_hardened_banner() {
   echo ""
 }
 
+print_mac_server_guidance() {
+  [ "$PLATFORM" = darwin ] || return 0
+  echo ""
+  echo "  Keep this Mac available for your other devices:"
+  echo "    Required gateway setup: prevent automatic system sleep while connected to power."
+  echo "    A desktop Mac left powered on is a good library host."
+  echo "    Desktop: System Settings > Energy (Energy Saver on Sonoma) >"
+  echo "      Prevent automatic sleeping when the display is off."
+  echo "    MacBook: connect power, then Battery > Options >"
+  echo "      Prevent automatic sleeping on power adapter when the display is off."
+  echo "      Keep the lid open unless using Apple's supported external-display setup."
+  echo "    The display can turn off and the screen can stay locked."
+  echo "    Wake for network access alone does not keep this library connected."
+  echo "    https://omnesis.dev/docs/install#mac-server"
+  echo ""
+}
+
 print_banner() {
   PORTAL_URL="https://$PORTAL_HOST:$GATEWAY_PORT/portal/"
   echo ""
@@ -9327,6 +9399,7 @@ print_banner() {
   echo "    omnesis sources add gmail"
   echo ""
   print_full_disk_access_hint
+  print_mac_server_guidance
   print_phone_lines
   print_browser_lines
   print_second_machine_lines

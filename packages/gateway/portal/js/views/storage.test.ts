@@ -8,6 +8,9 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 const api = vi.hoisted(() => ({ getStorage: vi.fn(), setStoragePolicy: vi.fn(), startStorageTrim: vi.fn(), setStorageRetention: vi.fn(), refreshStorage: vi.fn(), startStorageCleanup: vi.fn(), cancelStorageCleanup: vi.fn() }));
 vi.mock("../api.js", () => api);
+const recordingReview = vi.hoisted(() => ({ mayRequestRecordingReview: vi.fn(), getRecordingRestoreReview: vi.fn(), resumeRecordingRestoreReview: vi.fn() }));
+vi.mock("../lib/recording-restore-review-api.js", () => recordingReview);
+
 
 // @ts-expect-error — portal modules are plain JS.
 import { StorageView } from "./storage.js";
@@ -19,13 +22,15 @@ const snapshot = {
 };
 beforeEach(() => {
   vi.resetAllMocks();
+  recordingReview.mayRequestRecordingReview.mockReturnValue(true);
+  recordingReview.getRecordingRestoreReview.mockResolvedValue({ reviewRequired: false, hasPendingChunks: false, keepAudioDays: 0, transcriberAssignment: null, speakers: "off", version: "a".repeat(64) });
   const parsed = parseHTML("<html><body><main></main></body></html>");
   vi.stubGlobal("document", parsed.document); vi.stubGlobal("window", parsed.window);
   host = parsed.document.querySelector("main") as unknown as HTMLElement;
   api.getStorage.mockResolvedValue(snapshot);
   api.refreshStorage.mockResolvedValue(snapshot);
 });
-afterEach(() => { render(null, host); vi.unstubAllGlobals(); });
+afterEach(async () => { await act(() => render(null, host)); vi.unstubAllGlobals(); });
 async function mount() { await act(async () => { render(h(StorageView, {}), host); }); await act(async () => {}); }
 async function input(selector: string, value: string) {
   const node = host.querySelector(selector) as HTMLInputElement;
@@ -33,7 +38,7 @@ async function input(selector: string, value: string) {
   await act(async () => { node.dispatchEvent(new window.Event("input", { bubbles: true })); });
 }
 async function click(label: string) {
-  const node = [...host.querySelectorAll("button")].find((button) => button.textContent === label) as HTMLButtonElement;
+  const node = [...host.querySelectorAll("button")].find((button) => (button.getAttribute("aria-label") ?? button.textContent?.trim()) === label) as HTMLButtonElement;
   await act(async () => { node.click(); });
 }
 async function openAction(label: string) {
@@ -437,7 +442,7 @@ test("shows the time-of-day cutoff for a rolling window", async () => {
     await openAction("Set rolling retention");
     expect(host.querySelector("#storage-before")).toBeNull();
     await input("#storage-retention-days", "2");
-    await click("−");
+    await click("Decrease days");
     expect((host.querySelector("#storage-retention-days") as HTMLInputElement).value).toBe("1");
     expect(host.querySelector('[role="dialog"] [data-history-point][role="button"]')).toBeNull();
     expect(host.querySelector('[role="dialog"]')?.textContent).toContain("2026-11-17 18:23 UTC");
@@ -454,7 +459,7 @@ test("toggles from the source row while its action menu remains independent", as
   expect(row.querySelector(".storage-chevron")?.closest("button")).toBeNull();
   await openAction("Trim");
   expect(row.getAttribute("aria-expanded")).toBe("true");
-  await click("✕");
+  await click("Close");
   await act(async () => { row.click(); });
   expect(row.getAttribute("aria-expanded")).toBe("false");
 });
@@ -589,4 +594,14 @@ test("invalid physical values never turn into a zero total or invalid pie geomet
   await mount();
   expect(host.querySelector(".storage-donut text")?.textContent).toBe("Not measured");
   expect(host.querySelector(".storage-donut")?.outerHTML).not.toContain("NaN");
+});
+
+
+test("Storage offers restored-work review independently of Lab and keeps capture undiscoverable", async () => {
+  recordingReview.getRecordingRestoreReview.mockResolvedValue({ reviewRequired: true, hasPendingChunks: true, keepAudioDays: 0, transcriberAssignment: null, speakers: "local", version: "a".repeat(64) });
+  await mount();
+  expect(host.querySelector("[data-recording-restore-review]")?.textContent).toContain("Restored recordings are paused");
+  expect(host.textContent).toContain("Choose transcription model");
+  expect(host.textContent).not.toMatch(/turn on recordings|record a conversation/i);
+  expect(recordingReview.resumeRecordingRestoreReview).not.toHaveBeenCalled();
 });

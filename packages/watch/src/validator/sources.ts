@@ -15,7 +15,8 @@
 
 import { parseValueType } from "../dsl/value-type.js";
 import { parseCron } from "../time/cron.js";
-import { normalizeForMatch } from "../runtime/lexical.js";
+import { normalizeForMatch, type LexicalArm } from "../runtime/lexical.js";
+import { compileWatchPattern, MAX_PATTERNS_PER_ARM } from "../runtime/pattern.js";
 import { analyzeSql } from "./sql.js";
 import { sourceIdsOf, type ValidationContext } from "./context.js";
 import type { WatchNode } from "../dsl/schema.js";
@@ -139,16 +140,28 @@ export class SourceChecker {
         );
       });
     }
-    // The same holds for a judge told to prove its proposition from the body:
-    // the revision it would read went with the document, so it would defer
-    // for good.
-    if (node.judge?.evidence === "body") {
+    // Lexical terms match a document's title and body, but a deleted document
+    // has only its title left. An exact arm is the whole condition, so with
+    // the body gone it would claim a document contained a term after looking
+    // at the title alone: refused. A nominating arm still works on the title,
+    // so it is allowed with a warning that names what it can no longer see.
+    const lexical = node.recall?.lexical;
+    if (lexical !== undefined) {
       node.filter.event.forEach((op, i) => {
         if (op !== "deleted") return;
-        this.ctx.diag.error(
-          "EVENT_OP_UNSUPPORTED",
+        if (lexical.exact === true) {
+          this.ctx.diag.error(
+            "EVENT_OP_UNSUPPORTED",
+            `${path}/filter/event/${i}`,
+            `A deleted document has only its title left, so an exact lexical recall cannot prove it contained a term. Match the deletion by its title with a judge, or structurally by source, type or metadata.`,
+            { op },
+          );
+          return;
+        }
+        this.ctx.diag.warn(
+          "LEXICAL_DELETED_TITLE_ONLY",
           `${path}/filter/event/${i}`,
-          `A deleted document has no body left to read, so a 'deleted' filter cannot be combined with a judge whose evidence is the body. Judge a deletion from its title, or match it structurally.`,
+          `A deleted document has only its title left, so on a deletion the lexical terms match the title alone, never the body.`,
           { op },
         );
       });
@@ -216,12 +229,11 @@ export class SourceChecker {
   ): void {
     const recall = node.recall!;
 
-    // Nomination happens on the semantic clock whichever arm speaks, so a
-    // source that is never indexed never nominates — the lexical arm reads
-    // content at that tick and there is no tick.
+    // Only semantic recall requires the indexing clock. Lexical conditions
+    // consume document events directly, including sources with no embeddings.
     for (const sourceId of sourceIds) {
       const source = this.ctx.ontology.source(sourceId);
-      if (!source || source.semanticallyIndexed) continue;
+      if (!recall.semantic || !source || source.semanticallyIndexed) continue;
       this.ctx.diag.error(
         "RECALL_SOURCE_NOT_INDEXED",
         `${path}/recall`,
@@ -249,6 +261,16 @@ export class SourceChecker {
       }
     }
 
+    if (
+      recall.lexical?.exact &&
+      (recall.semantic || Object.keys(node.judge?.output_schema ?? {}).length > 0)
+    ) {
+      this.ctx.diag.error(
+        "EXACT_LEXICAL_WITH_JUDGEMENT",
+        `${path}/recall/lexical/exact`,
+        "An exact lexical condition cannot also require semantic recall or judge output.",
+      );
+    }
     if (recall.lexical) this.checkLexicalArm(recall.lexical, path);
     if (node.judge) this.checkJudge(node.judge, path);
   }
@@ -263,10 +285,11 @@ export class SourceChecker {
    * documents rather than by scoring, and the backtest's reach count stays the
    * empirical guardrail behind it.
    */
-  checkLexicalArm(
-    lexical: { readonly terms: readonly string[]; readonly match: "token" | "phrase" },
-    path: string,
-  ): void {
+  checkLexicalArm(lexical: LexicalArm, path: string): void {
+    if (lexical.match === "regex") {
+      this.checkPatterns(lexical.terms, path);
+      return;
+    }
     for (const [index, term] of lexical.terms.entries()) {
       const termPath = `${path}/recall/lexical/terms/${index}`;
       if (normalizeForMatch(term).trim().length === 0) {
@@ -295,10 +318,10 @@ export class SourceChecker {
       if (!frequency || frequency.corpus === 0) continue;
       const share = frequency.documents / frequency.corpus;
       if (share > FLOOD_PRONE_SHARE) {
-        this.ctx.diag.error(
+        this.ctx.diag.warn(
           "LEXICAL_TERM_FLOOD_PRONE",
           termPath,
-          `'${term}' appears in ${frequency.documents} of ${frequency.corpus} documents (${Math.round(share * 100)}%). A term that common nominates most of the corpus and wakes the judge on all of it; a lexical arm is for terms that are rare enough to be nearly free.`,
+          `'${term}' appears in ${frequency.documents} of ${frequency.corpus} documents (${Math.round(share * 100)}%). This condition may fire frequently; use the replay estimate and require owner confirmation above the configured firing-rate threshold.`,
           { term, documents: frequency.documents, corpus: frequency.corpus },
         );
       } else if (share > NOTABLE_SHARE) {
@@ -309,6 +332,35 @@ export class SourceChecker {
           { term, documents: frequency.documents, corpus: frequency.corpus },
         );
       }
+    }
+  }
+
+  /**
+   * Regular-expression terms: each must compile under the matcher's bounds.
+   *
+   * There is no corpus count for a pattern — document frequency is a literal
+   * term's question — so the replay estimate is what speaks to how often a
+   * pattern fires. Every refusal names what to write instead, because the
+   * reader is the compiler model on its repair turn.
+   */
+  checkPatterns(patterns: readonly string[], path: string): void {
+    if (patterns.length > MAX_PATTERNS_PER_ARM) {
+      this.ctx.diag.error(
+        "REGEX_TOO_COMPLEX",
+        `${path}/recall/lexical/terms`,
+        `A lexical arm holds at most ${MAX_PATTERNS_PER_ARM} patterns; this one has ${patterns.length}. Combine alternatives with | or drop the least specific.`,
+        { count: patterns.length },
+      );
+    }
+    for (const [index, pattern] of patterns.entries()) {
+      const compiled = compileWatchPattern(pattern);
+      if (compiled.ok) continue;
+      this.ctx.diag.error(
+        compiled.problem.code,
+        `${path}/recall/lexical/terms/${index}`,
+        compiled.problem.message,
+        { pattern },
+      );
     }
   }
 

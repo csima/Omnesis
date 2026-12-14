@@ -12,10 +12,15 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, test } from "vitest";
-import { ensureInstallRootKey } from "./secret-store.js";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import {
+  createSecretStore,
+  ensureInstallRootKey,
+  OMNESIS_INSTALL_ROOT_KEY,
+} from "./secret-store.js";
 import {
   clearSecretFileKeyCacheForTests,
+  invalidateSecretFileKeyCache,
   decodeSecretTextFileValue,
   decodeSecretTextFileValueSync,
   isEncryptedSecretFile,
@@ -26,6 +31,7 @@ import {
   readSecretTextFile,
   readSecretTextFileSync,
   secretFileEncryptionRequired,
+  serializeSecretFileValue,
   writeSecretJsonFile,
   writeSecretTextFile,
   writeSecretTextFileSync,
@@ -46,6 +52,43 @@ describe("secret-file encryption", () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
+  test("empty protected text remains authenticated and interoperates between async and sync readers", async () => {
+    await ensureInstallRootKey({ backend: "file", configDir: dir });
+    const opts = { backend: "file" as const, configDir: dir };
+    await writeSecretTextFile(path, "", opts);
+    expect(isEncryptedSecretFile(readFileSync(path, "utf8"))).toBe(true);
+    expect(readSecretTextFileSync(path, opts)).toBe("");
+    expect(await readSecretTextFile(path, opts)).toBe("");
+    writeSecretTextFileSync(path, "Synchronous compatibility fixture", opts);
+    expect(await readSecretTextFile(path, opts)).toBe("Synchronous compatibility fixture");
+  });
+
+  test("large envelopes preserve escaped metadata and sync/async interoperability", async () => {
+    const opts = { backend: "file" as const, configDir: dir, scope: 'fixture:"quoted"\n\\scope' };
+    await ensureInstallRootKey(opts);
+    const content = "Invented observatory \u2728\n".repeat(100_000);
+    await writeSecretTextFile(path, content, opts);
+    expect(JSON.parse(readFileSync(path, "utf8")).scope).toBe(opts.scope);
+    expect(readSecretTextFileSync(path, opts)).toBe(content);
+    writeSecretTextFileSync(path, content, opts);
+    expect(await readSecretTextFile(path, opts)).toBe(content);
+  });
+
+  test("production cache invalidation releases purged authority without reminting a root", async () => {
+    const opts = { backend: "file" as const, configDir: dir };
+    await ensureInstallRootKey(opts);
+    await primeSecretFileKeyCache(opts);
+    await writeSecretTextFile(path, "Invented protected content", opts);
+    const previous = readFileSync(path, "utf8");
+    const store = createSecretStore(opts);
+    await store.delete(OMNESIS_INSTALL_ROOT_KEY);
+    invalidateSecretFileKeyCache();
+    await expect(readSecretTextFile(path, opts)).rejects.toThrow("install root key");
+    await expect(writeSecretTextFile(path, "replacement", opts)).rejects.toThrow();
+    expect(readFileSync(path, "utf8")).toBe(previous);
+    expect(await store.read(OMNESIS_INSTALL_ROOT_KEY)).toBeNull();
+  });
+
   test("writes plaintext when no install root key exists", async () => {
     const result = await writeSecretTextFile(path, "plain-token", {
       backend: "file",
@@ -55,6 +98,22 @@ describe("secret-file encryption", () => {
     expect(result.encrypted).toBe(false);
     expect(readFileSync(path, "utf8")).toBe("plain-token");
     expect(await readSecretTextFile(path, { backend: "file", configDir: dir })).toBe("plain-token");
+  });
+
+  test("prepares scope-bound ciphertext without publishing before the caller's ownership fence", async () => {
+    const opts = { backend: "file" as const, configDir: dir };
+    await ensureInstallRootKey(opts);
+    const prepared = await serializeSecretFileValue(path, "Invented owner identity", opts);
+    expect(prepared.encrypted).toBe(true);
+    expect(existsSync(path)).toBe(false);
+    expect(prepared.value).not.toContain("Invented owner identity");
+    expect(await decodeSecretTextFileValue(path, prepared.value, opts)).toBe(
+      "Invented owner identity",
+    );
+    await expect(
+      decodeSecretTextFileValue(join(dir, "other-key"), prepared.value, opts),
+    ).rejects.toThrow();
+    expect(existsSync(path)).toBe(false);
   });
 
   test("writes and reads an encrypted envelope once a root key exists", async () => {
@@ -248,9 +307,15 @@ describe("writing secrets while the keyring directory is unreadable", () => {
   // Root ignores the mode bits this fixture relies on.
   const asUnprivilegedUser = (process.getuid?.() ?? 0) !== 0;
 
-  test.skipIf(!asUnprivilegedUser)(
-    "still writes, encrypted, when the root key is in hand",
-    async () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  test.skipIf(!asUnprivilegedUser).each(["auto", "file", "passphrase"] as const)(
+    "still writes, encrypted, with a primed key and an automatic backend when the environment selects %s",
+    async (configuredBackend) => {
+      vi.stubEnv("OMNESIS_SECRET_STORE", configuredBackend);
+      vi.stubEnv("OMNESIS_KEYRING_PASSPHRASE", "invented-fixture-passphrase");
       // A daemon that primed its root key at boot — or reads it from an OS
       // keyring outside the config dir — holds a key while the keyring directory
       // itself is out of reach. Its writes are encrypted either way, so refusing
@@ -262,13 +327,18 @@ describe("writing secrets while the keyring directory is unreadable", () => {
 
       const path = join(configDir, "creds.json");
       chmodSync(join(configDir, "keyring"), 0o000);
+      // Automatic selection reuses the primed file key, independently of a
+      // backend override inherited from the parent test runner.
+      vi.stubEnv("OMNESIS_SECRET_STORE", "auto");
       try {
         const result = await writeSecretTextFile(path, JSON.stringify({ token: "abc" }), {
+          backend: "auto",
           configDir,
         });
         expect(result.encrypted).toBe(true);
         expect(isEncryptedSecretFile(readFileSync(path, "utf8"))).toBe(true);
       } finally {
+        vi.unstubAllEnvs();
         chmodSync(join(configDir, "keyring"), 0o700);
         clearSecretFileKeyCacheForTests();
         rmSync(configDir, { recursive: true, force: true });

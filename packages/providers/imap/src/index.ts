@@ -70,6 +70,7 @@ const ADDRESS_SHAPE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 export default defineProvider<ImapContext>({
   provider: { id: "imap", name: "IMAP" },
+  permissionRequirements: [],
   authType: "api-key",
   credentials: imapCredentialsSpec,
 
@@ -80,19 +81,20 @@ export default defineProvider<ImapContext>({
     purposes: [
       {
         id: DEFAULT_BROKER_PURPOSE,
-        label: "IMAP login (Basic: username = email address, password = IMAP/app password)",
+        label: "IMAP login (Basic: username = IMAP login, password = IMAP/app password)",
         brokerProviders: ["private-api-basic"],
       },
     ],
-    params: [{ name: "host", label: "IMAP hostname (TLS on port 993)", required: true }],
+    params: [
+      { name: "host", label: "IMAP hostname (TLS on port 993)", required: true },
+      { name: "email", label: "Email address (defaults to an email-shaped IMAP login)" },
+    ],
     resolveAccount: resolveBrokeredAccount,
-    verify: (accountId) => verifyImapLogin(accountId),
+    verify: (accountId, binding) => verifyImapLogin(accountId, binding.params?.username),
   },
 
-  // An account is the login the mailbox was connected with. That is almost
-  // always the mailbox's address, but a server may accept a bare user name
-  // (iCloud takes the part before the `@`), which is a handle and not an
-  // address anyone could be mailed at.
+  // Accounts are named by their mailbox address. Historical bare-login
+  // account keys remain handles rather than being presented as mail addresses.
   discover(ctx) {
     return Promise.resolve(
       discoverAccounts(ctx?.configDir).map((id) => ({
@@ -154,8 +156,10 @@ export default defineProvider<ImapContext>({
       name: "IMAP Email",
       description: "Email from any account that offers IMAP over TLS on port 993",
       unitName: "emails",
+      readsAttachments: true,
       icon: genericImapIcon,
       contract: {
+        outputRevision: 1,
         // The host resolves the stored cursor against this before `sync`
         // runs, so a value from a build that could not read it never
         // reaches `sync`.

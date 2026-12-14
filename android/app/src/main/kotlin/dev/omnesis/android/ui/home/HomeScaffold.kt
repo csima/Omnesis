@@ -3,7 +3,10 @@
 
 package dev.omnesis.android.ui.home
 
+import dev.omnesis.android.session.ReconnectedNotice
+import dev.omnesis.android.notifications.NotificationApprovalKind
 import android.net.Uri
+import dev.omnesis.android.BuildConfig
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
@@ -68,6 +71,7 @@ import dev.omnesis.android.ui.devannotate.devTargetForRoute
 import dev.omnesis.android.ui.devices.DevicesScreen
 import dev.omnesis.android.ui.devices.DeviceApprovalsSheet
 import dev.omnesis.android.ui.devices.TailscaleJoinRequestsViewModel
+import dev.omnesis.android.ui.document.DocumentAccessScreen
 import dev.omnesis.android.ui.document.DocumentDetailScreen
 import dev.omnesis.android.ui.models.BackendDetailScreen
 import dev.omnesis.android.ui.models.BackendsScreen
@@ -88,6 +92,7 @@ import dev.omnesis.android.ui.privacy.PrivacyPolicyScreen
 import dev.omnesis.android.feature.recording.ui.RecordingScreen
 import dev.omnesis.android.feature.recording.ui.RecordingSpeakersScreen
 import dev.omnesis.android.feature.recording.ui.RecordingSpeakersViewModel
+import dev.omnesis.android.ui.watches.WatchCompilingScreen
 import dev.omnesis.android.ui.watches.WatchDetailScreen
 import dev.omnesis.android.ui.watches.WatchesScreen
 import dev.omnesis.android.ui.privacy.PrivacyScreen
@@ -100,6 +105,7 @@ import dev.omnesis.android.setup.flow.PhoneSetupEntry
 import dev.omnesis.android.ui.phonesetup.PhoneSetupScreen
 import dev.omnesis.android.ui.sources.SourceDetailScreen
 import dev.omnesis.android.ui.sources.SourceRecentScreen
+import dev.omnesis.android.ui.sources.SourceSettingsScreen
 import dev.omnesis.android.ui.sources.SourcesScreen
 import kotlinx.coroutines.delay
 import java.time.Duration
@@ -116,7 +122,16 @@ fun HomeScaffold(
     vm: HomeViewModel = hiltViewModel(),
     nav: NavHostController = rememberNavController(),
     tailscaleJoins: TailscaleJoinRequestsViewModel = hiltViewModel(),
+    /** A re-pair that just landed here; shown above every screen until dismissed. */
+    reconnectedNotice: ReconnectedNotice? = null,
+    onDismissReconnectedNotice: () -> Unit = {},
 ) {
+    if (reconnectedNotice != null) {
+        LaunchedEffect(reconnectedNotice) {
+            delay(RECONNECTED_BANNER_MILLIS)
+            onDismissReconnectedNotice()
+        }
+    }
     val connection by vm.connection.collectAsStateWithLifecycle()
     val agentState by vm.agentState.collectAsStateWithLifecycle()
     val modelHealth by vm.modelHealth.collectAsStateWithLifecycle()
@@ -156,6 +171,19 @@ fun HomeScaffold(
     val setupPresenting by vm.setupPresenting.collectAsStateWithLifecycle()
     val backStackEntry = nav.currentBackStackEntryAsState().value
     val currentRoute = backStackEntry?.destination?.route
+    // Reading the policy named by a review is part of deciding that review.
+    val approvalContextEntry = when {
+        currentRoute == ANSWER_APPROVAL_ROUTE || currentRoute == WATCH_REQUEST_ROUTE -> backStackEntry
+        currentRoute == POLICY_ROUTE_PATTERN &&
+            nav.previousBackStackEntry?.destination?.route in setOf(ANSWER_APPROVAL_ROUTE, WATCH_REQUEST_ROUTE) ->
+            nav.previousBackStackEntry
+        else -> null
+    }
+    // The decision in front, by its key: an approval (or the policy it names), or a compiling
+    // request's page, which opens its own decision when it settles.
+    val reviewingKey = decisionScreenKey(approvalContextEntry?.destination?.route ?: currentRoute) { name ->
+        (approvalContextEntry ?: backStackEntry)?.arguments?.getString(name)
+    }
     LaunchedEffect(currentRoute, tasksAvailable, lab.watches) {
         if ((currentRoute == "tasks" && !tasksAvailable) ||
             (currentRoute?.startsWith("watches") == true && !lab.watches)) {
@@ -308,6 +336,11 @@ fun HomeScaffold(
             }
         }
     }
+    LaunchedEffect(lifecycleOwner) {
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            vm.observePrivacyApprovals()
+        }
+    }
     val latestHasExplicitLaunch by rememberUpdatedState(
         captureRequest != null || searchRequest != null || taskWidgetRequest != null || privacyApprovalRequest != null ||
             accessAuthorizationRequest != null ||
@@ -316,6 +349,7 @@ fun HomeScaffold(
             pairingRequestsRequest != null || tailscaleJoinRequest != null,
     )
     val latestAgentRouteActive by rememberUpdatedState(currentRoute == "agent")
+    val latestApprovalRouteActive by rememberUpdatedState(approvalContextEntry != null)
     val latestRestoreForeground by rememberUpdatedState(
         newValue = {
             val destination = vm.foregroundDestination()
@@ -343,12 +377,15 @@ fun HomeScaffold(
                     // surface is still restored underneath and the approval, when there is
                     // one, is navigated to on top of it.
                     vm.onForegroundStarted(explicitLaunchPending = latestHasExplicitLaunch)
-                    if (!latestHasExplicitLaunch) {
+                    if (!latestHasExplicitLaunch && !latestApprovalRouteActive) {
                         if (vm.setupPresenting.value) foregroundRestoreDeferred = true else latestRestoreForeground()
                     }
                     vm.onForeground()
                 }
-                Lifecycle.Event.ON_STOP -> vm.recordAppBackgrounded(latestAgentRouteActive)
+                Lifecycle.Event.ON_STOP -> {
+                    vm.onForegroundStopped()
+                    vm.recordAppBackgrounded(latestAgentRouteActive)
+                }
                 else -> Unit
             }
         }
@@ -394,6 +431,36 @@ fun HomeScaffold(
         }
     }
 
+    LaunchedEffect(reviewingKey) {
+        vm.setReviewing(reviewingKey)
+    }
+
+    // Opens one decision screen: a second decision of the same kind replaces the first rather
+    // than reusing its screen, which would keep showing the first.
+    fun openDecision(pattern: String, argument: String, id: String, route: String, firingKey: String? = null, offer: Boolean = false) {
+        val entry = nav.currentBackStackEntry
+        val arguments = entry?.arguments
+        val navigation = decisionNavigation(
+            entry?.destination?.route, arguments?.getString(argument), pattern, id,
+            currentFiring = arguments?.getString("firingKey"), targetFiring = firingKey,
+            offeringChange = arguments?.getString(WATCH_OFFER_ARGUMENT) == "true", targetOffersChange = offer,
+        )
+        when (navigation) {
+            DecisionNavigation.STAY -> Unit
+            DecisionNavigation.REPLACE -> nav.navigate(route) {
+                popUpTo(checkNotNull(entry).destination.id) { inclusive = true }
+            }
+            DecisionNavigation.PUSH -> nav.navigate(route) { launchSingleTop = true }
+        }
+    }
+
+    fun openWatchRequest(approvalId: String) =
+        openDecision(WATCH_REQUEST_ROUTE, "subscriptionApprovalId", approvalId, "privacy/subscription-approvals/${Uri.encode(approvalId)}")
+
+    fun openWatch(watchId: String, firingKey: String? = null, offer: Boolean = false) {
+        openDecision(WATCH_DETAIL_ROUTE, "watchId", watchId, watchDetailPath(watchId, firingKey, offer, Uri::encode), firingKey, offer)
+    }
+
     // A tapped privacy notification always lands on the decision it names. Not gated on
     // experimental mode: an Answer integration can require an operator decision in normal
     // operation, and a banner the user can tap must always land somewhere.
@@ -402,24 +469,35 @@ fun HomeScaffold(
         if (request != null && !vm.setupPresenting.value) {
             vm.recordExplicitLaunch()
             closeDrawer()
-            nav.navigate("privacy/approvals/${Uri.encode(request.approvalId)}") {
-                launchSingleTop = true
+            if (request.approvalKind == NotificationApprovalKind.WATCH) {
+                openWatchRequest(request.approvalId)
+            } else {
+                openDecision(ANSWER_APPROVAL_ROUTE, "approvalId", request.approvalId, "privacy/approvals/${Uri.encode(request.approvalId)}")
             }
             vm.consumePrivacyApprovalRequest()
         }
     }
 
     // The queue read on becoming active, once it has an answer. An explicit launch names its
-    // own destination and wins — whether it is still on its bus or was handled earlier in
-    // this foreground — so the offer is dropped rather than stacked on top of it.
-    LaunchedEffect(pendingApprovalToPresent, setupPresenting) {
-        if (vm.setupPresenting.value || pendingApprovalToPresent == null) return@LaunchedEffect
-        val approvalId = vm.takePendingApprovalToPresent(
+    // own destination and fences reads started before it. Capture keeps its microphone and
+    // unsaved draft; the waiting offer is handled as soon as the capture screen closes.
+    LaunchedEffect(pendingApprovalToPresent, setupPresenting, currentRoute) {
+        if (vm.setupPresenting.value || pendingApprovalToPresent == null ||
+            currentRoute?.startsWith("capture") == true
+        ) return@LaunchedEffect
+        val offer = vm.takePendingApprovalToPresent(
             explicitLaunchPending = latestHasExplicitLaunch,
         ) ?: return@LaunchedEffect
         closeDrawer()
-        nav.navigate("privacy/approvals/${Uri.encode(approvalId)}") {
-            launchSingleTop = true
+        when (offer) {
+            is PendingDecisionOffer.Answer -> openDecision(
+                ANSWER_APPROVAL_ROUTE,
+                "approvalId",
+                offer.approvalId,
+                "privacy/approvals/${Uri.encode(offer.approvalId)}",
+            )
+            is PendingDecisionOffer.WatchRequest -> openWatchRequest(offer.approvalId)
+            is PendingDecisionOffer.InstructionChange -> openWatch(offer.watchId, offer = true)
         }
     }
 
@@ -556,12 +634,12 @@ fun HomeScaffold(
     LaunchedEffect(watchFiringRequest, setupPresenting, lab.watches) {
         val request = watchFiringRequest
         if (request != null && !vm.setupPresenting.value) {
-            if (!lab.watches) { vm.consumeWatchFiringRequest(); return@LaunchedEffect }
+            val allowed = vm.watchLaunchAllowed()
+            if (request != vm.watchFiringRequest.value || vm.setupPresenting.value) return@LaunchedEffect
+            if (!allowed) { vm.consumeWatchFiringRequest(); return@LaunchedEffect }
             vm.recordExplicitLaunch()
             closeDrawer()
-            nav.navigate(
-                "watches/${Uri.encode(request.watchId)}?firingKey=${Uri.encode(request.firingKey)}",
-            ) { launchSingleTop = true }
+            openWatch(request.watchId, request.firingKey)
             vm.consumeWatchFiringRequest()
         }
     }
@@ -751,6 +829,12 @@ fun HomeScaffold(
             composable(OMNESIS_ACCOUNT_ROUTE) {
                 CloudAccountScreen(onBack = { nav.returnToSettings() })
             }
+            composable(ACCESS_HOME_ROUTE) {
+                dev.omnesis.android.ui.access.AccessHomeScreen(
+                    onClose = { nav.returnToSettings() },
+                    onConnect = { openSettingsChild(ACCESS_AUTHORIZATION_ROUTE) },
+                )
+            }
             composable(POLICIES_ROUTE) {
                 PoliciesListScreen(
                     onBack = { nav.returnToSettings() },
@@ -799,13 +883,23 @@ fun HomeScaffold(
                     experimental = lab.brain,
                 )
             }
+            // Keep old destinations resolvable when restoring a back stack after an edition update.
             composable("recordings") {
-                RecordingScreen(
-                    onOpenMenu = { openDrawer() },
-                    onOpenSpeakers = { id, title ->
-                        nav.navigate("recordings/${Uri.encode(id)}/speakers?title=${Uri.encode(title)}")
-                    },
-                )
+                if (BuildConfig.CONVERSATION_RECORDING_ENABLED) {
+                    RecordingScreen(
+                        onOpenMenu = { openDrawer() },
+                        onOpenSpeakers = { id, title ->
+                            nav.navigate("recordings/${Uri.encode(id)}/speakers?title=${Uri.encode(title)}")
+                        },
+                    )
+                } else {
+                    LaunchedEffect(Unit) {
+                        nav.navigate("agent") {
+                            popUpTo(nav.graph.id) { inclusive = true }
+                            launchSingleTop = true
+                        }
+                    }
+                }
             }
             composable(
                 route = "recordings/{${RecordingSpeakersViewModel.ARG_RECORDING_ID}}/speakers" +
@@ -819,20 +913,51 @@ fun HomeScaffold(
                     },
                 ),
             ) {
-                RecordingSpeakersScreen(onBack = { nav.popBackStack() })
+                if (BuildConfig.CONVERSATION_RECORDING_ENABLED) {
+                    RecordingSpeakersScreen(onBack = { nav.popBackStack() })
+                } else {
+                    LaunchedEffect(Unit) {
+                        nav.navigate("agent") {
+                            popUpTo(nav.graph.id) { inclusive = true }
+                            launchSingleTop = true
+                        }
+                    }
+                }
             }
             composable("watches") {
                 WatchesScreen(
                     onOpenMenu = { openDrawer() },
                     onOpenWatch = { nav.navigate("watches/${Uri.encode(it)}") },
+                    onOpenApproval = { nav.navigate("privacy/subscription-approvals/${Uri.encode(it)}") },
+                    onOpenCompiling = { nav.navigate("watches/compiling/${Uri.encode(it)}") },
                     onOpenSettings = openSettings,
                 )
             }
+            // A connected app's request while it compiles. When it settles, the page is replaced
+            // by what it became, so going back returns to the list rather than to a finished compile.
             composable(
-                route = "watches/{watchId}?firingKey={firingKey}",
+                route = WATCH_COMPILING_ROUTE,
+                arguments = listOf(navArgument("watchId") { type = NavType.StringType }),
+            ) { entry ->
+                val replaceWith = { route: String ->
+                    nav.navigate(route) { popUpTo(entry.destination.id) { inclusive = true } }
+                }
+                WatchCompilingScreen(
+                    onBack = { nav.popBackStack() },
+                    onOpenApproval = { replaceWith("privacy/subscription-approvals/${Uri.encode(it)}") },
+                    onOpenWatch = { replaceWith("watches/${Uri.encode(it)}") },
+                )
+            }
+            composable(
+                route = WATCH_DETAIL_ROUTE,
                 arguments = listOf(
                     navArgument("watchId") { type = NavType.StringType },
                     navArgument("firingKey") {
+                        type = NavType.StringType
+                        nullable = true
+                        defaultValue = null
+                    },
+                    navArgument(WATCH_OFFER_ARGUMENT) {
                         type = NavType.StringType
                         nullable = true
                         defaultValue = null
@@ -841,6 +966,26 @@ fun HomeScaffold(
             ) {
                 WatchDetailScreen(
                     onBack = { nav.popBackStack() },
+                    onAudit = { id, subscription ->
+                        nav.navigate("privacy/watch/${Uri.encode(id)}?subscription=${Uri.encode(subscription.orEmpty())}")
+                    },
+                    onOpenApproval = { nav.navigate("privacy/subscription-approvals/${Uri.encode(it)}") },
+                    onOpenSettings = openSettings,
+                )
+            }
+            composable(
+                "privacy/watch/{auditWatchId}?subscription={auditSubscription}",
+                arguments = listOf(
+                    navArgument("auditWatchId") { type = NavType.StringType },
+                    navArgument("auditSubscription") { type = NavType.StringType; defaultValue = "" },
+                ),
+            ) {
+                PrivacyScreen(
+                    onOpenMenu = { nav.popBackStack() },
+                    onOpenExchange = openPrivacyExchange,
+                    onOpenSubscriptionApproval = { nav.navigate("privacy/subscription-approvals/${Uri.encode(it)}") },
+                    onOpenDirectSession = {},
+                    onOpenWatch = { nav.popBackStack() },
                     onOpenSettings = openSettings,
                 )
             }
@@ -852,10 +997,11 @@ fun HomeScaffold(
                         nav.navigate("privacy/subscription-approvals/${Uri.encode(it)}")
                     },
                     onOpenDirectSession = { nav.navigate(directAuditSessionRoute(it)) },
+                    onOpenWatch = { nav.navigate("watches/${Uri.encode(it)}") },
                     onOpenSettings = openSettings,
                 )
             }
-            // One Direct transcript session, opened from the Audit screen's Direct tab.
+            // One Direct transcript session, opened from a Direct row of the Audit timeline.
             composable(
                 route = "privacy/direct/sessions/{sessionId}",
                 arguments = listOf(navArgument("sessionId") { type = NavType.StringType }),
@@ -876,7 +1022,7 @@ fun HomeScaffold(
                 )
             }
             composable(
-                route = "privacy/subscription-approvals/{subscriptionApprovalId}",
+                route = WATCH_REQUEST_ROUTE,
                 arguments = listOf(
                     navArgument("subscriptionApprovalId") { type = NavType.StringType },
                 ),
@@ -884,6 +1030,7 @@ fun HomeScaffold(
                 PrivacySubscriptionApprovalScreen(
                     onBack = { nav.popBackStack() },
                     onOpenSettings = openSettings,
+                    onOpenPolicy = openPolicy,
                 )
             }
             // The whole audit conversation, every exchange stacked.
@@ -933,7 +1080,7 @@ fun HomeScaffold(
                 )
             }
             composable(
-                route = "privacy/approvals/{approvalId}",
+                route = ANSWER_APPROVAL_ROUTE,
                 arguments = listOf(navArgument("approvalId") { type = NavType.StringType }),
             ) {
                 PrivacyApprovalScreen(
@@ -999,7 +1146,14 @@ fun HomeScaffold(
                     onBack = { nav.popBackStack() },
                     onOpenRecent = { nav.navigate("source/${Uri.encode(it)}/recent") },
                     onOpenSettings = openSettings,
+                    onOpenSourceSettings = { nav.navigate("source/${Uri.encode(it)}/settings") },
                 )
+            }
+            composable(
+                route = "source/{id}/settings",
+                arguments = listOf(navArgument("id") { type = NavType.StringType }),
+            ) {
+                SourceSettingsScreen(onBack = { nav.popBackStack() }, onOpenSettings = openSettings)
             }
             composable(
                 route = "source/{id}/recent",
@@ -1020,7 +1174,14 @@ fun HomeScaffold(
                     onOpenDocument = { nav.navigate("document/${Uri.encode(it)}") },
                     onOpenPerson = { nav.navigate(personRoute(it)) },
                     onOpenSettings = openSettings,
+                    onOpenAccess = { nav.navigate("document/${Uri.encode(it)}/access") },
                 )
+            }
+            composable(
+                route = "document/{id}/access",
+                arguments = listOf(navArgument("id") { type = NavType.StringType }),
+            ) {
+                DocumentAccessScreen(onBack = { nav.popBackStack() })
             }
             composable("notes") {
                 NotesHistoryScreen(
@@ -1058,10 +1219,13 @@ fun HomeScaffold(
                         vm.refreshConversations()
                         bringAgentForward()
                     },
-                    onAsk = { text ->
-                        vm.askFromCapture(text)
-                        nav.popBackStack()
-                        nav.navigate("agent") { launchSingleTop = true }
+                    onAsk = { question ->
+                        val accepted = vm.askFromCapture(question)
+                        if (accepted) {
+                            nav.popBackStack()
+                            nav.navigate("agent") { launchSingleTop = true }
+                        }
+                        accepted
                     },
                     onOpenSettings = openSettings,
                     onOpenTask = { taskId -> vm.focusTask(taskId); nav.navigate("tasks") { launchSingleTop = true } },
@@ -1094,6 +1258,7 @@ fun HomeScaffold(
                     },
                     onOpenPolicies = { openSettingsChild(POLICIES_ROUTE) },
                     onOpenOmnesisAccount = { openSettingsChild(OMNESIS_ACCOUNT_ROUTE) },
+                    onOpenAccessHome = { openSettingsChild(ACCESS_HOME_ROUTE) },
                     onOpenAccessAuthorization = {
                         openSettingsChild(ACCESS_AUTHORIZATION_ROUTE)
                     },
@@ -1114,6 +1279,7 @@ fun HomeScaffold(
             ),
             verticalArrangement = Arrangement.spacedBy(OmSpacing.sm),
         ) {
+            reconnectedNotice?.let { notice -> ReconnectedBanner(notice, onDismiss = onDismissReconnectedNotice) }
             val waitingOffer = accessPending.banner
             if (waitingOffer != null && currentRoute != ACCESS_AUTHORIZATION_ROUTE_PATTERN) {
                 AccessPendingRequestBanner(

@@ -124,8 +124,8 @@ describe("Recordings page", () => {
     api.getKnownVoices.mockResolvedValue({ setting: "off", ready: true, minSpeechMs: 20_000, voices: [] });
   });
 
-  afterEach(() => {
-    render(null, host);
+  afterEach(async () => {
+    await act(() => render(null, host));
     if (originalDocument === undefined) delete (globalThis as { document?: unknown }).document;
     else globalThis.document = originalDocument;
     if (originalWindow === undefined) delete (globalThis as { window?: unknown }).window;
@@ -175,6 +175,17 @@ describe("Recordings page", () => {
     expect(rows[1]!.textContent).toContain("Transcribing");
     expect(rows[1]!.textContent).not.toContain("speakers named");
     expect(rows[0]!.querySelector("a")?.getAttribute("href")).toBe(`/portal/recordings/${ID}`);
+  });
+
+  test("restore pause is separate from saved recording history", async () => {
+    api.listRecordings.mockResolvedValue({ recordings: [recording({ reviewRequired: true })] });
+    await mount();
+    expect(host.querySelector(".privacy-item-status")?.textContent).toContain("Done");
+    expect(host.textContent).toContain("Automatic work paused after restore");
+    api.getRecordingChunks.mockResolvedValue({ recording: recording({ reviewRequired: true }), chunks: CHUNKS });
+    await mount({ recordingId: ID });
+    expect(host.querySelector(".privacy-item-status")?.textContent).toContain("Done");
+    expect(host.textContent).toContain("Automatic work paused after restore");
   });
 
   test("says how to record one when there is none", async () => {

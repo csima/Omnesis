@@ -226,8 +226,8 @@ beforeEach(() => {
     calls: [],
   });
 });
-afterEach(() => {
-  render(null, host);
+afterEach(async () => {
+  await act(() => render(null, host));
   vi.useRealTimers();
   vi.unstubAllGlobals();
 });
@@ -370,6 +370,20 @@ describe("which readers run", () => {
     expect(host.querySelector(".relay-private-badge")?.textContent).toBe("Private · invite only");
     expect(host.querySelector("#relay-invite-input")).not.toBeNull();
     expect(button("Create an account")?.disabled).toBe(true);
+  });
+
+  test("before any account, a closed relay says so on the account line and step 1 offers only an existing account", async () => {
+    gateway.relay = { ...relayNone(), signup: { closed: true } };
+    await mount(FLAGS.relay);
+    expect(detail("No Omnesis account")).toBe(
+      "Omnesis accounts are closed for now. Check omnesis.dev for news on when they'll reopen. Devices pair with a code from Settings, Devices.",
+    );
+    await startSetup();
+    expect(host.querySelector(".relay-private-badge")).toBeNull();
+    expect(host.querySelector("#relay-invite-input")).toBeNull();
+    expect(button("Create an account")).toBeUndefined();
+    expect(button("Connect my account")?.disabled).toBe(false);
+    expect(host.querySelector('a[href="https://omnesis.dev"]')?.textContent).toBe("omnesis.dev");
   });
 
   test("a relay anyone can join says nothing about invites on the account line", async () => {

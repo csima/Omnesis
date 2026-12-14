@@ -142,7 +142,7 @@
             <li><a href="search">Search</a></li>
             <li><a href="agent">The agent</a></li>
             <li><a href="connect">Agents &amp; MCP</a></li>
-            <li><a href="apps">Mobile apps</a></li>
+            <li><a href="apps">Apps</a></li>
             <li><a href="notifications">Notifications</a></li>
             <li><a href="operating">Operating</a></li>
             <li><a href="security">Security</a></li>
@@ -387,6 +387,11 @@
 
         <h2 id="remote-access">Remote access</h2>
         <p>
+          A relay or remote-access connection still needs a running, awake gateway. If its host is a
+          Mac, follow the <a href="install#mac-server">Mac server sleep settings</a>; Wake for
+          network access alone does not keep the library available.
+        </p>
+        <p>
           Each client keeps one gateway address, the one it was paired or configured with, and
           always dials it. No client switches between a LAN address and a Tailscale name by itself,
           so give each one an address that works everywhere it goes: a Tailscale name reaches the
@@ -458,19 +463,25 @@
           <code>OMNESIS_CLOUD_RELAY_URL</code> names another one.
         </p>
         <p>
-          Omnesis accounts are invite-only for now. Creating an account needs an invite link;
-          signing in to an account you already have does not. Each invite creates one account and
-          expires. Opening the link in a browser shows whether it still works, and how to use it.
+          The relay decides who may create an account: anyone, only someone with an invite link, or
+          nobody while new accounts are closed. The portal and <code>omnesis cloud connect</code>
+          say which applies before you start, and ask for an invite only when one is needed. Signing
+          in to an account you already have, and connecting another gateway to it, work whichever
+          applies. Each invite creates one account and expires; where anyone may create an account,
+          an invite you hold still works and is not used up. Opening the link in a browser shows
+          what it can do, and how to use it.
         </p>
         <p>
           In the portal, open <strong>Settings → Connectivity → Omnesis account</strong>, or the
           first step of the setup, and choose <strong>Create an account</strong> or
-          <strong>I already have one</strong>. To create one, paste the invite into the
-          <strong>Invite link</strong> field first; the gateway checks it with the relay before
-          anything else and says when it is cut short, not valid, expired or already used.
-          Connecting gets the gateway a certificate for its relay address, from Let's Encrypt unless
-          the gateway is configured with another authority, and so accepts that authority's
-          Subscriber Agreement, which the page links to beside the buttons. Then:
+          <strong>I already have one</strong>. Where creating an account needs an invite, paste it
+          into the <strong>Invite link</strong> field first; the gateway checks it with the relay
+          before anything else and says when it is cut short, not valid, expired or already used.
+          While new accounts are closed, the page says so and offers only
+          <strong>I already have one</strong>. Connecting gets the gateway a certificate for its
+          relay address, from Let's Encrypt unless the gateway is configured with another authority,
+          and so accepts that authority's Subscriber Agreement, which the page links to beside the
+          buttons. Then:
         </p>
         <ol>
           <li>
@@ -496,6 +507,14 @@
           </li>
         </ol>
         <p>
+          Remote access is ready only after the public address answers with a trusted certificate.
+          The gateway briefly checks DNS challenge visibility through its local resolver, then asks
+          the certificate authority to validate public DNS even if the local answer is still cached.
+          If certificate setup fails, local access keeps working and the gateway retries. Run
+          <code>omnesis cloud status</code> to inspect it and <code>omnesis cloud renew</code> to
+          retry immediately; no account reset is needed.
+        </p>
+        <p>
           If you chose to create an account but signed in to one you already had, the gateway links
           to that account and the invite is not used. The portal says so once when connecting
           completes, and the CLI prints it.
@@ -514,12 +533,14 @@
         </p>
         <p>
           From a terminal, <code>omnesis cloud connect</code> asks whether you already have an
-          account. Without a terminal, <code>--existing</code> or
-          <code>--invite '&lt;link&gt;'</code> answers it; quote the link, since it contains a
-          <code>#</code>. The command prints the Subscriber Agreement line, the security check's
-          address, the address and code to sign in with, and each step, then the gateway's address,
-          portal and MCP links. <code>--ask-first</code> makes new devices wait for your approval
-          and <code>--automatic</code> keeps the default (see
+          account. Without a terminal, <code>--existing</code> answers it, and
+          <code>--new</code> creates an account; where new accounts need an invite,
+          <code>--invite '&lt;link&gt;'</code> creates one with it instead. Quote the link, since it
+          contains a <code>#</code>. While new accounts are closed, creating one is refused and
+          <code>--existing</code> still works. The command prints the Subscriber Agreement line, the
+          security check's address, the address and code to sign in with, and each step, then the
+          gateway's address, portal and MCP links. <code>--ask-first</code> makes new devices wait
+          for your approval and <code>--automatic</code> keeps the default (see
           <a href="#new-devices">New devices</a>). A gateway already linked to an account is
           refused; unlink it first.
         </p>
@@ -560,6 +581,9 @@
         <p>
           Routing credentials renew automatically without interrupting active portal requests or
           live streams. If renewal is refused or the credential expires, the connection closes.
+          After a disconnect, the gateway retries automatically, spacing out repeated failures to
+          avoid overloading an unavailable relay. Changing networks can interrupt a request already
+          using the old connection. Once the device reconnects, retry that request.
         </p>
         <p>
           If a portal download is interrupted, the page offers <strong>Reload</strong> to try again.
@@ -1002,11 +1026,46 @@ omnesis.example.com {
           pairing code is not spent by a refused redeem, so retry it once the token is fixed.
         </p>
 
+        <h2 id="mac-nearby">A Mac joined to your library</h2>
+        <p>
+          The Mac app can join a gateway installed from source on Linux or a gateway hosted by
+          another Mac. The app finds libraries through your Omnesis account, so the gateway must be
+          linked to that account, use encrypted storage, and support the app's connection protocol;
+          an unlinked gateway is not offered just because it is on the same network. Choose that
+          library in the app, and approve the Mac's separate library and collection access when
+          requested. Other collectors can keep using the same gateway.
+        </p>
+        <p>
+          If this Mac's saved library-access token is revoked, choose
+          <strong>Sign In Again</strong> in the app. Use the account linked to that library and
+          approve the Mac again when requested. The app keeps its collection connection, sources and
+          library data.
+        </p>
+        <p>
+          On the same network, the app uses Bonjour to find addresses for the library you already
+          connected. The server must still prove its saved identity before it receives a device
+          credential. A nearby advertisement cannot connect another library or approve a device.
+        </p>
+        <p>
+          If nearby discovery needs attention, open the Mac app's
+          <strong>Settings → General → Nearby connection</strong>. Allow Omnesis under
+          <strong>System Settings → Privacy &amp; Security → Local Network</strong>, then choose
+          <strong>Check again</strong>. Opening Settings alone does not verify access. A working
+          secure remote connection remains available when local discovery is denied or no nearby
+          address is found.
+        </p>
+
         <h2 id="collector">Collector on another machine</h2>
         <p>
           The installer runs a collector on the gateway machine, and it sets itself up: on first
           start it pairs using the <a href="./#devices-and-tokens">bootstrap admin token</a> and
           saves its own token to <code>~/.config/omnesis/collector-token</code>.
+        </p>
+        <p>
+          The Mac app can join a gateway on another machine; see
+          <a href="#mac-nearby">A Mac joined to your library</a>. A Linux collector can also pair
+          with a library hosted by the Mac app using the ordinary collector setup below. Each
+          collector connects directly to the gateway, rather than through another collector.
         </p>
         <p>
           A collector on a second machine, such as a Mac that has your Apple Notes while the gateway
@@ -1059,11 +1118,13 @@ omnesis.example.com {
           <code>OMNESIS_PAIRING_CODE_FILE</code>, reads it from a file only its owner can read and
           keeps it off every command line: the role refuses a file other users can read, and hands
           the code to <code>omnesis pair --code-file</code> through a private copy it removes
-          afterwards. <code>omnesis pair --code-file -</code> reads the code from standard input. On
-          the gateway host,
-          <code>omnesis devices pair --kind collector --ttl 30m --json</code> mints a code that
-          lasts from one minute to two hours (ten minutes by default) and prints the pairing record,
-          with its <code>pairingCode</code> and <code>expiresAt</code>, for a script to pass on.
+          afterwards. On Windows, the CLI verifies the file's owner and access permissions through
+          the same native handle used to read it, and refuses symbolic links and junctions in its
+          path. <code>omnesis pair --code-file -</code> reads the code from standard input. On the
+          gateway host, <code>omnesis devices pair --kind collector --ttl 30m --json</code> mints a
+          code that lasts from one minute to two hours (ten minutes by default) and prints the
+          pairing record, with its <code>pairingCode</code> and <code>expiresAt</code>, for a script
+          to pass on.
         </p>
         <p>
           On macOS, run from a terminal, the install ends by opening the Full Disk Access settings
@@ -1198,7 +1259,7 @@ omnesis.example.com {
           <code>android/local.push.properties</code> file that the build reads. The package id you
           choose there becomes the app's identity, so your build can be installed beside an official
           one; rebuild after changing it. Build steps are on
-          <a href="apps#getting-the-apps">Mobile apps</a>, and the Firebase values on
+          <a href="apps#getting-the-apps">Apps</a>, and the Firebase values on
           <a href="notifications#setup">Notifications → Direct setup</a>.
         </p>
         <p>
@@ -1215,12 +1276,12 @@ omnesis.example.com {
           the page focused. Sites that a dedicated source already covers (Gmail, Drive, Notion and
           others) are skipped, so a page is not captured twice. A collector announces those sites
           when it starts, so until one has connected, none are skipped, and duplicates are removed
-          at search time instead. Mail, messaging and password-manager apps (Gmail, Outlook, Proton
-          Mail, Slack workspaces, WhatsApp Web, Telegram, Discord channels, 1Password, Bitwarden and
-          others), and the message pages of Facebook, LinkedIn, X, Instagram and Reddit, are skipped
-          from the start, whether or not a collector has connected. Password-manager sites are
-          skipped whole; the public help, blog and developer pages of Slack, Discord, Proton and
-          Fastmail are captured like any other page. The extension never captures:
+          at search time instead. Mail, messaging and password-manager apps (Gmail, Outlook, Proton,
+          Fastmail, Slack, WhatsApp Web, Telegram, Discord, 1Password, Bitwarden and others), and
+          the message pages of Facebook, LinkedIn, X, Instagram and Reddit, are skipped from the
+          start, whether or not a collector has connected. Slack, Discord, Proton, Fastmail and the
+          password-manager sites are skipped whole, their help, blog and developer pages included.
+          The extension never captures:
         </p>
         <ul>
           <li>pages in incognito or private windows, and any page that is not HTTPS;</li>
@@ -1241,7 +1302,7 @@ omnesis.example.com {
           </li>
           <li>
             any page with a password, one-time-code or payment-card field, including fields inside a
-            page component's shadow DOM.
+            page component's accessible open shadow DOM.
           </li>
         </ul>
         <p>
@@ -1284,10 +1345,12 @@ omnesis.example.com {
           <code>&lt;password&gt;</code> element or <code>define('DB_PASSWORD', …)</code>. A name
           that only contains one (<code>token_endpoint</code>, <code>secret_name</code>), and a
           type, a reference, a path or a placeholder after a name, is left as it is. When a page
-          arrives, the gateway redacts it again, its address and metadata included, and turns away a
-          page the capture settings refuse or that has no web address, so a browser that missed
-          either cannot store the page. After an upgrade, pages and visits already stored are
-          redacted once in the background, with the credential shapes only.
+          arrives, the gateway redacts it again, its address and metadata included, and rejects it
+          if its web address is missing or excluded by the capture policy. These URL restrictions
+          and content redactions also apply to older extensions. Sensitive-form checks require an
+          updated extension because only the browser can inspect the page DOM, including accessible
+          open shadow roots. After an upgrade, pages and visits already stored are redacted once in
+          the background, with the credential shapes only.
         </p>
         <p>
           The capture token can add pages but cannot search or read. The extension loads no remote
@@ -1295,7 +1358,8 @@ omnesis.example.com {
         </p>
         <div class="callout warn">
           <p>
-            The extension needs a certificate the browser trusts: Tailscale or mkcert, from
+            The extension needs a certificate the browser trusts: the public certificate on its
+            Omnesis address, Tailscale or mkcert, from
             <a href="#certificates">Certificates</a>. Its background worker cannot click through a
             certificate warning the way a tab can, so against the self-signed certificate, pairing
             and uploads fail; the popup reports the gateway as unreachable and keeps captures
@@ -1308,10 +1372,10 @@ omnesis.example.com {
             href="https://chromewebstore.google.com/detail/omnesis-browser-capture/akojepkcdbncipjdonhnnfmjacknplmn"
             >Chrome Web Store</a
           >
-          (Chrome 130 or newer). In the portal, the Sources page links to the listing until the Web
-          Pages source exists. Choosing <strong>Web Pages</strong> in <strong>Add a source</strong>
-          also opens the extension installation and pairing guide. Then mint a code under
-          <strong>Settings → Devices → Pair device → Browser extension</strong>, or from the CLI:
+          (Chrome 130 or newer). In the portal, open <strong>Sources → Add source</strong> and
+          choose <strong>Web Pages</strong> for the extension installation and pairing guide. Then
+          create a code under <strong>Settings → Devices → Pair device → Browser extension</strong>,
+          or from the CLI:
         </p>
         <div class="term">
           <div class="term-bar"><span></span><span></span><span></span></div>
@@ -1335,12 +1399,31 @@ omnesis.example.com {
           <code>unknown</code> otherwise.
         </p>
         <p>
-          On the extension's Options page, enter the Chrome profile name shown in Chrome's profile
-          menu, the gateway URL and the code. Chrome does not tell extensions its profile name, so
-          this label marks every visit from this browser; you can change it later on the same page.
-          Pairing asks Chrome for access to HTTPS pages, which the capture needs; if you decline,
-          pairing stops and says why. The extension stores a token scoped to
-          <code>write:web</code> only.
+          On the extension's Options page, enter the gateway URL and pairing code, then choose
+          <strong>Continue</strong> to set up capture.
+        </p>
+        <p>
+          If you have an Omnesis account, you can instead choose
+          <strong>Sign in to Omnesis</strong>. Use Google or a passkey already linked to your
+          account and choose your gateway. On a device you already use, approve the browser only if
+          its code matches, then confirm the comparison in the extension. Signing in requests access
+          only to the account and gateway hosts.
+        </p>
+        <p>
+          After either connection method, enter the Chrome profile name shown in Chrome's profile
+          menu, read and accept the capture disclosure, then choose
+          <strong>Start capturing</strong> and grant Chrome access to HTTPS pages. Chrome does not
+          tell extensions its profile name, so this label marks every visit from this browser; you
+          can change it later in settings. If you decline page access, pairing stops and says why.
+          The extension stores a token scoped to <code>write:web</code> only. Keep the Options tab
+          open until connected. Closing or reloading it cancels unfinished setup.
+        </p>
+        <p>
+          A gateway address ending in <code>.ts.net</code> shows Tailscale connection guidance. For
+          a private gateway, install or open Tailscale on this computer and connect to the same
+          Tailscale network as the gateway. If pairing fails, keep the code unchanged when trying
+          again. The extension cannot tell whether the desktop Tailscale app is installed or
+          running; public Tailscale Funnel addresses may work without it.
         </p>
         <p>
           The extension also registers the <code>om</code> keyword in Chrome's address bar. On a
@@ -1480,8 +1563,10 @@ omnesis.example.com {
           to update the older component. The extension reports its own version with its uploads and
           its periodic check, so after Chrome updates it, or you reload an unpacked build,
           <code>omnesis devices list</code> and the portal's Devices page show the new version
-          within about fifteen minutes, without pairing again. If Chrome's page access is later
-          revoked, the popup says so: open <em>Pairing settings</em>, choose
+          within about fifteen minutes, without pairing again. An extension update retains its
+          pairing, capture settings and queued uploads. With HTTPS page access still granted, it
+          restarts capture in eligible already-open tabs without reloading them. If Chrome's page
+          access is later revoked, the popup says so: open <em>Pairing settings</em>, choose
           <em>Grant HTTPS page access</em>, then reload open pages. Unpairing removes both the
           extension's token and its page access.
         </p>
@@ -1529,10 +1614,11 @@ omnesis.example.com {
           access to all sites, so turning this on in a browser asks Chrome for that permission
           there; another paired browser shows <em>Allow screenshots in this browser</em> on its
           Options page until it is granted, and takes none before. The gateway keeps one per page,
-          in its own encrypted store, includes it in backups and exports, and deletes it with the
-          page, for good or as a copy, and with an excluded domain's pages. Turning screenshots off
-          stops new ones; those already saved stay with their pages. A gateway whose preview store
-          cannot be opened reports screenshots as unavailable, and browsers take none.
+          in its own store, encrypted when live-storage encryption is enabled, includes it in
+          backups and exports, and deletes it with the page, for good or as a copy, and with an
+          excluded domain's pages. Turning screenshots off stops new ones; those already saved stay
+          with their pages. A gateway whose preview store cannot be opened reports screenshots as
+          unavailable, and browsers take none.
         </p>
         <p>
           A browser rereads the settings when its copy is older than fifteen minutes, whenever the
@@ -1589,6 +1675,36 @@ omnesis.example.com {
           app and capture starts. Closing the sheet changes nothing, and the button stays until you
           confirm. With a gateway older than the app, the section says it is waiting for a passkey
           instead; a phone paired with a code or QR code then gets the token on the home network.
+        </p>
+
+        <h3 id="safari-mac">Safari on a Mac</h3>
+        <p>
+          The Omnesis app for Mac contains the same Safari extension. It captures the pages you read
+          in Safari on that Mac into the Web Pages source, by the same rules and the same shared
+          capture settings, labelled with the Mac. Turning it on is optional: the app's Setup page
+          and <strong>Sources → More ways to collect</strong> offer
+          <strong>Capture pages you read in Safari</strong>, whose page opens Safari's extension
+          settings and ticks each step off as Safari reports it. <strong>Not now</strong> leaves it
+          off without counting against setup.
+        </p>
+        <ol>
+          <li>Click <strong>Open Safari Settings</strong> in the Mac app.</li>
+          <li>In Safari's list of extensions, tick <strong>Omnesis</strong>.</li>
+          <li>
+            Click the Omnesis button in Safari's toolbar and choose
+            <em>Always Allow on Every Website</em>, or allow sites one at a time when Safari asks.
+          </li>
+        </ol>
+        <p>
+          The extension holds no gateway address and no credential. It hands each page to the Mac
+          app's background service, which keeps running with no window open and sends the page with
+          a credential that can only add web pages, issued to this Mac's own device. On a Mac that
+          joined a library kept on another computer, the service sends to that library's own
+          address. Pages read while the library is out of reach wait in Safari and are sent when it
+          answers. Removing the Mac's device from the library, or removing Omnesis from the Mac,
+          leaves the extension nothing it can send with. As on a phone, once a passkey is confirmed
+          on a linked Omnesis account the library may ask for it before issuing that credential; the
+          page then shows <strong>Confirm</strong>.
         </p>
 
         <h2 id="agent-harness">Agent harness</h2>

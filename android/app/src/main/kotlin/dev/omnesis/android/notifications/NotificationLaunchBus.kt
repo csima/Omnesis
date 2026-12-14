@@ -89,13 +89,13 @@ class NotificationLaunchBus @Inject constructor() {
     }
     fun consumeRemoteSourcePermission() { _remoteSourcePermission.value = null }
 
-    data class PrivacyApproval(val approvalId: String, val nonce: Long = System.nanoTime())
+    data class PrivacyApproval(val approvalId: String, val approvalKind: NotificationApprovalKind = NotificationApprovalKind.ANSWER, val nonce: Long = System.nanoTime())
 
     private val _privacyApproval = MutableStateFlow<PrivacyApproval?>(null)
     val privacyApproval = _privacyApproval.asStateFlow()
 
-    fun postPrivacyApproval(approvalId: String) {
-        if (validNotificationId(approvalId)) _privacyApproval.value = PrivacyApproval(approvalId)
+    fun postPrivacyApproval(approvalId: String, approvalKind: NotificationApprovalKind = NotificationApprovalKind.ANSWER) {
+        if (validNotificationId(approvalId)) _privacyApproval.value = PrivacyApproval(approvalId, approvalKind)
     }
 
     fun consumePrivacyApproval() {
@@ -119,16 +119,16 @@ class NotificationLaunchBus @Inject constructor() {
 
     data class WatchFiring(
         val watchId: String,
-        val firingKey: String,
+        val firingKey: String?,
         val nonce: Long = System.nanoTime(),
     )
 
     private val _watchFiring = MutableStateFlow<WatchFiring?>(null)
     val watchFiring = _watchFiring.asStateFlow()
 
-    fun postWatchFiring(watchId: String, firingKey: String) {
-        if (validNotificationId(watchId) && firingKey.length in 1..512 &&
-            firingKey.none(Char::isISOControl)
+    fun postWatchFiring(watchId: String, firingKey: String?) {
+        if (validNotificationId(watchId) &&
+            (firingKey == null || (firingKey.length in 1..512 && firingKey.none(Char::isISOControl)))
         ) {
             _watchFiring.value = WatchFiring(watchId, firingKey)
         }

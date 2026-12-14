@@ -31,6 +31,7 @@ import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 
@@ -55,7 +56,8 @@ class AgentCoordinatorSentMessageTest {
     /** Submissions the stub gateway queued, listed by its controls snapshot. */
     private val queuedIds = CopyOnWriteArrayList<String>()
     @Volatile private var submissionStatus = 202
-    @Volatile private var submissionDelayMs = 300L
+    private val submissionReceived = CountDownLatch(1)
+    private val submissionResponse = CountDownLatch(1)
 
     @Before fun setUp() {
         Dispatchers.setMain(kotlinx.coroutines.test.UnconfinedTestDispatcher())
@@ -68,9 +70,11 @@ class AgentCoordinatorSentMessageTest {
                         val body = request.body.readUtf8()
                         val id = Regex("\"clientMessageId\":\"([^\"]+)\"").find(body)?.groupValues?.get(1) ?: "unknown"
                         val text = Regex("\"text\":\"([^\"]+)\"").find(body)?.groupValues?.get(1) ?: ""
+                        submissionReceived.countDown()
+                        check(submissionResponse.await(10, TimeUnit.SECONDS)) { "submission response was never released" }
                         if (submissionStatus != 202) return MockResponse().setResponseCode(submissionStatus).setBody("""{"error":"nope"}""")
                         queuedIds += id
-                        MockResponse().setResponseCode(202).setBodyDelay(submissionDelayMs, TimeUnit.MILLISECONDS)
+                        MockResponse().setResponseCode(202)
                             .setBody("""{"submission":{"id":"$id","text":"$text","status":"queued"},"busy":true,"capabilities":{"coalescedQueue":true,"queueSendNow":true},"queuedMessages":[]}""")
                     }
                     path.endsWith("/controls") -> MockResponse().setBody(
@@ -88,6 +92,7 @@ class AgentCoordinatorSentMessageTest {
     }
 
     @After fun tearDown() {
+        submissionResponse.countDown()
         val scopeField = AgentCoordinator::class.java.getDeclaredField("scope").apply { isAccessible = true }
         try {
             runBlocking {
@@ -107,6 +112,14 @@ class AgentCoordinatorSentMessageTest {
                 Dispatchers.resetMain()
             }
         }
+    }
+
+    /** Observe the optimistic state only while the real HTTP response is held. */
+    private fun <T> beforeSubmissionResponse(assertOptimistic: () -> T): T = try {
+        assertTrue("the gateway received the submission", submissionReceived.await(5, TimeUnit.SECONDS))
+        assertOptimistic()
+    } finally {
+        submissionResponse.countDown()
     }
 
     private fun client() = AgentClient(GatewayHttp(OkHttpClient(), server.url("/").toString(), "tok"))
@@ -142,15 +155,39 @@ class AgentCoordinatorSentMessageTest {
     private fun AgentCoordinator.UiState.queuedCard(id: String) = controls.queuedMessages.any { it.id == id && it.status == "queued" }
 
     @Test
+    fun deferred_capture_cannot_enter_a_replacement_gateway_client() {
+        val original = client()
+        val replacement = client()
+        val coord = AgentCoordinator().also { coordinators += it }
+        coord.attachForTesting(replacement, eventSource(), AgentCoordinator.UiState(hasClient = true))
+        assertFalse(coord.sendFromCapture("An invented captured question", original) { true })
+        assertEquals(0, server.requestCount)
+        assertTrue(coord.state.value.chat.turns.isEmpty())
+    }
+
+    @Test
+    fun deferred_capture_refuses_a_retired_pairing_even_when_client_has_not_rebuilt_yet() {
+        val original = client()
+        val coord = AgentCoordinator().also { coordinators += it }
+        coord.attachForTesting(original, eventSource(), AgentCoordinator.UiState(hasClient = true))
+        assertFalse(coord.sendFromCapture("An invented captured question", original) { false })
+        assertEquals(0, server.requestCount)
+        assertTrue(coord.state.value.chat.turns.isEmpty())
+    }
+
+    @Test
     fun a_turn_starting_send_is_a_transcript_bubble_before_the_gateway_answers() {
         val (coord, observed) = coordinator(AgentChatState())
         coord.submitFollowUp("hi")
 
-        val now = coord.state.value
-        val id = now.composer.pending.single().clientMessageId
-        assertEquals(listOf(AgentTurn.User(id, "hi")), now.chat.turns)
-        assertTrue("the bubble claims the turn", now.chat.busy)
-        assertFalse("not also a pending row", now.pendingRow(id))
+        val id = beforeSubmissionResponse {
+            val now = coord.state.value
+            val pendingId = now.composer.pending.single().clientMessageId
+            assertEquals(listOf(AgentTurn.User(pendingId, "hi")), now.chat.turns)
+            assertTrue("the bubble claims the turn", now.chat.busy)
+            assertFalse("not also a pending row", now.pendingRow(pendingId))
+            pendingId
+        }
 
         assertTrue(await { coord.state.value.composer.pending.isEmpty() })
         assertTrue(coord.state.value.bubble(id))
@@ -166,10 +203,13 @@ class AgentCoordinatorSentMessageTest {
         val (coord, observed) = coordinator(running)
         coord.submitFollowUp("more")
 
-        val now = coord.state.value
-        val id = now.composer.pending.single().clientMessageId
-        assertEquals("the running turn's transcript is untouched", running.turns, now.chat.turns)
-        assertTrue("a pending row at once", now.pendingRow(id))
+        val id = beforeSubmissionResponse {
+            val now = coord.state.value
+            val pendingId = now.composer.pending.single().clientMessageId
+            assertEquals("the running turn's transcript is untouched", running.turns, now.chat.turns)
+            assertTrue("a pending row at once", now.pendingRow(pendingId))
+            pendingId
+        }
 
         assertTrue(await { coord.state.value.queuedCard(id) })
         assertFalse("the queue card replaced the pending row", coord.state.value.pendingRow(id))
@@ -186,8 +226,11 @@ class AgentCoordinatorSentMessageTest {
         submissionStatus = 500
         val (coord, _) = coordinator(AgentChatState())
         coord.submitFollowUp("hi")
-        val id = coord.state.value.composer.pending.single().clientMessageId
-        assertTrue(coord.state.value.bubble(id))
+        val id = beforeSubmissionResponse {
+            val pendingId = coord.state.value.composer.pending.single().clientMessageId
+            assertTrue(coord.state.value.bubble(pendingId))
+            pendingId
+        }
 
         assertTrue(await { coord.state.value.chat.lastTurnError != null })
         val after = coord.state.value

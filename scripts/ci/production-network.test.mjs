@@ -107,6 +107,7 @@ describe("verify", () => {
 // Every job that runs tests, a gateway, an app or an installer is isolated.
 // The rest only read the checkout, or manage the runner's network themselves.
 const GUARDED_WORKFLOWS = [
+  "watch-plugin-compat.yml",
   "windows.yml",
   "ci.yml",
   "android.yml",
@@ -123,6 +124,7 @@ const GUARDED_WORKFLOWS = [
   "install-e2e.yml",
 ];
 const EXEMPT = {
+  "android.yml": { "live-gateway-e2e": "compares two job outcome strings only" },
   "ci.yml": { privacy: "scans the checkout's text only" },
   "mobile-journeys.yml": { changes: "reads the diff only" },
   "installer-coverage.yml": {

@@ -63,7 +63,9 @@ import {
   type TranscriptionProtocol,
   type HttpBackendConfig,
   type CatalogEntry,
+  runsInManagedRuntime,
 } from "@omnesis/core";
+import { DESKTOP_CLAUDE_CODE_UNAVAILABLE } from "../models/managed-desktop-policy.js";
 import { PCM_SAMPLE_RATE } from "../transcribe/audio-decode.js";
 import { encodeMultipart, encodeWav, parseTranscriptText } from "../transcribe/http-transcriber.js";
 import {
@@ -212,6 +214,7 @@ const ROLE_TO_CATALOG_ROLE = {
   transcriber: undefined,
   ocr: undefined,
   "background-agent": undefined,
+  "watch-compiler": undefined,
   "watch-judge": undefined,
   "entailment-verifier": undefined,
   decision: undefined,
@@ -325,6 +328,7 @@ const CLOUD_CAPABLE_ROLES = new Set<CapabilityRole>([
   "agent",
   "privacy-reviewer",
   "background-agent",
+  "watch-compiler",
   "watch-judge",
   "entailment-verifier",
 ]);
@@ -336,6 +340,7 @@ function asNativeOcrRuntime(value: string): OcrNativeRuntime | undefined {
 }
 
 export class InferenceRegistry {
+  private readonly desktopManaged = runsInManagedRuntime();
   readonly health: InferenceHealth;
   private healthSelections = new Map<
     CapabilityRole,
@@ -411,6 +416,8 @@ export class InferenceRegistry {
     modelsDir: string;
     configDir: string;
     modelHealthPath?: string;
+    /** Aborted before provider teardown; shutdown outcomes are not health evidence. */
+    lifetimeSignal?: AbortSignal;
     /** Read only for a private health fingerprint; credentials never enter state or API payloads. */
     getExternalCredential?: (backend: "typesafe" | "anthropic") => string | null;
     manifest: () => Manifest;
@@ -426,7 +433,11 @@ export class InferenceRegistry {
       protocol: "chat-completions" | "responses",
     ) => import("@omnesis/core").ModelControls;
   }) {
-    this.health = new InferenceHealth((role) => this.healthSelection(role), opts.modelHealthPath);
+    this.health = new InferenceHealth(
+      (role) => this.healthSelection(role),
+      opts.modelHealthPath,
+      opts.lifetimeSignal,
+    );
     this.getExternalCredential = opts.getExternalCredential;
     this.modelsDir = opts.modelsDir;
     this.configDir = opts.configDir;
@@ -561,7 +572,9 @@ export class InferenceRegistry {
     this.modelSettings = { ...(config.inference?.modelSettings ?? {}) };
 
     for (const role of CAPABILITY_ROLES) {
-      const value = this.assignmentValues[role];
+      const settingsRole =
+        role === "watch-compiler" && this.assignmentValues[role] == null ? "agent" : role;
+      const value = this.assignmentValues[settingsRole];
       const assignment =
         typeof value === "string"
           ? value
@@ -586,7 +599,7 @@ export class InferenceRegistry {
               backendKey === "local" || !assignment.includes("/")
                 ? config.inference?.ocr
                 : undefined,
-            settings: this.modelSettings[role],
+            settings: this.modelSettings[settingsRole],
             allowRemoteInference: this.allowRemoteInference,
           }),
         )
@@ -621,6 +634,9 @@ export class InferenceRegistry {
    *   - bare string without `/`     → local GGUF (backward compat)
    */
   resolve(role: CapabilityRole): ResolvedAssignment {
+    if (role === "watch-compiler" && this.assignmentValues[role] == null) {
+      return { ...this.resolve("agent"), role };
+    }
     return this.resolveValue(role, this.assignmentValues[role]);
   }
 
@@ -1238,6 +1254,7 @@ export class InferenceRegistry {
         role === "agent" ||
         role === "privacy-reviewer" ||
         role === "background-agent" ||
+        role === "watch-compiler" ||
         role === "watch-judge" ||
         role === "entailment-verifier"
       ) {
@@ -1383,6 +1400,8 @@ export class InferenceRegistry {
   degradedAssignments(): DegradedRole[] {
     const degraded: DegradedRole[] = [];
     for (const role of CAPABILITY_ROLES) {
+      // The inherited compiler has no independent configuration to repair.
+      if (role === "watch-compiler" && this.assignmentValues[role] == null) continue;
       const resolved = this.resolve(role);
       if (resolved.kind === "unresolved") {
         degraded.push({ role, reason: resolved.reason });
@@ -1529,7 +1548,10 @@ export class InferenceRegistry {
         if (role === "ocr") return (input.has("image") || input.has("pdf")) && output.has("text");
         if (role === "embedder") return input.has("text") && output.has("text");
         if (!input.has("text") || !output.has("text")) return false;
-        if ((role === "agent" || role === "background-agent") && facts.toolCall === false)
+        if (
+          (role === "agent" || role === "background-agent" || role === "watch-compiler") &&
+          facts.toolCall === false
+        )
           return false;
         return true;
       });
@@ -1743,6 +1765,7 @@ export class InferenceRegistry {
       url: entry.config.url,
       apiPathPrefix: entry.config.apiPathPrefix,
       protocol: entry.config.protocol,
+      ...(entry.config.disableThinking ? { disableThinking: true } : {}),
       ...(transcription ? { transcription } : {}),
       model: resolvedModel,
       ...(this.getModelControls
@@ -1909,6 +1932,8 @@ export class InferenceRegistry {
   private resolveClaudeCode(role: CapabilityRole, model: string): ResolvedClaudeCode {
     const allowRemoteInference = this.allowRemoteInference;
     const base = { role, kind: "claude-code" as const, model, allowRemoteInference };
+    if (this.desktopManaged)
+      return { ...base, available: false, reason: DESKTOP_CLAUDE_CODE_UNAVAILABLE };
     if (!CLAUDE_CODE_SUPPORTED_ROLES.includes(role)) {
       return {
         ...base,

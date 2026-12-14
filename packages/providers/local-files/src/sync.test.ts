@@ -18,7 +18,7 @@ import {
 import { dirname, join, relative } from "node:path";
 import { homedir, tmpdir } from "node:os";
 import { describe, test, expect, beforeEach, afterEach, vi } from "vitest";
-import { type SourceInstance } from "@omnesis/source-sdk";
+import { hostConfigIssues, nodePathProbe, type SourceInstance } from "@omnesis/source-sdk";
 import { fakeSourceHost } from "@omnesis/source-sdk/testing";
 import { SourceId, ProviderId } from "@omnesis/types";
 import definition from "./index.js";
@@ -120,6 +120,230 @@ describe("local-files sync", () => {
     expect(page.documents).toHaveLength(expected);
     expect(page.presentExternalIds).toHaveLength(expected);
     expect(page.issues).toEqual([]);
+  });
+
+  test("a fresh instance rereads original identities after a cursor reset and device renumbering", async () => {
+    write(root, "retained.txt", "Fictional retained content");
+    const stateDir = join(tmpDir, "state");
+    mkdirSync(stateDir);
+    const create = () =>
+      definition.create!({
+        accountId: "host",
+        sourceId,
+        providerId,
+        config: { roots: [root], exclude: [] },
+        host: fakeSourceHost({ stateDir }),
+      });
+    let device = 77;
+    for (const method of ["statSync", "lstatSync", "fstatSync"] as const) {
+      const originalStat = fs[method];
+      vi.spyOn(fs, method).mockImplementation(((...args: unknown[]) => {
+        const stat = Reflect.apply(originalStat, fs, args);
+        return Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, {
+          dev: typeof stat.dev === "bigint" ? BigInt(device) : device,
+        });
+      }) as typeof originalStat);
+    }
+    const original = await (await create()).sync(null);
+    const cursor = original.cursor as LocalFilesSyncCursor;
+    // Installed identities must survive, including those minted by an older build.
+    const retained = Object.values(cursor.fileMap)[0]!;
+    retained.stableId = `ino:77:${retained.inode}`;
+    retained.device = 77;
+    await (await create()).sync(cursor);
+    device = 88;
+    const reread = await (await create()).sync(null);
+    expect(reread.documents).toHaveLength(1);
+    expect(reread.documents[0]!.externalId).toBe(retained.stableId);
+    expect(reread.documents[0]!.content).toBe(original.documents[0]!.content);
+    expect(reread.presentExternalIds).toEqual([retained.stableId]);
+    const unchanged = await (await create()).sync(reread.cursor);
+    expect(unchanged.documents).toEqual([]);
+  });
+
+  test("an uncommitted page retries the same identities after a collector restart", async () => {
+    write(root, "retained.txt", "Fictional retained file");
+    const create = () =>
+      definition.create!({
+        accountId: "host",
+        sourceId,
+        providerId,
+        config: { roots: [root], exclude: [] },
+        host: fakeSourceHost({ stateDir: join(tmpDir, "state") }),
+      });
+    const committed = await (await create()).sync(null);
+    write(root, "added.txt", "Fictional newly added file");
+    const lost = await (await create()).sync(committed.cursor);
+    expect(lost.documents).toHaveLength(1);
+    const retry = await (await create()).sync(committed.cursor);
+    expect(retry.documents).toEqual(lost.documents);
+  });
+
+  test("a paged reread keeps identities across another reboot and cursor reset", async () => {
+    for (let i = 0; i < 123; i++) write(root, `note-${i}.txt`, `Fictional note ${i}`);
+    const create = () =>
+      definition.create!({
+        accountId: "host",
+        sourceId,
+        providerId,
+        config: { roots: [root], exclude: [] },
+        host: fakeSourceHost({ stateDir: join(tmpDir, "state") }),
+      });
+    const read = async () => {
+      let cursor: LocalFilesSyncCursor | null = null;
+      const documents = [];
+      for (let page = 0; page < 10; page++) {
+        const result = await (await create()).sync(cursor);
+        documents.push(...result.documents);
+        if (!result.hasMore) return documents;
+        cursor = result.cursor;
+      }
+      throw new Error("File reread did not finish");
+    };
+    const first = await read();
+    expect(first).toHaveLength(123);
+    const again = await read();
+    expect(again).toHaveLength(123);
+    expect(again.map((doc) => [doc.title, doc.externalId])).toEqual(
+      first.map((doc) => [doc.title, doc.externalId]),
+    );
+  });
+
+  test("an unavailable extractor on reread retains an existing binary document's identity", async () => {
+    write(root, "report.pdf", "Fictional PDF bytes");
+    const create = (extract: boolean) =>
+      definition.create!({
+        accountId: "host",
+        sourceId,
+        providerId,
+        config: { roots: [root], exclude: [] },
+        host: fakeSourceHost({
+          stateDir: join(tmpDir, "state"),
+          extractAttachment: async () =>
+            extract ? { text: "Fictional full OCR text", truncated: false } : null,
+        }),
+      });
+    const first = await (await create(true)).sync(null);
+    expect(first.documents).toHaveLength(1);
+    const reread = await (await create(false)).sync(null);
+    expect(reread.documents).toEqual([]);
+    expect(reread.presentExternalIds).toEqual([first.documents[0]!.externalId]);
+  });
+
+  test("a superseded read cannot replace a newer collector instance's identity journal", async () => {
+    write(root, "report.pdf", "Fictional PDF bytes");
+    let resume!: () => void;
+    let started!: () => void;
+    const ready = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    const create = (slow: boolean) =>
+      definition.create!({
+        accountId: "host",
+        sourceId,
+        providerId,
+        config: { roots: [root], exclude: [] },
+        host: fakeSourceHost({
+          stateDir: join(tmpDir, "state"),
+          extractAttachment: async () => {
+            if (slow) {
+              started();
+              await new Promise<void>((resolve) => {
+                resume = resolve;
+              });
+            }
+            return { text: "Fictional full OCR text", truncated: false };
+          },
+        }),
+      });
+    const stale = (await create(true)).sync(null);
+    const refusal = expect(stale).rejects.toThrow("superseded");
+    await ready;
+    const current = await (await create(false)).sync(null);
+    resume();
+    await refusal;
+    const reread = await (await create(false)).sync(null);
+    expect(reread.documents[0]!.externalId).toBe(current.documents[0]!.externalId);
+  });
+
+  test("a moved binary keeps its record when extraction is unavailable on reread", async () => {
+    write(root, "report.pdf", "Fictional PDF bytes");
+    const create = (extract: boolean) =>
+      definition.create!({
+        accountId: "host",
+        sourceId,
+        providerId,
+        config: { roots: [root], exclude: [] },
+        host: fakeSourceHost({
+          stateDir: join(tmpDir, "state"),
+          extractAttachment: async () =>
+            extract ? { text: "Fictional full OCR text", truncated: false } : null,
+        }),
+      });
+    const first = await (await create(true)).sync(null);
+    renameSync(join(root, "report.pdf"), join(root, "renamed.pdf"));
+    const reread = await (await create(false)).sync(null);
+    expect(reread.documents).toEqual([]);
+    expect(reread.presentExternalIds).toEqual([first.documents[0]!.externalId]);
+  });
+
+  test("initialization retains a legacy cursor independently of a later reset", async () => {
+    write(root, "retained.txt", "Fictional retained content");
+    const installed = await (await createInstance(root)).sync(null);
+    const cursor = installed.cursor as LocalFilesSyncCursor;
+    const entry = Object.values(cursor.fileMap)[0]!;
+    entry.device = 77;
+    entry.stableId = `ino:77:${entry.inode}`;
+    // Construction, not a sync, must retain the installed identity map.
+    const instance = await definition.create!({
+      accountId: "host",
+      sourceId,
+      providerId,
+      config: { roots: [root], exclude: [] },
+      host: {
+        ...fakeSourceHost({ stateDir: join(tmpDir, "state") }),
+        readSyncState: () => Promise.resolve({ e: 1, v: 1, s: sourceId, state: cursor }),
+      },
+    });
+    const reread = await instance.sync(null);
+    expect(reread.documents).toHaveLength(1);
+    expect(reread.documents[0]!.externalId).toBe(entry.stableId);
+  });
+
+  test("a non-null empty legacy checkpoint cannot be mistaken for a fresh installation", async () => {
+    write(root, "retained.txt", "Fictional retained content");
+    await expect(
+      definition.create!({
+        accountId: "host",
+        sourceId,
+        providerId,
+        config: { roots: [root], exclude: [] },
+        host: {
+          ...fakeSourceHost({ stateDir: join(tmpDir, "state") }),
+          readSyncState: async () => ({}),
+        },
+      }),
+    ).rejects.toThrow("Saved file identities could not be restored");
+  });
+
+  test("a fresh empty folder commits a versioned identity map and initializes again", async () => {
+    const stateDir = join(tmpDir, "state");
+    const create = (saved: LocalFilesSyncCursor | null) =>
+      definition.create!({
+        accountId: "host",
+        sourceId,
+        providerId,
+        config: { roots: [root], exclude: [] },
+        host: { ...fakeSourceHost({ stateDir }), readSyncState: async () => saved },
+      });
+    const first = await (await create(null)).sync(null);
+    expect(first.documents).toEqual([]);
+    expect(first.hasMore).toBe(false);
+    expect(first.cursor).toMatchObject({ version: 1, fileMap: {} });
+    const restarted = await create(first.cursor as LocalFilesSyncCursor);
+    const second = await restarted.sync(null);
+    expect(second.documents).toEqual([]);
+    expect(second.cursor).toMatchObject({ version: 1, fileMap: {} });
   });
 
   test("indexes text files and skips the deny-list", async () => {
@@ -230,48 +454,96 @@ describe("local-files sync", () => {
     ]);
   });
 
-  test("prunes git repos, linked worktrees, and obsidian vaults", async () => {
+  test("indexes documents in git repos and linked worktrees while preserving exclusions", async () => {
     write(root, "keep.txt", "ordinary document that stays indexed here");
     write(root, "repo/.git/HEAD", "ref: refs/heads/main");
-    write(root, "repo/README.md", "# working tree readme that must not index");
-    write(root, "repo/notes.txt", "working tree notes that must not index");
-    // A linked worktree (or submodule) carries a .git *file*, not a dir.
+    write(root, "repo/.git/internal.md", "git metadata must never be indexed");
+    write(root, "repo/README.md", "# working tree readme");
+    write(root, "repo/notes.txt", "working tree notes");
+    write(root, "repo/.env", "FICTIONAL_SECRET=excluded");
+    write(root, "repo/node_modules/dependency/README.md", "dependency documentation");
+    write(root, "repo/build/output.txt", "generated build output");
+    write(root, "repo/src/main.ts", "export const example = true;");
+    // A linked worktree or submodule carries a .git file, not a directory.
     write(root, "wt/.git", "gitdir: /elsewhere/main/.git/worktrees/wt");
-    write(root, "wt/code.md", "worktree notes that must not index either");
+    write(root, "wt/code.md", "worktree notes");
     write(root, "vault/.obsidian/app.json", "{}");
+    write(root, "vault/.git/HEAD", "ref: refs/heads/main");
     write(root, "vault/daily.md", "vault note that belongs to the obsidian source");
     const instance = await createInstance(root);
     const result = await instance.sync(null);
-    expect(result.documents.map((d) => d.title)).toEqual(["keep.txt"]);
+    expect(result.documents.map((d) => d.title).sort()).toEqual([
+      "README.md",
+      "code.md",
+      "keep.txt",
+      "notes.txt",
+    ]);
     expect(result.hasMore).toBe(false);
+    const unchanged = await instance.sync(result.cursor as LocalFilesSyncCursor);
+    expect(unchanged.documents).toHaveLength(0);
+    expect(unchanged.presentExternalIds?.sort()).toEqual(
+      result.documents.map((d) => d.externalId).sort(),
+    );
   });
 
-  test("files under a new repo marker leave the snapshot on the next scan", async () => {
+  test("adding git metadata keeps indexed documents and their identities in the snapshot", async () => {
     write(root, "proj/a.txt", "first project file with indexable text");
     write(root, "proj/b.md", "# second project file with indexable text");
-    // A file outside the folder that becomes a repo. Without it the expected
-    // snapshot is empty, which is also what a source that had stopped
-    // enumerating altogether would publish — and that reads to the gateway as
-    // "delete the whole corpus". The survivor is what separates the two.
     write(root, "keep.txt", "a file outside the folder that becomes a repo");
     const instance = await createInstance(root);
     const first = await instance.sync(null);
     expect(first.documents).toHaveLength(3);
 
-    // The folder becomes a repo after it was indexed. This source names no
-    // tombstones: a file it stops walking is one it no longer vouches for,
-    // and the gateway deletes it once the omission clears the absence gates.
-    // Saying "gone" outright would be a claim the source cannot make — the
-    // files are still on disk, they are simply no longer indexable.
     write(root, "proj/.git/HEAD", "ref: refs/heads/main");
+    write(root, "proj/.git/internal.md", "git metadata must never be indexed");
     const second = await instance.sync(first.cursor as LocalFilesSyncCursor);
     expect(second.documents).toHaveLength(0);
     expect(second.deletedExternalIds ?? []).toHaveLength(0);
-    // The read still covered the configured folder, so the omission is a
-    // finding rather than a gap: the whole-source form, naming the survivor
-    // and only the survivor.
-    const survivor = first.documents.find((doc) => doc.title === "keep.txt")!.externalId;
-    expect(second.presentExternalIds).toEqual([survivor]);
+    expect(second.presentExternalIds?.sort()).toEqual(
+      first.documents.map((doc) => doc.externalId).sort(),
+    );
+    write(root, "proj/new.md", "new document inside the repository");
+    const third = await instance.sync(second.cursor as LocalFilesSyncCursor);
+    expect(third.documents.map((doc) => doc.title)).toEqual(["new.md"]);
+    expect(third.presentExternalIds).toHaveLength(4);
+  });
+
+  test("discovers repository documents from an installed cursor without rebuilding", async () => {
+    write(root, "keep.txt", "ordinary document indexed before repository discovery");
+    const instance = await createInstance(root);
+    const first = await instance.sync(null);
+    // A cursor from before repository traversal contains only the sibling.
+    write(root, "repo/.git/HEAD", "ref: refs/heads/main");
+    write(root, "repo/README.md", "# newly eligible repository documentation");
+    const second = await instance.sync(first.cursor);
+    expect(second.documents.map((doc) => doc.title)).toEqual(["README.md"]);
+    expect(second.presentExternalIds).toContain(first.documents[0]!.externalId);
+    const third = await instance.sync(second.cursor);
+    expect(third.documents).toHaveLength(0);
+    expect(third.presentExternalIds?.sort()).toEqual(second.presentExternalIds?.sort());
+  });
+
+  test("git metadata cannot be indexed through file or directory aliases", async () => {
+    write(root, "repo/.git/config", "fictional git metadata that must not be read");
+    write(root, "repo/.git/objects/internal.md", "fictional internal metadata");
+    write(root, "repo/README.md", "# eligible repository documentation");
+    symlinkSync(join(root, "repo/.git/config"), join(root, "repo/config.txt"));
+    symlinkSync(join(root, "repo/.git"), join(root, "repo/metadata"), "dir");
+    const instance = await createInstance(root);
+    const result = await instance.sync(null);
+    expect(result.documents.map((doc) => doc.title)).toEqual(["README.md"]);
+  });
+
+  test("git metadata is refused as a root directly or through an alias", async () => {
+    write(root, "repo/.git/objects/internal.md", "fictional internal metadata");
+    const alias = join(root, "metadata");
+    symlinkSync(join(root, "repo/.git"), alias, "dir");
+    for (const metadataRoot of [join(root, "repo/.git"), join(root, "repo/.git/objects"), alias]) {
+      expect(
+        hostConfigIssues(definition.config!, { roots: [metadataRoot] }, nodePathProbe),
+      ).toEqual([expect.objectContaining({ message: expect.stringContaining("protected") })]);
+      await expect(createInstance(metadataRoot)).rejects.toThrow(/protected/);
+    }
   });
 
   test("progress reports a running total across pages", async () => {
@@ -334,17 +606,20 @@ describe("local-files sync", () => {
     expect(again.progress).toBeUndefined();
   });
 
-  test("create refuses a root that is a git repo", async () => {
+  test.each(["directory", "file"])("accepts a git repository root with a .git %s", async (kind) => {
     const repo = join(root, "proj");
-    mkdirSync(join(repo, ".git"), { recursive: true });
-    await expect(
-      definition.create!({
-        accountId: "host",
-        sourceId,
-        providerId,
-        config: { roots: [repo], exclude: [] },
-      }),
-    ).rejects.toThrow(/git repository/);
+    write(root, "proj/README.md", "# selected repository documentation");
+    if (kind === "directory") {
+      write(root, "proj/.git/internal.md", "git metadata must never be indexed");
+    } else {
+      write(root, "proj/.git", "gitdir: /elsewhere/main/.git/worktrees/proj");
+    }
+    expect(
+      hostConfigIssues(definition.config!, { roots: [repo], exclude: [] }, nodePathProbe),
+    ).toEqual([]);
+    const instance = await createInstance(repo);
+    const result = await instance.sync(null);
+    expect(result.documents.map((doc) => doc.title)).toEqual(["README.md"]);
   });
 
   test("binary files extract through the injected pipeline", async () => {
@@ -355,6 +630,7 @@ describe("local-files sync", () => {
       providerId,
       config: { roots: [root], exclude: [] },
       host: fakeSourceHost({
+        stateDir: join(root, "..", "state"),
         extractAttachment: async () => ({ text: "Extracted PDF body text.", truncated: false }),
       }),
     });
@@ -386,7 +662,10 @@ describe("local-files sync", () => {
       sourceId,
       providerId,
       config: { roots: [root], exclude: [] },
-      host: fakeSourceHost({ extractAttachment: async () => null }),
+      host: fakeSourceHost({
+        stateDir: join(root, "..", "state"),
+        extractAttachment: async () => null,
+      }),
     });
     const first = await instance.sync(null);
     expect(first.documents.map((d) => d.title)).toEqual(["ok.txt"]);
@@ -406,6 +685,7 @@ describe("local-files sync", () => {
       providerId,
       config: { roots: [root], exclude: [] },
       host: fakeSourceHost({
+        stateDir: join(root, "..", "state"),
         extractAttachment: async (data) => {
           attempts.push(Buffer.from(data).toString("latin1"));
           return null;
@@ -539,8 +819,10 @@ describe("local-files sync", () => {
     let blindCursor: LocalFilesSyncCursor;
     try {
       const second = await instance.sync(cursor);
+      expect(second.permissionDenied).toBe(true);
       expect(second.presentExternalIds).toBeUndefined();
       expect(second.presentClaims).toBeUndefined();
+      expect(second.membershipCoverage).toBeUndefined();
       blindCursor = second.cursor as LocalFilesSyncCursor;
       expect(Object.keys(blindCursor.fileMap)).toContain(join(root, "keep.txt"));
     } finally {
@@ -581,7 +863,10 @@ describe("local-files sync", () => {
       // No whole-source snapshot — one folder is unreadable — but the folder
       // that read cleanly still says exactly what it holds.
       expect(second.presentExternalIds).toBeUndefined();
-      expect(second.presentClaims).toEqual([{ partition: healthy, ids: [staysId] }]);
+      expect(second.presentClaims).toEqual([
+        { partition: healthy, ids: [staysId], membershipCoverage: "all-history" },
+      ]);
+      expect(second.membershipCoverage).toBeUndefined();
       expect(second.issues).toEqual([expect.objectContaining({ code: "snapshot-withheld" })]);
       // And the dark folder's own files are still tracked, so nothing under
       // it is proposed for deletion.
@@ -709,6 +994,7 @@ describe("local-files sync", () => {
         providerId,
         config: { roots: [root], exclude: [] },
         host: fakeSourceHost({
+          stateDir: join(root, "..", "state"),
           extractAttachment: async () => ({ text: "The report body text.", truncated: false }),
         }),
       });
@@ -758,6 +1044,7 @@ describe("local-files sync", () => {
 
       expect(second.documents).toHaveLength(0);
       expect(second.presentExternalIds).toContain(oldId);
+      expect(second.membershipCoverage).toBe("all-history");
     });
   });
 

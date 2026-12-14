@@ -190,7 +190,7 @@ public struct OmnesisApp: App {
     }
 
     static var cloudPairingDemoScenario: String? {
-        #if OMNESIS_REALTIME_VOICE && targetEnvironment(simulator)
+        #if OMNESIS_DEMO && targetEnvironment(simulator)
         CloudPairingDemoSurface.Scenario(rawValue: ProcessInfo.processInfo.environment["DEMO_CLOUD_PAIRING"] ?? "")?.rawValue
         #else
         nil
@@ -199,7 +199,7 @@ public struct OmnesisApp: App {
 
     @ViewBuilder
     private func cloudPairingDemoRoot(_ scenario: String) -> some View {
-        #if OMNESIS_REALTIME_VOICE && targetEnvironment(simulator)
+        #if OMNESIS_DEMO && targetEnvironment(simulator)
         if let mode = CloudPairingDemoSurface.Scenario(rawValue: scenario) { CloudPairingDemoSurface(scenario: mode) }
         #else
         EmptyView()
@@ -744,6 +744,10 @@ public final class AppStore {
         pairingCoord.isRepairing
     }
 
+    /// "Connected to …" after "Re-pair" succeeds, until home shows and
+    /// dismisses it. See ``ReconnectConfirmation``.
+    var reconnectConfirmation: ReconnectConfirmation?
+
     public var pairingRecovery: PairingRecovery? {
         pairingCoord.recovery
     }
@@ -917,6 +921,10 @@ public final class AppStore {
         adminCoord.statusSnapshot
     }
 
+    public var gatewayCapabilityRevision: UUID {
+        adminCoord.gatewayCapabilityRevision
+    }
+
     /// One chip per source type for the Search tab's filter row, by the same
     /// rules as the portal: see `SearchSourceChip.build`.
     var searchSourceChips: [SearchSourceChip] {
@@ -947,6 +955,10 @@ public final class AppStore {
 
     public var brainEnabled: Bool {
         statusSnapshot?.brainEnabled == true
+    }
+
+    public var realtimeCallingEnabled: Bool {
+        experimentalEnabled && statusSnapshot?.lab?.realtimeCalling == true
     }
 
     public var watchesEnabled: Bool {
@@ -1405,6 +1417,9 @@ public final class AppStore {
                 self?.recordPushRegistrationFailure(error)
             }
         }
+        delegate.onDidReceiveForegroundApproval = { [weak self] in
+            Task { @MainActor [weak self] in self?.notificationRouter.approvalAvailable() }
+        }
         delegate.onDidReceiveTarget = { [weak self] target in
             Task { @MainActor [weak self] in
                 self?.notificationRouter.pendingTarget = target
@@ -1633,20 +1648,20 @@ public final class AppStore {
                 "APNs push registration reconciled (\(PushRegistrar.environment))"
             )
             requestNotificationDrain()
-        } catch PushRegistrationError.unavailable(let reasonCode, _) where reasonCode == "relay-disabled" {
+        } catch PushRegistrationError.unavailable(let reasonCode, _, _) where reasonCode == "relay-disabled" {
             guard pushRegistrationAttemptIsCurrent(attempt, pairing: pairing) else { return }
             relayPushConsentRequest = RelayPushConsentRequest(pairing: pairing, appId: bundleId)
             pushConfigurationChecks.invalidate()
             pushGatewayConfiguration = .relayConsentRequired
             pushConfigurationAppId = bundleId
-        } catch PushRegistrationError.unavailable(let reasonCode, let reason) {
+        } catch PushRegistrationError.unavailable(let reasonCode, let reason, let installation) {
             guard pushRegistrationAttemptIsCurrent(attempt, pairing: pairing) else { return }
             if relayPushConsentRequest?.matches(pairing: pairing, appId: bundleId) == true {
                 relayPushConsentRequest = nil
             }
             pushConfigurationChecks.invalidate()
             pushGatewayConfiguration = reasonCode == "no-direct-credential"
-                ? .noDirectCredential : .unavailable(reason)
+                ? .noDirectCredential(installation) : .unavailable(reason)
             pushConfigurationAppId = bundleId
             AppLog.make(category: "push").warning(
                 "Failed to report APNs token: \(reason)"
@@ -1822,7 +1837,9 @@ public final class AppStore {
     /// Synchronous pair entrypoint. Only supports V1 payloads; V2 needs
     /// `pairAsync(raw:)`.
     public func pair(raw: String) {
+        let wasRepairing = pairingCoord.isRepairing
         if let pairing = pairingCoord.pair(raw: raw) {
+            reconnectConfirmation = ReconnectConfirmation.after(pairing: pairing, wasRepairing: wasRepairing)
             TranscriptionVocabularyCache.shared.configure(pairing: pairing, enabled: false)
             pushRegistrationAttempts.invalidate()
             pushCallbackRequests.invalidate()
@@ -1841,7 +1858,9 @@ public final class AppStore {
     /// Async pair entrypoint. Handles the V2 exchange-code handshake
     /// (POST /devices/pair). Also falls back to V1 for legacy QR payloads.
     public func pairAsync(raw: String) async {
+        let wasRepairing = pairingCoord.isRepairing
         if let pairing = await pairingCoord.pairAsync(raw: raw) {
+            reconnectConfirmation = ReconnectConfirmation.after(pairing: pairing, wasRepairing: wasRepairing)
             TranscriptionVocabularyCache.shared.configure(pairing: pairing, enabled: false)
             pushRegistrationAttempts.invalidate()
             pushCallbackRequests.invalidate()
@@ -3393,6 +3412,10 @@ extension AppStore {
         adminCoord.injectAdminClientForTesting(client)
     }
 
+    func injectAccessClientForTesting(_ client: AccessClient) {
+        adminCoord.injectAccessClientForTesting(client)
+    }
+
     /// Run the real source-registry refresh against a stubbed admin client,
     /// as the phone identified by `localDeviceId`, so the removal
     /// reconciliation that follows it can be asserted without pairing.
@@ -3426,6 +3449,7 @@ extension AppStore {
         internalSources: [InternalSource] = [],
         statusesBySource: [String: SourceSyncStatus] = [:],
         pairedDeviceId: String? = nil,
+        pairingTlsMode: PairingTlsMode? = nil,
         deviceNames: [String: String] = [:],
         statusSnapshot: StatusSnapshot? = nil,
         indexStats: IndexStats? = nil,
@@ -3522,7 +3546,8 @@ extension AppStore {
                 token: "omn_preview",
                 accountId: "preview-account",
                 deviceId: deviceId,
-                gatewayName: "Preview Gateway"
+                gatewayName: "Preview Gateway",
+                tlsMode: pairingTlsMode
             )
         }
         store.pairingCoord.installPreviewState(pairing: previewPairing, recovery: pairingRecovery)
@@ -3530,6 +3555,10 @@ extension AppStore {
             store.installAgentPreview(seed)
         }
         return store
+    }
+
+    func installPrivacyPreviewClient(_ client: PrivacyClient) {
+        adminCoord.installPrivacyPreviewClient(client)
     }
 
     /// Installs a seeded transcript onto the live coordinator. Exposed so
@@ -3654,7 +3683,7 @@ struct RootView: View {
         deviceNames: PreviewMocks.deviceNames,
         statusSnapshot: PreviewMocks.statusSnapshot,
         indexStats: PreviewMocks.indexStats,
-        pushGatewayConfiguration: .noDirectCredential,
+        pushGatewayConfiguration: .noDirectCredential(.operatorRun),
         pushConfigurationAppId: PreviewMocks.independentlySignedAppId
     )
     return HomeView()

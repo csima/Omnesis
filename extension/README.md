@@ -67,7 +67,14 @@ against a real gateway with a stand-in for the app.
 
 ## How it works
 
-- **Pairing.** The options page redeems a one-time code (`omnesis devices pair --kind browser`)
+- **Account sign-in.** Pairing codes are the primary connection path. For people with an invite-only
+  Omnesis account, the options page opens Omnesis account sign-in with Google or a passkey,
+  discovers the account’s gateways and requests approval on an existing device. The user compares
+  the code on both devices, then names the Chrome profile and explicitly opts into capture on
+  a separate setup screen before committing the pairing. Connection requests access only to the
+  account and gateway hosts; broad HTTPS capture access is requested after consent. Closing or reloading Options cancels
+  unfinished setup. Authentication state stays in that tab for the duration of setup.
+- **Pairing.** Account approval produces a one-time code; the primary pairing form accepts one (`omnesis devices pair --kind browser`)
   against `POST /devices/pair` after reading `GET /health` and refusing a gateway older than the fixed capture-contract minimum (0.5.0). Experimental notes and Find use
   explicit capability discovery rather than product-minor comparisons. The gateway returns a `write:web` token, stored under its own key so the content
   script — which imports `pairing-record.ts` only — never sees it (`bundle-boundaries.test.ts`
@@ -104,11 +111,16 @@ against a real gateway with a stand-in for the app.
   capture from a tab is queued, the worker (`chrome/screenshot.ts`) checks that tab is the active
   tab of a focused, unminimized window at exactly the frame address the capture was sent from,
   asks the page (`chrome/screenshot-check.ts`) to confirm within a second that it is still that
-  capture, focused, with no password, one-time-code or card field and nothing being typed, calls `chrome.tabs.captureVisibleTab`
+  capture and focused, and screens its DOM and open shadow roots with the text capture's
+  sensitive-field detector, plus focused editable controls and modified input/textarea values.
+  Detected fields or typing refuse the shot. Screening is best effort: closed shadow roots and
+  embedded frame contents are not inspected, and the page can change between the check and shot.
+  Screenshots are unredacted pixels and can contain sensitive information even when screening
+  passes. The worker calls `chrome.tabs.captureVisibleTab`
   (Chrome allows it only with `<all_urls>` or an `activeTab` invocation, so the Options page and
   popup ask for the optional `<all_urls>` grant when screenshots are turned on in that browser,
-  and a browser without it takes none), checks the same again
-  afterwards and drops the shot if anything moved, then scales it to at most 1280 px on its
+  and a browser without it takes none), rechecks the tab, window and address
+  afterwards and drops the shot if they changed, then scales it to at most 1280 px on its
   longest side and encodes WebP at 0.7 (JPEG where WebP is unavailable) with `OffscreenCanvas`
   (`capture/screenshot.ts`), skipping it above 512 KB. It goes through the same durable queue as a
   `preview` item to `PUT /documents/preview`, always behind its page's document; a refusal drops it
@@ -147,6 +159,12 @@ certificate.
 `chrome.storage.local` keys are an on-disk contract with installed browsers;
 `src/storage-keys.test.ts` pins every literal. Renaming one needs a worker-start
 migration in the same commit.
+
+On an extension update, capture recovery waits for pairing migration and verification of the
+existing HTTPS grant before reattaching capture to already-open eligible main frames. Pairing,
+settings and queued uploads remain in place. Incognito, discarded and non-HTTPS tabs are skipped;
+one tab refusing injection does not prevent recovery in the others. An isolated-world bootstrap
+marker keeps one live capture controller when registration and recovery inject the same document.
 
 The Notes and Find workers require `GET /health` reporting both a compatible feature capability and
 `experimental: true`. They persist this verification

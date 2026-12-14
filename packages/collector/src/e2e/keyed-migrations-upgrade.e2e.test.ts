@@ -26,13 +26,18 @@
 import "./synth-env.js";
 import { readFileSync } from "node:fs";
 import Database from "better-sqlite3";
-import { afterAll, beforeAll, describe, expect, test } from "vitest";
+import { afterAll, beforeAll, describe, expect, test, vi } from "vitest";
 import {
   KEYED_MIGRATIONS,
   KEYED_SCHEMA_VERSION,
   LEGACY_SCHEMA_HEAD,
 } from "@omnesis/gateway/src/data/migrations.js";
 import { SyntheticE2EHarness } from "./synth-harness.js";
+import { gatewayBootBudgetMs } from "./gateway-env.js";
+
+// A test here boots a gateway in its body, and that boot may take the whole
+// shared boot budget; the fixed part covers the rest of the test's work.
+vi.setConfig({ testTimeout: gatewayBootBudgetMs() + 30_000 });
 
 interface Health {
   compat: { schema: number; schemaHead: string | null };
@@ -52,7 +57,7 @@ interface SearchAnswer {
 
 type Row = Record<string, unknown>;
 
-describe("Upgrading a gateway from numbered to keyed migrations", () => {
+describe.each(["1", "0"])("Keyed migration upgrades (search workers: %s)", (searchWorkers) => {
   let harness: SyntheticE2EHarness;
   let documentsBefore: Row[];
   let cursorsBefore: Row[];
@@ -99,8 +104,9 @@ describe("Upgrading a gateway from numbered to keyed migrations", () => {
   const epochs = () =>
     read((db) => db.prepare("SELECT * FROM source_wipe_epoch ORDER BY 1, 2").all() as Row[]);
   const userVersion = () => read((db) => db.pragma("user_version", { simple: true }) as number);
-  const search = async (text: string) =>
-    (
+  const search = async (text: string) => {
+    await harness.refreshSearchSnapshot();
+    return (
       await harness.gatewayJson<SearchAnswer>("/search", {
         method: "POST",
         body: JSON.stringify({ text, limit: 50 }),
@@ -108,10 +114,15 @@ describe("Upgrading a gateway from numbered to keyed migrations", () => {
     ).results
       .map((r) => r.documentId)
       .sort();
+  };
   const gatewayLog = () => readFileSync(harness.getGatewayLogPath(), "utf8");
 
   beforeAll(async () => {
-    harness = new SyntheticE2EHarness({ gatewayMode: "stable", universe: "e2e-minimal" });
+    harness = new SyntheticE2EHarness({
+      gatewayMode: "stable",
+      universe: "e2e-minimal",
+      extraGatewayEnv: { OMNESIS_SEARCH_WORKER_CONCURRENCY: searchWorkers },
+    });
     await harness.start();
     await harness.syncAllSources();
     documentsBefore = documents();
@@ -128,6 +139,17 @@ describe("Upgrading a gateway from numbered to keyed migrations", () => {
       .split(/\W+/)
       .find((word) => word.length >= 4)!;
     expect(probeWord).toBeTruthy();
+    // Sync returns before the indexer has caught up, so wait for every document to be
+    // indexed before recording the baseline the restarts are compared against.
+    await vi.waitFor(
+      async () => {
+        const stats = await harness.gatewayJson<{
+          totalIndexed?: number;
+        }>("/index/stats");
+        expect(stats.totalIndexed ?? 0).toBeGreaterThanOrEqual(documentsBefore.length);
+      },
+      { timeout: 90_000, interval: 250 },
+    );
     searchBefore = await search(probeWord);
     expect(searchBefore.length).toBeGreaterThan(0);
 

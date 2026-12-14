@@ -16,7 +16,8 @@
 #
 # Usage:
 #   scripts/shot-portal.sh <route> [--wait <selector>] [--click <selector>]
-#                                  [--out <path>] [--light] [--keep] [--universe <n>]
+#                                  [--out <path>] [--light] [--locale <tag>] [--keep]
+#                                  [--universe <n>]
 #
 # Examples:
 #   scripts/shot-portal.sh people                       # /portal/people
@@ -45,6 +46,7 @@
 #                       <select>, which a click cannot do to a native option.
 #   --out <path>        output PNG path (default: /tmp/omnesis-portal-shot[-<route>].png)
 #   --light             light theme (default dark)
+#   --locale <tag>      browser language, e.g. it-IT, to check a translation
 #   --keep              leave the gateway running afterwards for repeated shots
 #                       (otherwise it is stopped on exit)
 #   --universe <name>   synthetic universe to seed (default: default)
@@ -64,6 +66,8 @@ DEV_INSTANCE="${ROOT}/scripts/dev-instance.sh"
 # in scripts/lib/gateway-boot-budget.json.
 # shellcheck source=lib/boot_budget
 source "${ROOT}/scripts/lib/boot_budget"
+# shellcheck source=lib/test_instance
+source "${ROOT}/scripts/lib/test_instance"
 
 # Node 24 is keg-only on the macOS build host; on Linux the keg dir is absent so
 # this prepend is a harmless no-op. Guarded so it never shadows a system node.
@@ -100,6 +104,7 @@ WAIT_SELECTOR=""
 CLICK_SELECTOR=""
 OUT=""
 APPEARANCE="dark"
+LOCALE=""
 KEEP=0
 UNIVERSE_ARGS=()
 while [[ $# -gt 0 ]]; do
@@ -114,6 +119,7 @@ while [[ $# -gt 0 ]]; do
     --out) OUT="${2:?--out needs a path}"; shift 2 ;;
     --light) APPEARANCE="light"; shift ;;
     --dark) APPEARANCE="dark"; shift ;;
+    --locale) LOCALE="${2:?--locale needs a language tag}"; shift 2 ;;
     --keep) KEEP=1; shift ;;
     --universe) UNIVERSE_ARGS=(--universe "${2:?--universe needs a name}"); shift 2 ;;
     -h|--help) usage 0 ;;
@@ -176,7 +182,7 @@ else
 fi
 
 # ── Capture ───────────────────────────────────────────────────────
-TOKEN="$(cat "${TOKEN_FILE}")"
+TOKEN="$(read_instance_token "${CONFIG_DIR}")"
 export NODE_EXTRA_CA_CERTS="${CA_CERT}"
 
 # Playwright's bundled Chromium must be present; install it loudly if missing
@@ -191,6 +197,7 @@ PORTAL_ROUTE="${ROUTE}" \
 PORTAL_WAIT="${WAIT_SELECTOR}" \
 PORTAL_CLICK="${CLICK_SELECTOR}" \
 PORTAL_APPEARANCE="${APPEARANCE}" \
+PORTAL_LOCALE="${LOCALE}" \
   node "${ROOT}/scripts/shot-portal.mjs"
 
 # Fail loud if the capture claimed success but produced nothing — never report

@@ -9,7 +9,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.Call
 import okhttp3.Callback
@@ -87,11 +90,19 @@ class GatewayHttp(
      * Executes a request, returning the body string on 2xx or throwing a typed error.
      * [callClient] defaults to this engine's client; a caller that needs different
      * timeouts passes one derived from it with `client.newBuilder()`, which keeps the
-     * pinning and the connection pool.
+     * pinning and the connection pool. [readOnly] explicitly permits connection
+     * recovery for a POST endpoint that only reads. Recovery stays inside the
+     * existing OkHttp call budget and cancellation, with no application retry loop.
      */
-    suspend fun execute(request: Request, callClient: OkHttpClient = client): String {
+    suspend fun execute(request: Request, callClient: OkHttpClient = client, readOnly: Boolean = false): String {
+        // A gateway may close an idle pooled connection before our next read.
+        // Let OkHttp recover safe reads within the same call budget and cancellation;
+        // POST reads opt in explicitly; keep the caller's policy for mutations.
+        val requestClient = if (!callClient.retryOnConnectionFailure && (readOnly || request.method in setOf("GET", "HEAD"))) {
+            callClient.newBuilder().retryOnConnectionFailure(true).build()
+        } else callClient
         val response = try {
-            callClient.newCall(request).await()
+            requestClient.newCall(request).await()
         } catch (e: IOException) {
             throw GatewayException.Network(e)
         }
@@ -114,6 +125,8 @@ class GatewayHttp(
                                 it.code,
                                 envelope?.message ?: body,
                                 envelope?.code,
+                                envelope?.detail,
+                                envelope?.userMessage,
                             )
                     }
                 }
@@ -122,8 +135,8 @@ class GatewayHttp(
     }
 }
 
-/** The two halves of the gateway's error envelope that callers act on. */
-private class ErrorEnvelope(val message: String, val code: String?)
+/** The parts of the gateway's error envelope that callers act on: `error`, `code`, `detail` and the optional `message` sentence. */
+private class ErrorEnvelope(val message: String, val code: String?, val detail: JsonElement?, val userMessage: String?)
 
 /**
  * Read `{ "error": …, "code": … }` out of an error response, or null when the
@@ -136,7 +149,12 @@ private fun parseErrorEnvelope(body: String): ErrorEnvelope? =
         val obj = OmnesisJson.parseToJsonElement(body).jsonObject
         val message = obj["error"]?.jsonPrimitive?.content?.trim()
         if (message.isNullOrEmpty()) return@runCatching null
-        ErrorEnvelope(message, obj["code"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() })
+        ErrorEnvelope(
+            message,
+            obj["code"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() },
+            obj["detail"]?.takeUnless { it is JsonNull },
+            (obj["message"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()?.takeIf { it.isNotEmpty() },
+        )
     }.getOrNull()
 
 /** Decodes a JSON body into [T], wrapping failures as [GatewayException.Decoding]. */
@@ -156,14 +174,40 @@ suspend inline fun <reified T> GatewayHttp.getJson(
 suspend inline fun <reified T> GatewayHttp.getPrivateJson(
     segments: List<String>,
     query: Map<String, String> = emptyMap(),
+    headers: Map<String, String> = emptyMap(),
 ): T = decodeBody(
     execute(
         newRequest(urlForSegments(segments, query))
             .header("Cache-Control", "no-store")
+            .apply { headers.forEach { (name, value) -> header(name, value) } }
             .get()
             .build(),
     ),
 )
+
+/**
+ * GET of a binary file (an image) by raw path segments, returning its bytes on 2xx. Failures map
+ * to [GatewayException] as every other call does, without reading a binary body as an envelope.
+ */
+suspend fun GatewayHttp.getBytes(segments: List<String>, accept: String): ByteArray {
+    val request = newRequest(urlForSegments(segments)).header("Accept", accept).get().build()
+    val response = try {
+        client.newCall(request).await()
+    } catch (e: IOException) {
+        throw GatewayException.Network(e)
+    }
+    return withContext(Dispatchers.IO) {
+        response.use {
+            when {
+                it.isSuccessful -> it.body?.bytes() ?: ByteArray(0)
+                it.code == 401 -> throw GatewayException.Unauthorized()
+                it.code == 403 -> throw GatewayException.Forbidden()
+                it.code == 404 -> throw GatewayException.NotFound()
+                else -> throw GatewayException.ServerError(it.code, null)
+            }
+        }
+    }
+}
 
 /** GET returning the raw 2xx body string (for free-form payloads with no fixed schema). */
 suspend fun GatewayHttp.getRaw(path: String, query: Map<String, String> = emptyMap()): String =
@@ -191,6 +235,15 @@ suspend inline fun <reified B, reified T> GatewayHttp.postJsonSegments(
 ): T {
     val payload = OmnesisJson.encodeToString(body).toRequestBody(JSON_MEDIA)
     return decodeBody(execute(newRequest(urlForSegments(segments)).post(payload).build()))
+}
+
+/** Read-only JSON POST; callers must verify the endpoint cannot change saved state. */
+suspend inline fun <reified B, reified T> GatewayHttp.postReadJsonSegments(
+    segments: List<String>,
+    body: B,
+): T {
+    val payload = OmnesisJson.encodeToString(body).toRequestBody(JSON_MEDIA)
+    return decodeBody(execute(newRequest(urlForSegments(segments)).post(payload).build(), readOnly = true))
 }
 
 /** POST with an empty `{}` body (matches the iOS source-action calls); discards the response. */
@@ -222,9 +275,10 @@ suspend fun GatewayHttp.postSegments(segments: List<String>) {
 suspend inline fun <reified B> GatewayHttp.postJsonSegmentsDiscarding(
     segments: List<String>,
     body: B,
+    query: Map<String, String> = emptyMap(),
 ) {
     val payload = OmnesisJson.encodeToString(body).toRequestBody(JSON_MEDIA)
-    execute(newRequest(urlForSegments(segments)).post(payload).build())
+    execute(newRequest(urlForSegments(segments, query)).post(payload).build())
 }
 
 /** Empty-body POST with dynamic raw path segments encoded exactly once. */

@@ -327,6 +327,31 @@ describe("AppleIMessageSource", () => {
     expect(source.providerId).toBe(ProviderId("apple:test@icloud.com"));
   });
 
+  test("a sync from an empty cursor sends every day again, each with its chat", async () => {
+    insertMessage(testDb, 1, 1, { text: "First", handleId: 1, date: DATE_2024_03_08_10AM });
+    insertMessage(testDb, 2, 2, { text: "Second", handleId: 2, date: DATE_2024_03_08_11AM });
+    insertMessage(testDb, 3, 2, { text: "Third", handleId: 1, date: DATE_2024_03_09_10AM });
+
+    const first = await source.sync(null);
+    const settled = await source.sync(first.cursor);
+    expect(settled.documents).toHaveLength(0);
+
+    // What a resync does: the same source is read again with no cursor.
+    const again = await source.sync(null);
+
+    const days = (result: typeof first) =>
+      result.documents
+        .map((doc) => [doc.externalId, doc.metadata.extra?.chatIdentifier])
+        .sort((a, b) => String(a[0]).localeCompare(String(b[0])));
+    expect(days(again)).toEqual([
+      ["+14085550123:2024-03-08", "+14085550123"],
+      ["chat-group-1:2024-03-08", "chat-group-1"],
+      ["chat-group-1:2024-03-09", "chat-group-1"],
+    ]);
+    expect(days(again)).toEqual(days(first));
+    expect(again.hasMore).toBe(false);
+  });
+
   test("returns empty result when no messages", async () => {
     const result = await source.sync(null);
     expect(result.documents).toHaveLength(0);
@@ -871,6 +896,65 @@ describe("AppleIMessageSource", () => {
         expect(transcribeAudio).toHaveBeenCalledTimes(2);
       } finally {
         src.dispose();
+        vi.useRealTimers();
+      }
+    });
+
+    test("a pending voice clip resumes its saved retry after restart with the same model assignment", async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date("2026-02-01T12:00:00Z"));
+      insertAudioMessage(join(tmpDir, "clip.caf"));
+      const assignment = { modelKey: "local:fixture-whisper" };
+      const attemptedModelKeys: string[] = [];
+      let runtimeAvailable = false;
+      const transcribeAudio = vi.fn<AudioTranscribeFn>(async () => {
+        attemptedModelKeys.push(assignment.modelKey);
+        return runtimeAvailable ? { text: "recovered voice clip", durationSec: 4 } : null;
+      });
+      const options = {
+        sourceId: "apple-imessage:voice@example.com",
+        providerId: "apple:voice@example.com",
+        transcribeAudio,
+        configDir: tmpDir,
+      };
+      let current = createSource(provider, options);
+      try {
+        const initial = await current.sync(null);
+        expect(initial.documents).toHaveLength(1);
+        const externalId = initial.documents[0].externalId;
+        expect(initial.documents[0].content).toContain("no transcriber available");
+        expect(initial.issues).toEqual([
+          expect.objectContaining({ code: "transcription-awaiting", count: 1 }),
+        ]);
+        const savedCursor: AppleIMessageSyncCursor = JSON.parse(JSON.stringify(initial.cursor));
+        current.dispose();
+
+        // Reopen the real SQLite sidecar and serialized checkpoint, as an
+        // upgraded collector does. The assigned model and callback stay fixed.
+        current = createSource(provider, options);
+        runtimeAvailable = true;
+        vi.setSystemTime(new Date("2026-02-01T12:00:10Z"));
+        const beforeDue = await current.sync(savedCursor);
+        expect(beforeDue.documents).toHaveLength(0);
+        expect(beforeDue.issues).toEqual([
+          expect.objectContaining({ code: "transcription-awaiting", count: 1 }),
+        ]);
+        expect(transcribeAudio).toHaveBeenCalledTimes(1);
+
+        vi.setSystemTime(new Date("2026-02-01T12:00:30Z"));
+        const recovered = await current.sync(beforeDue.cursor);
+        expect(recovered.documents).toHaveLength(1);
+        expect(recovered.documents[0].externalId).toBe(externalId);
+        expect(recovered.documents[0].content).toContain("[Audio, 0:04]: recovered voice clip");
+        expect(recovered.issues).toEqual([]);
+        expect(attemptedModelKeys).toEqual([assignment.modelKey, assignment.modelKey]);
+
+        const settled = await current.sync(recovered.cursor);
+        expect(settled.documents).toHaveLength(0);
+        expect(settled.issues).toEqual([]);
+        expect(transcribeAudio).toHaveBeenCalledTimes(2);
+      } finally {
+        current.dispose();
         vi.useRealTimers();
       }
     });
@@ -2293,6 +2377,43 @@ describe("AppleIMessageSource", () => {
       expect(child.content).toBe("PDF sent by +14085550123 on 2024-03-08 at 10:00");
     });
 
+    test("bounds the real attachment file when Messages understates its byte count", async () => {
+      const filePath = join(attTmpDir, "document.rtf");
+      writeFileSync(filePath, "x".repeat(128));
+      insertMessage(testDb, 1, 1, {
+        text: "A file with stale metadata",
+        handleId: 1,
+        date: DATE_2024_03_08_10AM,
+        hasAttachments: true,
+      });
+      insertAttachment(testDb, 1, 1, {
+        filename: filePath,
+        mimeType: "application/rtf",
+        transferName: "document.rtf",
+        totalBytes: 1,
+      });
+      const extract = vi.fn(async () => ({ text: "must not read", truncated: false }));
+      const source = createSource(provider, {
+        sourceId: "apple-imessage:test@example.com",
+        providerId: "apple:test@example.com",
+        attachmentConfig: resolveAttachmentConfig({
+          extractAttachments: true,
+          attachmentMaxSizeBytes: 32,
+        }),
+        extractAttachment: extract,
+      });
+      const result = await source.sync(null);
+      expect(extract).not.toHaveBeenCalled();
+      const parent = result.documents.find((d) => d.metadata.documentType === "conversation")!;
+      expect(parent.metadata.extra?.attachments).toEqual([
+        expect.objectContaining({
+          filename: "document.rtf",
+          extracted: false,
+          reason: "too-large",
+        }),
+      ]);
+    });
+
     test("handles null mimeType", async () => {
       insertMessage(testDb, 1, 1, {
         text: "Unknown type",
@@ -3399,23 +3520,25 @@ describe("AppleIMessageSource", () => {
     ): string[] {
       const at = dateToImessageNs(new Date(Date.UTC(2024, 0, day, 10)));
       const paths: string[] = [];
-      for (let i = 0; i < count; i++) {
-        const rowId = nextRowId++;
-        const path = join(mediaDir, `FILE_${rowId}.${file.ext}`);
-        writeFileSync(path, `invented file ${rowId}`);
-        insertMessage(testDb, rowId, 3, {
-          handleId: 3,
-          date: at + i * 1e9,
-          hasAttachments: true,
-        });
-        insertAttachment(testDb, rowId, rowId, {
-          filename: path,
-          mimeType: file.mimeType,
-          transferName: `FILE_${rowId}.${file.ext}`,
-          totalBytes: 2048,
-        });
-        paths.push(path);
-      }
+      testDb.transaction(() => {
+        for (let i = 0; i < count; i++) {
+          const rowId = nextRowId++;
+          const path = join(mediaDir, `FILE_${rowId}.${file.ext}`);
+          writeFileSync(path, `invented file ${rowId}`);
+          insertMessage(testDb, rowId, 3, {
+            handleId: 3,
+            date: at + i * 1e9,
+            hasAttachments: true,
+          });
+          insertAttachment(testDb, rowId, rowId, {
+            filename: path,
+            mimeType: file.mimeType,
+            transferName: `FILE_${rowId}.${file.ext}`,
+            totalBytes: 2048,
+          });
+          paths.push(path);
+        }
+      })();
       return paths;
     }
 

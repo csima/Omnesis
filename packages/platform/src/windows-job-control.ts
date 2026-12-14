@@ -6,12 +6,17 @@ import { mkdtempSync, rmdirSync } from "node:fs";
 import { createServer, type Socket } from "node:net";
 import { constants, tmpdir } from "node:os";
 import { join } from "node:path";
+import { WINDOWS_JOB_DRAIN_MS, WINDOWS_JOB_CONTROL_IO_MS } from "./native/windows-job-source.js";
 import type { ChildProcess } from "node:child_process";
 
 const MAX_FRAME_BYTES = 512;
 const MAX_CONNECTIONS = 16;
 const CLIENT_TIMEOUT_MS = 5_000;
 const CLEANUP_TIMEOUT_MS = 1_000;
+// The native helper drains members, retires its pending cancel read, then writes
+// JOINED. Killing it on a single step's deadline can interrupt a healthy join.
+// Keep the separate post-close listener/input cleanup deadline unchanged.
+export const WINDOWS_JOB_CANCEL_TIMEOUT_MS = WINDOWS_JOB_DRAIN_MS + 2 * WINDOWS_JOB_CONTROL_IO_MS;
 
 export interface WindowsJobControlConfiguration {
   pipe: string;
@@ -53,6 +58,7 @@ export class WindowsJobControl {
   private failure: Error | undefined;
   private setupTimer: NodeJS.Timeout | undefined;
   private forceTimer: NodeJS.Timeout | undefined;
+  private forceImmediate: NodeJS.Immediate | undefined;
   private releaseInput: () => Promise<void> = () => Promise.resolve();
 
   constructor(parentBirth: string, deadlineUnixMs = Date.now() + 30_000) {
@@ -169,9 +175,15 @@ export class WindowsJobControl {
       if (error) this.fail(controlError("cancel-write-failed"));
     });
     this.forceTimer = setTimeout(() => {
-      this.failure ??= controlError("unjoined-fallback");
-      this.rawKill?.("SIGKILL");
-    }, CLEANUP_TIMEOUT_MS);
+      // A blocked check phase can leave JOINED queued in the pipe when this
+      // timer runs. A referenced immediate lets the next poll dispatch it
+      // without waiting for more I/O before declaring cancellation unconfirmed.
+      this.forceImmediate = setImmediate(() => {
+        if (this.joined) return;
+        this.failure ??= controlError("unjoined-fallback");
+        this.rawKill?.("SIGKILL");
+      });
+    }, WINDOWS_JOB_CANCEL_TIMEOUT_MS);
     this.forceTimer.unref();
     return true;
   }
@@ -224,6 +236,7 @@ export class WindowsJobControl {
         }
         this.joined = true;
         clearTimeout(this.forceTimer);
+        clearImmediate(this.forceImmediate);
         return;
       }
       bytes = Buffer.concat([bytes, chunk]);
@@ -285,6 +298,7 @@ export class WindowsJobControl {
     this.finalizing = true;
     clearTimeout(this.setupTimer);
     clearTimeout(this.forceTimer);
+    clearImmediate(this.forceImmediate);
     const deadline = Date.now() + CLEANUP_TIMEOUT_MS;
     const bounded = async (operation: Promise<void>): Promise<void> => {
       let timer: NodeJS.Timeout | undefined;

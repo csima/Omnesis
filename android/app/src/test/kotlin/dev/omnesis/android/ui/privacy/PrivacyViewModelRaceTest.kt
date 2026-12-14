@@ -30,6 +30,17 @@ import org.junit.Test
 
 class PrivacyViewModelRaceTest {
     @Test
+    fun onlyConfirmedTerminalApprovalStatusesCanAdvanceTheReviewQueue() {
+        assertTrue(privacyApprovalIsTerminal("approved"))
+        assertTrue(privacyApprovalIsTerminal("denied"))
+        assertTrue(privacyApprovalIsTerminal("expired"))
+        assertFalse(privacyApprovalIsTerminal("pending"))
+        assertFalse(privacyApprovalIsTerminal(""))
+        assertFalse(privacyApprovalIsTerminal("future-status"))
+        assertFalse(privacyApprovalIsTerminal(null))
+    }
+
+    @Test
     fun onlyNonterminalSubscriptionsCanBeRevoked() {
         assertTrue(canRevokePrivacySubscription("pending_approval"))
         assertTrue(canRevokePrivacySubscription("active"))
@@ -160,13 +171,20 @@ class PrivacyViewModelRaceTest {
         val pending = (1..PrivacyUiState.MAX_PINNED_REVIEWS + 2).map {
             pendingExchange("task-$it", "approval-$it")
         }
-        val state = PrivacyUiState(exchanges = pending + exchange("task-shared"))
+        val state = PrivacyUiState(loading = false, exchanges = pending + exchange("task-shared"))
+        val feed = auditTimelineView(
+            state,
+            DirectAuditUiState(loading = false),
+            AuditKind.ALL,
+            agent = null,
+            outcome = PrivacyFeedFilter.ALL,
+        ).feed
 
         assertEquals(PrivacyUiState.MAX_PINNED_REVIEWS, state.pendingReviews.size)
         val pinnedIds = state.pendingReviews.map { it.taskId }.toSet()
-        assertTrue(state.feed.none { it.taskId in pinnedIds })
+        assertTrue(feed.none { it is AuditTimelineEntry.Answer && it.exchange.taskId in pinnedIds })
         // The overflow stays visible in the feed rather than disappearing.
-        assertEquals(3, state.feed.size)
+        assertEquals(3, feed.size)
     }
 
     @Test

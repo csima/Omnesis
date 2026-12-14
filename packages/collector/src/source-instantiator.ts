@@ -2,9 +2,12 @@
 // Copyright (c) 2026 Adrien Conrath
 
 import {
+  sourcePermissionScopeDigest,
   createLogger,
+  sourceParamsFingerprint,
   DEFAULT_CONFIG_DIR,
   getSourceCutoffDate,
+  resolveSourceMaxAge,
   hasBrokerBinding,
   parseSourceKey,
   toErrorMessage,
@@ -17,6 +20,7 @@ import {
   resolveDeclaredPaths,
   nodePathProbe,
   mergeContractDeclarations,
+  resolveOutputRevision,
   resolveProvider,
   withVersionedState,
 } from "@omnesis/source-sdk";
@@ -602,6 +606,7 @@ async function setupSourceDefinition(
       if (!isSourceEnabled(sourceId, enabledSources)) continue;
 
       const sourceConfig = resolveSourceConfig(ctx, sourceId);
+      const factoryMaxAge = resolveSourceMaxAge(ctx.config ?? {}, String(sourceId));
       // Per-source cutoff: the most specific `sources.*` key that addresses
       // the source, then sources.default.maxAge, then dataRetention.maxAge.
       // Source instances cache this at construction time; gateway ingest
@@ -635,6 +640,7 @@ async function setupSourceDefinition(
         isTranscriptionVocabularyEnabled: ctx.isTranscriptionVocabularyEnabled,
         sourceId: String(sourceId),
         sourceType: def.id,
+        importPolicy: { maxAge: factoryMaxAge ?? null },
         gateway: ctx.gateway,
         declaresAnalytics: Array.isArray(def.analyticsSchemas),
         providerId: String(providerId),
@@ -667,6 +673,7 @@ async function setupSourceDefinition(
       if (!isDrivenByHost(def)) continue;
       const create = def.create;
       if (!create) continue;
+      const factoryParamsFingerprint = sourceParamsFingerprint(sourceConfig?.params, factoryMaxAge);
       const instance = applyStateContract(
         // Same erasure as `config` above: the factory's parameter is typed by
         // the schema this definition declares, which the collector cannot name.
@@ -705,7 +712,7 @@ async function setupSourceDefinition(
             // icon. The collector's refreshAllSourceMeta pushes this up
             // keyed by the full sourceId.
             icon: instance.icon ?? def.icon,
-            family: { name: def.name, icon: def.icon },
+            family: { name: def.name, icon: def.icon, resyncCost: def.resyncCost },
             attribution: def.attribution,
             urlPatterns: def.urlPatterns,
             urlCanonicalizer: def.urlCanonicalizer,
@@ -715,11 +722,23 @@ async function setupSourceDefinition(
             conversational: def.conversational,
             selfIdentity: def.selfIdentity,
             unitName: def.unitName,
+            containerFields: (def.documentEventProfile?.metadataFields ?? [])
+              .filter((field) => field.filter?.capability === "tree")
+              .map((field) => field.path),
             instance,
+            permissionRequirements: def.permissionRequirements,
+            permissionScopeDigest: sourcePermissionScopeDigest(
+              def.id,
+              String(accountId),
+              sourceConfig?.params,
+            ),
+            factoryParamsFingerprint,
             pushBased: def.pushBased,
+            defaultSyncInterval: def.defaultSyncInterval,
             contentRetention: def.contentRetention,
             documentTemporalProjections: def.documentTemporalProjections,
             multiDeviceMode: ctx.multiDeviceModes?.get(sourceId) ?? def.multiDevice?.mode,
+            sourceVersion: resolveOutputRevision(def.contract),
           },
         ],
       };
@@ -913,6 +932,7 @@ async function setupProviderDefinition(
           continue;
         }
 
+        const factoryMaxAge = resolveSourceMaxAge(ctx.config ?? {}, String(sourceId));
         const sourceDataCutoff = ctx.config
           ? (getSourceCutoffDate(ctx.config, sourceId) ?? undefined)
           : undefined;
@@ -947,6 +967,10 @@ async function setupProviderDefinition(
         // and a failure to build one says nothing about its siblings. Letting
         // it escape would drop every source under the provider, including ones
         // the operator never configured.
+        const factoryParamsFingerprint = sourceParamsFingerprint(
+          sourceConfig?.params,
+          factoryMaxAge,
+        );
         let instance: SourceInstance;
         try {
           instance = applyStateContract(
@@ -970,6 +994,7 @@ async function setupProviderDefinition(
                   isTranscriptionVocabularyEnabled: ctx.isTranscriptionVocabularyEnabled,
                   sourceId: String(sourceId),
                   sourceType: sourceDef.id,
+                  importPolicy: { maxAge: factoryMaxAge ?? null },
                   gateway: ctx.gateway,
                   declaresAnalytics: Array.isArray(sourceDef.analyticsSchemas),
                   providerId: String(providerId),
@@ -1005,7 +1030,11 @@ async function setupProviderDefinition(
             : undefined,
           providerId,
           icon: instance.icon ?? sourceDef.icon,
-          family: { name: sourceDef.name, icon: sourceDef.icon },
+          family: {
+            name: sourceDef.name,
+            icon: sourceDef.icon,
+            resyncCost: sourceDef.resyncCost,
+          },
           attribution: sourceDef.attribution,
           urlPatterns: sourceDef.urlPatterns,
           urlCanonicalizer: sourceDef.urlCanonicalizer,
@@ -1015,14 +1044,28 @@ async function setupProviderDefinition(
           conversational: sourceDef.conversational,
           selfIdentity: sourceDef.selfIdentity,
           unitName: sourceDef.unitName,
+          containerFields: (sourceDef.documentEventProfile?.metadataFields ?? [])
+            .filter((field) => field.filter?.capability === "tree")
+            .map((field) => field.path),
           instance,
+          permissionRequirements: sourceDef.permissionRequirements ?? def.permissionRequirements,
+          permissionScopeDigest: sourcePermissionScopeDigest(
+            sourceDef.id,
+            String(accountId),
+            sourceConfig?.params,
+          ),
+          factoryParamsFingerprint,
           pushBased: sourceDef.pushBased,
+          defaultSyncInterval: sourceDef.defaultSyncInterval,
           contentRetention: sourceDef.contentRetention,
           documentTemporalProjections: sourceDef.documentTemporalProjections,
           multiDeviceMode:
             ctx.multiDeviceModes?.get(sourceId) ??
             sourceDef.multiDevice?.mode ??
             def.multiDevice?.mode,
+          sourceVersion: resolveOutputRevision(
+            mergeContractDeclarations(def.contract, sourceDef.contract),
+          ),
         });
       }
 

@@ -15,6 +15,7 @@ import {
   deriveAttachmentStableId,
   isTransientSyncError,
 } from "@omnesis/core";
+import { decodeBoundedBase64 } from "@omnesis/source-sdk";
 import type {
   AttachmentInfo,
   AttachmentExtractionConfig,
@@ -216,8 +217,18 @@ export async function normalizeMessage(
         }
 
         try {
-          const data = Buffer.from(att.contentBytes, "base64");
-          const result = await deps.extractAttachment(new Uint8Array(data), contentType, {
+          const data = decodeBoundedBase64(att.contentBytes, deps.attachmentConfig.maxSizeBytes);
+          if (!data) {
+            attachmentInfos.push({
+              filename: att.name,
+              mimeType: contentType,
+              size: att.size,
+              extracted: false,
+              reason: "too-large",
+            });
+            continue;
+          }
+          const result = await deps.extractAttachment(data, contentType, {
             maxTextLength: deps.attachmentConfig.maxTextLength,
           });
 
@@ -320,6 +331,9 @@ export async function normalizeMessage(
       extra: {
         threadId: msg.conversationId,
         conversationId: msg.conversationId,
+        // The folder the message sits in. Moving a message gives it a new
+        // Graph id, so a move reaches the index as a deletion and a new record.
+        ...(msg.parentFolderId ? { folderId: msg.parentFolderId } : {}),
         internetMessageId: msg.internetMessageId,
         importance: msg.importance,
         isRead: msg.isRead,

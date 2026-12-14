@@ -2,7 +2,6 @@
 // Copyright (c) 2026 Adrien Conrath
 
 import { existsSync, statSync } from "node:fs";
-import { readFile } from "node:fs/promises";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
@@ -26,6 +25,7 @@ import {
   assertNever,
 } from "@omnesis/core";
 import { SourceId, ProviderId, isTransientSyncError } from "@omnesis/types";
+import { readIMessageAttachment } from "./imessage-attachment-file.js";
 import { unavailableStorePage } from "./store-unavailable.js";
 import { parseAttributedBody } from "./imessage-attributed-body.js";
 import {
@@ -48,6 +48,7 @@ import {
   mediaAttachmentNoun,
 } from "./imessage-normalizer.js";
 import { validateAppleIMessageSyncCursor } from "./imessage-types.js";
+import { listIMessageChats } from "./imessage-chat-list.js";
 import {
   DAY_SIGNATURE_NAMES_SEPARATOR,
   DAY_SIGNATURE_STATE_SEPARATOR,
@@ -68,8 +69,11 @@ import {
   MONTH_KEY,
   dayDateRange,
   dayOfMessage,
+  dayOfCutoff,
   mergeDateRanges,
   messageDateCondition,
+  messageAtOrAfterCutoff,
+  messageCutoffCondition,
   monthDateRange,
   recentDateRange,
   shiftDate,
@@ -99,7 +103,7 @@ import type {
   SyncProgress,
   SyncResult,
 } from "@omnesis/source-sdk";
-import type { DocumentInput, SyncIssue } from "@omnesis/types";
+import type { DocumentInput, FilterListItem, SyncIssue } from "@omnesis/types";
 import type { AppleProvider } from "./provider.js";
 import type {
   AppleIMessageSyncCursor,
@@ -153,15 +157,15 @@ const TAPBACK_LOOKUP_BATCH = 5000;
  * under another version is signed whole once; bump it when a signature
  * change must reach days already recorded.
  */
-const DAY_INDEX_VERSION = 1;
+const DAY_INDEX_VERSION = 2;
 /**
- * After a sync that changed what the gateway should hold, how often the ids
- * are sent again, and for how long. The gateway deletes a document a snapshot
- * left out only once several snapshots, a day apart by default, all left it
- * out, so on a Mac with nothing new the ids must keep coming for a while.
+ * How often the ids are sent after a change and while quiet. The gateway
+ * deletes a document only once several snapshots corroborate its absence,
+ * so confirmations must continue after an offline gap as well.
  */
 const RELIST_INTERVAL_MS = 60 * 60_000;
 const RELIST_WINDOW_MS = 3 * 24 * 60 * 60_000;
+const QUIET_RELIST_INTERVAL_MS = 24 * 60 * 60_000;
 /**
  * Thumbnails offered per sync pass, newest first. A first sync of a long
  * history finds thousands; the rest wait in the preview ledger, due at once,
@@ -420,7 +424,9 @@ export class AppleIMessageSource {
   private readonly tapbacksByChat = new Map<string, Map<string, RawIMessage[]>>();
   private readonly verifiedMessagesPerRun: number;
   /** See `reactionIdsByTarget`. */
-  private reactions: { db: Db; upTo: number; byTarget: Map<string, number[]> } | undefined;
+  private reactions:
+    | { db: Db; upTo: number; byTarget: Map<string, number[]>; targetByRow: Map<number, string> }
+    | undefined;
 
   constructor(
     private provider: AppleProvider,
@@ -503,13 +509,14 @@ export class AppleIMessageSource {
     // high ROWIDs). If no post-cutoff messages exist, jump to the current tail.
     let effectiveLastRowId = lastRowId;
     if (lastRowId === 0 && cutoffNs !== null) {
+      const cutoff = messageCutoffCondition(cutoffNs);
       const row = db
         .prepare(
-          `SELECT MIN(CASE WHEN date >= ? THEN ROWID END) as minRecentRowId,
-                  COALESCE(MAX(ROWID), 0) as maxRowId
-             FROM message`,
+          `SELECT MIN(CASE WHEN ${cutoff.sql} THEN m.ROWID END) as minRecentRowId,
+                  COALESCE(MAX(m.ROWID), 0) as maxRowId
+             FROM message m`,
         )
-        .get(cutoffNs) as { minRecentRowId: number | null; maxRowId: number };
+        .get(...cutoff.params) as { minRecentRowId: number | null; maxRowId: number };
       effectiveLastRowId =
         row.minRecentRowId === null ? row.maxRowId : Math.max(0, row.minRecentRowId - 1);
       if (effectiveLastRowId > 0) {
@@ -692,9 +699,10 @@ export class AppleIMessageSource {
     if (totalMessages === undefined) {
       try {
         if (cutoffNs !== null) {
+          const cutoff = messageCutoffCondition(cutoffNs);
           const countRow = db
-            .prepare("SELECT COUNT(*) as count FROM message WHERE ROWID > ? AND date >= ?")
-            .get(lastRowId, cutoffNs) as { count: number };
+            .prepare(`SELECT COUNT(*) as count FROM message m WHERE m.ROWID > ? AND ${cutoff.sql}`)
+            .get(lastRowId, ...cutoff.params) as { count: number };
           totalMessages = countRow.count;
         } else {
           const countRow = db
@@ -762,6 +770,20 @@ export class AppleIMessageSource {
         totalMessages !== undefined && totalMessages > 0 ? totalMessages : undefined,
       ),
     };
+  }
+
+  /**
+   * Every chat Messages holds, with its members, for the list a filter reads.
+   * Throws while `chat.db` cannot be opened: an empty list would read as an
+   * account that has no chats.
+   */
+  listChats(): FilterListItem[] {
+    const db = this.provider.getIMessageDb();
+    if (!db) {
+      throwOnOpenFailure(this.provider.getIMessageOpenFailure());
+      throw new Error("The Messages database is not available");
+    }
+    return listIMessageChats(db, this.id);
   }
 
   /**
@@ -937,7 +959,7 @@ export class AppleIMessageSource {
       docRow = target;
     }
 
-    if (cutoffNs !== null && docRow.date < cutoffNs) return null;
+    if (cutoffNs !== null && !messageAtOrAfterCutoff(docRow.date, cutoffNs)) return null;
 
     const date = formatDateKey(imessageDateToDate(docRow.date));
     const key = `${docRow.chatIdentifier}:${date}`;
@@ -1046,7 +1068,11 @@ export class AppleIMessageSource {
       dayDateRange(date),
       "ORDER BY m.ROWID ASC",
       chatIdentifier,
-    ).filter((row) => isRenderableMessageRow(row) && (cutoffNs === null || row.date >= cutoffNs));
+    ).filter(
+      (row) =>
+        isRenderableMessageRow(row) &&
+        (cutoffNs === null || messageAtOrAfterCutoff(row.date, cutoffNs)),
+    );
     return {
       rows,
       attMap: this.fetchAttachmentsForMessages(
@@ -1173,15 +1199,28 @@ export class AppleIMessageSource {
     const rosterCache = new Map<string, string[]>();
     if (scope === "all") {
       const maxRowId = getMaxMessageRowId(db);
-      for (let from = 0; from < maxRowId; from += FULL_PASS_ROWS_PER_STEP) {
+      const batchEnd = db.prepare(`
+        SELECT MAX(ROWID) AS rowId FROM (
+          SELECT ROWID FROM message WHERE ROWID > ? AND ROWID <= ?
+          ORDER BY ROWID LIMIT ?
+        )
+      `);
+      // Pruning and restores can leave large ROWID gaps. Step over actual
+      // messages, keeping every chat link of the boundary message together.
+      for (let from = 0; from < maxRowId;) {
         await nextTurn();
+        const end = batchEnd.get(from, maxRowId, FULL_PASS_ROWS_PER_STEP) as {
+          rowId: number | null;
+        };
+        if (end.rowId === null) break;
         const rows = this.fetchMessageRows(
           db,
           `WHERE c.chat_identifier IS NOT NULL AND m.ROWID > ? AND m.ROWID <= ?
            ORDER BY c.chat_identifier ASC, m.date ASC, m.ROWID ASC`,
-          [from, from + FULL_PASS_ROWS_PER_STEP],
+          [from, end.rowId],
         );
         this.addDayMaterial(db, material, rows, cutoffNs, rosterCache);
+        from = end.rowId;
       }
     } else {
       for (const range of mergeDateRanges(scope.dates)) {
@@ -1218,8 +1257,23 @@ export class AppleIMessageSource {
     cutoffNs: number | null,
     rosterCache: Map<string, string[]>,
   ): void {
+    // Verification can encounter a reaction whose target was rewritten below
+    // the watermark. Keep the index current so its destination day finds it.
+    const reactions = this.reactions?.db === db ? this.reactions : undefined;
+    if (reactions) {
+      for (const row of rows) {
+        this.rememberReaction(
+          reactions,
+          row.rowId,
+          row.associatedMessageGuid,
+          row.associatedMessageType,
+        );
+      }
+    }
     const renderable = rows.filter(
-      (row) => isRenderableMessageRow(row) && (cutoffNs === null || row.date >= cutoffNs),
+      (row) =>
+        isRenderableMessageRow(row) &&
+        (cutoffNs === null || messageAtOrAfterCutoff(row.date, cutoffNs)),
     );
     for (const row of renderable) {
       const key = dayKeyForRow(row);
@@ -1295,7 +1349,7 @@ export class AppleIMessageSource {
     const newest = messageHighWater(db);
     let reactions = this.reactions;
     if (!reactions || reactions.db !== db || reactions.upTo > newest) {
-      reactions = this.reactions = { db, upTo: 0, byTarget: new Map() };
+      reactions = this.reactions = { db, upTo: 0, byTarget: new Map(), targetByRow: new Map() };
     }
     if (reactions.upTo < newest) {
       const rows = db
@@ -1306,13 +1360,35 @@ export class AppleIMessageSource {
         .raw()
         .all(reactions.upTo, newest) as Array<[number, string, number]>;
       for (const [rowId, guid, type] of rows) {
-        if (!isTapback(type) && !isTapbackRemoval(type)) continue;
-        const target = normalizeAssociatedMessageGuid(guid);
-        if (target) pushTo(reactions.byTarget, target, rowId);
+        this.rememberReaction(reactions, rowId, guid, type);
       }
       reactions.upTo = newest;
     }
     return reactions.byTarget;
+  }
+
+  /** Keep one reaction row under its current target, including in-place rewrites. */
+  private rememberReaction(
+    reactions: NonNullable<AppleIMessageSource["reactions"]>,
+    rowId: number,
+    guid: string | null,
+    type: number,
+  ): void {
+    const target =
+      isTapback(type) || isTapbackRemoval(type) ? normalizeAssociatedMessageGuid(guid) : null;
+    const previous = reactions.targetByRow.get(rowId);
+    if (previous === (target ?? undefined)) return;
+    if (previous !== undefined) {
+      const ids = reactions.byTarget.get(previous)!;
+      const at = ids.indexOf(rowId);
+      if (at >= 0) ids.splice(at, 1);
+      if (ids.length === 0) reactions.byTarget.delete(previous);
+      reactions.targetByRow.delete(rowId);
+    }
+    if (target !== null) {
+      pushTo(reactions.byTarget, target, rowId);
+      reactions.targetByRow.set(rowId, target);
+    }
   }
 
   /**
@@ -1355,6 +1431,7 @@ export class AppleIMessageSource {
   ): Map<string, IMessageAttachmentEntry[]> {
     const byDay = new Map<string, IMessageAttachmentEntry[]>();
     if (!this.attachmentConfig.enabled) return byDay;
+    const cutoff = cutoffNs === null ? undefined : messageCutoffCondition(cutoffNs);
     const rows = db
       .prepare(
         `SELECT m.date AS date, c.chat_identifier AS chatIdentifier,
@@ -1369,10 +1446,10 @@ export class AppleIMessageSource {
           WHERE c.chat_identifier IS NOT NULL
             AND NOT (COALESCE(m.associated_message_type, 0) BETWEEN 2000 AND 2006
               OR COALESCE(m.associated_message_type, 0) BETWEEN 3000 AND 3006)
-            ${cutoffNs === null ? "" : "AND m.date >= ?"}
+            ${cutoff === undefined ? "" : `AND ${cutoff.sql}`}
           ORDER BY c.chat_identifier ASC, m.date ASC, m.ROWID ASC, a.ROWID ASC`,
       )
-      .all(...(cutoffNs === null ? [] : [cutoffNs])) as Array<
+      .all(...(cutoff?.params ?? [])) as Array<
       IMessageAttachmentRow & { date: number; chatIdentifier: string }
     >;
     // Each attachment once per day, with the first message that carries it,
@@ -1495,10 +1572,10 @@ export class AppleIMessageSource {
     // A moved cutoff changes the days between the old and the new one.
     const dates: DateRange[] = [recentDateRange(RECENT_DAYS)];
     if (cutoffNs !== null && coverage.cutoff !== null && coverage.cutoff !== cutoffNs) {
-      const [from, to] = [coverage.cutoff, cutoffNs].sort((a, b) => a - b).map(dayOfMessage);
+      const [from, to] = [coverage.cutoff, cutoffNs].sort((a, b) => a - b).map(dayOfCutoff);
       dates.push({ from: from!, to: shiftDate(to!, 1) });
     }
-    const firstMonth = cutoffNs === null ? "" : dayOfMessage(cutoffNs).slice(0, 7);
+    const firstMonth = cutoffNs === null ? "" : dayOfCutoff(cutoffNs).slice(0, 7);
     const walked = Object.fromEntries(
       Object.entries(months).filter(([month]) => MONTH_KEY.test(month) && month >= firstMonth),
     );
@@ -1546,7 +1623,9 @@ export class AppleIMessageSource {
    *
    * The gateway deletes a document only once several snapshots, some time
    * apart, have left it out, so after a run that changed anything the ids go
-   * again every `RELIST_INTERVAL_MS` until `RELIST_WINDOW_MS` has passed.
+   * again every `RELIST_INTERVAL_MS` until `RELIST_WINDOW_MS` has passed,
+   * then every `QUIET_RELIST_INTERVAL_MS`. A collector offline during the
+   * initial burst must still corroborate omissions when it comes back.
    *
    * With `mediaBackfill`, the run also takes a share of the media backfill
    * from where its `progress` left off and returns where it got to; without
@@ -1602,25 +1681,41 @@ export class AppleIMessageSource {
       coverage === undefined ||
       coverage.context !== context ||
       coverage.unsent === true ||
+      (coverage.cutoff !== null && cutoffNs === null) ||
       rendered > 0 ||
       rebuilt.rendered.length > 0 ||
       vanished.length > 0;
     const changedAt = changed ? now : coverage?.changedAt;
+    const relistInterval =
+      changedAt !== undefined && now - changedAt <= RELIST_WINDOW_MS
+        ? RELIST_INTERVAL_MS
+        : QUIET_RELIST_INTERVAL_MS;
+    const previouslyListedAt = coverage?.listedAt;
     const relist =
       changed ||
-      (changedAt !== undefined &&
-        now - changedAt <= RELIST_WINDOW_MS &&
-        now - (coverage?.listedAt ?? 0) >= RELIST_INTERVAL_MS);
+      previouslyListedAt === undefined ||
+      now < previouslyListedAt ||
+      now - previouslyListedAt >= relistInterval;
     let inventory: Map<string, IMessageAttachmentEntry[]> | undefined;
     const readInventory = () => (inventory ??= this.attachmentInventory(db, cutoffNs));
 
     let presentExternalIds: string[] | undefined;
-    if (relist) {
+    // A content cutoff makes this inventory incomplete for older indexed history.
+    // Older gateways cannot distinguish that omission from deletion, so withhold
+    // absence evidence for limited imports while continuing ordinary live sync.
+    if (relist && cutoffNs === null) {
       // Every day known, pending ones included: they are current documents.
       const days = new Set(index.keys());
       const ids = [...days];
+      await nextTurn();
+      let expanded = 0;
       for (const [key, entries] of readInventory()) {
+        if (expanded >= PAGE_SIZE) {
+          await nextTurn();
+          expanded = 0;
+        }
         if (days.has(key)) ids.push(...enumerateAttachmentExternalIdsForDay(key, entries));
+        expanded += entries.length;
       }
       presentExternalIds = ids.sort();
     }
@@ -1969,7 +2064,13 @@ export class AppleIMessageSource {
 
         att.transcription = "awaiting";
         try {
-          const data = new Uint8Array(await readFile(filePath));
+          const data = await readIMessageAttachment(filePath, MAX_TRANSCRIBE_AUDIO_BYTES);
+          if (data === null) {
+            cache.recordRejected(cacheKey, dayKey, att.totalBytes, mtimeMs, AUDIO_TOO_LARGE);
+            att.transcription = "audio-too-large";
+            stillRejected.push(cacheKey);
+            continue;
+          }
           const result = await this.transcribeAudio(data, mimeType, {
             context: {
               purpose: "source-audio",
@@ -2371,6 +2472,9 @@ export class AppleIMessageSource {
       log.debug(`Attachment file not found: ${filePath}`);
       return { kind: "read-failed", reason: "download-failed" };
     }
+    if (file.size > this.attachmentConfig.maxSizeBytes) {
+      return { kind: "nothing-to-read", reason: "too-large" };
+    }
 
     const maxTextLength = this.attachmentConfig.maxTextLength;
     const guid = att.guid;
@@ -2386,7 +2490,8 @@ export class AppleIMessageSource {
 
     let result: ExtractionResult | null;
     try {
-      const data = new Uint8Array(await readFile(filePath));
+      const data = await readIMessageAttachment(filePath, this.attachmentConfig.maxSizeBytes);
+      if (data === null) return { kind: "nothing-to-read", reason: "too-large" };
       result = await extract(data, mimeType, { maxTextLength, reportUnconfigured: true });
     } catch (err) {
       // Transient extraction-backend blip → fail the page so it retries,
@@ -2546,14 +2651,10 @@ function messageHighWater(db: Db): number {
 }
 
 function getMaxMessageRowId(db: Db): number {
-  try {
-    const row = db.prepare("SELECT COALESCE(MAX(ROWID), 0) as maxRowId FROM message").get() as {
-      maxRowId: number;
-    };
-    return row.maxRowId;
-  } catch {
-    return 0;
-  }
+  const row = db.prepare("SELECT COALESCE(MAX(ROWID), 0) as maxRowId FROM message").get() as {
+    maxRowId: number;
+  };
+  return row.maxRowId;
 }
 
 function normalizeAssociatedMessageGuid(guid: string | null): string | null {

@@ -440,35 +440,38 @@ describe("POST /admin/models/activate", () => {
     });
   });
 
-  test("targets watch-judge without overwriting the background agent assignment", async () => {
-    const seeded = await configStore.patch({
-      inference: { assignments: { "background-agent": "codex/gpt-5.6-luna" } },
-    });
-    if (!seeded.ok) throw new Error("test config should be valid");
+  test.each(["watch-compiler", "watch-judge"])(
+    "targets %s without overwriting the background agent assignment",
+    async (capability) => {
+      const seeded = await configStore.patch({
+        inference: { assignments: { "background-agent": "codex/gpt-5.6-luna" } },
+      });
+      if (!seeded.ok) throw new Error("test config should be valid");
 
-    const res = await app.request("/admin/models/activate", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        id: "anthropic/claude-sonnet-4-6",
+      const res = await app.request("/admin/models/activate", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          id: "anthropic/claude-sonnet-4-6",
+          role: "agent",
+          capability,
+        }),
+      });
+
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({
         role: "agent",
-        capability: "watch-judge",
-      }),
-    });
-
-    expect(res.status).toBe(200);
-    expect(await res.json()).toMatchObject({
-      role: "agent",
-      capability: "watch-judge",
-      activeId: "anthropic/claude-sonnet-4-6",
-    });
-    expect(configStore.get().inference?.assignments?.["background-agent"]).toBe(
-      "codex/gpt-5.6-luna",
-    );
-    expect(configStore.get().inference?.assignments?.["watch-judge"]).toBe(
-      "anthropic/claude-sonnet-4-6",
-    );
-  });
+        capability,
+        activeId: "anthropic/claude-sonnet-4-6",
+      });
+      expect(configStore.get().inference?.assignments?.["background-agent"]).toBe(
+        "codex/gpt-5.6-luna",
+      );
+      expect(
+        configStore.get().inference?.assignments?.[capability as "watch-compiler" | "watch-judge"],
+      ).toBe("anthropic/claude-sonnet-4-6");
+    },
+  );
 
   test("keeps the legacy role-only request targeting Agent", async () => {
     const res = await app.request("/admin/models/activate", {
@@ -700,6 +703,14 @@ describe("GET /admin/models/recent/:capability", () => {
                 history: history.snapshot(),
                 resolveValue,
               }),
+            getLocalModelSetup: () => ({
+              transcriber: {
+                state: "downloading" as const,
+                modelId: "whisper-small",
+                name: "Whisper small",
+                sizeBytes: 488_000_000,
+              },
+            }),
           }
         : {}),
     });
@@ -761,18 +772,27 @@ describe("GET /admin/models/recent/:capability", () => {
     });
   });
 
+  test("serves the automatic private-model setup in the models overview", async () => {
+    const res = await app.request("/admin/models");
+    expect(await res.json()).toMatchObject({
+      localSetup: { transcriber: { state: "downloading", modelId: "whisper-small" } },
+    });
+  });
+
   test("rejects an unknown capability", async () => {
     const res = await app.request("/admin/models/recent/nonsense");
     expect(res.status).toBe(400);
   });
 
-  test("answers empty entries when the history store is not wired", async () => {
+  test("answers no recent entries and no local setup when neither is wired", async () => {
     configStore.stop();
     rmSync(dir, { recursive: true, force: true });
     await buildApp(false);
     const res = await app.request("/admin/models/recent/agent");
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ capability: "agent", entries: [] });
+    const overview = await app.request("/admin/models");
+    expect(await overview.json()).toMatchObject({ localSetup: {} });
   });
 });
 

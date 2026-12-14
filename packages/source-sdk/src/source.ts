@@ -3,6 +3,7 @@
 
 import type { DocumentInput, SyncIssue } from "@omnesis/types";
 import type { SnapshotClaim } from "./snapshot.js";
+import type { MembershipInventoryPage } from "./membership-inventory.js";
 import type { EdgeDeclaration } from "@omnesis/core";
 
 /**
@@ -130,6 +131,11 @@ export interface SyncResult<TCursor extends SyncCursor = SyncCursor> {
   /** Documents to upsert */
   documents: DocumentInput[];
 
+  /** Bounded page of a negotiated, staged whole-source membership inventory. */
+  inventoryPage?: MembershipInventoryPage;
+  /** Immutable factory parameter binding stamped by the collector for snapshots and explicit deletions. */
+  snapshotParamsFingerprint?: string;
+
   /** External IDs of documents that were deleted in the source */
   deletedExternalIds: string[];
 
@@ -167,6 +173,13 @@ export interface SyncResult<TCursor extends SyncCursor = SyncCursor> {
    *   explicit tombstone path AND a snapshot path.
    */
   presentExternalIds?: string[];
+  /**
+   * Certifies that `presentExternalIds` enumerates membership across all history,
+   * before content/import-window filtering. Set only on a completed inventory;
+   * omitted preserves conservative import-window protection. Partition claims
+   * carry their own certification instead of setting this whole-source field.
+   */
+  membershipCoverage?: "all-history";
 
   /**
    * The same assertion, made partition by partition.
@@ -231,8 +244,23 @@ export interface SyncResult<TCursor extends SyncCursor = SyncCursor> {
   /** Whether there are more pages to fetch in this sync cycle */
   hasMore: boolean;
 
+  /**
+   * Whether the source has now read everything it holds for this account. Only
+   * read on the last page of a cycle (`hasMore: false`).
+   *
+   * Left unset, the last page of a cycle that started with no cursor counts
+   * as the whole account, which is right for a source that reads everything in
+   * one cycle. A source that imports its history in stages says `false` on the
+   * last page of a cycle that leaves older history for later, and `true` on
+   * the last page of the cycle that finishes it.
+   */
+  fullReadComplete?: boolean;
+
   /** Optional progress info for UI display */
   progress?: SyncProgress;
+
+  /** An actual file/directory read observed EPERM/EACCES; never a generic gap or corrupt input. */
+  permissionDenied?: true;
 
   /**
    * Problems this page survived.
@@ -377,11 +405,16 @@ export function syncPage<TCursor extends SyncCursor>(
   cursor: TCursor,
   opts?: {
     hasMore?: boolean;
+    inventoryPage?: MembershipInventoryPage;
     deletedExternalIds?: string[];
     presentExternalIds?: string[];
+    /** Complete membership inventory, including items outside the content import window. */
+    membershipCoverage?: "all-history";
     /** See `SyncResult.presentClaims`. Mutually exclusive with the above. */
     presentClaims?: SnapshotClaim[];
     progress?: SyncProgress;
+    /** Actual read access refusal; see SyncResult.permissionDenied. */
+    permissionDenied?: true;
     /** Omit when this page did not evaluate source health; [] reports recovery. */
     issues?: SyncIssue[];
     /** Coverage claim for the completed sync (only valid when `hasMore` is false). */
@@ -394,12 +427,15 @@ export function syncPage<TCursor extends SyncCursor>(
     documents,
     cursor,
     deletedExternalIds: opts?.deletedExternalIds ?? [],
+    inventoryPage: opts?.inventoryPage,
     presentExternalIds: opts?.presentExternalIds,
+    membershipCoverage: opts?.membershipCoverage,
     presentClaims: opts?.presentClaims,
     edges: opts?.edges,
     hasMore: opts?.hasMore ?? false,
     progress: opts?.progress,
     issues: opts?.issues,
+    permissionDenied: opts?.permissionDenied,
     watermark: opts?.watermark,
   };
 }

@@ -498,7 +498,7 @@ function validateCandidate(document: unknown, context: CompilerContext): Validat
         severity: "error",
         path: `/watch/nodes/${index}/mode`,
         message:
-          "Investigation tools are not executed by this runtime. Use source.document_event judge.evidence body for document content, or refuse unsupported conditions.",
+          "Investigation tools are not executed by this runtime. Use a source.document_event judge for document content, or refuse unsupported conditions.",
         details: { nodeId: node.id },
       });
     }

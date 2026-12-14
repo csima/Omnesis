@@ -34,6 +34,7 @@ class RecordingEntryPointsTest {
             outbox = InMemoryRecordingOutbox(),
             files = RecordingFiles(context.cacheDir.resolve("rec")),
             onWorkQueued = {},
+            ownerKey = { "test-owner" },
             speechCheck = { ChunkSpeech(SpeechVerdict.Speech, speechAtEnd = false) },
         )
         return RecordingEntryPoints(context, availability, controller)
@@ -84,6 +85,16 @@ class RecordingEntryPointsTest {
 
         assertEquals(PackageManager.COMPONENT_ENABLED_STATE_DISABLED, tileState())
         assertEquals(emptyList<String>(), shortcutIds())
+    }
+
+    @Test
+    fun an_edition_without_recording_removes_old_shortcuts_without_touching_the_tile() {
+        val points = entryPointsFor()
+        points.apply(entryPoints(Availability.AVAILABLE, recording = false))
+        val previousTile = tileState()
+        points.removeShortcuts()
+        assertEquals(emptyList<String>(), shortcutIds())
+        assertEquals(previousTile, tileState())
     }
 
     @Test

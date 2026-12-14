@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Adrien Conrath
 
 import { vi } from "vitest";
-import { GmailSource } from "../gmail.js";
+import { GmailSource, type GmailSyncCursor } from "../gmail.js";
 import { GoogleCalendarSource } from "../calendar.js";
 import { GoogleDriveSource } from "../drive.js";
 import { QuotaPacer } from "../quota-pacer.js";
@@ -126,6 +126,12 @@ export function createGmailSource(
     /** Paces the source's requests; unpaced unless a test is about pacing. */
     quota?: QuotaPacer;
     indexDrafts?: boolean;
+    now?: () => number;
+    checkExistingExternalIds?: (ids: readonly string[]) => Promise<readonly string[]>;
+    importPolicy?: import("@omnesis/source-sdk").SourceHost["importPolicy"];
+    checkExistingDocumentVersions?: import("@omnesis/source-sdk").SourceHost["checkExistingDocumentVersions"];
+    draftIdentityPath?: string;
+    configDir?: string;
   },
 ): GmailSource {
   const accountId = opts?.accountId ?? "test@example.com";
@@ -135,6 +141,12 @@ export function createGmailSource(
     extractAttachment: opts?.extractAttachment,
     quota: opts?.quota ?? QuotaPacer.unlimited(),
     indexDrafts: opts?.indexDrafts,
+    now: opts?.now,
+    checkExistingExternalIds: opts?.checkExistingExternalIds,
+    importPolicy: opts?.importPolicy,
+    checkExistingDocumentVersions: opts?.checkExistingDocumentVersions,
+    draftIdentityPath: opts?.draftIdentityPath,
+    configDir: opts?.configDir,
   });
   Object.defineProperty(source, "gmail", {
     value: mockGmail,
@@ -142,6 +154,21 @@ export function createGmailSource(
     configurable: true,
   });
   return source;
+}
+
+/** Advance empty live polls before testing a historical listing page. */
+export async function syncGmailBackfill(source: GmailSource, cursor: GmailSyncCursor | null) {
+  for (let page = 0; page < 10; page++) {
+    const next =
+      cursor?.bootstrapLive?.next ?? (cursor?.bootstrapHistoryId ? "history" : "backfill");
+    if (cursor?.phase !== "bootstrap" || next === "backfill") return source.sync(cursor);
+    const result = await source.sync(cursor);
+    if (result.documents.length || result.deletedExternalIds.length) {
+      throw new Error("Historical-page test unexpectedly skipped live changes");
+    }
+    cursor = result.cursor as GmailSyncCursor;
+  }
+  throw new Error("Historical listing did not get its turn");
 }
 
 // ── Calendar ───────────────────────────────────────────────────────

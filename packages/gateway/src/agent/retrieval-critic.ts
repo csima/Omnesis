@@ -51,6 +51,7 @@ export const REVIEWED_TOOLS: ReadonlySet<string> = new Set([
   "count_messages",
   "lookup_people",
   "search_loops",
+  "browse_source",
 ]);
 
 export interface RetrievalCriticLimits {
@@ -166,7 +167,7 @@ export function buildCriticPrompt(
   const earlier = rejections.length
     ? `\n\nYou rejected this retrieval earlier in the turn:\n${rejections.map((r) => `- after retrieval ${r.judged}: ${clip(r.note, MAX_NOTE_CHARS)}`).join("\n")}\nPass now only if the retrieval since then supplies what you said was missing, or shows that it cannot be supplied — for example an error, or tables that do not hold the data. A retrieval that returned nothing, or one that does not attempt what you asked for, shows neither.`
     : "";
-  return `You judge an assistant's retrieval before it answers the user. The assistant answers from the user's own corpus — email, chat and messaging workspaces, files, calendar and more — with these tools: search_many and search_documents (relevance search: a few best-matching documents per query, not everything that matches), temporal_query (everything dated within a window), run_sql (exact counts and aggregates over the sources' tables), count_messages (message counts per person), fetch_many (reading documents).
+  return `You judge an assistant's retrieval before it answers the user. The assistant answers from the user's own corpus — email, chat and messaging workspaces, files, calendar and more — with these tools: search_many and search_documents (relevance search: a few best-matching documents per query, not everything that matches), temporal_query (everything dated within a window), run_sql (exact counts and aggregates over the sources' tables), count_messages (message counts per person), browse_source (the documents a source keeps in a folder or other container, a page at a time), fetch_many (reading documents).
 
 The user's request:
 <request>

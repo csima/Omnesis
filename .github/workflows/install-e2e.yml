@@ -3,7 +3,7 @@ name: Install e2e
 # dispatch of every lane by "lanes: all" in this name.
 run-name: "Install e2e (${{ github.event_name }}${{ github.event_name == 'workflow_dispatch' && format(', lanes: {0}', inputs.lanes) || '' }})"
 
-# Installs, updates and rolls back Omnesis on real GitHub-hosted machines,
+# Installs, updates and recovers Omnesis on real GitHub-hosted machines,
 # under each OS's real service supervisor. See docs/install-e2e.md.
 #
 # Single-host, uninstall and lockfile-upgrade lanes run on pull requests
@@ -101,7 +101,9 @@ jobs:
       # gateway's main thread for seconds at a time.
       - name: Turn off Spotlight indexing
         if: runner.os == 'macOS'
-        run: sudo mdutil -a -i off
+        # Indexing off is only a speed-up: a volume macOS is still bringing up
+        # (kMDConfigSearchLevelTransitioning) must not fail the job.
+        run: sudo mdutil -a -i off || echo "::warning::Spotlight indexing could not be turned off on every volume"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
@@ -109,13 +111,13 @@ jobs:
       - name: Keep this job off production Omnesis services
         id: production-network
         run: $GITHUB_WORKSPACE/scripts/ci/production-network.sh isolate
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 24
       - name: Sample host resources
         continue-on-error: true
         run: E2E_WORK="$RUNNER_TEMP/install-e2e" scripts/install-e2e/host-sampler.sh start
-      - name: Install vN, update to vN+1, roll back a broken vN+2
+      - name: Install vN, update to vN+1, hold broken vN+2 and repair forward
         run: E2E_WORK="$RUNNER_TEMP/install-e2e" scripts/install-e2e/single-host.sh
       - name: Diagnostics (redacted)
         if: failure() || cancelled()
@@ -141,7 +143,9 @@ jobs:
       contents: read
     steps:
       - name: Turn off Spotlight indexing
-        run: sudo mdutil -a -i off
+        # Indexing off is only a speed-up: a volume macOS is still bringing up
+        # (kMDConfigSearchLevelTransitioning) must not fail the job.
+        run: sudo mdutil -a -i off || echo "::warning::Spotlight indexing could not be turned off on every volume"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
@@ -149,7 +153,7 @@ jobs:
       - name: Keep this job off production Omnesis services
         id: production-network
         run: $GITHUB_WORKSPACE/scripts/ci/production-network.sh isolate
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 24
       - name: Refuse without npm, update once it is linked, recover an unfinished update
@@ -182,12 +186,12 @@ jobs:
           test "$(git rev-parse HEAD)" = "$TARGET_SHA"
           test "$(uname -m)" = x86_64
           test "$(sw_vers -productVersion | cut -d. -f1)" = 15
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24.19.0
       - name: Compare native builds on Node 24.19.0
         run: python3 scripts/install-e2e/macos-vector-compat.py --work "$RUNNER_TEMP/vector-compat"
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: always()
         with:
           node-version: 24.22.1
@@ -239,7 +243,9 @@ jobs:
       # gateway's main thread for seconds at a time.
       - name: Turn off Spotlight indexing
         if: runner.os == 'macOS'
-        run: sudo mdutil -a -i off
+        # Indexing off is only a speed-up: a volume macOS is still bringing up
+        # (kMDConfigSearchLevelTransitioning) must not fail the job.
+        run: sudo mdutil -a -i off || echo "::warning::Spotlight indexing could not be turned off on every volume"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
@@ -247,7 +253,7 @@ jobs:
       - name: Keep this job off production Omnesis services
         id: production-network
         run: $GITHUB_WORKSPACE/scripts/ci/production-network.sh isolate
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 24
       - name: Sample host resources
@@ -289,7 +295,7 @@ jobs:
       - name: Keep this job off production Omnesis services
         id: production-network
         run: $GITHUB_WORKSPACE/scripts/ci/production-network.sh isolate
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 24
       - name: Install the newest release, then the candidate over it
@@ -316,7 +322,7 @@ jobs:
       - name: Keep this job off production Omnesis services
         id: production-network
         run: $GITHUB_WORKSPACE/scripts/ci/production-network.sh isolate
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 24
       - name: Sample host resources
@@ -361,7 +367,7 @@ jobs:
       - name: Keep this job off production Omnesis services
         id: production-network
         run: $GITHUB_WORKSPACE/scripts/ci/production-network.sh isolate
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 24
       # Pinned release binaries instead of Homebrew, which compiles them from
@@ -451,7 +457,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 24
       # T1 installs the candidate as the newest release. T2 installs the newest
@@ -500,7 +506,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 24
       - name: Wait for every tailnet collector to get a runner
@@ -547,7 +553,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 24
       # Hosted macOS runners can be queued for hours while Linux ones start
@@ -644,7 +650,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 24
       # Hosted macOS runners can be queued for hours while Linux ones start

@@ -209,6 +209,22 @@ describe("withRetrievalCritic", () => {
     expect(model.prompts).toHaveLength(0);
   });
 
+  it("keeps a folder listing for the judge", async () => {
+    const model = reviewer(REVISE);
+    const turn = new RetrievalCriticTurn("What is in the Q4 budget folder?");
+    const listing: ToolResult = {
+      kind: "structured",
+      resultType: "source.browse",
+      data: { documents: [{ documentId: "d1" }], nextAfter: "p2" },
+    };
+    const browse = critic(tool("browse_source", listing), model, turn);
+    expect(await browse.invoke({ sourceId: "drive:a1", containerId: "f1" }, ctx)).toBe(listing);
+    expect(turn.retrievals).toHaveLength(1);
+    expect(turn.retrievals[0]).toContain("browse_source(");
+    expect(turn.retrievals[0]).toContain("source.browse");
+    expect(buildCriticPrompt(turn.request, turn.retrievals)).toContain("browse_source (");
+  });
+
   it("judges the whole retrieval when the answer cites, and refuses with the note", async () => {
     const model = reviewer(REVISE);
     const turn = new RetrievalCriticTurn("Top discussion on Slack today");

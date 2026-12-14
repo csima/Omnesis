@@ -30,26 +30,17 @@ function document(nodes: unknown[]) {
   };
 }
 
-describe("explicit body evidence authoring", () => {
-  it.each([undefined, "portable", "body"])(
-    "accepts evidence mode %s without rewriting the default",
-    async (evidence) => {
-      const raw = document([
-        { ...source, judge: { ...source.judge, ...(evidence ? { evidence } : {}) } },
-      ]);
-      const parsed = watchDslSchema.parse(raw).watch.nodes[0]!;
-      expect(parsed.type).toBe("source.document_event");
-      if (parsed.type === "source.document_event") expect(parsed.judge?.evidence).toBe(evidence);
-      const model = new ScriptedModel([JSON.stringify({ decision: "compile", watch: raw.watch })]);
-      const result = await compile("Tell me when the build needs repair", context, model, {
-        skipBacktest: true,
-        maxRepairs: 0,
-      });
-      expect(result.status).toBe("compiled");
+describe("the judge contract at authoring time", () => {
+  it.each(["portable", "body"])(
+    "accepts a stored judge.evidence of %s and gives it no meaning",
+    (evidence) => {
+      const raw = document([{ ...source, judge: { ...source.judge, evidence } }]);
+      expect(watchDslSchema.safeParse(raw).success).toBe(true);
+      expect(validateWatch(raw, ontology).valid).toBe(true);
     },
   );
 
-  it("rejects an unknown body evidence contract", () => {
+  it("rejects a judge.evidence value no build ever wrote", () => {
     expect(
       watchDslSchema.safeParse(
         document([{ ...source, judge: { ...source.judge, evidence: "all" } }]),

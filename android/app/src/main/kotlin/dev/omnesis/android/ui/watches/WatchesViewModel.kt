@@ -8,13 +8,24 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dev.omnesis.android.session.SessionManager
+import dev.omnesis.android.session.StepUpBrowser
+import dev.omnesis.android.transport.dto.PrivacyWatchTaskDestination
+import dev.omnesis.android.ui.privacy.WatchTaskActionsUi
+import dev.omnesis.android.ui.privacy.WatchTaskAnswer
+import dev.omnesis.android.ui.privacy.WatchTaskChoice
+import dev.omnesis.android.ui.privacy.choiceFor
+import dev.omnesis.android.ui.privacy.watchTaskFailure
+import dev.omnesis.android.transport.dto.PrivacySubscriptionApprovalSummary
 import dev.omnesis.android.transport.dto.PrivacySubscriptionFiring
+import dev.omnesis.android.transport.dto.WatchAgentRequestDto
 import dev.omnesis.android.transport.dto.WatchDisclosureDto
 import dev.omnesis.android.transport.dto.WatchFiringDto
+import dev.omnesis.android.ui.privacy.PrivacySubscriptionResolutionBus
 import dev.omnesis.android.ui.privacy.PrivacySubscriptionRevokeOutcome
 import dev.omnesis.android.ui.privacy.revokeSubscriptionAndReconcile
 import dev.omnesis.android.transport.dto.WatchRecordDto
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
@@ -23,30 +34,78 @@ import javax.inject.Inject
 data class WatchesUiState(
     val loading: Boolean = true,
     val watches: List<WatchRecordDto> = emptyList(),
+    /** Watch requests waiting for the owner; empty where the gateway does not list them. */
+    val pendingApprovals: List<PrivacySubscriptionApprovalSummary> = emptyList(),
+    /** Connected apps' requests not yet a watch; empty where the gateway does not list them. */
+    val requests: List<WatchAgentRequestDto> = emptyList(),
     val error: Throwable? = null,
-)
+) {
+    internal val sections: WatchListSections
+        get() = watchListSections(watches, pendingApprovals, requests)
+}
 
 @HiltViewModel
 class WatchesViewModel @Inject constructor(
     private val session: SessionManager,
+    watchSignals: WatchSignalBus,
+    subscriptionResolutions: PrivacySubscriptionResolutionBus,
 ) : ViewModel() {
     private val _state = MutableStateFlow(WatchesUiState())
     val state = _state.asStateFlow()
+    private var generation = 0L
 
     init {
         reload()
+        // A request arriving or decided anywhere, or a compile ending, moves the list at once.
+        viewModelScope.launch { watchSignals.changed.collect { refresh() } }
+        viewModelScope.launch { subscriptionResolutions.changed.collect { refresh() } }
     }
 
-    fun reload() {
+    /**
+     * While the list is on screen, reads it again every few seconds as long as a request is
+     * compiling, so its row turns into the watch or its approval without waiting for a signal.
+     */
+    suspend fun pollWhileCompiling() {
+        while (true) {
+            delay(COMPILING_POLL_MS)
+            if (_state.value.sections.compiling.isNotEmpty()) refresh()
+        }
+    }
+
+    /** Read again with the spinner: the first read, and a retry after a failure. */
+    fun reload() = read(showSpinner = true)
+
+    /** Read again behind what is on screen, which stays until the answer replaces it. */
+    fun refresh() = read(showSpinner = _state.value.loading || _state.value.error != null)
+
+    private fun read(showSpinner: Boolean) {
+        val read = ++generation
+        if (showSpinner) _state.value = _state.value.copy(loading = true, error = null)
         viewModelScope.launch {
-            _state.value = _state.value.copy(loading = true, error = null)
             try {
-                val watches = session.requireSession().watches.list()
-                _state.value = WatchesUiState(loading = false, watches = watches)
+                val gateway = session.requireSession()
+                val watches = gateway.watches.list()
+                // Both are additions a gateway may lack (404) or fail to read; the watches still
+                // show, and a watch whose request waits still says so from its own record.
+                val approvals = optional {
+                    gateway.admin.privacySubscriptionApprovals(status = "pending", limit = 50).approvals
+                }
+                val requests = optional { gateway.watches.agentRequests() }
+                if (read != generation) return@launch
+                _state.value = WatchesUiState(
+                    loading = false,
+                    watches = watches,
+                    pendingApprovals = approvals.orEmpty(),
+                    requests = requests.orEmpty(),
+                )
             } catch (cancellation: CancellationException) {
                 throw cancellation
             } catch (error: Throwable) {
-                _state.value = WatchesUiState(loading = false, error = error)
+                if (read != generation) return@launch
+                // A failed background refresh keeps the list the owner is reading.
+                if (_state.value.loading || _state.value.error != null) {
+                    _state.value = WatchesUiState(loading = false, error = error)
+                }
             }
         }
     }
@@ -79,6 +138,11 @@ data class WatchDetailUiState(
     val egressUnavailable: Boolean = false,
     val revoking: Boolean = false,
     val actionError: Throwable? = null,
+    /** The watch request that waits for the owner before this watch runs, when one does. */
+    val pendingApprovalId: String? = null,
+    val task: PrivacyWatchTaskDestination? = null,
+    val taskChoice: WatchTaskChoice = WatchTaskChoice(),
+    val taskActions: WatchTaskActionsUi = WatchTaskActionsUi(),
 )
 
 /**
@@ -115,7 +179,11 @@ internal class WatchDetailRequestGate {
 class WatchDetailViewModel @Inject constructor(
     savedStateHandle: SavedStateHandle,
     private val session: SessionManager,
+    watchSignals: WatchSignalBus,
+    private val subscriptionResolutions: PrivacySubscriptionResolutionBus,
+    private val stepUpBrowser: StepUpBrowser,
 ) : ViewModel() {
+    private var loadedSession: SessionManager.GatewaySession? = null
     private val watchId: String = checkNotNull(savedStateHandle["watchId"])
     private val targetFiringSeq = watchFiringSequence(
         watchId = watchId,
@@ -127,12 +195,65 @@ class WatchDetailViewModel @Inject constructor(
 
     init {
         reload()
+        // The request being decided, or the watch changing, re-reads behind what is on screen.
+        viewModelScope.launch { watchSignals.changed.collect { refresh() } }
+        viewModelScope.launch { subscriptionResolutions.changed.collect { refresh() } }
+        viewModelScope.launch {
+            session.watchTaskConfirm.collect { available ->
+                if (available && _state.value.watch?.awaitingTaskConfirmation == true && _state.value.task == null) refresh()
+            }
+        }
     }
 
-    fun reload() {
+    fun chooseConnection(id: String?) {
+        val ui = _state.value
+        if (ui.taskActions.answering == null) _state.value = ui.copy(taskChoice = ui.taskChoice.select(id))
+    }
+
+    fun answerTask(answer: WatchTaskAnswer) {
+        val ui = _state.value
+        val task = ui.task ?: return
+        if (ui.revoking || ui.loading || ui.taskActions.answering != null) return
+        val gateway = session.session ?: return
+        if (gateway !== loadedSession || !session.watchTaskConfirm.value) return reload()
+        gate.invalidate()
+        _state.value = ui.copy(taskActions = ui.taskActions.copy(answering = answer, failure = null))
+        viewModelScope.launch {
+            try {
+                when (answer) {
+                    WatchTaskAnswer.CONFIRM -> gateway.watches.confirmTask(watchId, stepUpBrowser::confirm, ui.taskChoice.selectedId)
+                    WatchTaskAnswer.REMOVE -> gateway.watches.removeTask(watchId, task.hookId)
+                }
+                if (session.session !== gateway) return@launch
+                _state.value = _state.value.copy(
+                    task = null,
+                    watch = ui.watch?.copy(awaitingTaskConfirmation = false),
+                    taskActions = WatchTaskActionsUi(),
+                )
+                subscriptionResolutions.notifyChanged()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                if (session.session !== gateway) return@launch
+                _state.value = _state.value.copy(taskActions = ui.taskActions.copy(failure = watchTaskFailure(error)))
+                // A lost response may have followed a committed decision.
+                refresh()
+            }
+        }
+    }
+
+    fun reload() = read(showSpinner = true)
+
+    private fun refresh() {
+        if (_state.value.revoking) return
+        read(showSpinner = _state.value.watch == null)
+    }
+
+    private fun read(showSpinner: Boolean) {
+        if (_state.value.taskActions.answering != null) return
         val generation = gate.beginLoad()
         viewModelScope.launch {
-            _state.value = _state.value.copy(loading = true, error = null)
+            if (showSpinner) _state.value = _state.value.copy(loading = true, error = null)
             try {
                 val gateway = session.requireSession()
                 val client = gateway.watches
@@ -155,9 +276,35 @@ class WatchDetailViewModel @Inject constructor(
                         // ever widened that read cannot leak another watch's disclosures here.
                         ?.filter { it.watchId == null || it.watchId == watchId }
                 }
-                if (!gate.ownsLoad(generation)) return@launch
+                // Only a watch whose request still waits has one to open; the request is found
+                // by the subscription it was asked under.
+                val pendingApprovalId = if (watch != null && (watchAwaitsApproval(watch) ||
+                        disclosure?.status == WATCH_PENDING_APPROVAL)
+                ) {
+                    optional {
+                        gateway.admin.privacySubscriptionApprovals(status = "pending", limit = 50).approvals
+                    }?.let { approvals -> pendingApprovalIdFor(watch.copy(disclosure = disclosure ?: watch.disclosure), approvals) }
+                } else {
+                    null
+                }
+                val hook = if (watch?.awaitingTaskConfirmation == true && !watchAwaitsApproval(watch) &&
+                    disclosure?.status != WATCH_PENDING_APPROVAL && session.watchTaskConfirm.value
+                ) optional { client.hook(watchId) } else null
+                val task = hook?.pendingTask(watchId)
+                if (!gate.ownsLoad(generation) || gateway !== session.session) return@launch
+                val previous = _state.value
+                val sameTask = task != null && previous.task == task && gateway === loadedSession
+                loadedSession = gateway
                 _state.value = WatchDetailUiState(
                     loading = false,
+                    pendingApprovalId = pendingApprovalId,
+                    task = task,
+                    taskChoice = task?.let { hook.choiceFor(it).select(previous.taskChoice.selectedId.takeIf { sameTask }) }
+                        ?: WatchTaskChoice(),
+                    taskActions = if (sameTask) previous.taskActions else WatchTaskActionsUi(
+                        portalUrl = watchPortalUrl(gateway.pairing.url, watchId),
+                    ),
+                    definition = previous.definition,
                     watch = watch,
                     firings = firings,
                     disclosure = disclosure,
@@ -171,6 +318,11 @@ class WatchDetailViewModel @Inject constructor(
                 throw cancellation
             } catch (error: Throwable) {
                 if (!gate.ownsLoad(generation)) return@launch
+                // A failed background refresh keeps the page the owner is reading.
+                if (!showSpinner && _state.value.watch != null) {
+                    _state.value = _state.value.copy(loading = false)
+                    return@launch
+                }
                 _state.value = WatchDetailUiState(loading = false, error = error)
             }
         }
@@ -186,7 +338,7 @@ class WatchDetailViewModel @Inject constructor(
      */
     fun revoke() {
         val subscriptionId = _state.value.disclosure?.subscriptionId?.takeIf { it.isNotBlank() } ?: return
-        if (_state.value.revoking) return
+        if (_state.value.revoking || _state.value.taskActions.answering != null) return
         val generation = gate.invalidate()
         viewModelScope.launch {
             _state.value = _state.value.copy(revoking = true, actionError = null)

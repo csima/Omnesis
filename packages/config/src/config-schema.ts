@@ -4,6 +4,7 @@
 import { z } from "zod";
 import { sourceTypeOf, trySourceId } from "@omnesis/types";
 import { storageRetentionPolicySchema } from "./storage-retention-config.js";
+import { LOCALE_SETTINGS } from "./locale.js";
 
 /**
  * Generation number of the persisted config shape (`omnesis.json`).
@@ -250,6 +251,22 @@ const searchTemporal = z
 
 const searchVector = z
   .object({
+    filteredMinSimilarity: z
+      .number()
+      .min(-1)
+      .max(1)
+      .describe(
+        "Minimum cosine similarity for source-filtered vector candidates. Default 0.4; -1 disables the floor. Keyword matches remain eligible. Ordinary searches are unaffected.",
+      )
+      .optional(),
+    filteredAnnMaxCandidates: z
+      .number()
+      .int()
+      .positive()
+      .describe(
+        "Maximum ANN head for source-filtered searches before a cancellable exact fallback. Default 25000. This bounds each native ANN call without limiting readable results.",
+      )
+      .optional(),
     /** Over-fetch multiplier for HNSW post-filter. Default 10. */
     hnswOverFetch: z
       .number()
@@ -1649,6 +1666,14 @@ const gatewayWatch = z
         "Trace records kept per watch. The trace is how a firing is reviewed, so a shadow period on a chatty watch may want more than the default. Default 2000.",
       )
       .optional(),
+    maxAutoApprovedFiringsPerDay: z
+      .number()
+      .finite()
+      .nonnegative()
+      .describe(
+        "Maximum estimated daily firing rate an agent watch may start without owner confirmation. Based on compile replay; higher-rate watches require approval even when the connection privacy policy allows them. Default 10.",
+      )
+      .optional(),
     compileTimeoutMs: z
       .number()
       .int()
@@ -2030,6 +2055,14 @@ const gateway = z
      */
     searchWorker: z
       .object({
+        filteredTimeoutMs: z
+          .number()
+          .int()
+          .positive()
+          .describe(
+            "Deadline in milliseconds for source-filtered search candidate generation, including queue time. Default 30000. Unfiltered searches are unaffected.",
+          )
+          .optional(),
         concurrency: z
           .number()
           .int()
@@ -3728,6 +3761,10 @@ const httpBackendConfig = z
     // against the Responses API on a "not a chat model" 404 (so Responses-only
     // models like o1-pro work without config). Set explicitly to pin one.
     protocol: z.enum(["chat-completions", "responses"]).optional(),
+    // Request non-thinking completions (`reasoning_effort: "none"`, no thinking
+    // block) on OpenAI-compatible servers that support it (e.g. RL rollouts).
+    // Fails open if the server rejects `reasoning_effort`.
+    disableThinking: z.boolean().optional(),
     // Optional operator-declared token ceilings keyed by exact served model id.
     // `/models` does not standardize these fields, so they are never inferred
     // from a model name.
@@ -3819,6 +3856,7 @@ const inferenceModelSettingsObject = z
     transcriber: modelSettingsEntry.optional(),
     ocr: modelSettingsEntry.optional(),
     "background-agent": modelSettingsEntry.optional(),
+    "watch-compiler": modelSettingsEntry.optional(),
     "watch-judge": modelSettingsEntry.optional(),
     "entailment-verifier": modelSettingsEntry.optional(),
     decision: modelSettingsEntry.optional(),
@@ -3849,6 +3887,9 @@ const inferenceAssignmentsObject = z
     // treat every role generically. Never assigned by default: unset means
     // no proactive intelligence.
     "background-agent": assignmentValue.optional(),
+    // Natural-language Watch compilation. Unset uses the interactive Agent model,
+    // independently of the Brain assignment and Lab opt-in.
+    "watch-compiler": assignmentValue.optional(),
     // Semantic Watch precision pass (experimental). Independent from Brain's
     // background agent so Watch evaluation cannot silently inherit its model
     // or cost attribution. Must serve a single-shot completion: local GGUF,
@@ -3953,7 +3994,7 @@ const dictationSettings = z
 
 // Recorded conversations (experimental). `speakers` tells the voices of one
 // recording apart so the owner can say who each speaker is: `local` runs
-// sherpa-onnx on the gateway (its two models, about 46 MB, are downloaded
+// sherpa-onnx on the gateway (its voice models are downloaded
 // into the models directory on first use), `replay` is the test double.
 // `keepAudioDays` keeps each chunk's audio that long after it is transcribed,
 // for the portal to play; 0, the default, deletes it at once.
@@ -3966,6 +4007,12 @@ const dictationSettings = z
 // silences that long, each written as soon as it ends; 0 never splits.
 const recordingsSettings = z
   .object({
+    restoreReviewRequired: z
+      .boolean()
+      .optional()
+      .describe(
+        "Restored recording history remains inert until the owner reviews transcription, speaker models and audio deletion. Explicit false acknowledges those choices.",
+      ),
     speakers: z
       .enum(["off", "local", "replay"])
       .describe(
@@ -4415,6 +4462,12 @@ export const omnesisConfigSchema = z
       .strict()
       .describe(
         "Privacy-preserving installation census; identifiers rotate every UTC calendar month.",
+      )
+      .optional(),
+    locale: z
+      .enum(LOCALE_SETTINGS)
+      .describe(
+        "Interface language for text the gateway writes itself (system notifications, its own pages) and the default for apps that have no language of their own. Default auto: each app follows its device's language.",
       )
       .optional(),
     releaseCheck: z

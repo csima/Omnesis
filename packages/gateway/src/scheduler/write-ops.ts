@@ -125,6 +125,12 @@ const WRITE_OP_DEFS: readonly WriteOpDef[] = [
   { name: "db.completeDocumentRetention", priority: "background" },
   // The page-embedded marks ride inside `db.upsertWithCursor`; this op serves
   // the standalone reconcile endpoint, which is not on a page's critical path.
+  { name: "db.membershipInventoryContext", priority: "realtime", latencyBudgetMs: HEAVY_BUDGET_MS },
+  {
+    name: "db.pruneMembershipInventories",
+    priority: "background",
+    latencyBudgetMs: HEAVY_BUDGET_MS,
+  },
   { name: "db.applySnapshotAbsencePlan", priority: "background", latencyBudgetMs: HEAVY_BUDGET_MS },
   { name: "db.applyReplicaOmissions", priority: "background" },
   // The page-path ledger ops of a replicated analytics page run inside the
@@ -199,6 +205,7 @@ const WRITE_OP_DEFS: readonly WriteOpDef[] = [
   },
   { name: "people.detectSelfFromSourceIds", priority: "background" },
   { name: "people.bootstrapSelfFromConfig", priority: "background" },
+  { name: "people.electSelf", priority: "user" },
   { name: "people.mergePeople", priority: "background" },
   { name: "people.runMergePass", priority: "background", latencyBudgetMs: HEAVY_BUDGET_MS },
   {
@@ -458,6 +465,21 @@ const WRITE_OP_DEFS: readonly WriteOpDef[] = [
   // Collector boot push of every source type's document-event profile. One
   // small transaction over a table with one row per installed source type.
   { name: "sources.upsertDocumentProfiles", priority: "realtime" },
+  // One batch of version-only changes the indexer has copied, forgotten.
+  { name: "documents.completeFilterIndexQueue", priority: "background" },
+  // One page of a list a collector publishes for a filterable field. Awaited by
+  // the collector's sync page, so it runs with ingestion; applied in bounded
+  // sub-batches that give the writer back between them.
+  { name: "filterLists.stagePart", priority: "realtime" },
+  { name: "filterLists.delete", priority: "user" },
+  { name: "filterLists.sweep", priority: "background" },
+  // Filter rows of records left queued: those a write outside the page path
+  // changed, and every record of an account whose rows are cut again. Applied
+  // in bounded sub-batches that give the writer back between them, as is the
+  // move of fresh postings into the term-ordered run.
+  { name: "filterValues.apply", priority: "background" },
+  { name: "filterValues.advancePasses", priority: "background" },
+  { name: "filterValues.mergePostings", priority: "background" },
 
   // ── the Brain run queue ───────────────────────────────────────
   // Agent runs are asynchronous background work that must never contend
@@ -557,6 +579,34 @@ const WRITE_OP_DEFS: readonly WriteOpDef[] = [
   { name: "subscriptions.answerEgressFinalize", priority: "user" },
   { name: "subscriptions.completionEgressFinalize", priority: "user" },
   { name: "subscriptions.expire", priority: "background" },
+  { name: "subscriptions.retireConnections", priority: "background" },
+  { name: "subscriptions.connectionAnswerEgressFinalize", priority: "user" },
+  { name: "mcpEvents.subscribe", priority: "user" },
+  { name: "mcpEvents.unsubscribe", priority: "user" },
+  { name: "mcpEvents.setConnectionHook", priority: "user" },
+  { name: "mcpEvents.removeConnectionHook", priority: "user" },
+  { name: "mcpEvents.setWatchHook", priority: "user" },
+  { name: "mcpEvents.proposeWatchHook", priority: "user" },
+  { name: "mcpEvents.confirmWatchHook", priority: "user" },
+  { name: "mcpEvents.removeWatchHook", priority: "user" },
+  { name: "watchInstructions.save", priority: "user" },
+  { name: "watchInstructions.requestChange", priority: "user" },
+  { name: "watchInstructions.decide", priority: "user" },
+  { name: "watchInstructions.remove", priority: "user" },
+  { name: "mcpEvents.claim", priority: "background" },
+  { name: "mcpEvents.settle", priority: "background" },
+  { name: "mcpEvents.prune", priority: "background" },
+  { name: "subscriptions.markApprovalNotificationReady", priority: "user" },
+  { name: "mcpEvents.removeCompileEstimate", priority: "user" },
+  { name: "mcpEvents.watchLifecycle", priority: "user" },
+  { name: "mcpEvents.issueTicket", priority: "user" },
+  { name: "mcpEvents.revokeTickets", priority: "user" },
+  { name: "mcpEvents.openStream", priority: "user" },
+  { name: "mcpEvents.closeStream", priority: "user" },
+  { name: "mcpEvents.closeAllStreams", priority: "user" },
+  { name: "mcpEvents.recordStreamDeliveries", priority: "user" },
+  { name: "subscriptions.claimFiringFollowUps", priority: "background" },
+  { name: "subscriptions.recordFiringOwnerTold", priority: "background" },
   { name: "subscriptions.reconcilePolicy", priority: "background" },
   { name: "cognition.bootstrapMarkProcessed", priority: "background" },
   { name: "cognition.bootstrapReadmitFailed", priority: "background" },

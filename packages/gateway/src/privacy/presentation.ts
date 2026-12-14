@@ -21,6 +21,7 @@ import type {
   PrivacyExchangeOutcome,
   PrivacyExchangePresentation,
   PrivacyExchangePresentationPage,
+  PrivacyExchangeWatchFiring,
   PrivacyExternalAgentIdentity,
   PrivacyReviewerFallbackCause,
   PrivacyReviewerHealth,
@@ -59,6 +60,7 @@ interface ExchangeRow {
   candidate_payload_json: string | null;
   failure_display_json: string | null;
   failure_payload_json: string | null;
+  subscription_firing_id: string | null;
 }
 
 /** A presented failure, before the stage it happened in is attributed. */
@@ -235,8 +237,9 @@ function presentExchangeRows(
       ? recordedAgentTraces(db, [includeAgentTracesTaskId])
       : new Map<string, PresentedAgentTraces>();
   const failures = presentedFailures(db, rows);
-  return rows.map((row) =>
-    toExchangePresentation(
+  const firings = watchFiringsAsked(db, rows);
+  return rows.map((row) => ({
+    ...toExchangePresentation(
       row,
       identities.get(row.owner_id) ?? fallbackExternalAgentIdentity(),
       sharedAtByTaskId.get(row.id) ?? null,
@@ -245,6 +248,50 @@ function presentExchangeRows(
       failures.get(row.id) ?? null,
       now,
     ),
+    watchFiring: row.subscription_firing_id
+      ? (firings.get(row.subscription_firing_id) ?? null)
+      : null,
+  }));
+}
+
+/**
+ * The watch firing each question on a page was about, in one read. A firing
+ * whose record is gone links nothing. A store without watches has none.
+ */
+function watchFiringsAsked(
+  db: PrivacyDb,
+  rows: readonly ExchangeRow[],
+): Map<string, PrivacyExchangeWatchFiring> {
+  const ids = [
+    ...new Set(
+      rows.flatMap((row) => (row.subscription_firing_id ? [row.subscription_firing_id] : [])),
+    ),
+  ];
+  if (ids.length === 0) return new Map();
+  const tables = new Set(
+    db
+      .prepare<[], { name: string }>(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('subscription_firings', 'mcp_events')",
+      )
+      .all()
+      .map((row) => row.name),
+  );
+  if (!tables.has("subscription_firings")) return new Map();
+  const watchId = tables.has("mcp_events")
+    ? "(SELECT ev.watch_id FROM mcp_events ev WHERE ev.firing_id = f.id)"
+    : "NULL";
+  const found = db
+    .prepare<string[], { id: string; subscription_id: string; watch_id: string | null }>(
+      `SELECT f.id, f.subscription_id, ${watchId} AS watch_id
+         FROM subscription_firings f
+        WHERE f.id IN (${ids.map(() => "?").join(", ")})`,
+    )
+    .all(...ids);
+  return new Map(
+    found.map((row) => [
+      row.id,
+      { firingId: row.id, subscriptionId: row.subscription_id, watchId: row.watch_id },
+    ]),
   );
 }
 
@@ -340,7 +387,7 @@ function readExchangeRows(
     .prepare<unknown[], ExchangeRow>(
       `SELECT t.id, t.workflow_id, t.conversation_id, t.owner_id, t.question,
               t.status, t.review_json, t.policy_revision, t.denial_reason,
-              t.created_at, t.resolved_at,
+              t.created_at, t.resolved_at, t.subscription_firing_id,
               w.name AS workflow_name, w.purpose AS workflow_purpose,
               t.release_id,
               t.reductions_json AS response_reductions_json,
@@ -395,8 +442,9 @@ export function privacyExternalAgentIdentity(
  * authorise a disclosure.
  *
  * An owner names the OAuth principal and connection, the token a caller
- * presented, or the paired device a gateway-run answer was raised on behalf
- * of, and each form has to resolve: an
+ * presented, the paired device a gateway-run answer was raised on behalf
+ * of, or the MCP connection a watch firing's question belongs to, and each
+ * form has to resolve: an
  * approval that cannot say who receives the disclosure asks the operator to
  * decide the one question it withholds the answer to. Owners that resolve to
  * neither keep the generic label rather than a guess.
@@ -413,6 +461,7 @@ export function privacyExternalAgentIdentities(
   resolvePrincipalIdentities(db, uniqueOwnerIds, identities);
   resolveTokenIdentities(db, uniqueOwnerIds, identities);
   resolveIntegrationIdentities(db, uniqueOwnerIds, identities);
+  resolveGrantIdentities(db, uniqueOwnerIds, identities);
   return identities;
 }
 
@@ -635,6 +684,71 @@ function resolveIntegrationIdentities(
   }
 }
 
+/**
+ * Owners shaped `access-grant:<id>`: a question about a watch firing, which an
+ * MCP connection asks inside the watch's own workflow, so the answer is owned
+ * by the connection's access grant rather than by the credential that asked.
+ *
+ * Named like the connection's other answers: the principal the owner approved,
+ * with the label and app of the grant's most recently used credential, which
+ * is the one the agent is calling through. A grant with no credential left
+ * still resolves to its principal.
+ */
+function resolveGrantIdentities(
+  db: PrivacyDb,
+  ownerIds: readonly string[],
+  identities: Map<string, PrivacyExternalAgentIdentity>,
+): void {
+  const ownerIdByGrantId = ownersByPrefix(ownerIds, "access-grant:");
+  if (ownerIdByGrantId.size === 0) return;
+  if (
+    !hasColumn(db, "access_principals", "name") ||
+    !hasColumn(db, "principal_credentials", "label")
+  ) {
+    return;
+  }
+  const withClients = probeColumns(db, [
+    ["principal_credentials", "oauth_client_id"],
+    ["oauth_clients", "client_name"],
+  ]).every(Boolean);
+  const placeholders = [...ownerIdByGrantId].map(() => "?").join(", ");
+  const rows = db
+    .prepare<
+      string[],
+      {
+        grant_id: string;
+        principal_name: string;
+        credential_label: string | null;
+        client_name: string | null;
+      }
+    >(
+      `SELECT g.id AS grant_id, p.name AS principal_name,
+              c.label AS credential_label,
+              ${withClients ? "oc.client_name" : "NULL"} AS client_name
+         FROM access_grants g
+         JOIN access_principals p ON p.id = g.principal_id
+         LEFT JOIN principal_credentials c ON c.id = (
+           SELECT latest.id FROM principal_credentials latest
+            WHERE latest.grant_id = g.id
+            ORDER BY latest.revoked_at IS NULL DESC,
+                     COALESCE(latest.last_used_at, latest.created_at) DESC, latest.id DESC
+            LIMIT 1
+         )
+         ${withClients ? "LEFT JOIN oauth_clients oc ON oc.client_id = c.oauth_client_id" : ""}
+        WHERE g.id IN (${placeholders})`,
+    )
+    .all(...ownerIdByGrantId.keys());
+  for (const row of rows) {
+    const ownerId = ownerIdByGrantId.get(row.grant_id);
+    if (!ownerId) continue;
+    identities.set(ownerId, {
+      ...externalAgentIdentity(row.principal_name, "principal"),
+      connectionName: row.credential_label?.trim() || null,
+      clientName: row.client_name?.trim() || null,
+    });
+  }
+}
+
 /** The ids carried by every owner written under one namespace, keyed back to their owner. */
 function ownersByPrefix(ownerIds: readonly string[], prefix: string): Map<string, string> {
   const byId = new Map<string, string>();
@@ -693,6 +807,7 @@ function toExchangePresentation(
     question: row.question,
     status,
     outcome: toOutcome(status, externallyShared),
+    waitingOn: waitingOn(toOutcome(status, externallyShared)),
     createdAt: row.created_at,
     resolvedAt: row.resolved_at,
     sharedAt,
@@ -1358,6 +1473,13 @@ function toOutcome(
     default:
       return assertNever(status);
   }
+}
+
+/** Who an exchange in `outcome` waits on: the owner to decide, or the agent to collect it. */
+function waitingOn(outcome: PrivacyExchangeOutcome): "owner" | "agent" | null {
+  if (outcome === "needs_review") return "owner";
+  if (outcome === "ready") return "agent";
+  return null;
 }
 
 function encodeCursor(createdAt: number, id: string): string {

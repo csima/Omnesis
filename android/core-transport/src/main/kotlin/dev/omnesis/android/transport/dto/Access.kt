@@ -5,6 +5,8 @@ package dev.omnesis.android.transport.dto
 
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.KSerializer
+import kotlinx.serialization.descriptors.PrimitiveKind
+import kotlinx.serialization.descriptors.PrimitiveSerialDescriptor
 import kotlinx.serialization.descriptors.SerialDescriptor
 import kotlinx.serialization.encoding.Decoder
 import kotlinx.serialization.encoding.Encoder
@@ -35,6 +37,31 @@ enum class AccessCapability {
     @kotlinx.serialization.SerialName("direct") DIRECT,
 }
 
+/**
+ * Whether an Answer rule lets its connections keep watches, and who approves each watch: [OFF]
+ * keeps none, [ASK] waits for the owner, [POLICY] is approved by the privacy policy. Absent on the
+ * wire means [OFF], which is never sent, and a value this app does not know reads as [OFF], as the
+ * portal reads it.
+ */
+@Serializable(with = AccessWatchApprovalSerializer::class)
+enum class AccessWatchApproval(val wire: String) {
+    OFF("off"),
+    POLICY("policy"),
+    ASK("ask"),
+}
+
+object AccessWatchApprovalSerializer : KSerializer<AccessWatchApproval> {
+    override val descriptor: SerialDescriptor =
+        PrimitiveSerialDescriptor("dev.omnesis.android.transport.dto.AccessWatchApproval", PrimitiveKind.STRING)
+
+    override fun deserialize(decoder: Decoder): AccessWatchApproval {
+        val wire = decoder.decodeString()
+        return AccessWatchApproval.entries.firstOrNull { it.wire == wire } ?: AccessWatchApproval.OFF
+    }
+
+    override fun serialize(encoder: Encoder, value: AccessWatchApproval) = encoder.encodeString(value.wire)
+}
+
 @Serializable
 enum class AccessAnswerReleaseMode {
     @kotlinx.serialization.SerialName("reviewed") REVIEWED,
@@ -63,28 +90,95 @@ data class AccessAnswerRelease(
     }
 }
 
-@Serializable
+/**
+ * One capability an access level grants, and the sources it reads.
+ *
+ * For a rule with source filters the gateway states the rule's sources twice: `sources` leaves the
+ * filtered accounts out, which keeps a client that knows nothing of filters from reading them whole,
+ * and `scopeSources` holds every account the rule reads. [sources] here is always the whole boundary:
+ * `scopeSources` where the gateway sent one, else `sources`. A rule is written with its whole boundary
+ * in `sources` and never with `scopeSources`.
+ */
+@Serializable(with = AccessGrantRuleSerializer::class)
 data class AccessGrantRule(
     val capability: AccessCapability,
     val sources: AccessSourceBoundary,
     val release: AccessAnswerRelease? = null,
+    /**
+     * Answer's watches option; always [AccessWatchApproval.OFF] for Direct and Notes. Watches are
+     * an option on Answer rather than a capability: a connection learns what a watch saw only by
+     * asking Answer.
+     */
+    val watches: AccessWatchApproval = AccessWatchApproval.OFF,
+    val filterRevision: Int? = null,
+    val scopePolicies: List<SourceFilter> = emptyList(),
 ) {
     init {
         require(
             (capability == AccessCapability.ANSWER && release != null) ||
                 (capability != AccessCapability.ANSWER && release == null),
         ) { "Answer rules require a release policy; Direct and Notes rules cannot have one" }
-        require(capability != AccessCapability.NOTES || (sources.mode == AccessSourceMode.ALL && sources.sourceIds.isEmpty()))
+        require(capability == AccessCapability.ANSWER || watches == AccessWatchApproval.OFF) {
+            "Only Answer rules can keep watches"
+        }
+        require(
+            capability != AccessCapability.NOTES ||
+                (sources.mode == AccessSourceMode.ALL && sources.sourceIds.isEmpty()),
+        )
     }
 
     companion object {
         fun notes() = AccessGrantRule(AccessCapability.NOTES, AccessSourceBoundary(AccessSourceMode.ALL, emptyList()))
 
-        fun answer(sources: AccessSourceBoundary, release: AccessAnswerRelease) =
-            AccessGrantRule(AccessCapability.ANSWER, sources, release)
+        fun answer(
+            sources: AccessSourceBoundary,
+            release: AccessAnswerRelease,
+            watches: AccessWatchApproval = AccessWatchApproval.OFF,
+        ) = AccessGrantRule(AccessCapability.ANSWER, sources, release, watches)
 
         fun direct(sources: AccessSourceBoundary) =
             AccessGrantRule(AccessCapability.DIRECT, sources)
+    }
+}
+
+@Serializable
+private data class AccessGrantRuleWire(
+    val capability: AccessCapability,
+    val sources: AccessSourceBoundary,
+    val release: AccessAnswerRelease? = null,
+    val watches: AccessWatchApproval = AccessWatchApproval.OFF,
+    val filterRevision: Int? = null,
+    val scopePolicies: List<SourceFilter> = emptyList(),
+    val scopeSources: AccessSourceBoundary? = null,
+)
+
+object AccessGrantRuleSerializer : KSerializer<AccessGrantRule> {
+    override val descriptor: SerialDescriptor = AccessGrantRuleWire.serializer().descriptor
+
+    override fun deserialize(decoder: Decoder): AccessGrantRule {
+        val wire = AccessGrantRuleWire.serializer().deserialize(decoder)
+        return AccessGrantRule(
+            wire.capability,
+            wire.scopeSources ?: wire.sources,
+            wire.release,
+            wire.watches,
+            wire.filterRevision,
+            wire.scopePolicies,
+        )
+    }
+
+    override fun serialize(encoder: Encoder, value: AccessGrantRule) {
+        AccessGrantRuleWire.serializer().serialize(
+            encoder,
+            AccessGrantRuleWire(
+                value.capability,
+                value.sources,
+                value.release,
+                value.watches,
+                value.filterRevision,
+                value.scopePolicies,
+            ),
+        )
     }
 }
 
@@ -94,6 +188,9 @@ data class AccessSourceInstance(
     val name: String,
     val icon: String? = null,
     val available: Boolean = true,
+    val sourceType: String? = null,
+    /** Whether the account's source declares a field a filter can use; the filter editor says the rest. */
+    val filterable: Boolean = false,
 )
 
 @Serializable
@@ -152,7 +249,13 @@ data class AccessLevelSummary(
     val rules: List<AccessGrantRule>,
     /** How many live connections use this level. */
     val connectionCount: Int,
+    /** Paired, unrevoked devices whose `/answer` requests use this level; empty from a gateway that does not list them. */
+    val devices: List<AccessLevelDevice> = emptyList(),
 )
+
+/** An integration on an access level: a paired device that asks the level for answers. */
+@Serializable
+data class AccessLevelDevice(val id: String, val name: String, val kind: String)
 
 @Serializable
 data class AccessPrincipalSummary(
@@ -173,6 +276,7 @@ data class AccessOverview(
     val pendingRequests: List<AccessPendingRequest> = emptyList(),
     /** The live access levels; empty from a gateway that has none or predates them. */
     val levels: List<AccessLevelSummary> = emptyList(),
+    val sourceFilters: SourceFiltersAvailability? = null,
 )
 
 @Serializable
@@ -184,6 +288,7 @@ private data class AccessOverviewWire(
     val defaultPolicyFamilyId: String? = null,
     val pendingRequests: List<AccessPendingRequest>? = null,
     val levels: List<AccessLevelSummary>? = null,
+    val sourceFilters: SourceFiltersAvailability? = null,
 )
 
 object AccessOverviewSerializer : KSerializer<AccessOverview> {
@@ -198,6 +303,7 @@ object AccessOverviewSerializer : KSerializer<AccessOverview> {
             defaultPolicyFamilyId = wire.defaultPolicyFamilyId,
             pendingRequests = wire.pendingRequests.orEmpty(),
             levels = wire.levels.orEmpty(),
+            sourceFilters = wire.sourceFilters,
         )
     }
 
@@ -211,6 +317,7 @@ object AccessOverviewSerializer : KSerializer<AccessOverview> {
                 defaultPolicyFamilyId = value.defaultPolicyFamilyId,
                 pendingRequests = value.pendingRequests,
                 levels = value.levels,
+                sourceFilters = value.sourceFilters,
             ),
         )
     }

@@ -152,11 +152,8 @@ enum ForegroundNavigationArbiter {
 ///   - An explicit destination wins. A notification tap or a queued capture
 ///     already named where the app should be, and this must never displace it
 ///     — including a tap that was routed while the ledger was being read.
-///   - Nothing already on screen is displaced.
-///   - One offer per session. Dismissing without deciding is an answer of a
-///     kind — "not now" — and re-presenting on every return from the
-///     background would make the app unusable. The next cold launch asks
-///     again, because the decision is still waiting and still expiring.
+///   - An active review, access decision, capture or setup stays in place; ordinary Settings yields.
+///   - Dismissed reviews stay quiet until the next foreground; new reviews can open.
 ///   - An unpaired app has no gateway to have a decision on.
 enum PrivacyApprovalAutoOpenPolicy {
     /// What the app has already claimed. Any one of these means the screen is
@@ -180,11 +177,10 @@ enum PrivacyApprovalAutoOpenPolicy {
     static func shouldPresent(
         pendingCount: Int,
         paired: Bool,
-        presentedThisSession: Bool,
         occupancy: Occupancy
     )
         -> Bool {
-        guard pendingCount > 0, paired, !presentedThisSession else { return false }
+        guard pendingCount > 0, paired else { return false }
         return !occupancy.isOccupied
     }
 }
@@ -249,5 +245,126 @@ extension HomeTab {
         #else
         return .agent
         #endif
+    }
+}
+
+/// Dismissing a review silences only that review until the next foreground.
+struct PrivacyApprovalOffers {
+    var offered: Set<String> = []
+
+    mutating func beginForeground(visibleApprovalId: String? = nil) {
+        offered.removeAll()
+        if let visibleApprovalId { offered.insert(visibleApprovalId) }
+    }
+
+    func next(in approvals: [PrivacyApprovalSummary]) -> PrivacyApprovalSummary? {
+        approvals.first { $0.status == .pending && !offered.contains($0.id) }
+    }
+
+    /// Stop as soon as a decision can be presented. A pending answer needs no
+    /// watch calls and a watch request never waits on the watch list.
+    func next(client: PrivacyClient, watches: WatchesClient?) async -> PrivacyApprovalOffer? {
+        let answers = try? await client.listApprovals(status: "pending", limit: 50)
+        if let answer = next(in: answers?.approvals ?? []) { return .answer(id: answer.id) }
+        guard let watches, !Task.isCancelled else { return nil }
+        let requests = try? await client.listSubscriptionApprovals(status: "pending", limit: 50)
+        if let request = next(answers: [], watchRequests: requests?.approvals ?? [], instructionChangeWatchIds: []) {
+            return request
+        }
+        guard !Task.isCancelled, let decisions = try? await watches.pendingDecisions(),
+              decisions.instructionChanges > 0 || decisions.taskConfirmations > 0,
+              let listed = try? await watches.listWatches() else { return nil }
+        let changes = listed.filter(watchHasInstructionChange).map(\.id)
+        if let change = next(answers: [], watchRequests: [], instructionChangeWatchIds: changes) {
+            return change
+        }
+        return listed.filter(watchHasWaitingTask)
+            .map { PrivacyApprovalOffer.watchTask(watchId: $0.id) }
+            .first { !offered.contains($0.key) }
+    }
+
+    /// The next decision to offer, one at a time. Held answers go first: an
+    /// agent is waiting on each. Watch requests follow in the order they
+    /// arrived, then changes to watches' instructions.
+    func next(
+        answers: [PrivacyApprovalSummary],
+        watchRequests: [PrivacySubscriptionApprovalSummary],
+        instructionChangeWatchIds: [String]
+    )
+        -> PrivacyApprovalOffer? {
+        if let answer = next(in: answers) { return .answer(id: answer.id) }
+        let request = watchRequests
+            .filter { $0.status == "pending" && !offered.contains($0.id) }
+            .min { $0.createdAt < $1.createdAt }
+        if let request { return .watchRequest(id: request.id) }
+        return instructionChangeWatchIds
+            .map { PrivacyApprovalOffer.instructionChange(watchId: $0) }
+            .first { !offered.contains($0.key) }
+    }
+}
+
+/// One waiting decision the app can open on its own.
+enum PrivacyApprovalOffer: Equatable {
+    case answer(id: String)
+    case watchRequest(id: String)
+    /// A change an agent asked for to what its watch does when it fires.
+    case instructionChange(watchId: String)
+    case watchTask(watchId: String)
+
+    /// What `PrivacyApprovalOffers` remembers it by. An approval is
+    /// remembered by its id, as a notification tap names it.
+    var key: String {
+        switch self {
+        case .answer(let id), .watchRequest(let id): id
+        case .watchTask(let watchId): "watch-task:\(watchId)"
+        case .instructionChange(let watchId): "watch-instructions:\(watchId)"
+        }
+    }
+}
+
+/// A confirmed waiting review handed across Settings' asynchronous sheet dismissal.
+struct PrivacyApprovalHandoff {
+    let approvalId: String
+    let pairing: Pairing
+    let navigationRevision: UInt64
+    /// Which kind of decision it is; an answer when not said.
+    var offer: PrivacyApprovalOffer?
+
+    func isCurrent(pairing: Pairing?, navigationRevision: UInt64, capturePending: Bool) -> Bool {
+        self.pairing == pairing && self.navigationRevision == navigationRevision && !capturePending
+    }
+}
+
+/// Coalesces invalidations received during a ledger read without losing the last change.
+struct PrivacyApprovalDiscovery {
+    private(set) var inFlight = false
+    private var generation = 0
+    private var followup = false
+
+    mutating func request() -> Int? {
+        guard !inFlight else {
+            followup = true
+            return nil
+        }
+        generation += 1
+        inFlight = true
+        return generation
+    }
+
+    mutating func finish(_ request: Int) -> Bool? {
+        guard owns(request) else { return nil }
+        inFlight = false
+        defer { followup = false }
+        return followup
+    }
+
+    mutating func cancel() {
+        generation += 1
+        inFlight = false
+        followup = false
+    }
+
+    func owns(_ request: Int) -> Bool {
+        generation == request
     }
 }

@@ -21,8 +21,8 @@ describe("models landing layout", () => {
     host = parsed.document.querySelector("#root") as unknown as HTMLElement;
   });
 
-  afterEach(() => {
-    render(null, host);
+  afterEach(async () => {
+    await act(() => render(null, host));
     if (originalDocument === undefined) delete (globalThis as { document?: unknown }).document;
     else globalThis.document = originalDocument;
     if (originalWindow === undefined) delete (globalThis as { window?: unknown }).window;
@@ -34,7 +34,9 @@ describe("models landing layout", () => {
     const capabilities = [
       { role: "embedder", title: "Embedder", description: "Indexes meaning.", icon: "binary", section: "core" },
       { role: "transcriber", title: "Transcriber", description: "Transcribes audio.", icon: "mic", section: "core" },
-      { role: "agent", title: "Agent", description: "Answers questions.", icon: "bot", section: "cognition" },
+      // A Lab-gated role is offered only once its feature is on, so its card
+      // carries no Experimental pill.
+      { role: "agent", title: "Agent", description: "Answers questions.", icon: "bot", section: "cognition", experimental: true },
     ];
 
     await act(async () => {
@@ -59,6 +61,19 @@ describe("models landing layout", () => {
     expect(button.textContent?.trim()).toBe("Configure backends");
     button.click();
     expect(onConfigureBackends).toHaveBeenCalledOnce();
+  });
+
+  it("keeps advanced capabilities and their complete gateway descriptions in the same card grid", async () => {
+    const capabilities = [
+      { role: "agent", title: "Agent", description: "Chats and notes with the complete provider explanation.", icon: "bot", section: "cognition" },
+      { role: "decision", title: "Decision model", description: "Complete routing and scoring explanation with provider compatibility.", icon: "scale", section: "cognition" },
+    ];
+    await act(async () => { render(h(CapabilityGrid, {
+      overview: { capabilities, inference: { assignments: {} } },
+      onConfigureBackends: vi.fn(),
+    }), host); });
+    expect(host.querySelectorAll(".cap-grid .cap-card")).toHaveLength(2);
+    expect([...host.querySelectorAll(".cap-card-desc")].map((node) => node.textContent)).toEqual(capabilities.map((cap) => cap.description));
   });
 
   it("shows the saved model-native behavior on a configured capability card", async () => {
@@ -91,5 +106,32 @@ describe("models landing layout", () => {
       }), host);
     });
     expect(host.querySelector(".cap-card-behavior")?.textContent).toBe("Effort high");
+  });
+
+  it("shows the progress of a private model set up automatically, or why there is none", async () => {
+    await act(async () => {
+      render(h(CapabilityGrid, {
+        overview: {
+          capabilities: [
+            { role: "transcriber", title: "Transcriber", description: "Transcribes audio.", icon: "mic", section: "core" },
+            { role: "ocr", title: "OCR", description: "Reads images.", icon: "scan", section: "core" },
+          ],
+          inference: { assignments: {} },
+          assignmentDisplays: {},
+          localSetup: {
+            transcriber: { state: "downloading", modelId: "whisper-small", name: "Whisper small", sizeBytes: 2 * 1024 ** 3 },
+            ocr: { state: "unavailable", reason: "No private model can do this on this computer yet." },
+          },
+          activeDownloads: [
+            { modelId: "whisper-small", progress: { downloadedBytes: 640 * 1024 ** 2, totalBytes: 2 * 1024 ** 3 } },
+          ],
+        },
+        onConfigureBackends: vi.fn(),
+      }), host);
+    });
+    expect([...host.querySelectorAll(".cap-card-setup")].map((n) => n.textContent)).toEqual([
+      "Setting up · 640.0 MB of 2.00 GB",
+      "No private model can do this on this computer yet.",
+    ]);
   });
 });

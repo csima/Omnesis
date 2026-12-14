@@ -26,6 +26,7 @@ import { mountCognitionObservationAdminRoutes } from "./admin-http-observation-r
 import { mountCognitionListAdminRoutes } from "./admin-http-list-routes.js";
 import { mountCognitionLoopAdminRoutes } from "./admin-http-loop-routes.js";
 import { mountCognitionRunAdminRoutes } from "./admin-http-run-routes.js";
+import { mountWatchCompileRoutes } from "./admin-http-watch-compile-routes.js";
 import { mountCognitionSweepAdminRoutes } from "./admin-http-sweep-routes.js";
 import { mountCognitionTranscriptAdminRoutes } from "./admin-http-transcript-routes.js";
 import { CognitionAdminQueryService } from "./cognition-admin-query-service.js";
@@ -58,6 +59,7 @@ const BOOTSTRAP_BACKLOG_TTL_MS = 60_000;
  * re-paying for a scan whose answer cannot have moved much.
  */
 const BOOTSTRAP_TIMELINE_TTL_MS = 5 * 60_000;
+import type { BrainAdminReads } from "./admin-reads.js";
 import type Database from "better-sqlite3";
 import type { CognitionBudgetSettings } from "./cognition/budget.js";
 
@@ -102,7 +104,13 @@ export interface MountBrainAdminRoutesOpts {
    * rather than running a corpus scan on the main handle — which would freeze
    * the event loop, and with it the lane being observed.
    */
-  io?: (BootstrapBacklogReader & BootstrapTimelineReader) | undefined;
+  io?: (BootstrapBacklogReader & BootstrapTimelineReader & Partial<BrainAdminReads>) | undefined;
+  /**
+   * Whether Watches is enabled in Omnesis Lab. Serves watch compile runs and
+   * their transcripts under `/admin/watch/compiles/*` whether or not the Brain
+   * is visible. Omitted, those routes are not mounted.
+   */
+  isWatchesEnabled?: (() => boolean) | undefined;
 }
 
 export function mountBrainAdminRoutes(
@@ -123,9 +131,10 @@ export function mountBrainAdminRoutes(
     // The mount happens at boot, so the injected clock's reading here is the
     // same origin the lane's own boot hold is measured from.
     now(),
+    opts.io,
   );
   const context = { app, query, requireActive, requireVisible, now };
-  mountKnowledgeAdminRoutes(app, new KnowledgeQueryService(opts.db), requireVisible);
+  mountKnowledgeAdminRoutes(app, new KnowledgeQueryService(opts.db, opts.io), requireVisible);
 
   // One probe per mount, so the cache is shared across every caller rather
   // than per-request — two portal tabs must not each pay for the scan.
@@ -181,6 +190,7 @@ export function mountBrainAdminRoutes(
   });
   mountCognitionLoopAdminRoutes(context);
   mountCognitionRunAdminRoutes(context);
+  if (opts.isWatchesEnabled) mountWatchCompileRoutes(app, query, opts.isWatchesEnabled);
   mountCognitionTranscriptAdminRoutes(context);
   mountCognitionObservationAdminRoutes(context);
   if (opts.interest)

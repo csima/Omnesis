@@ -1,9 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 Adrien Conrath
 
+import type { SourceFilter } from "@omnesis/types";
+
 export const MCP_ACCESS_SCOPE = "omnesis:access";
 
 export type AccessCapability = "direct" | "answer" | "notes";
+/**
+ * Whether an Answer rule lets its connections keep watches, and who approves
+ * each watch: `off` keeps none, `ask` waits for the owner, `policy` is
+ * approved by the privacy policy. Non-Answer rules are always `off`.
+ */
+export type WatchApprovalMode = "off" | "policy" | "ask";
+/** The capability an MCP tool invocation is audited under: an access capability, or a watch tool. */
+export type McpAuditCapability = AccessCapability | "watches";
 export type AccessSourceMode = "all" | "allowlist" | "denylist";
 export type AnswerReleaseMode = "reviewed" | "unreviewed";
 export type McpInvocationAuditOutcome = "ok" | "refused" | "cancelled" | "timed_out" | "failed";
@@ -12,17 +22,25 @@ export type PrincipalCredentialKind = "interactive";
 export type PrincipalCredentialStatus = "pending" | "active";
 
 export interface AccessGrantCapability {
+  /** Source-filter revision; absent on whole-source capabilities. */
+  filterRevision?: number;
+  scopePolicies?: SourceFilter[];
   capability: AccessCapability;
   sourceMode: AccessSourceMode;
   sourceIds: string[];
   releaseMode: AnswerReleaseMode | null;
   policyFamilyId: string | null;
   policyRevision: string | null;
+  /** Watches on an Answer rule; always `off` for Direct and Notes. */
+  watches: WatchApprovalMode;
   /** Legacy display alias; new writes use the tagged release fields above. */
   privacyPolicy: string | null;
 }
 
-export type AccessGrantRuleInput =
+export type AccessGrantRuleInput = {
+  filterRevision?: number;
+  scopePolicies?: SourceFilter[];
+} & (
   | {
       capability: "direct" | "notes";
       sources: { mode: AccessSourceMode; sourceIds: string[] };
@@ -31,7 +49,20 @@ export type AccessGrantRuleInput =
       capability: "answer";
       sources: { mode: AccessSourceMode; sourceIds: string[] };
       release: { mode: "reviewed"; policyFamilyId: string } | { mode: "unreviewed" };
-    };
+      /** Absent means `off`. */
+      watches?: WatchApprovalMode;
+    }
+);
+
+/**
+ * A rule as responses carry it. A rule with source filters puts the boundary
+ * a client unaware of filters may safely copy in `sources` (every filtered
+ * source left out) and its real boundary in `scopeSources`, which is present
+ * only beside a non-empty `scopePolicies`. Requests never carry `scopeSources`.
+ */
+export type AccessGrantRule = AccessGrantRuleInput & {
+  scopeSources?: { mode: AccessSourceMode; sourceIds: string[] };
+};
 
 export interface AccessPrincipal {
   id: string;
@@ -95,6 +126,24 @@ export interface AccessAuditListInput {
 }
 
 /** Non-corpus metadata recorded for one authenticated MCP tool invocation. */
+/**
+ * What a watch call was about, for the owner's Audit page: ids and flags the
+ * call itself named or produced, never its arguments or results.
+ */
+export interface McpToolInvocationSubject {
+  watchId?: string;
+  /** The webhook an `events/*` call registered or removed. */
+  webhookId?: string;
+  /** A webhook registered for every watch of the connection rather than one. */
+  allWatches?: boolean;
+  /** What `update_watch` asked for. */
+  paused?: boolean;
+  /** `update_watch` asked the user to change the watch's instructions. */
+  instructionsChange?: boolean;
+  /** `create_watch` answered while the compile was still running. */
+  compiling?: boolean;
+}
+
 export interface McpToolInvocationAuditInput {
   accessTokenId: string;
   principalId: string;
@@ -102,13 +151,14 @@ export interface McpToolInvocationAuditInput {
   grantRevision: number;
   credentialId: string;
   oauthClientId: string;
-  capability: AccessCapability;
+  capability: McpAuditCapability;
   tool: string;
   outcome: McpInvocationAuditOutcome;
   requestId: string;
   sourceMode: AccessSourceMode;
   /** Successful corpus results must still be authorized at their egress boundary. */
   requireActiveAuthority: boolean;
+  subject?: McpToolInvocationSubject;
   /**
    * The agent host caller a bound connection's call was authorized for. Its
    * grants are fenced at egress beside the connection's own: a grant revoked,
@@ -486,6 +536,8 @@ export type AuthorizationRequestDecisionInput = {
   approvalId: string;
   decision: "approve" | "deny";
   selection?: AuthorizationDecisionSelection;
+  /** Legacy mobile reviews show only whole sources, omitting filtered accounts. */
+  legacySourceReview?: boolean;
   actorTokenId: string;
 };
 
@@ -511,6 +563,7 @@ export type OAuthTokenExchangeInput =
     };
 
 export interface AccessGrantUpdateInput {
+  expectedFilterRevisions?: Partial<Record<"direct" | "answer", number>>;
   grantId: string;
   expectedRevision: number;
   rules: AccessGrantRuleInput[];
@@ -537,6 +590,7 @@ export interface AccessLevelCreateInput {
 }
 
 export interface AccessLevelUpdateInput {
+  expectedFilterRevisions?: Partial<Record<"direct" | "answer", number>>;
   levelId: string;
   expectedRevision: number;
   name?: string;
@@ -618,6 +672,7 @@ export interface PendingAuthorizationRequest {
 }
 
 export interface AccessOverview {
+  sourceFilters?: { enabled: boolean };
   /** Undecided, unexpired requests, newest first, for the client's waiting banner. */
   pendingRequests: PendingAuthorizationRequest[];
   sources: Array<{
@@ -625,6 +680,9 @@ export interface AccessOverview {
     name: string;
     icon: string | null;
     available: boolean;
+    sourceType?: string;
+    /** The account's source declares a field a filter can match on. */
+    filterable?: boolean;
   }>;
   policyFamilies: Array<{
     id: string;
@@ -642,7 +700,7 @@ export interface AccessOverview {
       grants: Array<
         AccessGrant & {
           /** Canonical wire representation; capabilities remains a compatibility alias. */
-          rules: AccessGrantRuleInput[];
+          rules: AccessGrantRule[];
           credentials: PrincipalCredential[];
         }
       >;
@@ -658,7 +716,7 @@ export interface AccessLevelSummary {
   id: string;
   name: string;
   revision: number;
-  rules: AccessGrantRuleInput[];
+  rules: AccessGrantRule[];
   /** Live connections on this level. */
   connectionCount: number;
   /** Paired, unrevoked devices whose `/answer` requests use this level. */

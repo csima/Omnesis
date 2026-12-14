@@ -28,7 +28,7 @@
 
 import { randomUUID } from "node:crypto";
 
-import { createLogger, type Logger } from "@omnesis/core";
+import { assertNever, createLogger, type Logger } from "@omnesis/core";
 import {
   watchDslSchema,
   type LoopBacktest,
@@ -39,6 +39,8 @@ import {
 } from "@omnesis/watch";
 import { ANCHOR_UNMINTED_NOTE, holdUnarmed, isUnarmedNote } from "./health.js";
 import { wakesAnAgent, type WakeBindings, type WakeTarget } from "./anchors.js";
+import type { CompileObserver } from "./compile-live.js";
+import type { WatchCompileRequester } from "./compile-run.js";
 import type { InFlightRequests } from "./in-flight-requests.js";
 import type { StoredWatch, WatchDefinitionStore } from "./definitions.js";
 import type { WatchJournalStore } from "./store.js";
@@ -60,11 +62,18 @@ export type CompileRequest = (input: {
   request: string;
   ontology: Ontology;
   authoredBy: WatchV2Author;
+  /** Which agent asked, when one did. Recorded on the run, never shown to the compiler. */
+  requester?: WatchCompileRequester;
+  conversationKey?: string;
   replaces?: string;
   /** Whether the caller wants the document rather than a running watch. */
   compileOnly?: boolean;
   /** Whether to compile without replaying the candidate first. */
   withoutBacktest?: boolean;
+  /** Told the compile's progress as it happens. */
+  observe?: CompileObserver;
+  /** Aborted when the asker withdraws the request; the compile then stops. */
+  signal?: AbortSignal;
 }) => Promise<
   | {
       status: "compiled";
@@ -82,6 +91,7 @@ export type CompileRequest = (input: {
       compileRunId: string | null;
     }
   | { status: "timed-out"; compileRunId: string | null }
+  | { status: "withdrawn"; compileRunId: string | null }
   | { status: "no-model" }
 >;
 
@@ -91,6 +101,18 @@ export type CompileRequest = (input: {
  * A copy rather than a mutation, so the caller keeps holding what it passed in
  * and one step's output is never another step's surprise.
  */
+/** The agent a request came from, read off the delivery it asked for. */
+function requesterOf(delivery: AuthorWatchDelivery | undefined): {
+  requester?: WatchCompileRequester;
+} {
+  if (!delivery || !("wake" in delivery)) return {};
+  const wake = delivery.wake;
+  if (wake.kind === "connection")
+    return { requester: { kind: "connection", grantId: wake.grantId } };
+  if (wake.kind === "device") return { requester: { kind: "device", deviceId: wake.deviceId } };
+  return {};
+}
+
 function withDelivery(document: unknown, delivery: WatchDelivery): unknown {
   const copy = JSON.parse(JSON.stringify(document)) as { watch?: Record<string, unknown> } | null;
   if (copy?.watch) copy.watch["delivery"] = delivery;
@@ -140,28 +162,51 @@ function documentFor(compiled: unknown, input: PreviewWatchRequest): unknown {
   // belonging to a watch that wakes no one.
   const stripped = withoutModelDelivery(compiled, input.authoredBy);
   if (input.delivery === undefined) return stripped;
-  return withDelivery(
-    stripped,
-    input.delivery.kind === "omnesis-notify"
-      ? {
-          kind: "omnesis-notify",
-          ...(input.delivery.title === undefined ? {} : { title: input.delivery.title }),
-          ...(input.delivery.body === undefined ? {} : { body: input.delivery.body }),
-        }
-      : {
-          kind: "agent-wake",
-          integration: harnessName(input.delivery.wake),
-          instruction: input.delivery.instruction,
-          // Written into the definition beside the instruction they belong to,
-          // because the definition is what the anchor is read from: referents
-          // that lived only in the request would be lost the first time the
-          // record was re-minted from the block.
-          ...(input.delivery.bindings === undefined ||
-          Object.keys(input.delivery.bindings).length === 0
-            ? {}
-            : { bindings: input.delivery.bindings }),
-        },
-  );
+  return withDelivery(stripped, deliveryBlock(input.delivery));
+}
+
+/** The delivery block an asker's delivery is written into the definition as. */
+function deliveryBlock(delivery: AuthorWatchDelivery): WatchDelivery {
+  switch (delivery.kind) {
+    case "omnesis-notify":
+      return {
+        kind: "omnesis-notify",
+        ...(delivery.title === undefined ? {} : { title: delivery.title }),
+        ...(delivery.body === undefined ? {} : { body: delivery.body }),
+      };
+    case "agent-wake":
+      return {
+        kind: "agent-wake",
+        integration: harnessName(delivery.wake),
+        instruction: delivery.instruction,
+        // Written into the definition beside the instruction they belong to,
+        // because the definition is what the anchor is read from: referents
+        // that lived only in the request would be lost the first time the
+        // record was re-minted from the block.
+        ...(delivery.bindings === undefined || Object.keys(delivery.bindings).length === 0
+          ? {}
+          : { bindings: delivery.bindings }),
+      };
+    case "mcp-event":
+      return {
+        kind: "mcp-event",
+        connection: delivery.wake.grantId,
+        ...(delivery.label === undefined ? {} : { label: delivery.label }),
+        ...(delivery.purpose === undefined ? {} : { purpose: delivery.purpose }),
+        ...(delivery.wake.agent === undefined
+          ? {}
+          : {
+              agent: {
+                issuer: delivery.wake.agent.issuer,
+                person: delivery.wake.agent.person,
+                agent: delivery.wake.agent.agent,
+              },
+            }),
+        ...(delivery.thread === undefined ? {} : { thread: delivery.thread }),
+      };
+    default:
+      return assertNever(delivery);
+  }
 }
 
 /**
@@ -172,7 +217,7 @@ function documentFor(compiled: unknown, input: PreviewWatchRequest): unknown {
  * anybody the day that happened. The anchor is still minted against the
  * resolved device, so a wake travels that agent's own connection.
  */
-function harnessName(target: WakeTarget): string {
+function harnessName(target: Exclude<WakeTarget, { kind: "connection" }>): string {
   return target.kind === "harness" ? target.name : target.harness;
 }
 
@@ -212,19 +257,20 @@ export interface AuthorWatchDeps {
 /**
  * What a watch does when it fires, as the asker described it.
  *
- * A union rather than a set of optional fields, because the two kinds differ
- * in everything that follows: an agent wake needs a device to travel over, a
- * record to be approved against and an instruction to carry, and a push to the
- * operator's own phones needs none of those — it crosses no egress boundary
- * and there is nobody to ask.
+ * A union rather than a set of optional fields, because the kinds differ in
+ * everything that follows: an agent wake needs a device to travel over, a
+ * record to be approved against and an instruction to carry; a connection's
+ * event needs a record to be approved against and the connection to tell; and
+ * a push to the operator's own phones needs none of those — it crosses no
+ * egress boundary and there is nobody to ask.
  *
- * Absent altogether is the third case and the default: a firing is a row and a
- * trace, and nothing interrupts anyone.
+ * Absent altogether is the default: a firing is a row and a trace, and nothing
+ * interrupts anyone.
  */
 export type AuthorWatchDelivery =
   | {
       readonly kind: "agent-wake";
-      readonly wake: WakeTarget;
+      readonly wake: Exclude<WakeTarget, { kind: "connection" }>;
       /**
        * What the woken agent is told to do, carried verbatim: the watch
        * decides *when*, deterministically, and this decides *what*, in prose.
@@ -236,8 +282,22 @@ export type AuthorWatchDelivery =
        * {@link WakeBindings}.
        */
       readonly bindings?: WakeBindings;
-      /** The asker's own key, when they have one. See {@link WakeDelivery}. */
+      /** The asker's own key, when they have one. See {@link WakeAsker}. */
       readonly idempotencyKey?: string;
+    }
+  | {
+      /**
+       * Tell a connected app through its event log. The connection is the
+       * authenticated caller that asked, never a value from a request body.
+       */
+      readonly kind: "mcp-event";
+      readonly wake: Extract<WakeTarget, { kind: "connection" }>;
+      /** The connection's own short name for the watch. */
+      readonly label?: string;
+      /** What the connection wants the watch for. */
+      readonly purpose?: string;
+      /** The host's name for the conversation an agent host's agent asked from. */
+      readonly thread?: string;
     }
   | {
       readonly kind: "omnesis-notify";
@@ -285,7 +345,27 @@ export interface AuthorWatchRequest {
    * carrying the first's instruction to it. Whoever supplies this namespaces
    * it, the way the subscription store scopes its own idempotency by owner.
    */
+  readonly onFiringEstimate?: (
+    watchId: string,
+    estimate: NonNullable<LoopBacktest["firingEstimate"]> | null,
+  ) => Promise<void>;
+  readonly conversationKey?: string;
   readonly requestKey?: string;
+  /** Identity reserved by a connection before its asynchronous compile starts. */
+  readonly watchId?: string;
+  /**
+   * When the asker made the request, as an ISO time. A compile can take
+   * minutes, and the watch is dated by the request rather than by the moment
+   * its compile finished, so it reads the same while compiling and after.
+   */
+  readonly requestedAt?: string;
+  /** Told the compile's progress as it happens, for the owner's live view of it. */
+  readonly observeCompile?: CompileObserver;
+  /**
+   * Aborted when the asker withdraws the request. The compile stops, and
+   * nothing is installed once it has.
+   */
+  readonly signal?: AbortSignal;
 }
 
 export type AuthorWatchResult =
@@ -299,6 +379,7 @@ export type AuthorWatchResult =
        * is whether anything will hear it fire.
        */
       readonly anchorSubscriptionId: string | null;
+      readonly firingEstimate?: NonNullable<LoopBacktest["firingEstimate"]>;
     }
   | {
       readonly status: "refused";
@@ -326,22 +407,29 @@ export type AuthorWatchResult =
    */
   | { readonly status: "unarmed"; readonly watch: StoredWatch }
   /**
-   * The request cannot be honoured as asked, and no retry of it will help.
-   *
-   * One request reaches this: a caller's key already names a watch, and the
-   * same call asks to rewrite a *different* one. Honouring the key would
+   * The request cannot be honoured as asked, and no unchanged retry of it
+   * will help. `reason` says which collision it was: `disabled` when Watches
+   * are off in Omnesis Lab (or were turned off while it compiled), and
+   * `request_key` when a caller's key already names a watch and the same call
+   * asks to rewrite a *different* one. Honouring the key would
    * silently arm the watch the key names and skip the rewrite entirely;
    * honouring the rewrite would move somebody else's key onto it. Only the
    * caller can say which watch they meant.
    *
-   * Unreachable from any caller today — no surface passes both a key and a
-   * `replaces` — and here because the alternative to a guard is that whichever
+   * The `request_key` collision is unreachable from any caller today — no
+   * surface passes both a key and a `replaces` — and here because the alternative to a guard is that whichever
    * surface grows that combination does the wrong half of it, silently, and
    * nothing in the request or the answer would say so.
    */
-  | { readonly status: "conflict"; readonly because: string }
+  | {
+      readonly status: "conflict";
+      readonly reason: "disabled" | "request_key";
+      readonly because: string;
+    }
   /** The model did not finish in time. Asking again may well work. */
   | { readonly status: "timed-out" }
+  /** The asker withdrew the request while it compiled; nothing was installed. */
+  | { readonly status: "withdrawn" }
   | { readonly status: "no-compiler" };
 
 /**
@@ -471,12 +559,17 @@ export async function previewWatch(
       request: input.request,
       ontology,
       authoredBy: input.authoredBy,
+      ...requesterOf(input.delivery),
       compileOnly: true,
       ...(input.replaces === undefined ? {} : { replaces: input.replaces }),
       ...(input.withoutBacktest === true ? { withoutBacktest: true } : {}),
     }),
   );
-  if (result.status === "timed-out") return { status: "timed-out" };
+  // A preview passes no signal, so it is never withdrawn; the arm is here for
+  // the type, and reads as what it would be: nothing decided.
+  if (result.status === "timed-out" || result.status === "withdrawn") {
+    return { status: "timed-out" };
+  }
   if (result.status === "no-model") return { status: "no-compiler" };
   if (result.status !== "compiled") {
     return {
@@ -514,7 +607,11 @@ export async function authorWatch(
   input: AuthorWatchRequest,
 ): Promise<AuthorWatchResult> {
   if (deps.enabled && !deps.enabled())
-    return { status: "conflict", because: "Watches are disabled in Omnesis Lab." };
+    return {
+      status: "conflict",
+      reason: "disabled",
+      because: "Watches are disabled in Omnesis Lab.",
+    };
   // Every compile goes through here, whether or not anything can share it: a
   // stop has to know what is running, and a count that saw only the shareable
   // ones would report zero while the operator's own compile ran.
@@ -564,6 +661,7 @@ async function authorOneWatch(
       );
       return {
         status: "conflict",
+        reason: "request_key",
         because: "this request key already belongs to a different watch",
       };
     }
@@ -575,9 +673,14 @@ async function authorOneWatch(
     request: input.request,
     ontology: await deps.ontology(),
     authoredBy: input.authoredBy,
+    ...requesterOf(input.delivery),
+    ...(input.conversationKey ? { conversationKey: input.conversationKey } : {}),
     ...(input.replaces === undefined ? {} : { replaces: input.replaces }),
+    ...(input.observeCompile ? { observe: input.observeCompile } : {}),
+    ...(input.signal ? { signal: input.signal } : {}),
   });
   if (result.status === "timed-out") return { status: "timed-out" };
+  if (result.status === "withdrawn" || input.signal?.aborted) return { status: "withdrawn" };
   if (result.status === "no-model") return { status: "no-compiler" };
   if (result.status !== "compiled") {
     return {
@@ -595,17 +698,18 @@ async function authorOneWatch(
   const parsed = watchDslSchema.parse(document);
   const fromSeq = deps.journal.head();
   const stored: StoredWatch = {
-    id: input.replaces ?? randomUUID(),
+    id: input.replaces ?? input.watchId ?? randomUUID(),
     name: parsed.watch.name,
     status: "active",
     dsl: document,
-    addedAt: new Date().toISOString(),
+    addedAt: input.requestedAt ?? new Date().toISOString(),
     fromSeq,
     note: null,
     referenceDigest: null,
     compileRunId: result.compileRunId,
     requestKey: input.requestKey ?? null,
   };
+  await input.onFiringEstimate?.(stored.id, result.backtest?.firingEstimate ?? null);
   // Before the write, and it has to be: a rewrite reuses the watch's id, so
   // forgetting after would drop the runtime state of the watch just stored
   // rather than of the one it replaced.
@@ -619,6 +723,7 @@ async function authorOneWatch(
     if (!installed)
       return {
         status: "conflict",
+        reason: "disabled",
         because: "Watches were disabled in Omnesis Lab while compiling.",
       };
   } catch (error) {
@@ -645,7 +750,10 @@ async function authorOneWatch(
   log.info(
     `watch ${stored.name} ${input.replaces === undefined ? "compiled" : "recompiled"} from a request by the ${input.authoredBy}, watching from seq ${fromSeq}`,
   );
-  return armInstalled(deps, stored, input);
+  const armed = await armInstalled(deps, stored, input);
+  return armed.status === "installed" && result.backtest?.firingEstimate
+    ? { ...armed, firingEstimate: result.backtest.firingEstimate }
+    : armed;
 }
 
 /**
@@ -671,7 +779,9 @@ async function armInstalled(
   let anchorSubscriptionId: string | null;
   try {
     anchorSubscriptionId = await deps.setWakeAnchor(stored.id, {
-      ...(input.delivery?.kind === "agent-wake" ? { target: input.delivery.wake } : {}),
+      ...(input.delivery?.kind === "agent-wake" || input.delivery?.kind === "mcp-event"
+        ? { target: input.delivery.wake }
+        : {}),
       authoredBy: input.authoredBy,
       ...(input.delivery?.kind === "agent-wake" && input.delivery.idempotencyKey !== undefined
         ? { idempotencyKey: input.delivery.idempotencyKey }

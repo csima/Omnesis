@@ -134,21 +134,18 @@
     "login.microsoftonline.com",
     "teams.microsoft.com",
     "mail.yahoo.com",
-    "mail.proton.me",
-    "account.proton.me",
-    "pass.proton.me",
-    "drive.proton.me",
-    "calendar.proton.me",
-    "mail.protonmail.com",
-    "account.protonmail.com",
+    "proton.me",
+    "protonmail.com",
     "icloud.com",
-    "app.fastmail.com",
+    "fastmail.com",
     "outlook.cloud.microsoft",
     "teams.live.com",
-    "app.slack.com",
+    "slack.com",
     "web.whatsapp.com",
     "web.telegram.org",
     "messenger.com",
+    "discord.com",
+    "discordapp.com",
     "1password.com",
     "my.1password.eu",
     "bitwarden.com",
@@ -159,14 +156,6 @@
     "chat.reddit.com"
   ];
   var BUILT_IN_SKIP_PAGES = [
-    ["slack.com", "/archives"],
-    ["slack.com", "/messages"],
-    ["slack.com", "/client"],
-    ["discord.com", "/channels"],
-    ["discord.com", "/app"],
-    ["discordapp.com", "/channels"],
-    ["discordapp.com", "/app"],
-    ["fastmail.com", "/mail"],
     ["facebook.com", "/messages"],
     ["linkedin.com", "/messaging"],
     ["x.com", "/messages"],
@@ -1971,14 +1960,6 @@
   function isScreenshotInViewMessage(value) {
     return typeof value === "object" && value !== null && value.type === SCREENSHOT_IN_VIEW_TYPE;
   }
-  var SENSITIVE_FIELDS = [
-    'input[type="password"]',
-    '[autocomplete~="one-time-code"]',
-    '[autocomplete*="cc-"]',
-    'input[name*="card" i][name*="number" i]',
-    'input[name*="cvc" i]',
-    'input[name*="cvv" i]'
-  ].join(",");
 
   // src/chrome/screenshot-scheduler.ts
   var PENDING_SCREENSHOTS_KEY = "omnesis.screenshots.pending.v1";
@@ -2855,6 +2836,53 @@
     });
   }
 
+  // src/safari/website-access.ts
+  var REPORT_TIMEOUT_MS = 5e3;
+  function createWebsiteAccessReporter(deps) {
+    let accepted = null;
+    let running = null;
+    async function once() {
+      if (deps.origins.length === 0) return;
+      let allowed;
+      try {
+        allowed = await deps.contains(deps.origins);
+      } catch {
+        return;
+      }
+      if (allowed === accepted) return;
+      const reply = await withTimeout2(
+        deps.send({ type: "access", websites: allowed }),
+        deps.timeoutMs ?? REPORT_TIMEOUT_MS
+      );
+      if (typeof reply === "object" && reply !== null && reply.ok === true) {
+        accepted = allowed;
+      }
+    }
+    return {
+      report() {
+        running ??= once().catch(() => void 0).finally(() => {
+          running = null;
+        });
+        return running;
+      }
+    };
+  }
+  function withTimeout2(work, timeoutMs) {
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => resolve(null), timeoutMs);
+      work.then(
+        (value) => {
+          clearTimeout(timer);
+          resolve(value);
+        },
+        () => {
+          clearTimeout(timer);
+          resolve(null);
+        }
+      );
+    });
+  }
+
   // src/safari/background-entry.ts
   var api = globalThis.browser ?? chrome;
   var runtime = api.runtime;
@@ -2894,4 +2922,16 @@
   });
   api.tabs.onRemoved?.addListener((tabId) => quietly(background.tabClosed(tabId)));
   void background.start().catch(() => void 0);
+  var permissions = api.permissions;
+  var websiteAccess = createWebsiteAccessReporter({
+    contains: (origins) => permissions ? permissions.contains({ origins }) : Promise.reject(new Error("no permissions API")),
+    send: (message) => runtime.sendNativeMessage("application.id", message),
+    origins: runtime.getManifest().host_permissions ?? []
+  });
+  var reportAccess = () => void websiteAccess.report();
+  runtime.onStartup?.addListener(reportAccess);
+  runtime.onInstalled.addListener(reportAccess);
+  permissions?.onAdded?.addListener(reportAccess);
+  permissions?.onRemoved?.addListener(reportAccess);
+  reportAccess();
 })();

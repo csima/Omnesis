@@ -48,6 +48,7 @@ import {
   validateWatch,
   watchDslSchema,
   type AnalyticsPort,
+  type DocumentTextReader,
   type JudgeProvider,
   type RecallScorer,
   type WatchFailure,
@@ -170,6 +171,7 @@ export interface EngineHostDeps {
    */
   readonly idleEvaluateIntervalMs?: number;
   readonly analytics: AnalyticsPort;
+  readonly documentText?: DocumentTextReader;
   readonly judge: JudgeProvider;
   readonly recall: RecallScorer;
   readonly ontology: OntologyDeps;
@@ -190,8 +192,11 @@ export interface EngineHostDeps {
   readonly delivery?: () => WatchDeliveryPort | null;
   readonly deliveryCaps?: Partial<DeliveryCaps>;
   /**
-   * Where an `agent-wake` firing goes. Absent on an install with no agent
-   * integration, where such a watch runs and records and wakes nobody.
+   * Where an `agent-wake` or `mcp-event` firing goes. Both are reported into
+   * the watch's anchor among the subscriptions, which wakes a paired agent or
+   * writes a connection's event, so they share this port and its caps. Absent
+   * on an install with no agent integration, where such a watch runs and
+   * records and wakes nobody.
    */
   readonly wake?: () => WatchDeliveryPort | null;
   /**
@@ -297,8 +302,24 @@ export interface WatchNotification {
    * it is what an agent opening a conversation about the firing is briefed on.
    */
   readonly condition: string;
-  /** Semantic time of the firing — what a wake records as the instant. */
+  /**
+   * When the watch fired, as agents and the owner are told it: when the
+   * journal saw the event that caused it. An update to an older document fires
+   * at the update, not at the document's own time. Falls back to the firing's
+   * semantic time where no journal event caused it.
+   */
   readonly firedAt: string;
+  /**
+   * The short name a connected app gave its watch, for the event it is told
+   * through. Present only on an `mcp-event` firing whose watch carries one.
+   */
+  readonly label?: string;
+  /**
+   * The host's name for the conversation an agent host's agent asked from,
+   * carried into the event. Present only on an `mcp-event` firing whose watch
+   * carries one.
+   */
+  readonly thread?: string;
   /**
    * The documents that made the firing true, if any.
    *
@@ -519,6 +540,16 @@ export class WatchEngineHost {
   /** Let a watch run again after it was held. */
   reactivate(watchId: string): void {
     this.state.setActive(watchId, true);
+  }
+
+  /**
+   * Move a watch's cursor to the journal's head, so it resumes with what
+   * arrives from now on rather than with what arrived while it was paused.
+   * Synchronous and lease-free: the caller runs it in the same turn as the
+   * resume it belongs to.
+   */
+  skipToHead(watchId: string): void {
+    this.state.advanceCursor(watchId, this.deps.journal.head());
   }
 
   /** Nominations waiting on judge budget, for the shadow report. */
@@ -1141,6 +1172,7 @@ export class WatchEngineHost {
       analytics: this.deps.analytics,
       lookupDocument: (docId, atSeq) => documents.lookup(docId, atSeq),
       store: this.state,
+      ...(this.deps.documentText ? { documentText: this.deps.documentText } : {}),
       judge: this.deps.judge,
       recall: this.deps.recall,
       // The materializer writes this file from its own task on the same thread.
@@ -1243,7 +1275,7 @@ export class WatchEngineHost {
             noun: "notified you",
             plural: "notification(s)",
           }
-        : kind === "agent-wake"
+        : kind === "agent-wake" || kind === "mcp-event"
           ? {
               caps: this.wakeCaps,
               spentByWatch: (id, day) => this.state.wokeOn(id, day),
@@ -1321,7 +1353,17 @@ export class WatchEngineHost {
           body,
           authoredCopy: authored,
           condition: watch.nl_query?.replace(/\s+/g, " ").trim() || stored.name,
-          firedAt: firing.firedAt,
+          // When the change was noticed, which is when the watch spoke; the
+          // subject's own time can be months earlier.
+          firedAt:
+            this.state.firingNoticedAt(stored.id, firing.seq, firing.nodeId, firing.keyHash) ??
+            firing.firedAt,
+          ...(watch.delivery.kind === "mcp-event" && watch.delivery.label !== undefined
+            ? { label: watch.delivery.label }
+            : {}),
+          ...(watch.delivery.kind === "mcp-event" && watch.delivery.thread !== undefined
+            ? { thread: watch.delivery.thread }
+            : {}),
           documentIds: firing.documentIds,
           payload: firing.payload,
         });

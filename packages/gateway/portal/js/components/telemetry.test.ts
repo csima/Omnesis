@@ -13,10 +13,12 @@ import { TelemetryNotice } from "./telemetry.js";
 
 describe("installation telemetry notice", () => {
   let host: HTMLElement;
+  let mounted = false;
   const enabled = { enabled: true, configuredEnabled: true, acknowledged: false, forcedDisabled: false, runtimeAllowed: true };
 
   beforeEach(() => {
     vi.clearAllMocks();
+    mounted = false;
     const parsed = parseHTML("<html><body><main id='root'></main></body></html>");
     vi.stubGlobal("document", parsed.document);
     vi.stubGlobal("window", parsed.window);
@@ -37,15 +39,43 @@ describe("installation telemetry notice", () => {
     });
   });
 
-  afterEach(() => {
-    render(null, host);
+  async function unmountFixture() {
+    if (!mounted) return;
+    mounted = false;
+    await act(() => render(null, host));
+  }
+
+  afterEach(async () => {
+    await unmountFixture();
     vi.unstubAllGlobals();
   });
 
   async function mount(component = TelemetryNotice) {
+    mounted = true;
     await act(async () => { render(h(component, {}), host); });
     await vi.waitFor(() => expect(api.getTelemetryStatus).toHaveBeenCalled());
   }
+
+  test("unmount finishes passive cleanup before its browser globals are restored", async () => {
+    await mount();
+    const removeListener = vi.spyOn(document, "removeEventListener");
+    await unmountFixture();
+    expect(removeListener).toHaveBeenCalledWith("visibilitychange", expect.any(Function));
+    vi.unstubAllGlobals();
+  });
+
+  test("unmount reports a cleanup failure instead of swallowing it", async () => {
+    await mount();
+    const failure = new Error("Synthetic cleanup failure");
+    const removeListener = vi.spyOn(document, "removeEventListener").mockImplementationOnce(() => {
+      throw failure;
+    });
+    try {
+      await expect(unmountFixture()).rejects.toBe(failure);
+    } finally {
+      removeListener.mockRestore();
+    }
+  });
 
   test("shows a non-modal notice with both choices and exact collection limits", async () => {
     await mount();

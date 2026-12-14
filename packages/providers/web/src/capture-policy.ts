@@ -261,21 +261,18 @@ export const BUILT_IN_SKIP_DOMAINS: readonly string[] = [
   "login.microsoftonline.com",
   "teams.microsoft.com",
   "mail.yahoo.com",
-  "mail.proton.me",
-  "account.proton.me",
-  "pass.proton.me",
-  "drive.proton.me",
-  "calendar.proton.me",
-  "mail.protonmail.com",
-  "account.protonmail.com",
+  "proton.me",
+  "protonmail.com",
   "icloud.com",
-  "app.fastmail.com",
+  "fastmail.com",
   "outlook.cloud.microsoft",
   "teams.live.com",
-  "app.slack.com",
+  "slack.com",
   "web.whatsapp.com",
   "web.telegram.org",
   "messenger.com",
+  "discord.com",
+  "discordapp.com",
   "1password.com",
   "my.1password.eu",
   "bitwarden.com",
@@ -288,19 +285,9 @@ export const BUILT_IN_SKIP_DOMAINS: readonly string[] = [
 
 /**
  * Sites whose private messages live under one path of an otherwise public
- * site: every browser skips that path, on the site and its subdomains. A
- * workspace's Slack pages and Discord's app are paths of sites whose help,
- * blog and developer pages stay readable.
+ * site: every browser skips that path, on the site and its subdomains.
  */
 const BUILT_IN_SKIP_PAGES: ReadonlyArray<readonly [domain: string, pathPrefix: string]> = [
-  ["slack.com", "/archives"],
-  ["slack.com", "/messages"],
-  ["slack.com", "/client"],
-  ["discord.com", "/channels"],
-  ["discord.com", "/app"],
-  ["discordapp.com", "/channels"],
-  ["discordapp.com", "/app"],
-  ["fastmail.com", "/mail"],
   ["facebook.com", "/messages"],
   ["linkedin.com", "/messaging"],
   ["x.com", "/messages"],

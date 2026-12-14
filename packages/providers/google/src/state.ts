@@ -5,10 +5,10 @@
  * What each Google source persists between runs, and how an older shape is
  * carried forward.
  *
- * Gmail, Drive and Contacts each hold a bounded cursor whose fields are all
- * optional, so a cursor written by an earlier build still decodes and their
- * specs are a `decode` and nothing else. Calendar is the exception: see
- * {@link googleCalendarStateSpec}.
+ * Gmail, Drive and Contacts each hold a bounded cursor — a phase tag plus
+ * a bounded set of pagination checkpoints. Compatible optional fields use
+ * minor state revisions, so decoding needs no destructive migration. Calendar
+ * is the exception: see {@link googleCalendarStateSpec}.
  */
 
 import { isGmailSyncCursor } from "./gmail.js";
@@ -26,15 +26,24 @@ import type { CalendarSyncCursor } from "./calendar.js";
  * drafts the corpus holds (`draftId → message id`), capped at
  * `GMAIL_MAX_DRAFTS` (500) entries. Nothing in it grows with the size of the
  * mailbox; the drafts map grows with the number of open drafts, up to its cap.
+ * Stable external identities travel beside the revision map and are mirrored
+ * in source-local state so an in-place cursor reset cannot rekey a draft past
+ * a permanent deletion. Released cursors retain raw message identities;
+ * existing namespaced cursors retain their proven namespace. Missing older
+ * revisions cannot be reconstructed from Gmail's current draft listing.
  *
- * `historyId` expiring (Gmail retains history for about a week) or the whole
- * cursor going unreadable both fall back to the existing bootstrap phase,
- * which walks `messages.list` from scratch. Gmail never discards mail on its
- * own, so that walk is slower, not lossy — a discarded cursor costs one full
- * mailbox re-read, exactly what a first sync costs.
+ * Optional live checkpoints let old bootstrap cursors resume their listing
+ * while catching up with new mail. Expired history starts a bounded recent
+ * recovery beside the unfinished listing; unreadable state reboots the walk.
+ * Neither recovery state nor history state grows with the mailbox. Raw
+ * membership uses an independent bounded stage checkpoint; its IDs live in
+ * gateway staging rows, never in this cursor. The sealed summary identifies
+ * the most recent completed inventory until a fresh read is due or its
+ * scope is invalidated.
  */
 export const gmailStateSpec: SourceStateSpec<GmailSyncCursor> = {
   version: 1,
+  minorVersion: 2,
   decode(value: unknown): GmailSyncCursor | null {
     return isGmailSyncCursor(value) ? value : null;
   },
@@ -48,11 +57,13 @@ export const gmailStateSpec: SourceStateSpec<GmailSyncCursor> = {
  *
  * A `startPageToken` that Drive refuses already falls back to a fresh
  * `files.list` bootstrap inside `sync`; an unreadable cursor takes the
- * identical path. Drive doesn't purge files on its own, so the cost is a full
- * re-list, not a loss.
+ * identical path. Independent raw membership staging recovers deletions that
+ * the fresh change anchor cannot replay, without downloading old content.
+ * Its bounded checkpoint and sealed summary never accumulate file IDs.
  */
 export const googleDriveStateSpec: SourceStateSpec<DriveSyncCursor> = {
   version: 1,
+  minorVersion: 1,
   decode(value: unknown): DriveSyncCursor | null {
     return isDriveSyncCursor(value) ? value : null;
   },

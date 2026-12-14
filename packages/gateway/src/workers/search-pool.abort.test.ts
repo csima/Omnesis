@@ -7,7 +7,8 @@
  * The worker is a scripted stand-in that speaks the pool's protocol: a call's
  * `bm25Text` names how long it blocks its thread (`slow:400` holds it for
  * 400 ms, as a real candidate generation holds it inside one SQLite
- * statement), and it logs through the pool when it takes a call and when it
+ * statement; `name:held` holds it until the pool raises the call's cancel
+ * flag, so the call cannot answer before its caller gives up), and it logs through the pool when it takes a call and when it
  * finishes one, with whether the call's cancel flag was raised by then. The
  * pool under test is the real one; its observables are each call's
  * settlement, `inflightCount` and those log lines, captured through the
@@ -22,8 +23,24 @@ import { Worker } from "node:worker_threads";
 import { LogLevel, setLogFile, setLogLevel } from "@omnesis/core";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
+import { compileSourceFilter } from "../access/filter-sql.js";
 import { SearchWorkerPool } from "./search-pool.js";
+import type { ScopeSearchAuthorization } from "../search/scope-authorization.js";
 import type { CandidateGenRequest, CandidateGenResult } from "../search/candidate-gen.js";
+
+const FILTERED_AUTHORIZATION: ScopeSearchAuthorization = {
+  filters: [
+    compileSourceFilter(
+      {
+        sourceId: "ledger:fictional",
+        audience: { accessLevel: "direct", capability: "direct" },
+        rules: [{ action: "share", match: [] }],
+        otherwise: "hide",
+      },
+      { state: "no-profile" },
+    ),
+  ],
+};
 
 const WORKER = new URL(
   `data:text/javascript,${encodeURIComponent(`
@@ -33,12 +50,18 @@ const WORKER = new URL(
     const block = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
     parentPort.on("message", (msg) => {
       switch (msg.type) {
-        case "init": post({ type: "ready" }); break;
+        case "init": if (msg.configDir.endsWith("slow-init")) block(100); post({ type: "ready" }); break;
         case "call": {
           const text = msg.request.bm25Text;
           say("took " + text);
           if (text.startsWith("crash")) process.exit(1);
-          const ms = Number(text.split(":")[1] ?? 0);
+          const arg = text.split(":")[1] ?? "0";
+          const flag = new Int32Array(msg.cancelled);
+          if (arg === "held") {
+            const deadline = Date.now() + 10000;
+            while (Atomics.load(flag, 0) !== 1 && Date.now() < deadline) Atomics.wait(flag, 0, 0, 5);
+          }
+          const ms = arg === "held" ? 0 : Number(arg);
           if (ms > 0) block(ms);
           const cancelled = Atomics.load(new Int32Array(msg.cancelled), 0) === 1;
           say("finished " + text + " cancelled=" + cancelled);
@@ -51,8 +74,11 @@ const WORKER = new URL(
     });`)}`,
 );
 
-/** A call the scripted worker runs for `ms` milliseconds; `name` tells calls apart in the log. */
-function call(name: string, ms = 0): CandidateGenRequest {
+/**
+ * A call the scripted worker runs for `ms` milliseconds, or until its caller
+ * gives up when `ms` is `"held"`; `name` tells calls apart in the log.
+ */
+function call(name: string, ms: number | "held" = 0): CandidateGenRequest {
   return { bm25Text: `${name}:${ms}` } as CandidateGenRequest;
 }
 
@@ -77,11 +103,15 @@ describe("SearchWorkerPool — callers that give up", () => {
   const poolLog = (): string => readFileSync(logPath, "utf8");
   const logged = (line: string) => () => poolLog().includes(line);
 
-  const start = async (concurrency: number): Promise<SearchWorkerPool> => {
+  const start = async (
+    concurrency: number,
+    filteredTimeoutMs?: number,
+  ): Promise<SearchWorkerPool> => {
     pool = new SearchWorkerPool({
       indexDbPath: join(dir, "index.db"),
       configDir: dir,
       concurrency,
+      filteredTimeoutMs,
       workerUrl: WORKER,
       workerExecArgv: [],
     });
@@ -101,6 +131,53 @@ describe("SearchWorkerPool — callers that give up", () => {
     pool = undefined;
     setLogFile(null);
     rmSync(dir, { recursive: true, force: true });
+  });
+
+  test("a filtered call has a deadline while ordinary calls keep their existing budget", async () => {
+    const p = await start(1, 30);
+    const first = p.candidateGen(call("unfiltered", 150));
+    await waitFor("the first call to start", logged("took unfiltered:150"));
+    const queued = p.candidateGen({
+      ...call("filtered"),
+      scopeAuthorization: FILTERED_AUTHORIZATION,
+    });
+    await expect(queued).rejects.toMatchObject({ name: "TimeoutError" });
+    expect(textOf(await first)).toBe("unfiltered:150");
+    expect(
+      textOf(
+        await p.candidateGen({ ...call("source-only", 60), scopeAuthorization: { filters: [] } }),
+      ),
+    ).toBe("source-only:60");
+    expect(poolLog()).not.toContain("took filtered");
+
+    const running = p.candidateGen({
+      ...call("running", 150),
+      scopeAuthorization: FILTERED_AUTHORIZATION,
+    });
+    await expect(running).rejects.toMatchObject({ name: "TimeoutError" });
+    await waitFor("the timed out worker to finish", logged("finished running:150 cancelled=true"));
+    expect(textOf(await p.candidateGen(call("after")))).toBe("after:0");
+  });
+
+  test("the filtered deadline includes waiting for a starting worker", async () => {
+    pool = new SearchWorkerPool({
+      indexDbPath: join(dir, "index.db"),
+      configDir: join(dir, "slow-init"),
+      concurrency: 1,
+      filteredTimeoutMs: 20,
+      startWaitMs: 1000,
+      workerUrl: WORKER,
+      workerExecArgv: [],
+    });
+    const started = pool.start();
+    const request = {
+      ...call("never-started"),
+      scopeAuthorization: FILTERED_AUTHORIZATION,
+    } satisfies CandidateGenRequest;
+    await expect(pool.candidateGen(request)).rejects.toMatchObject({ name: "TimeoutError" });
+    expect(pool.isStarting).toBe(true);
+    await started;
+    expect(poolLog()).not.toContain("took never-started");
   });
 
   test("a queued call whose caller gives up is rejected at once with the signal's reason and never sent", async () => {
@@ -219,20 +296,23 @@ describe("SearchWorkerPool — callers that give up", () => {
         (p as unknown as { slots: Array<{ worker: Worker | null }> }).slots.map((s) => s.worker);
       const before = workers();
 
+      // Every other call is one its caller gives up on. Those hold their
+      // worker until the abort reaches it, so whether one is running or still
+      // queued when the caller gives up, it can never answer first.
       const outcomes: Array<Promise<string>> = [];
       const controllers: AbortController[] = [];
       for (let i = 0; i < 12; i++) {
         const controller = new AbortController();
         controllers.push(controller);
         outcomes.push(
-          p.candidateGen(call(`burst${i}`, 40), controller.signal).then(
+          p.candidateGen(call(`burst${i}`, i % 2 === 1 ? "held" : 40), controller.signal).then(
             (r) => textOf(r),
             (err: Error) => `aborted ${err.message}`,
           ),
         );
       }
       // Give up on every other call: some are running, the rest still queued.
-      await waitFor("the first calls to start", logged("took burst1:40"));
+      await waitFor("the first calls to start", logged("took burst1:held"));
       controllers.forEach((c, i) => {
         if (i % 2 === 1) c.abort(new Error(`gone ${i}`));
       });
@@ -242,6 +322,9 @@ describe("SearchWorkerPool — callers that give up", () => {
         expect(result).toBe(i % 2 === 1 ? `aborted gone ${i}` : `burst${i}:40`);
       });
       await waitFor("every worker to be free", () => p.inflightCount === 0);
+      // The running calls given up on finished only once told to.
+      expect(poolLog()).toContain("finished burst1:held cancelled=true");
+      expect(poolLog()).not.toMatch(/finished burst\d+:held cancelled=false/);
       expect(textOf(await p.candidateGen(call("after")))).toBe("after:0");
       expect(textOf(await p.candidateGen(call("again")))).toBe("again:0");
       expect(workers()).toEqual(before);

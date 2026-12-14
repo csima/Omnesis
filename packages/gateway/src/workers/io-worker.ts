@@ -32,6 +32,7 @@
 import { parentPort } from "node:worker_threads";
 
 import { assertNever } from "@omnesis/core";
+import { registerFilterSqlFunctions } from "../access/filter-people.js";
 import { ioHandlers } from "../scheduler/io-handlers.js";
 import { ioIndexHandlers } from "../scheduler/io-index-handlers.js";
 import { ioJournalHandlers } from "../scheduler/io-journal-handlers.js";
@@ -68,6 +69,9 @@ function openReadConn(
   // `gateway.readHandle.ioCacheSizeBytes`; defaults to 64 MiB.
   db.exec(`PRAGMA cache_size = -${workerCacheKib(cacheSizeBytes)}`);
   db.exec("PRAGMA temp_store = MEMORY");
+  // Source filter checks run here; a statement that uses them prepares only
+  // on a connection that has them.
+  registerFilterSqlFunctions(db);
   return db;
 }
 
@@ -232,11 +236,11 @@ async function handleCall(
     });
     return;
   }
-  const cpuBefore = process.cpuUsage();
+  const cpuBefore = process.threadCpuUsage();
   try {
     const value = await handler(...args);
     const execMs = Date.now() - dequeueMs;
-    const cpuDelta = process.cpuUsage(cpuBefore);
+    const cpuDelta = process.threadCpuUsage(cpuBefore);
     post({
       type: "result",
       id,
@@ -250,7 +254,7 @@ async function handleCall(
   } catch (err) {
     const error = err instanceof Error ? (err.stack ?? err.message) : String(err);
     const execMs = Date.now() - dequeueMs;
-    const cpuDelta = process.cpuUsage(cpuBefore);
+    const cpuDelta = process.threadCpuUsage(cpuBefore);
     post({
       type: "result",
       id,

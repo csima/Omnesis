@@ -31,6 +31,7 @@ import {
   sqlTypeHints,
   WatchStateStore,
   type AnalyticsPort,
+  type DocumentTextReader,
   type JudgeRequest,
   type WatchFailure,
   type WatchLiveState,
@@ -58,6 +59,7 @@ import {
 import { WATCH_JOURNAL_FILENAME } from "./journal-path.js";
 import { LiveRecall } from "./recall.js";
 import { WatchTraceStore } from "./traces.js";
+import { readWatchDocumentText } from "./document-text.js";
 import type { WatchLayerHealth } from "./health.js";
 import type { OntologyCoverage } from "./ontology.js";
 import type { PeopleDirectoryReader } from "./people-directory.js";
@@ -136,6 +138,7 @@ export interface WatchV2EngineOptions {
    * thread. Absent, every lookup reads the journal store's connection.
    */
   readonly journalHistories?: JournalHistoryReader;
+  readonly documentText?: DocumentTextReader;
   /** The materializer's lease on this file, so the two writers take turns. */
   readonly writes: WriteLease;
   readonly analyticsDb: AnalyticsDb | null;
@@ -173,8 +176,8 @@ export interface WatchV2EngineOptions {
 
 /**
  * Read bounded body context only while the journaled document revision is
- * still current. Never borrow a newer revision. Without the body, portable
- * propositions keep their evidence and explicit body propositions defer.
+ * still current. Old events stay title-only rather than borrowing a newer
+ * revision, and deleted or superseded events fall back to portable evidence.
  */
 export function createJudgeEvidenceReader(
   db: Db,
@@ -185,6 +188,7 @@ export function createJudgeEvidenceReader(
       WHERE id = ?`,
   );
   return (request) => {
+    if (typeof request.evidence["body"] === "string") return Promise.resolve(request.evidence);
     const documentId = request.documentIds[0];
     // Without a revision fence there is no safe live-body lookup. Portable
     // structural evidence is already complete for the proposition.
@@ -192,8 +196,8 @@ export function createJudgeEvidenceReader(
     // One extra character says whether the SQL-level bound clipped the body;
     // the full value is never materialized in this process.
     const row = readDocument.get(MAX_JUDGE_EVIDENCE_CHARS + 1, documentId);
-    // A deletion or newer revision removes body context. LiveJudge preserves
-    // portable judging, but defers a proposition that explicitly requires body.
+    // A deletion or newer revision removes only the optional disambiguating
+    // body. The journaled title remains the portable evidence for this event.
     if (!row || row.content_hash !== request.documentRevision) {
       return Promise.resolve(request.evidence);
     }
@@ -266,6 +270,8 @@ export interface WatchV2Engine {
   health(): WatchLayerHealth;
   /** Let a watch run again after it was held. */
   reactivate(watchId: string): void;
+  /** Resume from the journal's head, synchronously, inside the caller's write turn. */
+  skipToHead(watchId: string): void;
   /** Why the runtime stopped a watch, or null if it did not. */
   failure(watchId: string): WatchFailure | null;
   /** Today's notification allowance and how much of it has been spent. */
@@ -514,6 +520,10 @@ export function startWatchV2Engine(options: WatchV2EngineOptions): WatchV2Engine
     writes: options.writes,
     analytics,
     judge,
+    documentText:
+      options.documentText ??
+      ((document, terms, match) =>
+        Promise.resolve(readWatchDocumentText(options.ontologyDb, document, terms, match))),
     recall: new LiveRecall({ indexDb: options.indexDb, embedder: options.getEmbedder }),
     ontology: {
       db: options.ontologyDb,
@@ -622,6 +632,7 @@ export function startWatchV2Engine(options: WatchV2EngineOptions): WatchV2Engine
     pending: (watchId) => host.pending(watchId),
     forget: (watchId) => host.forget(watchId),
     reactivate: (watchId) => host.reactivate(watchId),
+    skipToHead: (watchId) => host.skipToHead(watchId),
     failure: (watchId) => host.failure(watchId),
     deliveryToday: () => host.deliveryToday(),
     attemptedToday: (watchId) => host.attemptedToday(watchId),

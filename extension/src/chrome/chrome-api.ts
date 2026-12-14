@@ -55,7 +55,7 @@ declare global {
         documentIds: string[];
         contextTypes: string[];
       }): Promise<Array<{ windowId: number; tabId: number }>>;
-      const onInstalled: { addListener(callback: () => void): void };
+      const onInstalled: { addListener(callback: (details: { reason: string }) => void): void };
       interface MessageSender {
         id?: string;
         documentId?: string;
@@ -67,12 +67,12 @@ declare global {
       function openOptionsPage(): Promise<void>;
       function getURL(path: string): string;
       /**
-       * This build's manifest. Only `version` is declared: it is the
-       * extension's product version, which the store-package contract keeps
-       * equal to the package manifest's, and the gateway's version ledger
-       * reads it from the pairing capabilities.
+       * This build's manifest. `version` is the extension's product version,
+       * which the store-package contract keeps equal to the package
+       * manifest's, and the gateway's version ledger reads it from the pairing
+       * capabilities. `host_permissions` names the websites it may read.
        */
-      function getManifest(): { version: string };
+      function getManifest(): { version: string; host_permissions?: string[] };
       /** Fire-and-forget / awaitable message from a content script to the SW. */
       function sendMessage<T = unknown>(message: unknown): Promise<T>;
       const onMessage: {
@@ -91,6 +91,14 @@ declare global {
           ) => boolean | void | Promise<unknown>,
         ): void;
       };
+    }
+
+    namespace identity {
+      function getRedirectURL(path?: string): string;
+      function launchWebAuthFlow(details: {
+        url: string;
+        interactive: boolean;
+      }): Promise<string | undefined>;
     }
 
     namespace alarms {
@@ -140,6 +148,10 @@ declare global {
         target: { tabId: number };
         func: () => T;
       }): Promise<Array<{ result?: T }>>;
+      function executeScript(details: {
+        target: { tabId: number; frameIds: number[] };
+        files: string[];
+      }): Promise<unknown[]>;
       interface RegisteredContentScript {
         id: string;
         matches: string[];
@@ -162,6 +174,7 @@ declare global {
         url?: string;
         title?: string;
         incognito?: boolean;
+        discarded?: boolean;
         active?: boolean;
       }
       function create(details: { url: string; active?: boolean }): Promise<Tab>;

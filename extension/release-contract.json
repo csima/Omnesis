@@ -1,9 +1,9 @@
 {
   "schemaVersion": 1,
   "client": "chrome-extension",
-  "productVersion": "0.8.1",
+  "productVersion": "0.9.0",
   "sourceRepository": "https://github.com/omnesis-dev/Omnesis",
-  "sourceAvailability": "on-request",
+  "sourceAvailability": "public",
   "supportContact": "contact@omnesis.dev",
   "minimumChromeVersion": "130",
   "pairingProtocol": 4,
@@ -19,6 +19,26 @@
     {
       "method": "POST",
       "path": "/devices/pair",
+      "authenticated": false
+    },
+    {
+      "method": "GET",
+      "path": "/devices/account/config",
+      "authenticated": false
+    },
+    {
+      "method": "POST",
+      "path": "/devices/account/challenge",
+      "authenticated": false
+    },
+    {
+      "method": "POST",
+      "path": "/devices/account/request",
+      "authenticated": false
+    },
+    {
+      "method": "POST",
+      "path": "/devices/account/poll",
       "authenticated": false
     },
     {

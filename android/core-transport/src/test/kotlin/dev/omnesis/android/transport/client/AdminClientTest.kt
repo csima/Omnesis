@@ -9,6 +9,7 @@ import dev.omnesis.android.transport.PermissionCapabilityState
 import dev.omnesis.android.transport.PermissionHealthSnapshot
 import dev.omnesis.android.transport.PermissionRepairAction
 import dev.omnesis.android.transport.PermissionRequirement
+import dev.omnesis.android.transport.ResyncNotOffered
 import dev.omnesis.android.transport.ResyncStep
 import dev.omnesis.android.transport.SourceMultiDeviceMode
 import dev.omnesis.android.transport.activationFailureMessage
@@ -21,7 +22,10 @@ import dev.omnesis.android.transport.dto.AccessSourceMode
 import dev.omnesis.android.transport.dto.InternalSource
 import dev.omnesis.android.transport.dto.OmnesisJson
 import dev.omnesis.android.transport.dto.ModelBehaviorValues
+import dev.omnesis.android.transport.dto.Page
+import dev.omnesis.android.transport.dto.PageInfo
 import dev.omnesis.android.transport.dto.ResyncMode
+import dev.omnesis.android.transport.dto.SourceSyncStatus
 import dev.omnesis.android.transport.http.GatewayHttp
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonObject
@@ -107,6 +111,57 @@ class AdminClientTest {
     @After fun tearDown() { server.shutdown() }
 
     private fun client() = AdminClient(GatewayHttp(OkHttpClient(), server.url("/").toString(), "tok"))
+
+    @Test fun gateway_sync_status_page_keeps_notices_on_the_reporting_device() = runTest {
+        val body = checkNotNull(AdminClientTest::class.java.getResourceAsStream("/wire-fixtures/sync-status-page.json"))
+            .bufferedReader().use { it.readText() }
+        server.enqueue(MockResponse().setBody(body))
+        val rows = client().syncStatus()
+        server.takeRequest().also {
+            assertEquals("GET", it.method)
+            assertEquals("/admin/sync/status", it.path)
+            assertEquals("Bearer tok", it.getHeader("Authorization"))
+        }
+        val page = OmnesisJson.decodeFromString<Page<SourceSyncStatus>>(body)
+        assertEquals(page.items, rows)
+        assertEquals(PageInfo(hasMore = false, limit = 1), page.pageInfo)
+        val status = rows.single()
+        assertEquals("fixture:demo", status.sourceId)
+        assertEquals("error", status.state)
+        assertNull(status.notices)
+        assertEquals(2, status.members?.size)
+
+        val failed = checkNotNull(status.forDevice("11111111-1111-4111-8111-111111111111"))
+        assertEquals("error", failed.state)
+        assertEquals("store locked", failed.errorMessage)
+        val failure = failed.displayNotices.single()
+        assertEquals("error", failure.kind)
+        assertEquals("error", failure.severity)
+        assertEquals("The last sync failed", failure.title)
+        assertEquals("store locked", failure.detail)
+        assertEquals(listOf("It is retried on the next sync."), failure.steps)
+        assertEquals("2023-11-14T22:13:20.000Z", failure.since)
+
+        val idle = checkNotNull(status.forDevice("22222222-2222-4222-8222-222222222222"))
+        assertEquals("idle", idle.state)
+        assertEquals("notes", idle.unitName)
+        val coverage = idle.displayNotices.single()
+        assertEquals("coverage-unknown", coverage.kind)
+        assertEquals("info", coverage.severity)
+        assertEquals("Older history may be incomplete", coverage.title)
+        assertEquals("The app deletes old notes on its own. Nothing needs doing.", coverage.detail)
+    }
+
+    @Test fun legacy_gateways_cannot_grant_watches_even_when_lab_watches_are_on() = runTest {
+        val gateway = GatewayClient(GatewayHttp(OkHttpClient(), server.url("/").toString(), "tok"))
+        for ((version, supported) in listOf("0.7.0" to false, "0.8.1" to false, "0.9.0" to true, "0.10.0" to true, "1.0.0" to true, "unknown" to true)) {
+            server.enqueue(MockResponse().setBody("""{"version":"$version"}"""))
+            assertEquals(supported, gateway.supportsWatchGrants())
+            assertEquals("/health", server.takeRequest().path)
+        }
+        server.enqueue(MockResponse().setResponseCode(404))
+        assertTrue(gateway.supportsWatchGrants())
+    }
 
     @Test fun model_behavior_patch_binds_values_to_the_current_assignment() = runTest {
         server.enqueue(MockResponse().setBody("""{"ok":true}"""))
@@ -241,7 +296,7 @@ class AdminClientTest {
             ),
         )
         server.takeRequest().also {
-            assertEquals("/admin/access/authorizations/approval%2Fexample/decision", it.path)
+            assertEquals("/admin/access/authorizations/approval%2Fexample/decision?sourceFilterReview=1", it.path)
             assertEquals(
                 OmnesisJson.parseToJsonElement(
                     """{"decision":"approve","selection":{"kind":"connect","credentialLabel":"Northstar Assistant","rules":[{"capability":"direct","sources":{"mode":"allowlist","sourceIds":["notes:fictional"]}}]}}""",
@@ -308,7 +363,7 @@ class AdminClientTest {
 
         server.takeRequest().also {
             assertEquals(
-                """{"checkedAt":123,"validForMs":21600000,"capabilities":[]}""",
+                """{"checkedAt":123,"validForMs":129600000,"capabilities":[]}""",
                 it.body.readUtf8(),
             )
         }
@@ -636,10 +691,49 @@ class AdminClientTest {
     }
 
     @Test
+    fun stale_in_place_confirmation_never_posts_to_a_legacy_gateway() = runTest {
+        val admin = client()
+        server.enqueue(MockResponse().setBody("""{"items":[{"id":"notes:local","type":"notes","resyncModes":["in-place"]}]}"""))
+        val source = admin.sources().single()
+        assertEquals(listOf("in-place"), source.resyncModes)
+        server.takeRequest()
+
+        // A gateway predating modes ignores the request body and wipes the index.
+        server.enqueue(MockResponse().setBody("""{"items":[{"id":"notes:local","type":"notes"}]}"""))
+        val failure = runCatching { admin.resyncSource(source.id, ResyncMode.IN_PLACE) }.exceptionOrNull()
+        assertEquals(2, server.requestCount)
+        val check = server.takeRequest()
+        assertEquals("GET", check.method)
+        assertEquals("/admin/sources", check.path)
+        assertEquals("no-cache, no-store", check.getHeader("Cache-Control"))
+        assertTrue(failure is ResyncNotOffered)
+    }
+
+    @Test
+    fun in_place_requires_an_explicit_offer_on_the_exact_source() = runTest {
+        val admin = client()
+        for (item in listOf(
+            """{"id":"notes:local","type":"notes","resyncModes":[]}""",
+            """{"id":"notes:local","type":"notes","resyncModes":["from-scratch"]}""",
+            """{"id":"notes:other","type":"notes","resyncModes":["in-place"]}""",
+        )) {
+            server.enqueue(MockResponse().setBody("""{"items":[$item]}"""))
+            val failure = runCatching { admin.resyncSource("notes:local", ResyncMode.IN_PLACE) }.exceptionOrNull()
+            assertTrue(failure is ResyncNotOffered)
+            assertEquals("GET", server.takeRequest().method)
+        }
+        assertEquals(3, server.requestCount)
+    }
+
+    @Test
     fun resync_source_posts_the_mode_to_the_resync_route() = runTest {
         for (mode in ResyncMode.entries) {
+            server.enqueue(MockResponse().setBody(
+                """{"items":[{"id":"gmail:maya.reeves@example.org","type":"gmail","resyncModes":["${mode.wire}"]}]}""",
+            ))
             server.enqueue(MockResponse().setBody("""{"ok":true,"mode":"${mode.wire}","scope":"source"}"""))
             client().resyncSource("gmail:maya.reeves@example.org", mode)
+            assertEquals("/admin/sources", server.takeRequest().path)
             val req = server.takeRequest()
             assertEquals("POST", req.method)
             assertEquals("/admin/sources/gmail:maya.reeves@example.org/resync", req.path)
@@ -648,10 +742,12 @@ class AdminClientTest {
     }
 
     @Test
-    fun resync_steps_for_a_gateway_with_modes_send_one_request() = runTest {
+    fun resync_steps_recheck_support_then_post_once() = runTest {
+        server.enqueue(MockResponse().setBody("""{"items":[{"id":"notes:local","type":"notes","resyncModes":["in-place"]}]}"""))
         server.enqueue(MockResponse().setBody("""{"ok":true}"""))
         client().runResync("notes:local", listOf(ResyncStep.Resync(ResyncMode.IN_PLACE)))
-        assertEquals(1, server.requestCount)
+        assertEquals(2, server.requestCount)
+        assertEquals("/admin/sources", server.takeRequest().path)
         assertEquals("/admin/sources/notes:local/resync", server.takeRequest().path)
     }
 
@@ -1451,10 +1547,11 @@ class AdminClientTest {
                 """{"approval":{"id":"approval-example","subscriptionId":"subscription-example","workflowHandle":"workflow-example","integration":{"displayName":"OpenClaw","source":"token"},"status":"pending","interpretedCondition":{"summary":"A fictional update requests a decision","pushDetail":"existence"},"interpretation":{"summary":"A fictional update requests a decision","pushDetail":"existence"},"workflowId":"workflow-example","integrationDeviceId":"integration-device-example","integrationDevice":{"id":"integration-device-example","name":"Fictional OpenClaw integration","kind":"agent"},"workflow":{"id":"workflow-example","name":"Fictional workflow","purpose":"Review invented project updates"},"revisionId":"revision-example","revision":1,"createdAt":100,"expiresAt":200,"condition":{"kind":"natural-language","description":"A fictional condition"},"reaction":{"kind":"agent-workflow","instruction":"Prepare an invented checklist."},"categories":[],"policyRevision":"policy-example"}}""",
             ),
         )
-        val missingCategories = runCatching {
+        // A watch compiled by the Watch V2 engine records no categories.
+        val noCategories = runCatching {
             client().privacySubscriptionApproval("approval-example")
         }.exceptionOrNull()
-        assertTrue(missingCategories != null)
+        assertTrue(noCategories == null)
 
         server.enqueue(
             MockResponse().setBody(
@@ -1465,6 +1562,67 @@ class AdminClientTest {
             client().privacySubscriptionApproval("approval-example")
         }.exceptionOrNull()
         assertTrue(mismatchedIdentity != null)
+    }
+
+    @Test
+    fun subscription_approval_detail_accepts_exactly_one_owner() = runTest {
+        fun approvalJson(owner: String) =
+            """{"approval":{"id":"approval-example","subscriptionId":"subscription-example","workflowHandle":"workflow-example","integration":{"displayName":"Example MCP client","source":"token"},"status":"pending","interpretedCondition":{"summary":"A fictional update requests a decision","pushDetail":"existence"},"interpretation":{"summary":"A fictional update requests a decision","pushDetail":"existence"},"workflowId":"workflow-example",$owner,"workflow":{"id":"workflow-example","name":"Fictional workflow","purpose":"Review invented project updates"},"revisionId":"revision-example","revision":1,"createdAt":100,"expiresAt":200,"resolvedAt":null,"condition":{"kind":"natural-language","description":"A fictional condition"},"reaction":{"kind":"agent-workflow","instruction":"Prepare an invented checklist."},"categories":["documents"],"policyRevision":"policy-example"}}"""
+        val device =
+            """"integrationDeviceId":"integration-device-example","integrationDevice":{"id":"integration-device-example","name":"Fictional OpenClaw integration","kind":"agent"}"""
+        val connection = """"connection":{"grantId":"grant-example","name":"Example MCP client"}"""
+
+        server.enqueue(
+            MockResponse().setBody(
+                approvalJson(""""integrationDeviceId":null,"integrationDevice":null,$connection"""),
+            ),
+        )
+        val connectionOwned = client().privacySubscriptionApproval("approval-example")
+        assertEquals("grant-example", connectionOwned.connection?.grantId)
+        assertEquals("Example MCP client", connectionOwned.connection?.name)
+        assertEquals(null, connectionOwned.integrationDeviceId)
+        assertEquals(null, connectionOwned.integrationDevice)
+
+        server.enqueue(MockResponse().setBody(approvalJson("$device,\"connection\":null")))
+        val deviceOwned = client().privacySubscriptionApproval("approval-example")
+        assertEquals("integration-device-example", deviceOwned.integrationDevice?.id)
+        assertEquals(null, deviceOwned.connection)
+
+        server.enqueue(MockResponse().setBody(approvalJson("$device,$connection")))
+        val bothOwners = runCatching {
+            client().privacySubscriptionApproval("approval-example")
+        }.exceptionOrNull()
+        assertTrue(bothOwners != null)
+
+        server.enqueue(
+            MockResponse().setBody(
+                approvalJson(""""integrationDeviceId":null,"integrationDevice":null,"connection":null"""),
+            ),
+        )
+        val noOwner = runCatching {
+            client().privacySubscriptionApproval("approval-example")
+        }.exceptionOrNull()
+        assertTrue(noOwner != null)
+
+        server.enqueue(
+            MockResponse().setBody(
+                approvalJson(""""connection":{"grantId":"","name":"Example MCP client"}"""),
+            ),
+        )
+        val blankGrant = runCatching {
+            client().privacySubscriptionApproval("approval-example")
+        }.exceptionOrNull()
+        assertTrue(blankGrant != null)
+
+        server.enqueue(
+            MockResponse().setBody(
+                approvalJson(""""integrationDeviceId":"integration-device-example",$connection"""),
+            ),
+        )
+        val strayDeviceId = runCatching {
+            client().privacySubscriptionApproval("approval-example")
+        }.exceptionOrNull()
+        assertTrue(strayDeviceId != null)
     }
 
     @Test

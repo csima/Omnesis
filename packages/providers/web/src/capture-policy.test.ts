@@ -245,18 +245,23 @@ describe("judgeCaptureUrl", () => {
       judgeCaptureUrl(policy(), "https://www.linkedin.com/messaging-tips", context).allowed,
     ).toBe(true);
   });
-  it("captures the public help, blog and developer pages of mail and messaging companies", () => {
+  it("skips Slack, Discord, Proton and Fastmail whole, whatever the subdomain or path", () => {
     for (const url of [
+      "https://example-team.slack.com/x",
       "https://api.slack.com/methods/chat.postMessage",
-      "https://slack.com/blog/productivity/fictional-team-rituals",
       "https://slack.com/help/articles/123-Fictional-guide",
       "https://discord.com/developers/docs/intro",
-      "https://discord.com/blog/fictional-update",
+      "https://discordapp.com/x",
       "https://proton.me/blog/fictional-post",
-      "https://proton.me/support/fictional-question",
+      "https://docs.proton.me/x",
+      "https://mail.protonmail.com/inbox",
       "https://www.fastmail.com/blog/fictional-post/",
+      "https://betaapp.fastmail.com/contacts",
     ]) {
-      expect(judgeCaptureUrl(policy(), url, context), url).toEqual({ allowed: true });
+      expect(judgeCaptureUrl(policy(), url, context), url).toEqual({
+        allowed: false,
+        reason: "built-in-domain",
+      });
     }
   });
   it("still refuses an account's own credential pages on documentation and code hosts", () => {

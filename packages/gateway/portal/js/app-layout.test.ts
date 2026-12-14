@@ -6,15 +6,18 @@ import { parseHTML } from "linkedom";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test, vi } from "vitest";
 
 const {
-  clearOmnesisStorage, getPendingAccessRequests, getStatus, listPrivacyApprovals, listSubscriptionApprovals, logout, reload, toggleTheme,
+  clearOmnesisStorage, getPendingAccessRequests, getStatus, getWatchPendingDecisions, listPrivacyApprovals, listSubscriptionApprovals, logout, reload, toggleTheme, routeChange,
 } = vi.hoisted(() => ({
   clearOmnesisStorage: vi.fn(),
   getPendingAccessRequests: vi.fn(async (): Promise<Record<string, unknown>> => ({ pendingRequests: [] })),
   getStatus: vi.fn(async (): Promise<Record<string, unknown>> => ({ experimental: false, developer: false })),
   listPrivacyApprovals: vi.fn(async () => ({ totalCount: 3 })),
   listSubscriptionApprovals: vi.fn(async () => ({ totalCount: 0 })),
+  // An older gateway without the count of watch decisions.
+  getWatchPendingDecisions: vi.fn(async () => { throw Object.assign(new Error("Not found"), { status: 404 }); }),
   logout: vi.fn(async () => {}),
   reload: vi.fn(),
+  routeChange: { current: null as null | (() => void) },
   toggleTheme: vi.fn(() => "light"),
 }));
 
@@ -32,7 +35,13 @@ vi.mock("./api.js", () => ({
   logout,
   listPrivacyApprovals,
   listSubscriptionApprovals,
+  getWatchPendingDecisions,
   startHostFleetUpdate: vi.fn(),
+}));
+vi.mock("./lib/recording-restore-review-api.js", () => ({
+  mayRequestRecordingReview: () => true,
+  getRecordingRestoreReview: async () => ({ reviewRequired: true, hasPendingChunks: false, keepAudioDays: 0, transcriberAssignment: null, speakers: "off", version: "a".repeat(64) }),
+  resumeRecordingRestoreReview: vi.fn(),
 }));
 vi.mock("./lib/format.js", () => ({ loadSourceMeta: vi.fn(async () => {}) }));
 const joins = vi.hoisted(() => ({ tailscaleJoinRequests: vi.fn(async () => ({ requests: [] as unknown[] })) }));
@@ -42,7 +51,7 @@ vi.mock("./lib/tailscale-api.js", async (importOriginal) => ({
 }));
 vi.mock("./lib/router.js", () => ({
   navigate: vi.fn(),
-  onRouteChange: vi.fn(() => () => {}),
+  onRouteChange: vi.fn((callback: () => void) => { routeChange.current = callback; return () => {}; }),
   parseRoute: vi.fn(() => ({ view: "settings", tab: "config", modelsSection: null })),
   replaceUrl: vi.fn(),
 }));
@@ -101,8 +110,8 @@ describe("portal Settings actions", () => {
     await vi.waitFor(() => expect(host.querySelector(".app-layout")).not.toBeNull());
   });
 
-  afterAll(() => {
-    render(null, host);
+  afterAll(async () => {
+    await act(() => render(null, host));
     if (originalDocument === undefined) delete (globalThis as { document?: unknown }).document;
     else globalThis.document = originalDocument;
     if (originalWindow === undefined) delete (globalThis as { window?: unknown }).window;
@@ -140,6 +149,87 @@ describe("portal Settings actions", () => {
     expect(host.querySelector(".app-sidebar")?.textContent).toMatch(/tell omnesis/i);
     expect(host.querySelector(".app-sidebar")?.textContent).not.toContain("Watches");
     expect(host.querySelector(".app-sidebar")?.textContent).not.toContain("Recordings");
+    expect(host.querySelector("[data-recording-restore-notice]")?.textContent).toContain("Restored recordings are paused");
+    expect(host.querySelector("[data-recording-restore-notice] a")?.getAttribute("href")).toBe("/portal/settings/storage");
+  });
+
+  test("all routes have a compact menu, current destination, and a skip link", async () => {
+    expect(host.querySelector(".app-layout")?.classList.contains("portal-mobile-shell")).toBe(true);
+    expect(host.querySelector(".mobile-location")?.textContent).toBe("Config · Settings");
+    expect(host.querySelector('.sidebar-item[aria-current="page"]')?.textContent).toContain("Settings");
+    expect(document.title).toBe("Config · Settings · Omnesis");
+    expect(host.querySelector(".skip-link")?.getAttribute("href")).toBe("#portal-main");
+    expect(host.querySelector("#portal-main")?.getAttribute("tabindex")).toBe("-1");
+    expect(host.querySelector(".sidebar-brand")?.getAttribute("aria-label")).toBe("Omnesis home");
+    const menu = host.querySelector(".debug-mobile-navigation-toggle") as HTMLButtonElement;
+    expect(menu.querySelector("svg")).not.toBeNull();
+    expect(menu.getAttribute("aria-expanded")).toBe("false");
+    const focus = vi.spyOn(menu, "focus");
+    await act(async () => { menu.click(); });
+    expect(menu.getAttribute("aria-expanded")).toBe("true");
+    await act(async () => { window.dispatchEvent(Object.assign(new window.Event("keydown"), { key: "Escape" })); });
+    expect(menu.getAttribute("aria-expanded")).toBe("false");
+    expect(focus).toHaveBeenCalledOnce();
+    focus.mockRestore();
+  });
+
+  test("mobile Escape leaves handled keys and nested menus or dialogs to their owner", async () => {
+    const menu = host.querySelector(".debug-mobile-navigation-toggle") as HTMLButtonElement;
+    await act(async () => { menu.click(); });
+    const handled = Object.assign(new window.Event("keydown", { cancelable: true }), { key: "Escape" });
+    handled.preventDefault();
+    await act(async () => { window.dispatchEvent(handled); });
+    expect(menu.getAttribute("aria-expanded")).toBe("true");
+    const previous = Object.getOwnPropertyDescriptor(document, "activeElement");
+    try {
+      for (const role of ["dialog", "alertdialog", "menu"]) {
+        const widget = document.createElement("div");
+        widget.setAttribute("role", role);
+        const control = document.createElement("button");
+        widget.appendChild(control);
+        document.body.appendChild(widget);
+        Object.defineProperty(document, "activeElement", { configurable: true, get: () => control });
+        await act(async () => { window.dispatchEvent(Object.assign(new window.Event("keydown"), { key: "Escape" })); });
+        expect(menu.getAttribute("aria-expanded")).toBe("true");
+        widget.remove();
+      }
+    } finally {
+      if (previous) Object.defineProperty(document, "activeElement", previous);
+      else delete (document as unknown as { activeElement?: Element }).activeElement;
+    }
+    await act(async () => { window.dispatchEvent(Object.assign(new window.Event("keydown"), { key: "Escape" })); });
+    expect(menu.getAttribute("aria-expanded")).toBe("false");
+  });
+
+  test("sidebar and brand preserve modified browser navigation", async () => {
+    // @ts-expect-error — portal modules are plain JS.
+    const { navigate } = await import("./lib/router.js");
+    vi.mocked(navigate).mockClear();
+    for (const selector of [".sidebar-brand", ".sidebar-item"]) {
+      const event = Object.assign(new window.Event("click", { bubbles: true, cancelable: true }), { metaKey: true });
+      host.querySelector(selector)?.dispatchEvent(event);
+      expect(event.defaultPrevented).toBe(false);
+    }
+    expect(navigate).not.toHaveBeenCalled();
+  });
+
+  test("destination navigation focuses main while in-page filters retain action focus", async () => {
+    // @ts-expect-error — portal modules are plain JS.
+    const router = await import("./lib/router.js");
+    const changed = routeChange.current!;
+    const main = host.querySelector("#portal-main") as HTMLElement;
+    const focus = vi.spyOn(main, "focus");
+    vi.mocked(router.parseRoute).mockReturnValue({ view: "people", tab: "list", query: "" });
+    await act(async () => { changed(); });
+    expect(focus).toHaveBeenCalledOnce();
+    expect(focus).toHaveBeenCalledWith({ preventScroll: true });
+    expect(document.title).toBe("People · Omnesis");
+    vi.mocked(router.parseRoute).mockReturnValue({ view: "people", tab: "list", query: "Maya" });
+    await act(async () => { changed(); });
+    expect(focus).toHaveBeenCalledOnce();
+    vi.mocked(router.parseRoute).mockReturnValue({ view: "settings", tab: "config", modelsSection: null });
+    await act(async () => { changed(); });
+    focus.mockRestore();
   });
 
   test("marks Audit while answers wait for review, with the count in words", () => {
@@ -175,8 +265,8 @@ describe("decisions waiting, marked on the nav item where each is decided", () =
     host = parsed.document.querySelector("#app") as unknown as HTMLElement;
   });
 
-  afterEach(() => {
-    render(null, host);
+  afterEach(async () => {
+    await act(() => render(null, host));
     if (originalDocument === undefined) delete (globalThis as { document?: unknown }).document;
     else globalThis.document = originalDocument;
     if (originalWindow === undefined) delete (globalThis as { window?: unknown }).window;
@@ -466,7 +556,7 @@ describe("decisions waiting, marked on the nav item where each is decided", () =
     listPrivacyApprovals.mockResolvedValue({ totalCount: 2 });
     listSubscriptionApprovals.mockResolvedValue({ totalCount: 5 });
     await mount();
-    await vi.waitFor(() => expect(markOn("Watches")).toBe("5 watch requests are waiting for your approval."));
+    await vi.waitFor(() => expect(markOn("Watches")).toBe("5 watch decisions are waiting for your approval."));
     await vi.waitFor(() => expect(markOn("Audit")).toBe("2 answers are waiting for your review."));
     expect(itemNamed("Watches")?.getAttribute("href")).toBe("/portal/watches");
   });

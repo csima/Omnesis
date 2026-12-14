@@ -2,10 +2,18 @@
 // Copyright (c) 2026 Adrien Conrath
 
 import { spawn, type ChildProcess } from "node:child_process";
-import { killWindowsJob, runWindowsJob } from "@omnesis/core";
+import {
+  killWindowsJob,
+  runWindowsJob,
+  nodeCommandInvocation,
+  ProcessOutput,
+  type ProcessOutputConsumer,
+} from "@omnesis/core";
 
 /** How to run one short-lived external program and what to collect from it. */
 export interface RunProcessOptions {
+  /** Environment overrides, applied to the launcher host's inherited environment. */
+  env?: Record<string, string>;
   /** Written to the program's stdin, which is then closed. Absent: stdin is ignored. */
   input?: Uint8Array;
   /** The program, and every process it started, is killed with SIGKILL after this long. */
@@ -14,6 +22,8 @@ export interface RunProcessOptions {
   signal?: AbortSignal;
   /** Collect stdout (default). When false, stdout is discarded. */
   captureStdout?: boolean;
+  /** Bounded stdout with acknowledgement/backpressure instead of whole-output capture. */
+  onStdout?: ProcessOutputConsumer;
 }
 
 /** What a program did. `run` never rejects for the program's own failures. */
@@ -29,7 +39,7 @@ export interface ProcessResult {
    * Why the program did not run to its own exit: it could not be started, it
    * outlived `timeoutMs`, or the caller aborted it.
    */
-  failure?: "spawn" | "timeout" | "aborted";
+  failure?: "spawn" | "timeout" | "aborted" | "output";
   /** The start error's message when `failure` is `"spawn"`. */
   failureMessage?: string;
   /** Owned process termination could not be confirmed; retain any files still in use. */
@@ -73,7 +83,18 @@ export function runChild(
   opts: RunProcessOptions,
   onSpawn?: (pid: number) => void,
 ): Promise<ProcessResult> {
-  if (process.platform === "win32") return runWindowsJob(command, args, opts, onSpawn);
+  if (process.platform === "win32") {
+    return runWindowsJob(
+      command,
+      args,
+      {
+        ...opts,
+        ...(opts.env ? { env: { ...process.env, ...opts.env } } : {}),
+      },
+      onSpawn,
+    );
+  }
+  const invocation = nodeCommandInvocation(command, args);
   return new Promise((resolve) => {
     const empty = (failure: ProcessResult["failure"], failureMessage?: string): ProcessResult => ({
       exitCode: null,
@@ -89,9 +110,10 @@ export function runChild(
     }
     let proc: ChildProcess;
     try {
-      proc = spawn(command, [...args], {
+      proc = spawn(invocation.command, invocation.args, {
         detached: process.platform !== "win32",
         windowsHide: true,
+        ...(opts.env ? { env: { ...process.env, ...opts.env } } : {}),
         stdio: [
           opts.input ? "pipe" : "ignore",
           opts.captureStdout === false ? "ignore" : "pipe",
@@ -102,36 +124,47 @@ export function runChild(
       resolve(empty("spawn", err instanceof Error ? err.message : String(err)));
       return;
     }
-    const stdout: Buffer[] = [];
     let stderr = "";
     let failure: ProcessResult["failure"];
     let failureMessage: string | undefined;
     let settled = false;
-    const kill = (reason: "timeout" | "aborted"): void => {
+    const kill = (reason: "timeout" | "aborted" | "output"): void => {
       failure ??= reason;
-      if (proc.pid !== undefined) killProcessGroup(proc.pid);
+      output.stop();
+      if (!settled && proc.pid !== undefined) killProcessGroup(proc.pid);
     };
-    const timer = setTimeout(() => kill("timeout"), opts.timeoutMs);
+    const output = new ProcessOutput({
+      timeoutMs: opts.timeoutMs,
+      consume: opts.onStdout,
+      timeout: () => kill("timeout"),
+      consumerFailed: (error) => {
+        failureMessage = error instanceof Error ? error.message : String(error);
+        kill("output");
+      },
+    });
     const onAbort = (): void => kill("aborted");
     opts.signal?.addEventListener("abort", onAbort, { once: true });
     const finish = (exitCode: number | null, signal: string | null): void => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
-      opts.signal?.removeEventListener("abort", onAbort);
-      resolve({
-        exitCode,
-        signal,
-        stdout: Buffer.concat(stdout),
-        stderr,
-        ...(failure ? { failure } : {}),
-        ...(failureMessage !== undefined ? { failureMessage } : {}),
+
+      void output.finish(failure !== undefined).then((stdout) => {
+        opts.signal?.removeEventListener("abort", onAbort);
+        resolve({
+          exitCode,
+          signal,
+          stdout,
+          stderr,
+          ...(failure ? { failure } : {}),
+          ...(failureMessage !== undefined ? { failureMessage } : {}),
+        });
       });
     };
     if (proc.pid !== undefined) onSpawn?.(proc.pid);
-    proc.stdout?.on("data", (chunk: Buffer) => stdout.push(chunk));
+    output.attach(proc.stdout);
     proc.stderr?.on("data", (chunk: Buffer) => {
-      if (stderr.length < STDERR_CAPTURE_CHARS)
+      if (opts.onStdout) stderr = (stderr + chunk.toString()).slice(-STDERR_CAPTURE_CHARS);
+      else if (stderr.length < STDERR_CAPTURE_CHARS)
         stderr += chunk.toString().slice(0, STDERR_CAPTURE_CHARS - stderr.length);
     });
     proc.on("error", (err) => {

@@ -1,12 +1,25 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 Adrien Conrath
 
+import { isDesktopNativeContract, isGatewayHttpContract } from "./desktop-native-inputs.mjs";
+
 const e2eRoot = "packages/collector/src/e2e";
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import picomatch from "picomatch";
 
 export const bundles = {
+  "desktop-account": { kind: "e2e", tests: ["desktop-account.e2e.test.ts"] },
+  "desktop-runtime": {
+    kind: "e2e",
+    tests: [
+      "desktop-runtime.e2e.test.ts",
+      "desktop-restore.e2e.test.ts",
+      "desktop-held-update.e2e.test.ts",
+      "released-collector-current-gateway.e2e.test.ts",
+      "released-gateway-current-collector.e2e.test.ts",
+    ],
+  },
   "source-lifecycle": {
     kind: "e2e",
     tests: [
@@ -33,6 +46,7 @@ export const bundles = {
       "storage-management.e2e.test.ts",
       "auth-challenge.e2e.test.ts",
       "old-collector-wire.e2e.test.ts",
+      "managed-upgrade-compat.e2e.test.ts",
       "new-collector-old-gateway.e2e.test.ts",
     ],
   },
@@ -60,6 +74,7 @@ export const bundles = {
       "agent-*.e2e.test.ts",
       "*-agent.e2e.test.ts",
       "brain-*.e2e.test.ts",
+      "transcript-publication.e2e.test.ts",
       "decision-*.e2e.test.ts",
       "briefs-*.e2e.test.ts",
       "interactive-memory.e2e.test.ts",
@@ -69,6 +84,9 @@ export const bundles = {
       "replay-scenarios.e2e.test.ts",
       "retrieval-critic.e2e.test.ts",
       "mcp-*.e2e.test.ts",
+      // Source filters: what an external agent may read under a filter, and
+      // the per-account details and lists it is decided by.
+      "filter-*.e2e.test.ts",
       "watch-*.e2e.test.ts",
       "japan-trip-deep-research.e2e.test.ts",
     ],
@@ -98,6 +116,7 @@ export const bundles = {
       "slack-*.e2e.test.ts",
       "quo-*.e2e.test.ts",
       "kondo-*.e2e.test.ts",
+      "beeper-*.e2e.test.ts",
       "whatsapp-*.e2e.test.ts",
       "attachments.e2e.test.ts",
       "ocr.e2e.test.ts",
@@ -116,6 +135,8 @@ export const bundles = {
     kind: "e2e",
     tests: [
       "answer-boundary.e2e.test.ts",
+      "approval-hook.e2e.test.ts",
+      "approval-hook-watches.e2e.test.ts",
       "notification-queue.e2e.test.ts",
       "push-transport-selection.e2e.test.ts",
       "relay-push.e2e.test.ts",
@@ -126,6 +147,8 @@ export const bundles = {
       "account-enrollment-*.e2e.test.ts",
       "account-deletion.e2e.test.ts",
       "relay-address-pairing.e2e.test.ts",
+      "relay-probe-backoff.e2e.test.ts",
+      "content-protection-upgrade.e2e.test.ts",
       "secure-storage*.e2e.test.ts",
       "sidecar-encryption.e2e.test.ts",
       "tofu.e2e.test.ts",
@@ -150,6 +173,7 @@ export const bundles = {
       "collector-parent-shutdown.e2e.test.ts",
       "windows-process-snapshot.e2e.test.ts",
       "sources-add-cli.e2e.test.ts",
+      "sign-in-several-accounts.e2e.test.ts",
       "declared-edges.e2e.test.ts",
       "fleet-update.e2e.test.ts",
       "fleet-update-agent-restart.e2e.test.ts",
@@ -162,11 +186,17 @@ export const bundles = {
       "gateway-lifecycle.e2e.test.ts",
       "cut-off-upload.e2e.test.ts",
       "installation-telemetry.e2e.test.ts",
+      "backup-history-disk-floor.e2e.test.ts",
+      "backup-chat-catalog.e2e.test.ts",
+      "restore-preserved-history.e2e.test.ts",
       "packages/gateway/**/*.e2e.test.ts",
       "packages/cli/**/*.e2e.test.ts",
     ],
   },
   "ios-logic": { kind: "native", nativeKind: "ios-logic" },
+  "macos-logic": { kind: "native", nativeKind: "macos-logic" },
+  "macos-test": { kind: "native", nativeKind: "macos-test" },
+  "macos-build": { kind: "native", nativeKind: "macos-build" },
   "ios-snapshot": { kind: "native", nativeKind: "ios-snapshot" },
   "android-logic": { kind: "native", nativeKind: "android-logic" },
   "android-render": { kind: "native", nativeKind: "android-render" },
@@ -209,6 +239,8 @@ export function uncoveredE2ETests() {
 }
 
 const nativeBridgeBundles = new Map([
+  ["scripts/macos-logic.sh", "macos-logic"],
+  ["scripts/macos-test.sh", "macos-test"],
   ["scripts/ios-logic.sh", "ios-logic"],
   ["scripts/ios-snapshot.sh", "ios-snapshot"],
   ["scripts/run-ios-e2e.sh", "ios-e2e"],
@@ -246,6 +278,7 @@ const nativeWireFiles =
  * native client, and a test-only change cannot break a client's decoding.
  */
 function isNativeWire(path) {
+  if (isGatewayHttpContract(path)) return true;
   if (!/^packages\/(?:core|types|gateway-client|gateway)\//.test(path)) return false;
   if (path.startsWith("packages/gateway/portal/") || /\.test\.[cm]?[jt]sx?$/.test(path))
     return false;
@@ -274,6 +307,41 @@ function isTailscaleEmbed(path) {
   );
 }
 
+// Exact desktop runtime factory inputs; unrelated tooling does not reserve a Mac.
+const desktopRuntimeBuildInputs = new Set(
+  [
+    "analytics-build.json",
+    "analytics-native-fixture.mjs",
+    "analytics-notices.mjs",
+    "analytics-sources.mjs",
+    "arguments.mjs",
+    "assemble-app.mjs",
+    "build-analytics.mjs",
+    "codex-notices.mjs",
+    "distribute.mjs",
+    "native-dependency-assets.mjs",
+    "native-check.mjs",
+    "native-inventory.mjs",
+    "native-package.mjs",
+    "node-entitlements.plist",
+    "node-runtime.json",
+    "node-runtime.mjs",
+    "package-fixture-extract.mjs",
+    "package-fixture.mjs",
+    "pinned-extensions.mjs",
+    "prepare-runtime.mjs",
+    "qualify-analytics.mjs",
+    "release-application.mjs",
+    "release-build.mjs",
+    "runtime-assets.mjs",
+    "smoke-runtime.mjs",
+    "stage-analytics.mjs",
+    "update-metadata.mjs",
+    "licenses/codex/LICENSE",
+    "licenses/codex/NOTICE",
+  ].map((path) => `scripts/desktop/${path}`),
+);
+
 const areas = [
   { test: (p) => p.startsWith("packages/cloud-relay/"), bundles: ["security-notifications"] },
   { test: isTailscaleEmbed, bundles: ["tailscale-embed"] },
@@ -289,6 +357,39 @@ const areas = [
     bundles: ["gateway-core"],
   },
   { test: (p) => p.startsWith("ios/"), bundles: ["ios-logic"] },
+  {
+    test: (p) =>
+      p.startsWith("packages/cli/src/desktop/") ||
+      p === "packages/cli/src/commands/desktop.ts" ||
+      p.startsWith("packages/collector/src/e2e/desktop-runtime") ||
+      p.startsWith("packages/collector/src/e2e/desktop-restore") ||
+      p.startsWith("packages/collector/src/e2e/desktop-held-update") ||
+      p.startsWith("packages/collector/src/e2e/desktop-account") ||
+      p.startsWith("scripts/desktop/test-account") ||
+      p === "scripts/desktop/account-test.Dockerfile",
+    bundles: ["desktop-runtime", "desktop-account"],
+  },
+  {
+    test: (p) =>
+      p.startsWith("scripts/desktop/test-released-peer-container") ||
+      p === "packages/collector/src/e2e/released-peer-fixture.ts" ||
+      p === "packages/collector/src/e2e/released-collector-current-gateway.e2e.test.ts" ||
+      p === "packages/collector/src/e2e/released-gateway-current-collector.e2e.test.ts",
+    bundles: ["desktop-runtime"],
+  },
+  { test: (p) => p.startsWith("macos-experimental/"), bundles: ["macos-logic", "macos-test"] },
+  { test: isDesktopNativeContract, bundles: ["macos-logic", "macos-test"] },
+  {
+    test: (p) =>
+      /^scripts\/desktop\/(?:native-check(?:\.test)?|prepare-node-test-fixture|node-test-fixture\.test)\.mjs$/.test(
+        p,
+      ),
+    bundles: ["macos-logic", "macos-test"],
+  },
+  {
+    test: (p) => desktopRuntimeBuildInputs.has(p),
+    bundles: ["macos-build"],
+  },
   {
     test: (p) => p.startsWith("ios/") && /(?:UI|View|Screen|Snapshot|Preview)/.test(p),
     bundles: ["ios-snapshot"],
@@ -311,7 +412,10 @@ const areas = [
     bundles: ["android-build", "android-e2e"],
   },
   { test: (p) => p.startsWith("extension/"), bundles: ["browser-capture"] },
-  { test: (p) => p.startsWith("packages/gateway/portal/"), bundles: ["portal"] },
+  {
+    test: (p) => p.startsWith("packages/gateway/portal/") || isGatewayHttpContract(p),
+    bundles: ["portal"],
+  },
   {
     test: isNativeWire,
     bundles: ["ios-logic", "android-logic", "ios-e2e", "android-e2e"],
@@ -336,7 +440,9 @@ const areas = [
   {
     test: (p) =>
       p.startsWith("packages/") &&
-      /(?:notification|push|privacy|permission|auth|security|secret|encrypt|tofu)/.test(p),
+      /(?:notification|push|privacy|permission|auth|security|secret|encrypt|tofu|approval-hook)/.test(
+        p,
+      ),
     bundles: ["security-notifications"],
   },
   {

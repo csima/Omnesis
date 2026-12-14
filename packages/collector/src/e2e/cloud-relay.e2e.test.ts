@@ -792,106 +792,119 @@ describe("native cloud tunnel with real gateway, collector sync engine and CLI",
     reconnectBudgetMs,
   );
 
-  test("direct no-Google collector and relay collector share one gateway with independent identities", async () => {
-    const command = e2eTsxCommand("packages/collector/src/main.ts");
-    const collectors = [
-      { name: "fictional-relay-daemon", url: proxyUrl },
-      { name: "fictional-direct-daemon", url: directGateway },
-    ].map((topology) => {
-      const configDir = join(directory, topology.name);
-      const proc = spawn(command.command, command.args, {
-        cwd: join(import.meta.dirname, "../../../.."),
-        env: {
-          ...e2eGatewayEnv(),
-          OMNESIS_SYNTHETIC: "1",
-          OMNESIS_MDNS_DISABLE: "1",
-          OMNESIS_CONFIG_DIR: configDir,
-          OMNESIS_GATEWAY_URL: topology.url,
-          OMNESIS_TOKEN: harness.apiKey,
-          OMNESIS_COLLECTOR_HOSTNAME: topology.name,
-          OMNESIS_TRUST_FINGERPRINT: certificateFingerprint(gatewayCertificate),
-          OMNESIS_CLOUD_RELAY_URL: undefined,
-          OMNESIS_CLOUD_RELAY_DEVICE_FILE: undefined,
-          OMNESIS_LOG_FILE: join(configDir, "collector.log"),
-          OMNESIS_LOG_LEVEL: "info",
-        },
-        detached: true,
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-      registerSubprocessGroup(proc);
-      const output = { text: "" };
-      const capture = (chunk: Buffer) => {
-        output.text = (output.text + chunk.toString()).slice(-16000);
-      };
-      proc.stdout.on("data", capture);
-      proc.stderr.on("data", capture);
-      return { ...topology, configDir, proc, output };
-    });
-    try {
-      const deadline = Date.now() + 20_000;
-      for (;;) {
-        const { items } = await harness.gatewayJson<{
-          items: Array<{ id: string; name: string; online: boolean }>;
-        }>("/admin/devices");
-        if (
-          collectors.every(
-            (collector) =>
-              items.some(
-                (device) => device.name === `${collector.name}-collector` && device.online,
-              ) && collector.output.text.includes("WebSocket authenticated with gateway"),
-          )
-        )
-          break;
-        if (
-          collectors.some((collector) => collector.proc.exitCode !== null) ||
-          Date.now() >= deadline
-        )
-          throw new Error(
-            `Mixed collectors did not connect: ${collectors.map((collector) => collector.output.text).join("\n")}`,
-          );
-        await new Promise((resolve) => setTimeout(resolve, 25));
-      }
-      const identities: Array<{ deviceId: string; token: string; url: string }> = [];
-      for (const collector of collectors) {
-        const token = (await readFile(join(collector.configDir, "collector-token"), "utf8")).trim();
-        expect(token).not.toBe(harness.apiKey);
-        const response = await fetch(`${collector.url}/whoami`, {
-          headers: { authorization: `Bearer ${token}` },
+  // Two collector processes start cold from source in this test, which alone
+  // takes about 11 s of a healthy Windows run, and a collector whose first
+  // probe of the gateway goes unanswered gives it up and asks again. That is a
+  // process becoming ready, so the wait for both runs on the shared boot budget.
+  const collectorStartBudgetMs = gatewayBootBudgetMs() + 30_000;
+  test(
+    "direct no-Google collector and relay collector share one gateway with independent identities",
+    async () => {
+      const command = e2eTsxCommand("packages/collector/src/main.ts");
+      const collectors = [
+        { name: "fictional-relay-daemon", url: proxyUrl },
+        { name: "fictional-direct-daemon", url: directGateway },
+      ].map((topology) => {
+        const configDir = join(directory, topology.name);
+        const proc = spawn(command.command, command.args, {
+          cwd: join(import.meta.dirname, "../../../.."),
+          env: {
+            ...e2eGatewayEnv(),
+            OMNESIS_SYNTHETIC: "1",
+            OMNESIS_MDNS_DISABLE: "1",
+            OMNESIS_CONFIG_DIR: configDir,
+            OMNESIS_GATEWAY_URL: topology.url,
+            OMNESIS_TOKEN: harness.apiKey,
+            OMNESIS_COLLECTOR_HOSTNAME: topology.name,
+            OMNESIS_TRUST_FINGERPRINT: certificateFingerprint(gatewayCertificate),
+            OMNESIS_CLOUD_RELAY_URL: undefined,
+            OMNESIS_CLOUD_RELAY_DEVICE_FILE: undefined,
+            OMNESIS_LOG_FILE: join(configDir, "collector.log"),
+            OMNESIS_LOG_LEVEL: "info",
+          },
+          detached: true,
+          stdio: ["ignore", "pipe", "pipe"],
         });
-        expect(response.status).toBe(200);
-        const identity = (await response.json()) as { deviceId: string; scopes: string[] };
-        expect(identity.scopes).not.toContain("admin");
+        registerSubprocessGroup(proc);
+        const output = { text: "" };
+        const capture = (chunk: Buffer) => {
+          output.text = (output.text + chunk.toString()).slice(-16000);
+        };
+        proc.stdout.on("data", capture);
+        proc.stderr.on("data", capture);
+        return { ...topology, configDir, proc, output };
+      });
+      try {
+        const deadline = Date.now() + gatewayBootBudgetMs();
+        for (;;) {
+          const { items } = await harness.gatewayJson<{
+            items: Array<{ id: string; name: string; online: boolean }>;
+          }>("/admin/devices");
+          if (
+            collectors.every(
+              (collector) =>
+                items.some(
+                  (device) => device.name === `${collector.name}-collector` && device.online,
+                ) && collector.output.text.includes("WebSocket authenticated with gateway"),
+            )
+          )
+            break;
+          if (
+            collectors.some((collector) => collector.proc.exitCode !== null) ||
+            Date.now() >= deadline
+          )
+            throw new Error(
+              `Mixed collectors did not connect: ${collectors.map((collector) => collector.output.text).join("\n")}`,
+            );
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        }
+        const identities: Array<{ deviceId: string; token: string; url: string }> = [];
+        for (const collector of collectors) {
+          const token = (
+            await readFile(join(collector.configDir, "collector-token"), "utf8")
+          ).trim();
+          expect(token).not.toBe(harness.apiKey);
+          const response = await fetch(`${collector.url}/whoami`, {
+            headers: { authorization: `Bearer ${token}` },
+          });
+          expect(response.status).toBe(200);
+          const identity = (await response.json()) as { deviceId: string; scopes: string[] };
+          expect(identity.scopes).not.toContain("admin");
+          expect(
+            (
+              await fetch(`${collector.url}/admin/devices`, {
+                headers: { authorization: `Bearer ${token}` },
+              })
+            ).status,
+          ).toBe(403);
+          identities.push({ deviceId: identity.deviceId, token, url: collector.url });
+        }
+        expect(identities[0]!.deviceId).not.toBe(identities[1]!.deviceId);
+        expect(identities[0]!.token).not.toBe(identities[1]!.token);
+        // Revoking the direct node cannot revoke or upgrade the relay node's independent permission.
+        await harness.gatewayJson(`/admin/devices/${identities[1]!.deviceId}`, {
+          method: "DELETE",
+        });
         expect(
           (
-            await fetch(`${collector.url}/admin/devices`, {
-              headers: { authorization: `Bearer ${token}` },
+            await fetch(`${identities[1]!.url}/whoami`, {
+              headers: { authorization: `Bearer ${identities[1]!.token}` },
             })
           ).status,
-        ).toBe(403);
-        identities.push({ deviceId: identity.deviceId, token, url: collector.url });
+        ).toBe(401);
+        expect(
+          (
+            await fetch(`${identities[0]!.url}/whoami`, {
+              headers: { authorization: `Bearer ${identities[0]!.token}` },
+            })
+          ).status,
+        ).toBe(200);
+      } finally {
+        for (const collector of collectors) await killSubprocessGroup(collector.proc);
       }
-      expect(identities[0]!.deviceId).not.toBe(identities[1]!.deviceId);
-      expect(identities[0]!.token).not.toBe(identities[1]!.token);
-      // Revoking the direct node cannot revoke or upgrade the relay node's independent permission.
-      await harness.gatewayJson(`/admin/devices/${identities[1]!.deviceId}`, { method: "DELETE" });
-      expect(
-        (
-          await fetch(`${identities[1]!.url}/whoami`, {
-            headers: { authorization: `Bearer ${identities[1]!.token}` },
-          })
-        ).status,
-      ).toBe(401);
-      expect(
-        (
-          await fetch(`${identities[0]!.url}/whoami`, {
-            headers: { authorization: `Bearer ${identities[0]!.token}` },
-          })
-        ).status,
-      ).toBe(200);
-    } finally {
-      for (const collector of collectors) await killSubprocessGroup(collector.proc);
-    }
-  }, 30_000);
+    },
+    collectorStartBudgetMs,
+  );
 
   test("a paired device uses the home network at home, continues through the relay when home goes silent, and returns when it is back", async () => {
     // The gateway advertises this home address itself, as a Docker host's recorded network. It
@@ -1026,14 +1039,29 @@ describe("native cloud tunnel with real gateway, collector sync engine and CLI",
       socket.connect();
       await socketPath("local", 10_000);
 
+      // Keep a verified HTTP connection available when its network disappears.
+      await whoami();
       leaveHome();
-      // A request made right after leaving waits once for the silent home address, then
-      // completes through the relay.
       relayBefore = relayConnections;
-      expect(await whoami()).toBeLessThan(5_000);
-      expect(relayConnections).toBeGreaterThan(relayBefore);
+      const leavingAt = Date.now();
+      const interrupted = await fetch(`${transport.url}/whoami`, {
+        headers: { authorization: `Bearer ${paired.token}` },
+      });
+      // A borrowed home connection can fail when route-loss detection closes it. If its idle
+      // lease expired first, a fresh dial can already use the relay. Neither case replays HTTP.
+      expect([200, 502]).toContain(interrupted.status);
+      if (interrupted.status === 200)
+        expect(((await interrupted.json()) as { deviceId: string }).deviceId).toBe(
+          paired.device.id,
+        );
+      else await interrupted.arrayBuffer();
+      expect(Date.now() - leavingAt).toBeLessThan(25_000);
       // The device socket, silent on the home route, is released and reconnects on the relay.
       await socketPath("relay", 25_000);
+      // A new independent request succeeds promptly after the path changes; the adapter never
+      // needs to replay the request that was already in flight on the lost home connection.
+      expect(await whoami()).toBeLessThan(5_000);
+      expect(relayConnections).toBeGreaterThan(relayBefore);
       // Away is now known: requests no longer try the home address at all.
       homeBefore = homeDials;
       for (let index = 0; index < 3; index++) await whoami();

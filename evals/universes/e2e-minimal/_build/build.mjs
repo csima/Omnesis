@@ -291,9 +291,21 @@ writeJson(dstPath("slack", "messages.json"), readJson(srcPath("slack", "messages
 for (const file of ["fake-corpus.json", "clock.json"]) {
   writeJson(dstPath("quo-messages", file), readJson(srcPath("quo-messages", file)));
 }
+// Quo's calls are three invented calls on the same workspace.
+writeJson(
+  dstPath("quo-calls", "fake-corpus.json"),
+  readJson(srcPath("quo-calls", "fake-corpus.json")),
+);
 
 // Kondo's inbox is a handful of invented chats plus the messages a test posts
 // later, already below the minimal cap; its clock pins the history window.
 for (const file of ["fake-corpus.json", "clock.json"]) {
   writeJson(dstPath("kondo", file), readJson(srcPath("kondo", file)));
+}
+
+// Beeper's inbox is a few invented chats across three networks plus the
+// messages a test posts later, already below the minimal cap; its clock pins
+// the history window.
+for (const file of ["fake-corpus.json", "clock.json"]) {
+  writeJson(dstPath("beeper", file), readJson(srcPath("beeper", file)));
 }

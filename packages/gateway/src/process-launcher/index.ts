@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 Adrien Conrath
 
-import { fork, type ChildProcess } from "node:child_process";
-import { fileURLToPath } from "node:url";
-import { createLogger, resolveWorkerEntry } from "@omnesis/core";
+import { spawn, type ChildProcess } from "node:child_process";
+import {
+  createLogger,
+  resolveSubprocessEntry,
+  PROCESS_OUTPUT_CHUNK_BYTES,
+  type SubprocessEntry,
+} from "@omnesis/core";
 import {
   directProcessLauncher,
   killProcessGroup,
@@ -45,6 +49,15 @@ interface Pending {
   cleanup: () => void;
   /** The program's pid, also its process group id, once the host started it. */
   pid?: number;
+  stdout?: {
+    consume: NonNullable<RunProcessOptions["onStdout"]>;
+    sequence: number;
+    busy: boolean;
+    pause: () => void;
+    resume: () => void;
+    fail: (error: unknown) => void;
+    error?: string;
+  };
 }
 
 /** One forked host and the runs it was handed. */
@@ -70,7 +83,10 @@ export class HostedProcessLauncher implements ProcessLauncher {
   private earlyExits = 0;
 
   constructor(
-    private readonly entry: { modulePath: string; execArgv: string[] } = defaultHostEntry(),
+    private readonly entry: SubprocessEntry = resolveSubprocessEntry(
+      "../workers/process-launcher-host.ts",
+      import.meta.url,
+    ),
     private readonly clock: () => number = Date.now,
   ) {}
 
@@ -86,14 +102,16 @@ export class HostedProcessLauncher implements ProcessLauncher {
   ): Promise<ProcessResult> {
     const host = await this.current();
     if (!host) return directProcessLauncher.run(command, args, opts);
-    const { signal, ...rest } = opts;
+    const { signal, onStdout, ...rest } = opts;
     const id = this.nextId++;
     return new Promise<ProcessResult>((resolve) => {
+      let backstop: NodeJS.Timeout;
       const onAbort = (): void => {
         if (host.child.connected) host.child.send({ type: "kill", id } satisfies LauncherRequest);
+        armBackstop(HOST_REPLY_GRACE_MS);
       };
       // A host that stopped answering must not hold the caller past its own timeout.
-      const backstop = setTimeout(() => {
+      const lostHost = (): void => {
         const pending = host.pending.get(id);
         if (!pending) return;
         host.pending.delete(id);
@@ -111,14 +129,34 @@ export class HostedProcessLauncher implements ProcessLauncher {
             process.platform === "win32",
           ),
         );
-      }, opts.timeoutMs + HOST_REPLY_GRACE_MS);
-      backstop.unref();
+      };
+      const armBackstop = (ms: number): void => {
+        clearTimeout(backstop);
+        backstop = setTimeout(lostHost, ms);
+        backstop.unref();
+      };
+      armBackstop(opts.timeoutMs + HOST_REPLY_GRACE_MS);
       const cleanup = (): void => {
         clearTimeout(backstop);
         signal?.removeEventListener("abort", onAbort);
         if (host.pending.size === 0) host.child.channel?.unref();
       };
-      host.pending.set(id, { resolve, cleanup });
+      const pending: Pending = { resolve, cleanup };
+      if (onStdout)
+        pending.stdout = {
+          consume: onStdout,
+          sequence: 0,
+          busy: false,
+          pause: () => {
+            if (!signal?.aborted) clearTimeout(backstop);
+          },
+          resume: () => armBackstop(opts.timeoutMs + HOST_REPLY_GRACE_MS),
+          fail: (error) => {
+            pending.stdout!.error = error instanceof Error ? error.message : String(error);
+            onAbort();
+          },
+        };
+      host.pending.set(id, pending);
       host.child.channel?.ref();
       host.child.send({
         type: "run",
@@ -126,6 +164,7 @@ export class HostedProcessLauncher implements ProcessLauncher {
         command,
         args: [...args],
         opts: rest,
+        ...(onStdout ? { streamStdout: true } : {}),
       } satisfies LauncherRequest);
       if (signal?.aborted) onAbort();
       else signal?.addEventListener("abort", onAbort, { once: true });
@@ -163,8 +202,9 @@ export class HostedProcessLauncher implements ProcessLauncher {
     return new Promise((resolve) => {
       let child: ChildProcess;
       try {
-        child = fork(this.entry.modulePath, [], {
-          execArgv: this.entry.execArgv,
+        // Not fork(): a managed desktop runtime starts Node only through its
+        // launcher, which the subprocess entry names.
+        child = spawn(this.entry.command, this.entry.args, {
           serialization: "advanced",
           stdio: ["ignore", "inherit", "inherit", "ipc"],
         });
@@ -213,9 +253,52 @@ export class HostedProcessLauncher implements ProcessLauncher {
           pending.pid = reply.pid;
           return;
         }
+        if (reply.type === "stdout") {
+          const output = pending.stdout;
+          if (
+            !output ||
+            output.busy ||
+            output.sequence !== reply.sequence ||
+            reply.bytes.byteLength > PROCESS_OUTPUT_CHUNK_BYTES
+          ) {
+            if (output) output.fail(new Error("Invalid process stdout delivery"));
+            else host.child.send({ type: "kill", id: reply.id } satisfies LauncherRequest);
+            return;
+          }
+          output.busy = true;
+          output.pause();
+          void Promise.resolve()
+            .then(() => output.consume(toBuffer(reply.bytes)))
+            .then(
+              () => {
+                output.busy = false;
+                if (host.pending.get(reply.id) !== pending || output.error) return;
+                output.sequence++;
+                output.resume();
+                if (host.child.connected)
+                  host.child.send({
+                    type: "stdout-ack",
+                    id: reply.id,
+                    sequence: reply.sequence,
+                  } satisfies LauncherRequest);
+              },
+              (error: unknown) => output.fail(error),
+            );
+          return;
+        }
+        if (!reply.result.failure && pending.stdout?.busy) {
+          pending.stdout.fail(new Error("Process completed before stdout acknowledgement"));
+          return;
+        }
         host.pending.delete(reply.id);
         pending.cleanup();
-        pending.resolve({ ...reply.result, stdout: toBuffer(reply.result.stdout) });
+        pending.resolve({
+          ...reply.result,
+          stdout: toBuffer(reply.result.stdout),
+          ...(pending.stdout?.error
+            ? { failure: "output", failureMessage: pending.stdout.error }
+            : {}),
+        });
       });
       child.on("error", (err) => {
         log.warn(`Process launcher error: ${err.message}`);
@@ -273,15 +356,6 @@ function launcherFailure(
         }
       : {}),
   };
-}
-
-function defaultHostEntry(): { modulePath: string; execArgv: string[] } {
-  const entry = resolveWorkerEntry(
-    "../workers/process-launcher-host.ts",
-    import.meta.url,
-    "../workers/register-tsx.mjs",
-  );
-  return { modulePath: fileURLToPath(entry.url), execArgv: entry.execArgv };
 }
 
 /** Advanced serialization delivers a Buffer as a plain Uint8Array. */

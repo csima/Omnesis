@@ -16,8 +16,8 @@ describe("WatchFiringContextCard", () => {
   let originalHistory: typeof globalThis.history | undefined;
   let originalCustomEvent: typeof globalThis.CustomEvent | undefined;
 
-  afterEach(() => {
-    if (host) render(null, host);
+  afterEach(async () => {
+    if (host) await act(() => render(null, host));
     host = null;
     if (originalDocument === undefined) delete (globalThis as { document?: unknown }).document;
     else globalThis.document = originalDocument;
@@ -82,7 +82,7 @@ describe("WatchFiringContextCard", () => {
       host.querySelector("a")?.click();
     });
 
-    expect(pushState).toHaveBeenCalledWith(null, "", "/portal/watches/watch_example");
+    expect(pushState).toHaveBeenCalledWith({ __omnesisRouteIndex: 1 }, "", "/portal/watches/watch_example");
     expect(dispatchEvent.mock.calls[0]?.[0]).toMatchObject({ type: "route-change" });
   });
 

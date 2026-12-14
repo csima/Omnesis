@@ -58,6 +58,9 @@ let package = Package(
             exclude: [
                 // Renders SwiftUI views to PNGs — needs UIKit (iOS only).
                 "PreviewSnapshotTests.swift",
+                "AccessSnapshotTests.swift",
+                "WatchReviewSnapshotTests.swift",
+                "SourceFilterCompatibilitySnapshotTests.swift",
                 "TaskWidgetSnapshotTests.swift",
                 "TaskFanControllerTests.swift",
                 // Exercises MarkdownCache and real clipboard controls through UIKit.
@@ -72,8 +75,6 @@ let package = Package(
                 "AdminCoordinatorInternalSourcesTests.swift",
                 "AdminCoordinatorNoticesTests.swift",
                 "AdminCoordinatorResyncTests.swift",
-                // Constructs HealthSampleProbeView (SwiftUI + UIKit-gated).
-                "HealthSampleProbeViewTests.swift",
                 // Hosts the search breadcrumbs' UIKit text views in a window.
                 "SearchBreadcrumbInteractionTests.swift",
                 // Hosts the Timeline drawer's UIKit blur in a window.

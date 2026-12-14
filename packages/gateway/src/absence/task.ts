@@ -27,6 +27,7 @@ import { yieldToEventLoop } from "../async-yield.js";
 import { DELETE_IN_LIST_CHUNK } from "../db.js";
 import { analyticsSweepCandidateKey } from "../data/repositories/AnalyticsReplicaClaimRepository.js";
 import { finishDocumentCascade } from "./document-cascade.js";
+import type { AbsenceImportPolicy } from "./import-window.js";
 import type { BackgroundJob } from "../background-jobs/types.js";
 import type { AbsenceCascade, DueAbsence } from "../data/repositories/AbsenceRepository.js";
 import type { DueAnalyticsAbsence } from "../analytics/absence-store.js";
@@ -73,6 +74,7 @@ const DEFAULT_DELETION_GRACE_MS = 5 * 60_000;
 
 export interface AbsenceSweepTaskOptions {
   writeGate: WriteGate;
+  getImportPolicy?: () => AbsenceImportPolicy;
   ioGate: Pick<
     IoGate,
     "dueAbsences" | "pendingAbsenceCascades" | "staleAbsences" | "planAnalyticsSweep"
@@ -179,9 +181,11 @@ export function createAbsenceSweepTask(
     // deleting its whole ledger on the sync writer. Reclaim one bounded tail
     // here so those physical rows disappear even if the source never syncs
     // again; the live-generation due query never walks them in the meantime.
+    await opts.writeGate.pruneMembershipInventories?.();
     const stale = await opts.ioGate.staleAbsences(batchSize);
     if (stale.length > 0) await opts.writeGate.reclaimStaleAbsences(stale);
     const due: DueAbsence[] = await opts.ioGate.dueAbsences({
+      importPolicy: opts.getImportPolicy?.(),
       dueBefore,
       minObservations,
       limit: batchSize,
@@ -197,7 +201,16 @@ export function createAbsenceSweepTask(
       // the source's corpus, is caught there rather than here.
       const batch = await opts.writeGate.sweepDueAbsences(
         chunk.map((row) => row.documentId),
-        { minObservations, dueBefore, now: clock() },
+        {
+          minObservations,
+          dueBefore,
+          now: clock(),
+          ...(opts.getImportPolicy
+            ? {
+                importWindows: chunk.flatMap((row) => (row.importWindow ? [row.importWindow] : [])),
+              }
+            : {}),
+        },
       );
       deleted += batch.deletedDocumentIds.length;
       revoked += batch.revoked;

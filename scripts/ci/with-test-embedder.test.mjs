@@ -2,7 +2,9 @@
 // Copyright (c) 2026 Adrien Conrath
 
 import { createHash } from "node:crypto";
+import { createWriteStream, open } from "node:fs";
 import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, test, vi } from "vitest";
@@ -13,6 +15,11 @@ import {
   REFERENCE_MODEL,
   runWithEmbeddingRuntime,
 } from "./with-test-embedder.mjs";
+
+vi.mock("node:fs", async (importOriginal) => {
+  const fs = await importOriginal();
+  return { ...fs, createWriteStream: vi.fn(fs.createWriteStream) };
+});
 
 const roots = [];
 const servers = [];
@@ -292,6 +299,68 @@ test("abandons a transfer that stops delivering bytes and downloads it again", a
   expect(await readdir(root)).toEqual([model.file]);
 });
 
+test("rejects a malformed response body before allocating an output file", async () => {
+  const root = await scratch();
+  const previousWrites = vi.mocked(createWriteStream).mock.calls.length;
+  await expect(
+    fetchModel(root, {
+      model,
+      attempts: 1,
+      fetchImpl: async () => ({ ok: true, body: {}, headers: new Headers() }),
+    }),
+  ).rejects.toThrow("transfer failed after 0 bytes");
+  expect(createWriteStream).toHaveBeenCalledTimes(previousWrites);
+  expect(await readdir(root)).toEqual([]);
+});
+
+test("joins an aborted file open before removing the partial download", async () => {
+  const root = await scratch();
+  const actualFs = await vi.importActual("node:fs");
+  let releaseOpen;
+  let opened;
+  const opening = new Promise((resolve) => {
+    opened = resolve;
+  });
+  let abort;
+  const aborted = new Promise((resolve) => {
+    abort = resolve;
+  });
+  let output;
+  vi.mocked(createWriteStream).mockImplementationOnce((path, options) => {
+    output = actualFs.createWriteStream(path, {
+      ...options,
+      fs: {
+        ...actualFs,
+        open(...args) {
+          releaseOpen = () => open(...args);
+          opened();
+        },
+      },
+    });
+    return output;
+  });
+  const failure = fetchModel(root, {
+    model,
+    fetchImpl: async (_url, { signal }) => {
+      signal.addEventListener("abort", abort, { once: true });
+      return stalledResponse();
+    },
+    attempts: 1,
+    stallMs: 50,
+    writeStderr: () => {},
+  });
+  // Observe the rejection immediately while keeping the real file open pending.
+  const rejected = expect(failure).rejects.toThrow("no data for 50 ms");
+  await opening;
+  const closed = new Promise((resolve) => output.once("close", resolve));
+  await aborted;
+  await nextTurn();
+  releaseOpen();
+  await closed;
+  await rejected;
+  expect(await readdir(root)).toEqual([]);
+});
+
 test("a download that keeps stalling fails naming its URL, limit and attempts", async () => {
   const root = await scratch();
   const fetchImpl = vi.fn(async () => stalledResponse());
@@ -304,19 +373,45 @@ test("a download that keeps stalling fails naming its URL, limit and attempts", 
 });
 
 test("retries a server error but not a missing file", async () => {
-  const root = await scratch();
-  const flaky = vi
-    .fn()
-    .mockResolvedValueOnce(new Response("busy", { status: 503 }))
-    .mockResolvedValueOnce(new Response(binary));
-  await fetchModel(root, { model, fetchImpl: flaky, writeStderr: () => {}, ...fastRetry });
-  expect(flaky).toHaveBeenCalledTimes(2);
+  // HTTP status retries must not race a real filesystem stall timer.
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  let retryScheduled;
+  const retryReady = new Promise((resolve) => {
+    retryScheduled = resolve;
+  });
+  const schedule = globalThis.setTimeout;
+  const timers = vi.spyOn(globalThis, "setTimeout").mockImplementation((callback, ms, ...args) => {
+    const timer = schedule(callback, ms, ...args);
+    if (ms === 0) retryScheduled();
+    return timer;
+  });
+  try {
+    const root = await scratch();
+    const flaky = vi
+      .fn()
+      .mockResolvedValueOnce(new Response("busy", { status: 503 }))
+      .mockResolvedValueOnce(new Response(binary));
+    const download = fetchModel(root, {
+      model,
+      fetchImpl: flaky,
+      writeStderr: () => {},
+      ...fastRetry,
+    });
+    await Promise.race([retryReady, download]);
+    await vi.advanceTimersByTimeAsync(0);
+    await download;
+    expect(await readFile(join(root, model.file))).toEqual(binary);
+    expect(flaky).toHaveBeenCalledTimes(2);
 
-  const missing = vi.fn(async () => new Response("missing", { status: 404 }));
-  await expect(
-    fetchModel(await scratch(), { model, fetchImpl: missing, ...fastRetry }),
-  ).rejects.toThrow("attempt 1 of 3: HTTP 404");
-  expect(missing).toHaveBeenCalledTimes(1);
+    const missing = vi.fn(async () => new Response("missing", { status: 404 }));
+    await expect(
+      fetchModel(await scratch(), { model, fetchImpl: missing, ...fastRetry }),
+    ).rejects.toThrow("attempt 1 of 3: HTTP 404");
+    expect(missing).toHaveBeenCalledTimes(1);
+  } finally {
+    timers.mockRestore();
+    vi.useRealTimers();
+  }
 });
 
 test("rejects failed downloads without publishing a partial model", async () => {

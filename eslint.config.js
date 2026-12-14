@@ -46,6 +46,20 @@ export default tseslint.config(
       // Swift / iOS — handled by SwiftLint + SwiftFormat
       "ios/**",
 
+      // Generated macOS builds and integrity-checked runtime fixtures. Keep the
+      // handwritten JavaScript under macos-experimental/ in the lint surface.
+      "macos-experimental/.build/**",
+      "macos-experimental/.swiftpm/**",
+      "macos-experimental/build/**",
+      "macos-experimental/DerivedData/**",
+      "macos-experimental/OmnesisDesktop.xcodeproj/**",
+      "macos-experimental/.node-fixture/**",
+      "macos-experimental/.codex-keychain-fixture/**",
+      "macos-experimental/.codex-backend-fixture/**",
+      "macos-experimental/.analytics-build-fixture/**",
+      "macos-experimental/.package-build-fixture/**",
+      "evidence/**",
+
       // Kotlin / Android — handled by the Gradle toolchain; build dirs contain
       // generated JS (test/Roborazzi HTML reports) that must never be linted.
       "android/**",
@@ -67,6 +81,13 @@ export default tseslint.config(
 
       // Claude Code runtime: agent worktrees, transcripts, etc.
       ".claude/**",
+
+      // A Claude Code plugin's hooks module and its engine tests are typed
+      // against the declarations Claude Code writes beside an installed mod,
+      // which the repository does not hold; `claude plugin validate` and
+      // `claude plugin test` check them. Their pure logic is linted.
+      "plugins/omnesis-claude/hooks/register.ts",
+      "scripts/release/omnesis-watches/*.engine-test.ts",
     ],
   },
 

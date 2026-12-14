@@ -14,13 +14,30 @@ export function subscriptionApprovalDocument(payload) {
   const approval = typeof payload?.id === "string" ? payload : payload?.approval;
   const nonEmpty = (value) => typeof value === "string" && value.trim().length > 0;
   const finite = (value) => typeof value === "number" && Number.isFinite(value);
+  // Exactly one owner: a paired device, consistent with the id beside it, or
+  // a connected app (an MCP access grant) with no device at all.
+  const deviceOwned = nonEmpty(approval?.integrationDeviceId)
+    && nonEmpty(approval?.integrationDevice?.id)
+    && approval.integrationDevice.id === approval.integrationDeviceId
+    && nonEmpty(approval.integrationDevice?.name)
+    // Any paired device holding the manage scope can author a watch — a CLI, a
+    // phone, an off-host agent — and the gateway reports that device's own kind
+    // here as display metadata. Requiring one particular kind would discard the
+    // whole approval, measurement included, for every watch the operator
+    // authored themselves.
+    && nonEmpty(approval.integrationDevice?.kind)
+    && !approval.connection;
+  const connectionOwned = approval?.integrationDeviceId == null
+    && approval?.integrationDevice == null
+    && nonEmpty(approval?.connection?.grantId)
+    && nonEmpty(approval?.connection?.name);
   if (
     !approval
     || !nonEmpty(approval.id)
     || !nonEmpty(approval.subscriptionId)
     || !nonEmpty(approval.workflowHandle)
     || !nonEmpty(approval.workflowId)
-    || !nonEmpty(approval.integrationDeviceId)
+    || !(deviceOwned || connectionOwned)
     || !["pending", "approved", "denied", "expired"].includes(approval.status)
     || !Number.isInteger(approval.revision)
     || approval.revision < 1
@@ -40,21 +57,13 @@ export function subscriptionApprovalDocument(payload) {
     || approval.interpretation.summary !== approval.interpretedCondition.summary
     || !nonEmpty(approval.integration?.displayName)
     || approval.integration?.source !== "token"
-    || !nonEmpty(approval.integrationDevice?.id)
-    || approval.integrationDevice.id !== approval.integrationDeviceId
-    || !nonEmpty(approval.integrationDevice?.name)
-    // Any paired device holding the manage scope can author a watch — a CLI, a
-    // phone, an off-host agent — and the gateway reports that device's own kind
-    // here as display metadata. Requiring one particular kind would discard the
-    // whole approval, measurement included, for every watch the operator
-    // authored themselves.
-    || !nonEmpty(approval.integrationDevice?.kind)
     || !nonEmpty(approval.workflow?.id)
     || approval.workflow.id !== approval.workflowId
     || !nonEmpty(approval.workflow?.name)
     || !nonEmpty(approval.workflow?.purpose)
+    // Empty for a watch compiled by the Watch V2 engine, which records no
+    // disclosure categories at compile time; the page shows none.
     || !Array.isArray(approval.categories)
-    || approval.categories.length === 0
     || !approval.categories.every(nonEmpty)
     || !nonEmpty(approval.policyRevision)
   ) return null;
@@ -93,6 +102,7 @@ export function subscriptionReactionText(reaction) {
 export function subscriptionIntegrationName(value) {
   return value?.integration?.displayName
     || value?.integrationDevice?.name
+    || value?.connection?.name
     || value?.workflow?.name
     || value?.workflowHandle
     || value?.workflowId
@@ -176,11 +186,6 @@ export function firingDeliveryStatusLabel(status) {
   return labels[status] ?? "Unknown";
 }
 
-export function subscriptionFiringHref(subscriptionId, firingId) {
-  return `/portal/watches/${encodeURIComponent(subscriptionId)}`
-    + `/firings/${encodeURIComponent(firingId)}`;
-}
-
 // --- Watches installed in the runtime ---
 //
 // A watch compiled from a request — asked for in conversation, or added from
@@ -198,6 +203,55 @@ const INSTALLED_WATCH_STATUS_LABELS = {
 
 export function installedWatchStatusLabel(status) {
   return INSTALLED_WATCH_STATUS_LABELS[status] ?? "Unknown";
+}
+
+/**
+ * The status a watch shows, as a label and a tone.
+ *
+ * A watch an agent asked for evaluates from the moment it is compiled, but
+ * reaches nobody until its request is approved; until then its record, not the
+ * runtime, says what it is doing. Showing the runtime's "Active" there would
+ * tell the operator a watch they have not approved is already working.
+ */
+export function displayedWatchStatus(watch) {
+  const pending = watch?.disclosure?.status;
+  if (pending === "pending_approval") return { label: "Waiting for approval", tone: "warning" };
+  if (pending === "denied") return { label: "Denied", tone: "muted" };
+  return {
+    label: installedWatchStatusLabel(watch?.status),
+    tone: watch?.status === "active" ? "success" : "muted",
+  };
+}
+
+/**
+ * The change to a watch's instructions waiting for the owner, as the watch
+ * payload announces it, or null. A gateway that does not announce one sends no
+ * field, and the watch's own page still reads the change from its instructions.
+ */
+export function watchPendingInstructionChange(watch) {
+  const change = watch?.instructionsChange;
+  return change && typeof change === "object" && typeof change.id === "string" && change.id.length > 0
+    ? change
+    : null;
+}
+
+/** Whether something on this watch waits for the owner's decision: the watch itself, or a change to it. */
+export function watchNeedsDecision(watch) {
+  return watch?.awaitingTaskConfirmation === true || watch?.disclosure?.status === "pending_approval" || watchPendingInstructionChange(watch) !== null;
+}
+
+/**
+ * Whether the gateway serves the owner's pause and resume routes in the version
+ * this portal speaks, read from `/status`'s `capabilities` (`watchOwnerPause`).
+ */
+export function supportsWatchOwnerPause(capabilities) {
+  const range = capabilities?.watchOwnerPause;
+  return Number.isInteger(range?.min) && Number.isInteger(range?.max) && range.min <= 1 && range.max >= 1;
+}
+
+/** Whether a watch is in a state its owner can pause or resume: running, or paused. */
+export function watchPausable(watch) {
+  return watch?.status === "active" || watch?.status === "paused";
 }
 
 /**
@@ -271,6 +325,7 @@ export function watchDeliveryKind(watch) {
 export function watchDeliveryLabel(watch) {
   const kind = watchDeliveryKind(watch);
   if (kind === "omnesis-notify") return "Notifies you";
+  if (kind === "mcp-event") return "Tells a connected app";
   if (kind === "agent-wake") {
     const disclosure = watchDisclosure(watch);
     const agent =
@@ -308,6 +363,26 @@ export function installedWatchSummary(watch) {
 }
 
 /**
+ * The short name a connected app gave its watch when it asked for it (its
+ * delivery's `label`), or null when it gave none. A listing row carries it as
+ * `label`, since it omits the definition; a gateway that sends neither yields
+ * null.
+ */
+export function installedWatchLabel(watch) {
+  const label = watch?.label ?? watch?.dsl?.watch?.delivery?.label;
+  return typeof label === "string" && label.trim().length > 0 ? label.trim() : null;
+}
+
+/**
+ * The watch's name where a page names it in passing — a title or a crumb
+ * above one of its firings: the short name its app gave it, else the line
+ * that names it to a person.
+ */
+export function installedWatchTitle(watch) {
+  return installedWatchLabel(watch) ?? installedWatchSummary(watch);
+}
+
+/**
  * Where a watch's firings go, and whether they go anywhere at all.
  *
  * A watch with no delivery block records and interrupts nobody — which from
@@ -335,6 +410,16 @@ export function installedWatchDelivery(watch) {
       text: words.length > 0
         ? `Notifies your devices: ${words.join(" — ")}`
         : "Notifies your devices.",
+      bindings: [],
+    };
+  }
+  if (delivery?.kind === "mcp-event") {
+    const label = typeof delivery.label === "string" && delivery.label.trim().length > 0
+      ? ` (${delivery.label})`
+      : "";
+    return {
+      delivers: true,
+      text: `Tells the connected app that asked for it${label}.`,
       bindings: [],
     };
   }
@@ -438,21 +523,6 @@ export function watchInstant(value) {
   if (typeof value !== "string") return null;
   const ms = Date.parse(value);
   return Number.isFinite(ms) ? ms : null;
-}
-
-/**
- * Whether two of those instants name the same second.
- *
- * A firing carries the subject's time and the moment the journal noticed it.
- * They are the same instant for most watches, so printing both on every row
- * would be noise; they diverge only for a watch about something that already
- * had a date of its own — a calendar entry created in June and moved today.
- */
-export function watchInstantsAgree(left, right) {
-  const a = watchInstant(left);
-  const b = watchInstant(right);
-  if (a === null || b === null) return left === right;
-  return Math.floor(a / 1000) === Math.floor(b / 1000);
 }
 
 /**
@@ -563,4 +633,15 @@ export function watchDiagnosticsList(diagnostics) {
       path: typeof entry.path === "string" ? entry.path : "",
     }))
     .filter((entry) => entry.code.length > 0 || entry.message.length > 0);
+}
+
+/**
+ * What the Watches page says when no model can compile a new watch.
+ *
+ * Compilation uses the effective Watch compiler model, falling back to Agent.
+ * Existing watches keep firing when no compiler is assigned.
+ */
+export function watchCompilerNotice(status) {
+  if (status?.watchCompiler?.modelAssigned !== false) return null;
+  return "No Watch compiler or Agent model is available, so Omnesis can't compile new watches. Watches already running keep firing.";
 }

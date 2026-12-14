@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
+import { containerDiagnostics, stopContainer as stop } from "./lib/docker-stop.mjs";
 import { gatewayBootBudgetMs } from "./lib/boot-budget.mjs";
 import { patchedFiles } from "./lib/patched-files.mjs";
 import {
@@ -47,14 +48,6 @@ const containers = [firstContainer, secondContainer];
 
 function docker(...args) {
   return execFileSync("docker", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
-}
-
-function containerDiagnostics(name) {
-  const logs = spawnSync("docker", ["logs", name], { encoding: "utf8" });
-  const state = spawnSync("docker", ["inspect", "--format", "{{json .State}}", name], {
-    encoding: "utf8",
-  });
-  return `${state.stdout}${logs.stdout}${logs.stderr}`;
 }
 
 function prepareState(directory) {
@@ -117,13 +110,6 @@ async function waitForHealth(name) {
   throw new Error(`${name} did not become healthy:\n${containerDiagnostics(name)}`);
 }
 
-function stop(name) {
-  const result = spawnSync("docker", ["stop", "--timeout", "20", name], { encoding: "utf8" });
-  if (result.status !== 0) throw new Error(result.stderr);
-  const exit = docker("inspect", "--format", "{{.State.ExitCode}}", name).trim();
-  if (exit !== "0") throw new Error(`${name} exited with ${exit}`);
-}
-
 function makeReadable(directory) {
   docker(
     "run",
@@ -182,8 +168,8 @@ function assertOmnesisBinary(target) {
 
 /**
  * Every file `patches/` rewrites ships byte-identical to the patched workspace
- * copy. An unpatched libsignal, for one, prints whole session records (ratchet
- * private keys included) to the daemon's log.
+ * copy. An unpatched Baileys, for one, advertises a platform WhatsApp refuses
+ * for full-history pairing.
  */
 function assertPatchedDependencies(target) {
   const expected = patchedFiles(fileURLToPath(new URL("..", import.meta.url)));

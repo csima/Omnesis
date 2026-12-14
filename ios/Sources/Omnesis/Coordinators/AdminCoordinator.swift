@@ -84,6 +84,8 @@ final class AdminCoordinator {
     /// experimental mode.
     private(set) var experimentalSourceTypes: Set<String> = []
     private(set) var statusSnapshot: StatusSnapshot?
+    /// Invalidates feature discovery even when the refreshed Lab flags are unchanged.
+    private(set) var gatewayCapabilityRevision = UUID()
     private(set) var indexStats: IndexStats?
     /// Open tasks on today's page, for the device's local day — the number
     /// the drawer's Tasks entry carries ("Tasks (4)"). 0 whenever the gateway
@@ -149,6 +151,8 @@ final class AdminCoordinator {
     /// still in flight cannot land over a newer one.
     @ObservationIgnored
     private var pendingAccessRequestsGeneration = 0
+    @ObservationIgnored
+    private var privacyCountGeneration = 0
 
     @ObservationIgnored
     private var onError: @MainActor (String?) -> Void = { _ in }
@@ -286,24 +290,22 @@ final class AdminCoordinator {
         }
     }
 
-    /// Refresh `privacyPendingCount` from the gateway's ledgers, on the same
-    /// refresh-on-open cadence as the Tasks badge. `privacyPendingDecisionTotal`
-    /// carries how the number is composed and why. Requests for a standing
-    /// watch only exist where the experimental surface that raises them does.
-    /// Any failure zeroes the badge rather than surfacing.
+    /// The drawer, an incoming approval and a closing sheet can ask at
+    /// once. Only the newest read on the current pairing may update the
+    /// badge. An unpaired app or a failed read shows no count.
+    /// Watch decisions count only where the gateway offers Watches.
+    /// The badge stays in the app and never changes the Home Screen icon.
     func refreshPrivacyPendingCount() async {
+        privacyCountGeneration += 1
+        let generation = privacyCountGeneration
         guard let client = privacyClient else {
             privacyPendingCount = 0
             return
         }
-        do {
-            privacyPendingCount = try await privacyPendingDecisionTotal(
-                client: client,
-                includesWatchRequests: statusSnapshot?.watchesEnabled == true
-            )
-        } catch {
-            privacyPendingCount = 0
-        }
+        let watches = statusSnapshot?.watchesEnabled == true ? watchesClient : nil
+        let count = try? await privacyPendingDecisionTotal(client: client, watches: watches)
+        guard generation == privacyCountGeneration, client === privacyClient else { return }
+        privacyPendingCount = count ?? 0
     }
 
     /// Refresh `pendingAccessRequests` from the access overview. Any failure
@@ -501,6 +503,7 @@ final class AdminCoordinator {
         guard revision == sourceRegistryRevision, searchClient === client else { return }
         if let s {
             statusSnapshot = s
+            gatewayCapabilityRevision = UUID()
             if !s.tasksAvailable { TaskWidgetAppBridge.clearSnapshot() }
         }
         if let i {
@@ -732,8 +735,8 @@ final class AdminCoordinator {
     /// package holding a name for them — so a client grouping the corpus by
     /// type has nothing but this to show.
     ///
-    /// Treated as best-effort — the cursor-wipe race motivates the
-    /// early-return on getSyncState failure.
+    /// Best effort. A reset or a sync page can land during registration,
+    /// so this must never read and write back the cursor.
     func pushSourceIdentity(
         pairing: Pairing,
         sourceId: String,
@@ -741,34 +744,8 @@ final class AdminCoordinator {
     ) async {
         let log = AppLog.make(category: "app")
         let gateway = GatewayClient(baseURL: pairing.url, token: pairing.token)
-        let existing: SyncStateResponse?
         do {
-            existing = try await gateway.getSyncState(sourceId: sourceId)
-        } catch {
-            log.warning(
-                "pushSourceIdentity: skipped — getSyncState failed for \(sourceId, privacy: .private) (cursor preserved): \(String(describing: error), privacy: .private)"
-            )
-            return
-        }
-        guard let existing else {
-            log.debug(
-                "pushSourceIdentity: no existing sync_state row for \(sourceId, privacy: .private); deferring icon push until first sync"
-            )
-            return
-        }
-        let cursor = existing.cursor ?? [:]
-        do {
-            try await gateway.setSyncState(
-                sourceId: sourceId,
-                cursor: cursor,
-                label: identity.label,
-                icon: identity.icon,
-                // Identity is chosen by source TYPE, and a phone-hosted source
-                // has one account per type — so this account's name and glyph
-                // are also its family's. Declaring it says so, instead of
-                // leaving a reader to guess a family from one account's row.
-                family: SourceFamilyDescriptor(icon: identity.icon, label: identity.label)
-            )
+            try await gateway.setSourceIdentity(sourceId: sourceId, label: identity.label, icon: identity.icon)
         } catch {
             log.warning(
                 "Could not push identity for \(sourceId, privacy: .private): \(String(describing: error), privacy: .private)"
@@ -1262,6 +1239,11 @@ extension AdminCoordinator {
         self.sourceUnitNameByType = sourceUnitNameByType
         self.sourceBgColorByType = sourceBgColorByType
         self.sourceAccentColorByType = sourceAccentColorByType
+    }
+
+    func installPrivacyPreviewClient(_ client: PrivacyClient, watches: WatchesClient? = nil) {
+        privacyClient = client
+        if let watches { watchesClient = watches }
     }
 
     /// Stamp in a sources-fetch error for previews + snapshot tests

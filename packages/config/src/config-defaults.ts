@@ -51,6 +51,7 @@ export const CONFIG_DEFAULTS = {
   backupRetention: {
     preUpdateCount: 2,
   },
+  locale: "auto",
   releaseCheck: true,
   telemetry: {
     enabled: true,
@@ -208,6 +209,8 @@ export const CONFIG_DEFAULTS = {
       relevanceBoostWeight: 0.3,
     },
     vector: {
+      filteredMinSimilarity: 0.4,
+      filteredAnnMaxCandidates: 25_000,
       hnswOverFetch: 10,
       alwaysOverFetch: true,
     },
@@ -267,6 +270,7 @@ export const CONFIG_DEFAULTS = {
     // Mirrors DEFAULTS.searchWorker* in the gateway's runtime-settings (config
     // can't import from gateway); the cross-check test pins the two together.
     searchWorker: {
+      filteredTimeoutMs: 30_000,
       cacheSizeBytes: 64 * 1024 * 1024,
     },
     minFreeDiskMb: 500,
@@ -378,6 +382,7 @@ export const CONFIG_DEFAULTS = {
       idleEvaluateIntervalMs: 30_000,
       eventsPerWatch: 200,
       traceRetained: 2_000,
+      maxAutoApprovedFiringsPerDay: 10,
       promptPeople: 200,
       compileTimeoutMs: 180_000,
       judge: {
@@ -553,6 +558,7 @@ export const NO_STATIC_DEFAULT_PATHS: readonly string[] = [
   "/gateway/watchV2/idleEvaluateIntervalMs",
   "/gateway/watchV2/eventsPerWatch",
   "/gateway/watchV2/traceRetained",
+  "/gateway/watchV2/maxAutoApprovedFiringsPerDay",
   "/gateway/watchV2/compileTimeoutMs",
   "/gateway/watchV2/promptPeople",
   "/gateway/watchV2/compileReasoningTokens",
@@ -651,7 +657,7 @@ const CONFIG_UNSET_DESCRIPTIONS: Readonly<Record<string, string>> = {
 
 const SOURCE_UNSET_DESCRIPTIONS: Readonly<Record<string, string>> = {
   syncInterval:
-    "Effective precedence: account setting, source-type setting, sources.default.syncInterval, OMNESIS_SYNC_INTERVAL, then 5 minutes.",
+    "Effective precedence: account setting, source-type setting, the source's own default interval, sources.default.syncInterval, OMNESIS_SYNC_INTERVAL, then 5 minutes. A source a device pushes has no interval.",
   extractAttachments:
     "Effective precedence: account setting, source-type setting, sources.default.extractAttachments, then the source's built-in attachment behavior.",
   attachmentMaxSizeBytes:

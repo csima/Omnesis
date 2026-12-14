@@ -15,6 +15,7 @@
  *                                  a real handler
  */
 
+import type { AbsenceImportPolicy } from "../absence/import-window.js";
 import type Database from "better-sqlite3";
 import { readOccMeta } from "../data/occ-materialized.js";
 import { collectorRosterSnapshot } from "../collector-declaration-roster.js";
@@ -35,6 +36,7 @@ import {
   type PersonBrowseCursor,
   type PersonSortBy,
 } from "../data/repositories/PersonRepository.js";
+import { readWatchDocumentText } from "../watch/document-text.js";
 import { getPersonDocuments } from "../data/repositories/DocumentPeopleRepository.js";
 import { listMergeJudgeWork } from "../domain/merge/merge-judge.js";
 import { listMergeRuleGroups, type MergeRuleGroupsOptions } from "../domain/merge/rule-groups.js";
@@ -158,6 +160,8 @@ import {
 } from "../transcribe/vocabulary/storage.js";
 import { ioReadHandlers } from "./read-port.js";
 import { IO_READS } from "./io-read-ports.js";
+import type { LexicalMatch } from "@omnesis/watch";
+import type { DocEvent } from "@omnesis/watch/journal";
 import type { SearchResultItem } from "../search/types.js";
 import type { IoIndexHandlers } from "./io-index-handlers.js";
 import type { IoJournalHandlers } from "./io-journal-handlers.js";
@@ -226,6 +230,12 @@ export const ioHandlers = {
   // The Watch ontology's person directory, re-read on every evaluation pass:
   // the whole people table, mapped and hashed. The rows come back only when
   // the hash differs from the caller's.
+  "io.watchDocumentText": (
+    db: Db,
+    document: DocEvent,
+    terms: string[],
+    match: LexicalMatch = "token",
+  ) => readWatchDocumentText(db, document, terms, match),
   "io.watchPeopleDirectory": (db: Db, knownHash: string | null) =>
     readPeopleDirectory(db, knownHash),
   // One catalog table's row count and MIN/MAX timestamps for the periodic
@@ -433,8 +443,15 @@ export const ioHandlers = {
     scope?: SnapshotAbsenceScope,
   ) => computeSnapshotAbsencePlan(db, providerId, sourceId, presentExternalIds, policy, scope),
   "io.staleAbsences": (db: Db, limit: number) => listStaleAbsences(db, limit),
-  "io.dueAbsences": (db: Db, opts: { dueBefore: number; minObservations: number; limit: number }) =>
-    listDueAbsences(db, opts),
+  "io.dueAbsences": (
+    db: Db,
+    opts: {
+      dueBefore: number;
+      minObservations: number;
+      limit: number;
+      importPolicy?: AbsenceImportPolicy;
+    },
+  ) => listDueAbsences(db, opts),
   "io.pendingAbsenceCascades": (db: Db, limit: number) => listPendingAbsenceCascades(db, limit),
   "io.planAnalyticsSweep": (db: Db, candidates: AnalyticsSweepCandidate[]) =>
     planAnalyticsSweep(db, candidates),

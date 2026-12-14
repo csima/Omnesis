@@ -6,6 +6,9 @@
 # binary for the target platform. The published images below start from a plain
 # `node:24-slim` and never carry a compiler.
 FROM node:24-slim AS base
+# Refuse an unsupported cached base even when an install omits lifecycle scripts.
+RUN --mount=type=bind,source=scripts/native-runtime-preflight.mjs,target=/tmp/omnesis-native-runtime-preflight.mjs \
+    node /tmp/omnesis-native-runtime-preflight.mjs
 # scripts/docker/apt-get-bounded.sh bounds each package download, so a stalled
 # mirror fails the build with an error instead of holding it indefinitely.
 RUN --mount=type=bind,source=scripts/docker/apt-get-bounded.sh,target=/tmp/apt-get-bounded.sh \
@@ -99,9 +102,9 @@ RUN if [ "$TARGETPLATFORM" != "$BUILDPLATFORM" ]; then export NPM_CI_ATTEMPT_TIM
        --include-workspace-root=false \
     && rm -rf /app/node_modules/typescript \
     && rm -f /app/node_modules/.bin/tsc /app/node_modules/.bin/tsserver
-# The patches in patches/ change runtime behavior (among them, libsignal's
-# console dumps of whole session records, ratchet private keys included), so
-# the shipped tree carries every one. patch-package comes from the workspace
+# The patches in patches/ change runtime behavior (among them, the platform
+# Baileys advertises when pairing WhatsApp with full history), so the shipped
+# tree carries every one. patch-package comes from the workspace
 # install, mounted for this step only; a patch that no longer applies fails the
 # build.
 RUN --mount=type=bind,from=workspace-install,source=/app/node_modules,target=/opt/patch-tooling/node_modules \
@@ -144,6 +147,9 @@ RUN version="$(sed -n 's/^  "version": "\(.*\)",$/\1/p' /src-gateway/package.jso
 # and the state directory the daemons own. `curl` is the gateway's healthcheck
 # client.
 FROM node:24-slim AS runtime-base
+# Refuse an unsupported cached base even when an install omits lifecycle scripts.
+RUN --mount=type=bind,source=scripts/native-runtime-preflight.mjs,target=/tmp/omnesis-native-runtime-preflight.mjs \
+    node /tmp/omnesis-native-runtime-preflight.mjs
 # The compiled runtime invokes node directly; JavaScript package managers add
 # executable code and dependency trees without serving a production purpose.
 # The upgrade applies Debian security fixes published after the node:24-slim

@@ -43,6 +43,7 @@ import dev.omnesis.android.transport.dto.PrivacyExchangePresentation
 import dev.omnesis.android.transport.dto.PrivacyExchangeReview
 import dev.omnesis.android.transport.dto.PrivacyExternalAgentIdentity
 import dev.omnesis.android.transport.dto.PrivacyFinding
+import dev.omnesis.android.transport.dto.PrivacyReviewRecord
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -365,34 +366,6 @@ internal fun privacyFeedOutcomeDisplay(
     )
 }
 
-internal fun privacyFeedInstant(exchange: PrivacyExchangePresentation): Long? =
-    (exchange.sharedAt ?: exchange.resolvedAt ?: exchange.createdAt).takeIf { it > 0 }
-
-internal data class PrivacyFeedDay(
-    val key: String,
-    val heading: String,
-    val exchanges: List<PrivacyExchangePresentation>,
-)
-
-/** Group an already-newest-first feed by local calendar day without reordering it. */
-internal fun privacyFeedDays(
-    exchanges: List<PrivacyExchangePresentation>,
-    nowMillis: Long = System.currentTimeMillis(),
-    zoneId: ZoneId = ZoneId.systemDefault(),
-    locale: Locale = Locale.getDefault(),
-): List<PrivacyFeedDay> {
-    val today = Instant.ofEpochMilli(nowMillis).atZone(zoneId).toLocalDate()
-    val grouped = linkedMapOf<String, Pair<String, MutableList<PrivacyExchangePresentation>>>()
-    exchanges.forEach { exchange ->
-        val instant = privacyFeedInstant(exchange)
-        val date = instant?.let { Instant.ofEpochMilli(it).atZone(zoneId).toLocalDate() }
-        val key = date?.toString() ?: "unknown"
-        val heading = privacyDayHeading(date, today, locale)
-        grouped.getOrPut(key) { heading to mutableListOf() }.second += exchange
-    }
-    return grouped.map { (key, value) -> PrivacyFeedDay(key, value.first, value.second) }
-}
-
 /**
  * One calendar day's calls inside a transcript: "Today", "Yesterday", an
  * abbreviated weekday date, or "Date unknown" — the same wording as the
@@ -677,7 +650,14 @@ internal fun privacyAuditQuotedParts(kind: PrivacyAuditStepKind): PrivacyQuotedP
  * never reached would misrepresent what happened.
  */
 internal fun reviewFindings(review: PrivacyExchangeReview?): List<PrivacyFinding> =
-    if (review?.fallbackCause in AUTOMATIC_CHECK_FALLBACKS) emptyList() else review?.findings.orEmpty()
+    reviewFindings(review?.fallbackCause, review?.findings.orEmpty())
+
+/** The same findings, read from the review record a watch request carries. */
+internal fun reviewFindings(review: PrivacyReviewRecord): List<PrivacyFinding> =
+    reviewFindings(review.fallbackCause, review.findings)
+
+private fun reviewFindings(fallbackCause: String?, findings: List<PrivacyFinding>): List<PrivacyFinding> =
+    if (fallbackCause in AUTOMATIC_CHECK_FALLBACKS) emptyList() else findings
 
 /**
  * A privacy category as prose. The wire carries lowercase snake-case tokens

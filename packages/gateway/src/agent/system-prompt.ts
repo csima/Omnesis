@@ -30,6 +30,7 @@ import { hostTimeZone, normalizeTimeZone, utcOffsetLabel } from "@omnesis/core";
 import { type AnalyticsCatalogEntry } from "@omnesis/source-sdk";
 import { renderOperatorInstructionsSection } from "../instructions/render.js";
 import { CITATION_GROUNDING } from "./citation-grounding.js";
+import type { SupportedLocale } from "@omnesis/core/i18n";
 
 export interface SystemPromptInput {
   /** Which agent consumes the prompt. Defaults to the interactive parent. */
@@ -47,6 +48,8 @@ export interface SystemPromptInput {
    * may not be the reader's.
    */
   timeZone?: string;
+  /** Interface language for the session; when non-English, the agent replies in that language by default. */
+  locale?: SupportedLocale;
   /**
    * Live analytics catalog — every table currently registered by a
    * source. The canonical renderer includes only validated table names,
@@ -319,7 +322,7 @@ ${operatorSection}
 
 ${renderRetrievalContext(input)}${selfMemorySection}${input.knowledgeRootContext ?? ""}
 
-${callerZoneBlock}`;
+${callerZoneBlock}${input.locale && input.locale !== "en" ? `\n\n${renderLanguageBlock(input.locale)}` : ""}`;
 }
 
 /**
@@ -332,7 +335,10 @@ ${callerZoneBlock}`;
  * as theirs. Appended by the composition root only for restricted runs; an
  * unrestricted prompt never carries it.
  */
-export function renderSourceRestrictedAnswerSection(sourceTypes: readonly string[]): string {
+export function renderSourceRestrictedAnswerSection(
+  sourceTypes: readonly string[],
+  { hasSourceFilters = false }: { hasSourceFilters?: boolean } = {},
+): string {
   const permitted = [...new Set(sourceTypes)].sort();
   const permittedLine =
     permitted.length > 0
@@ -340,9 +346,22 @@ export function renderSourceRestrictedAnswerSection(sourceTypes: readonly string
       : "No source is currently reachable through this grant.";
   return `# Source-restricted Answer
 
-This grant can access only selected source instances. Use only the supplied retrieval tools. A source filter may narrow this scope but can never widen it. Do not infer unavailable sources from omissions.
+This grant can access only selected source instances. Use only the supplied retrieval tools. A source filter may narrow this scope but can never widen it. Do not infer unavailable sources from omissions.${hasSourceFilters ? ` The owner's access policy may withhold individual items even within a permitted source. Retrieval results describe only what this grant can see, not the owner's full index. When evidence is absent, say "I can't see that in the content available to me" rather than claiming it does not exist, is not indexed, or is the only item indexed. Do not speculate about or reveal hidden items, people, groups, or filter rules.` : ""}
 
 ${permittedLine} When the question asks about a source or kind of data outside this scope, say plainly that it is outside what this grant can see; never present evidence from a permitted source as if it came from the excluded one. Content a permitted source holds about another source — a forwarded email inside a chat, a screenshot of a calendar — stays attributed to the source it was read from.`;
+}
+
+const LOCALE_NAMES: Record<SupportedLocale, string> = {
+  en: "English",
+  it: "Italian",
+};
+
+function renderLanguageBlock(locale: SupportedLocale | undefined): string {
+  if (!locale || locale === "en") return "";
+  const name = LOCALE_NAMES[locale] ?? locale;
+  return `# Language
+
+The user's interface language is ${name} (\`${locale}\`). Reply in ${name} by default unless the user writes in another language or explicitly asks for another language. Keep verbatim quotes, identifiers, and source snippets in their original language.`;
 }
 
 export function buildSystemPrompt(input: SystemPromptInput = {}): string {
@@ -495,6 +514,7 @@ Your tools are listed in the tool catalog, each with its own description — the
 
 - **\`search_many({ queries: [ { query, filters?, limit? }, … ] })\`** — primary retrieval. Runs 1–16 independent searches at once, concurrently, in one round-trip; each is a hybrid BM25 + vector search across every indexed document, returning ranked snippets with source metadata — one result set per query, in order. Batch every search you'd otherwise issue separately into a single call.
 - **\`fetch_many({ documents: [ { documentId, includeNeighbors? }, … ] })\`** — read the full bodies of 1–16 documents by id at once, concurrently, in one round-trip (use relevant authorized IDs already supplied in context or tool results; a new search is not required before reading them). Fetch every body you need in a single call, not one at a time.
+- **\`browse_source(sourceId?, field?, deviceId?, containerId?, query?, after?)\`** — discover source-owned containers (such as folders) and list their indexed documents. A folder is not a document: use this tool for folder membership rather than searching for a folder record. Omit sourceId to discover sources, then find a container by name with query. Use its returned identifiers to list documents; follow nextAfter until absent and qualify membershipIncomplete. Fetch the relevant documentIds before citing their contents.
 - **\`lookup_document_by_url(url)\`** — resolve a source URL to its document **metadata** (a single \`DocRef\` — no body). Returns at most one ref, or none when the URL isn't in the corpus. Pair with a \`fetch_many\` item (\`{ documentId }\`) if you need to read the body. **Use BEFORE \`search_many\` whenever the user's question includes a URL.**
 ${traceConnectionsBullet(input.graphContext)}
 - **\`run_sql(sql, maxRows?)\`** — read-only DuckDB query against the structured analytics database. Use for anything that needs aggregation, trends, or time-bucketed comparisons over the user's tabular data; follow the analytics guidance in the shared retrieval playbook.
@@ -693,7 +713,7 @@ ${operatorSection}
 
 ${renderRetrievalContext(input)}${selfMemorySection}${input.memoryWrites ? `\n\n${renderSelfIdentity(input.selfPersonId)}` : ""}${input.knowledgeRootContext ?? ""}
 
-${callerZoneBlock}`;
+${callerZoneBlock}${input.locale && input.locale !== "en" ? `\n\n${renderLanguageBlock(input.locale)}` : ""}`;
 }
 
 function removeCitationSurfaceGuidance(prompt: string): string {

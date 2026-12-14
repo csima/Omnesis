@@ -414,6 +414,20 @@ const CHECKOUT_VERSION = JSON.parse(
 ).version;
 
 describe("install.sh --docker: what it puts on this host", () => {
+  test.each([
+    ["Darwin", true],
+    ["Linux", false],
+  ])("host sleep guidance follows the %s Docker host", (platform, expected) => {
+    writeExecutable(
+      fixturePath("fake-bin", "uname"),
+      `#!/bin/sh\ncase "$1" in -m) echo ${platform === "Darwin" ? "arm64" : "x86_64"} ;; *) echo ${platform} ;; esac\n`,
+    );
+    const run = runInstaller(`sleep-guide-${platform}`, QUIET);
+    expect(run.status, run.output).toBe(0);
+    expect(run.output.includes("Keep this Mac available for your other devices")).toBe(expected);
+    if (expected) expect(run.output).toContain("https://omnesis.dev/docs/install#mac-server");
+  });
+
   test.each(["--combined", "--gateway-only"])(
     "%s removes only the prior separate collector",
     (flag) => {
@@ -511,6 +525,35 @@ describe("install.sh --docker: what it puts on this host", () => {
     });
     expect(again.status).toBe(0);
     expect(parseYaml(composeAt(again)).services.gateway.user).toBe("10001:10001");
+  });
+
+  test.each(
+    [
+      [],
+      ["--combined"],
+      ["--gateway-only"],
+      [
+        "--collector",
+        "--gateway-url",
+        GATEWAY_URL,
+        "--trust-fingerprint",
+        GATEWAY_FP,
+        "--code",
+        PAIRING_CODE,
+      ],
+    ].map((args) => [args]),
+  )("Docker daemons have a private home writable by their runtime uid (%j)", (args) => {
+    writeExecutable(
+      fixturePath("fake-bin", "id"),
+      '#!/bin/sh\ncase "$1" in -u) echo 23456 ;; -g) echo 23457 ;; *) echo fixture ;; esac\n',
+    );
+    const run = runInstaller("writable-home", [...QUIET, ...args]);
+    expect(run.status, run.stderr).toBe(0);
+    const { gateway, collector } = parseYaml(composeAt(run)).services;
+    for (const service of [gateway, collector].filter(Boolean)) {
+      expect(service.user).toBe("23456:23457");
+      expect(service.tmpfs).toContain("/home/omnesis:uid=23456,gid=23457,mode=0700,size=16m");
+    }
   });
 
   test("combined topology runs both daemons in the gateway service", () => {

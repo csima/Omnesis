@@ -34,17 +34,27 @@ import dev.omnesis.android.setup.flow.PhoneSetupGate
 import dev.omnesis.android.ui.agent.AgentCoordinator
 import dev.omnesis.android.ui.capture.CaptureLaunchBus
 import dev.omnesis.android.ui.devannotate.DevAnnotationTarget
+import dev.omnesis.android.ui.privacy.privacyApprovalIsTerminal
 import dev.omnesis.android.ui.privacy.PrivacyResolutionBus
 import dev.omnesis.android.ui.privacy.PrivacySubscriptionResolutionBus
 import dev.omnesis.android.ui.search.SearchLaunchBus
 import dev.omnesis.android.ui.tasks.TaskCountsStore
 import dev.omnesis.android.ui.tasks.TaskFocusBus
-import dev.omnesis.android.transport.client.PRIVACY_APPROVALS_PAGE_MAX
+import dev.omnesis.android.ui.watches.WatchSignalBus
+import dev.omnesis.android.ui.watches.watchNeedsDecision
+import dev.omnesis.android.transport.client.PrivacySignal
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
@@ -76,8 +86,9 @@ class HomeViewModel @Inject constructor(
     private val taskCounts: TaskCountsStore,
     private val taskFocus: TaskFocusBus,
     phoneSetupGate: PhoneSetupGate,
-    privacyResolutionBus: PrivacyResolutionBus,
+    private val privacyResolutionBus: PrivacyResolutionBus,
     privacySubscriptionResolutionBus: PrivacySubscriptionResolutionBus,
+    private val watchSignals: WatchSignalBus,
 ) : ViewModel() {
 
     private var backgroundedFreshInThisProcess = false
@@ -95,6 +106,8 @@ class HomeViewModel @Inject constructor(
     val modelHealth = session.modelHealth
     val experimentalEnabled: StateFlow<Boolean> = session.experimentalEnabled
     val lab = session.lab
+    suspend fun watchLaunchAllowed(): Boolean =
+        awaitWatchLaunch({ lab.value.watches }, session::awaitStatusProbe)
     val labAvailable = session.labAvailable
 
     /** The experimental Recordings entry: shown whenever the gateway speaks the recordings capability. */
@@ -176,24 +189,45 @@ class HomeViewModel @Inject constructor(
      */
     val privacyPendingCount: StateFlow<Int> = _privacyPendingCount.asStateFlow()
 
-    private val _pendingApprovalToPresent = MutableStateFlow<String?>(null)
+    private val _pendingApprovalToPresent = MutableStateFlow<PendingDecisionOffer?>(null)
 
     /**
-     * The held answer to open, once the queue has been read and something is waiting. Null
-     * whenever there is nothing to present.
+     * The decision to open, once the queues have been read and something is waiting: a held
+     * answer, a watch request or a change to a watch's instructions. Null whenever there is
+     * nothing to present.
      */
-    val pendingApprovalToPresent: StateFlow<String?> = _pendingApprovalToPresent.asStateFlow()
+    val pendingApprovalToPresent: StateFlow<PendingDecisionOffer?> = _pendingApprovalToPresent.asStateFlow()
 
     private val pendingApprovalPresentation = PendingApprovalPresentation()
     private var privacyPendingGeneration = 0L
+    private var privacyPendingJob: Job? = null
+    private var pendingApprovalOfferRevision = 0L
+    private var requestedApprovalOfferRevision: Long? = null
+    /** The [PendingDecisionOffer.key] of the decision on screen, which no offer covers. */
+    private var reviewingKey: String? = null
+
+    /** The held answer on screen, which the answer queue confirms before moving on from it. */
+    private val reviewingApprovalId: String? get() = PendingDecisionOffer.answerId(reviewingKey)
+
+    /**
+     * The decision screen in front, by its key, or null when none is. Leaving one offers the next
+     * waiting decision, which is how several queue up one after another.
+     */
+    fun setReviewing(key: String?) {
+        val previous = reviewingKey
+        reviewingKey = key
+        if (key != null) pendingApprovalPresentation.markPresented(key)
+        if (previous != null && key == null) refreshPrivacyPending(offerPendingApproval = true)
+    }
 
     /**
      * Becoming active. [explicitLaunchPending] is whether the launch that brought the app
-     * forward already names its own destination; only when it does not is the oldest held
+     * forward already names its own destination; only when it does not is a waiting held
      * answer offered for presentation.
      */
     fun onForegroundStarted(explicitLaunchPending: Boolean) {
         pendingApprovalPresentation.beginForeground()
+        reviewingKey?.let(pendingApprovalPresentation::markPresented)
         refreshPrivacyPending(offerPendingApproval = !explicitLaunchPending)
         refreshAccessPending()
         refreshTasksCount()
@@ -288,58 +322,139 @@ class HomeViewModel @Inject constructor(
         session.session?.pairing?.accessAuthorizationIdentity()
 
     /** An explicit launch took the surface in this foreground episode. */
-    fun recordExplicitLaunch() = pendingApprovalPresentation.recordExplicitLaunch()
+    fun recordExplicitLaunch() {
+        pendingApprovalPresentation.recordExplicitLaunch()
+        requestedApprovalOfferRevision = null
+        _pendingApprovalToPresent.value = null
+    }
 
     /**
-     * Read the decision queues. [offerPendingApproval] additionally arms the oldest held
+     * Read the decision queues. [offerPendingApproval] additionally arms the first unseen held
      * answer for presentation, which is what becoming active does and what revealing the menu
      * does not. A slower earlier read never overwrites a newer one.
      */
     fun refreshPrivacyPending(offerPendingApproval: Boolean = false) {
         val generation = ++privacyPendingGeneration
-        viewModelScope.launch {
-            val admin = session.session?.admin
-            // Ask for one row: the page carries the exact total for the status with expired
-            // rows excluded, so the count never depends on how much of the queue was fetched.
-            val approvals = admin?.let { attempt { it.privacyApprovals(limit = 1) } }
-            // Watch requests are resolved on an experimental surface, so they are counted
-            // only where that surface is itself reachable.
-            val watchRequests = if (lab.value.watches) {
-                admin?.let { attempt { it.privacySubscriptionApprovals(limit = 1) } }
-            } else {
-                null
-            }
-            val approvalId = if (
-                offerPendingApproval && admin != null && approvals != null &&
-                pendingApprovalPresentation.canOffer
+        if (offerPendingApproval) requestedApprovalOfferRevision = pendingApprovalPresentation.revision
+        val readRevision = requestedApprovalOfferRevision
+        privacyPendingJob?.cancel()
+        privacyPendingJob = viewModelScope.launch {
+            val current = session.session ?: return@launch
+            val approvals = attempt { current.admin.privacyApprovals(limit = 50) }
+            if (generation != privacyPendingGeneration || session.session !== current) return@launch
+            _privacyPendingCount.value = (approvals?.totalCount ?: 0)
+            // Publish immediately: neither subscription badges nor walking a long queue is
+            // on the critical path to the first decision.
+            val activeId = reviewingApprovalId
+            if (activeId != null && approvals != null && approvals.approvals.none { it.id == activeId } &&
+                !privacyResolutionBus.isResolving(activeId)
             ) {
-                attempt {
-                    oldestPendingApprovalId(approvals) { cursor ->
-                        admin.privacyApprovals(limit = PRIVACY_APPROVALS_PAGE_MAX, cursor = cursor)
+                // A bounded queue cannot prove that an older request is decided. Confirm the
+                // exact request before moving its controls or showing the next one.
+                val active = attempt { current.admin.privacyApproval(activeId) }
+                if (generation != privacyPendingGeneration || session.session !== current) return@launch
+                if (reviewingApprovalId == activeId && active?.id == activeId && privacyApprovalIsTerminal(active.status) &&
+                    !privacyResolutionBus.isResolving(activeId)
+                ) {
+                    reviewingKey = null
+                    privacyResolutionBus.notifyApprovalUpdated(active)
+                }
+            }
+            // A held answer is offered as soon as its queue is read: answers come first, so the
+            // watch reads below can only add what follows them.
+            val answerIds = approvals?.approvals.orEmpty().map { it.id }
+            var offeredAnswer = false
+            if (readRevision != null && readRevision == pendingApprovalPresentation.revision) {
+                pendingApprovalOfferRevision = readRevision
+                val offer = pendingApprovalPresentation.nextOffer(pendingDecisionQueue(answerIds))
+                _pendingApprovalToPresent.value = offer
+                offeredAnswer = offer != null
+            }
+            if (lab.value.watches) {
+                val watches = attempt { current.admin.privacySubscriptionApprovals(limit = 50) }
+                val changes = attempt { current.watches.pendingDecisions() }
+                // Which watches carry a waiting change is on their own records; they are read only
+                // when the count says there is one.
+                val changed = if ((changes?.instructionChanges ?: 0) > 0 || (changes?.taskConfirmations ?: 0) > 0) {
+                    attempt { current.watches.list() }?.filter(::watchNeedsDecision)?.map { it.id }
+                } else {
+                    null
+                }
+                if (generation == privacyPendingGeneration && session.session === current) {
+                    _privacyPendingCount.value = privacyDecisionsWaiting(
+                        approvals?.totalCount,
+                        watches?.totalCount,
+                        experimental = true,
+                        instructionChanges = changes?.instructionChanges,
+                        taskConfirmations = changes?.taskConfirmations,
+                    )
+                    if (!offeredAnswer && readRevision != null && readRevision == pendingApprovalPresentation.revision) {
+                        pendingApprovalOfferRevision = readRevision
+                        _pendingApprovalToPresent.value = pendingApprovalPresentation.nextOffer(
+                            pendingDecisionQueue(answerIds, watches?.approvals.orEmpty(), changed.orEmpty()),
+                        )
                     }
                 }
-            } else {
-                null
             }
-            if (generation != privacyPendingGeneration) return@launch
-            _privacyPendingCount.value = privacyDecisionsWaiting(
-                heldAnswers = approvals?.totalCount,
-                watchRequests = watchRequests?.totalCount,
-                experimental = lab.value.watches,
-            )
-            if (approvalId != null) _pendingApprovalToPresent.value = approvalId
         }
+    }
+
+    /** One stream only while visible. Ready re-reads after reconnect; no push permission needed. */
+    suspend fun observePrivacyApprovals() {
+        var observedSession = session.session
+        // The first queue read can finish before status reveals Watches on a cold launch.
+        combine(session.state, session.privacyRouteRevision, lab.map { it.watches }.distinctUntilChanged()) { _, revision, _ ->
+            session.session to revision
+        }
+            .collectLatest { (current, _) ->
+                if (observedSession !== current) {
+                    observedSession = current
+                    reviewingKey = null
+                    _pendingApprovalToPresent.value = null
+                    requestedApprovalOfferRevision = null
+                    pendingApprovalPresentation.beginForeground()
+                }
+                if (current == null) return@collectLatest
+                refreshPrivacyPending(offerPendingApproval = true)
+                var retryMillis = 1_000L
+                while (currentCoroutineContext().isActive && session.session === current) {
+                    try {
+                        current.privacySignals.changes().collect { signal ->
+                            retryMillis = 1_000L
+                            // Open watch screens re-read on their own; a reconnect may have
+                            // missed a change, so it counts as one.
+                            if (signal != PrivacySignal.ANSWERS) watchSignals.notifyChanged()
+                            refreshPrivacyPending(offerPendingApproval = true)
+                        }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        // Old gateways and offline links still get a bounded foreground refresh.
+                    }
+                    delay(retryMillis)
+                    refreshPrivacyPending(offerPendingApproval = true)
+                    retryMillis = (retryMillis * 2).coerceAtMost(30_000L)
+                }
+            }
+    }
+
+    fun onForegroundStopped() {
+        privacyPendingGeneration++
+        privacyPendingJob?.cancel()
+        requestedApprovalOfferRevision = null
+        _pendingApprovalToPresent.value = null
     }
 
     /**
      * Settles the offered held answer: the id to open now, or null when an explicit launch
-     * owns the surface or the session's presentation is already spent. A dropped offer keeps
-     * that presentation for a later foreground.
+     * owns the surface or that request has already been presented in this foreground.
      */
-    fun takePendingApprovalToPresent(explicitLaunchPending: Boolean): String? {
-        val approvalId = _pendingApprovalToPresent.value
+    fun takePendingApprovalToPresent(explicitLaunchPending: Boolean): PendingDecisionOffer? {
+        val offer = _pendingApprovalToPresent.value
         _pendingApprovalToPresent.value = null
-        return approvalId?.takeIf { pendingApprovalPresentation.present(it, explicitLaunchPending) }
+        requestedApprovalOfferRevision = null
+        if (reviewingKey != null) return null
+        return offer?.takeIf { pendingApprovalPresentation.present(it.key, explicitLaunchPending, pendingApprovalOfferRevision) }
     }
 
     /** Pending "open the capture screen" launch from the QS tile / app shortcut, if any. */
@@ -394,7 +509,15 @@ class HomeViewModel @Inject constructor(
         // the disk snapshot to ensure an old queue is never invisible after a restart.
         viewModelScope.launch { notesRepository.refreshPending() }
         // A decision made anywhere in the app changes what the menu badge counts.
-        viewModelScope.launch { privacyResolutionBus.resolved.collect { refreshPrivacyPending() } }
+        viewModelScope.launch { privacyResolutionBus.resolved.collect {
+            // A held answer decided: only a held answer on screen is done with. A watch request
+            // in front stays in front.
+            if (reviewingApprovalId != null) reviewingKey = null
+            refreshPrivacyPending(offerPendingApproval = true)
+        } }
+        viewModelScope.launch {
+            privacyResolutionBus.finishedApproval.collect { refreshPrivacyPending(offerPendingApproval = true) }
+        }
         viewModelScope.launch { privacySubscriptionResolutionBus.changed.collect { refreshPrivacyPending() } }
         // Tasks appearing or going (a status read, a re-pair) changes what the menu can count.
         viewModelScope.launch { tasksAvailable.drop(1).collect { refreshTasksCount() } }
@@ -427,9 +550,13 @@ class HomeViewModel @Inject constructor(
 
     fun newConversation() = coordinator.newConversation()
 
-    fun askFromCapture(text: String) {
-        coordinator.newConversation()
-        coordinator.send(text)
+    fun askFromCapture(question: dev.omnesis.android.ui.capture.CaptureQuestion): Boolean {
+        val captured = session.session ?: return false
+        val owner = dev.omnesis.android.transport.gatewayCaptureOwnerKey(captured.pairing.url, captured.pairing.deviceId)
+        if (question.ownerKey == null || question.ownerKey != owner || session.current() == null) return false
+        return coordinator.sendFromCapture(question.text, captured.agent) {
+            session.session === captured && session.current() != null
+        }
     }
 
     fun resumeConversation(id: String) = coordinator.resumeConversation(id)
@@ -491,15 +618,18 @@ class HomeViewModel @Inject constructor(
 }
 
 /**
- * The decisions the menu badge counts: held answers always, and watch requests only where the
- * experimental surface that resolves them exists. A queue that could not be read counts as
- * none — the badge is a hint, and a failed read must not become a wrong number.
+ * The decisions the menu badge counts: held answers always, and watch requests and instruction
+ * changes an agent asked for only where the experimental surface that resolves them exists. A
+ * queue that could not be read counts as none — the badge is a hint, and a failed read must not
+ * become a wrong number.
  */
 internal fun privacyDecisionsWaiting(
     heldAnswers: Int?,
     watchRequests: Int?,
     experimental: Boolean,
-): Int = (heldAnswers ?: 0) + if (experimental) watchRequests ?: 0 else 0
+    instructionChanges: Int? = null,
+    taskConfirmations: Int? = null,
+): Int = (heldAnswers ?: 0) + if (experimental) (watchRequests ?: 0) + (instructionChanges ?: 0) + (taskConfirmations ?: 0) else 0
 
 /** A best-effort read: a failure is "no answer", but cancellation is never swallowed. */
 private suspend fun <T> attempt(block: suspend () -> T): T? = try {

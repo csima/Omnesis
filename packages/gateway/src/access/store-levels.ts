@@ -1,6 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 Adrien Conrath
 
+import { withScopePolicyMutation } from "./scope-storage-floor.js";
+import {
+  ScopePolicyEditError,
+  StaleScopeFilterRevisionError,
+  assertScopeEditRevisions,
+  nextScopeState,
+  conservativeSources,
+  writeScopeState,
+} from "./scope-policy-store.js";
 import { appendAudit, getActiveGrant } from "./store-helpers.js";
 import {
   getLiveLevelRow,
@@ -19,8 +28,10 @@ import {
   writeLevelCapabilities,
 } from "./store-level-writes.js";
 import {
+  FilterEntryRefusedError,
   getGrantCapabilities,
   getLevelCapabilities,
+  addsWatchesWhileLabOff,
   normalizeGrantRules,
   storedRuleShape,
   type StoredGrantRules,
@@ -46,7 +57,11 @@ type ActiveGrant = NonNullable<ReturnType<typeof getActiveGrant>>;
 
 /** Thrown inside a level transaction to roll every member write back. */
 class LevelChangeRefusedError extends Error {
-  constructor(readonly code: AccessMutationError) {
+  constructor(
+    readonly code: AccessMutationError,
+    /** The owner's sentence for a refusal they can act on. */
+    readonly detail?: string,
+  ) {
     super(code);
   }
 }
@@ -88,6 +103,7 @@ export function createAccessLevel(
     } catch {
       return { ok: false, error: "invalid-selection" };
     }
+    if (addsWatchesWhileLabOff(db, rules, [])) return { ok: false, error: "invalid-selection" };
     const level = insertLevel(db, name, rules, input.actorTokenId, now);
     return { ok: true, value: loadAccessLevelSummary(db, level.id, now)! };
   });
@@ -120,7 +136,7 @@ export function updateAccessLevel(
     if (renamed && levelNameTaken(db, name, level.id)) {
       return { ok: false, error: "level-name-taken" };
     }
-    const rulesChanged = rules ? applyLevelRules(db, level, rules, input.actorTokenId, now) : false;
+    const rulesChanged = rules ? applyLevelRules(db, level, rules, input, now) : false;
     if (renamed || rulesChanged) {
       advanceLevel(db, level, name, input.actorTokenId, now, rulesChanged ? rules : undefined);
     }
@@ -190,8 +206,25 @@ export function setConnectionLevel(
       if (levelNameTaken(db, name)) return { ok: false, error: "level-name-taken" };
       const capabilities = getGrantCapabilities(db, grant.id);
       if (capabilities.length === 0) return { ok: false, error: "invalid-selection" };
-      levelId = insertLevel(db, name, storedRuleShape(capabilities), input.actorTokenId, now).id;
-      updated = { grantId: grant.id, revision: grant.revision, capabilities };
+      levelId = insertLevel(
+        db,
+        name,
+        storedRuleShape(capabilities),
+        input.actorTokenId,
+        now,
+        true,
+      ).id;
+      const copied = getLevelCapabilities(db, levelId);
+      const applied = replaceGrantRules(
+        db,
+        grant,
+        storedRuleShape(copied),
+        input.actorTokenId,
+        now,
+        copied,
+      );
+      if (!applied.ok) throw new LevelChangeRefusedError(applied.error);
+      updated = applied.value;
     } else {
       const level = getLiveLevelRow(db, input.levelId);
       if (!level) return { ok: false, error: "inactive-grant" };
@@ -333,7 +366,7 @@ export function updateAccessGrant(
     if (!level || members.length !== 1 || members[0] !== grant.id) {
       return { ok: false, error: "level-managed" };
     }
-    if (applyLevelRules(db, level, rules, input.actorTokenId, now)) {
+    if (applyLevelRules(db, level, rules, input, now)) {
       advanceLevel(db, level, level.name, input.actorTokenId, now, rules);
     }
     return {
@@ -356,16 +389,58 @@ function applyLevelRules(
   db: Db,
   level: AccessLevelRow,
   rules: StoredGrantRules,
-  actorTokenId: string,
+  input: AccessGrantUpdateInput | AccessLevelUpdateInput,
   now: number,
 ): boolean {
+  const { actorTokenId, expectedFilterRevisions } = input;
+  const explicitWatchMode =
+    input.rules?.find((rule) => rule.capability === "answer")?.watches !== undefined;
   const previous = getLevelCapabilities(db, level.id);
   try {
+    assertScopeEditRevisions(previous, rules, expectedFilterRevisions);
+    rules = rules.map((rule) => {
+      const state = nextScopeState(
+        previous.find((old) => old.capability === rule.capability),
+        rule,
+        level.id,
+      );
+      const {
+        filterRevision: _suppliedRevision,
+        scopePolicies: _suppliedPolicies,
+        ...plain
+      } = rule;
+      return state ? { ...plain, ...state } : plain;
+    });
     validateRetainingPrevious(db, rules, previous);
-  } catch {
+  } catch (error) {
+    throw new LevelChangeRefusedError(
+      error instanceof StaleScopeFilterRevisionError ? "stale-revision" : "invalid-selection",
+      error instanceof FilterEntryRefusedError ? error.message : undefined,
+    );
+  }
+  if (addsWatchesWhileLabOff(db, rules, previous)) {
     throw new LevelChangeRefusedError("invalid-selection");
   }
-  if (JSON.stringify(storedRuleShape(previous)) === JSON.stringify(rules)) return false;
+  const before = storedRuleShape(previous);
+  if (JSON.stringify(before) === JSON.stringify(rules)) return false;
+  // Editors predating Watches drop the field while changing other permissions.
+  // The first Watches editor also omitted it for a deliberate switch to Off.
+  // Keep that single change working. A combined edit must either name the
+  // mode or carry the Answer revision sent by editors that know both fields.
+  const held = before.find((rule) => rule.capability === "answer");
+  if (
+    held &&
+    held.watches !== "off" &&
+    !explicitWatchMode &&
+    expectedFilterRevisions?.answer === undefined &&
+    rules.some((rule) => rule.capability === "answer") &&
+    JSON.stringify(before.map((rule) => ({ ...rule, watches: "off" }))) !== JSON.stringify(rules)
+  ) {
+    throw new LevelChangeRefusedError(
+      "invalid-selection",
+      "This change would also turn off Watches. Refresh the portal or update the app and review the watch permission.",
+    );
+  }
   // A device asks the level for answers and nothing else: rules without Answer
   // would leave it with no way to ask, so they wait until it is moved off.
   if (
@@ -374,14 +449,19 @@ function applyLevelRules(
   ) {
     throw new LevelChangeRefusedError("level-in-use");
   }
-  writeLevelCapabilities(db, level.id, rules);
-  for (const grantId of liveLevelMemberGrantIds(db, level.id, now)) {
-    const member = getActiveGrant(db, grantId, now);
-    if (!member) continue;
-    const applied = replaceGrantRules(db, member, rules, actorTokenId, now, previous);
-    if (!applied.ok) throw new LevelChangeRefusedError(applied.error);
-  }
-  return true;
+  return withScopePolicyMutation(db, "level", level.id, () => {
+    db.prepare(
+      "DELETE FROM access_scope_capabilities WHERE owner_kind = 'level' AND owner_id = ?",
+    ).run(level.id);
+    writeLevelCapabilities(db, level.id, rules);
+    for (const grantId of liveLevelMemberGrantIds(db, level.id, now)) {
+      const member = getActiveGrant(db, grantId, now);
+      if (!member) continue;
+      const applied = replaceGrantRules(db, member, rules, actorTokenId, now, previous);
+      if (!applied.ok) throw new LevelChangeRefusedError(applied.error);
+    }
+    return true;
+  });
 }
 
 /** A rule may keep naming a source the level already named, even after it has gone. */
@@ -395,7 +475,12 @@ function validateRetainingPrevious(
       (candidate) =>
         candidate.capability === rule.capability && candidate.sourceMode === rule.sourceMode,
     );
-    validateGrantRuleReferences(db, [rule], new Set(retained?.sourceIds ?? []));
+    validateGrantRuleReferences(
+      db,
+      [rule],
+      new Set(retained?.sourceIds ?? []),
+      previous.find((candidate) => candidate.capability === rule.capability)?.scopePolicies,
+    );
   }
 }
 
@@ -419,13 +504,19 @@ function replaceGrantRules(
   const current = getGrantCapabilities(db, grant.id);
   try {
     for (const rule of rules) {
-      const kept = [...current, ...retained]
-        .filter(
-          (candidate) =>
-            candidate.capability === rule.capability && candidate.sourceMode === rule.sourceMode,
-        )
-        .flatMap((candidate) => candidate.sourceIds);
-      validateGrantRuleReferences(db, [rule], new Set(kept));
+      const held = [...current, ...retained].filter(
+        (candidate) => candidate.capability === rule.capability,
+      );
+      validateGrantRuleReferences(
+        db,
+        [rule],
+        new Set(
+          held
+            .filter((candidate) => candidate.sourceMode === rule.sourceMode)
+            .flatMap((candidate) => candidate.sourceIds),
+        ),
+        held.flatMap((candidate) => candidate.scopePolicies ?? []),
+      );
     }
   } catch {
     return { ok: false, error: "invalid-selection" };
@@ -448,36 +539,57 @@ function replaceGrantRules(
     )
     .run(revision, now, grant.id, grant.revision);
   if (advanced.changes !== 1) return { ok: false, error: "stale-revision" };
-  db.prepare("DELETE FROM access_grant_capabilities WHERE grant_id = ?").run(grant.id);
-  const insert = db.prepare(
-    `INSERT INTO access_grant_capabilities
-       (grant_id, capability, source_mode, source_ids, release_mode, policy_family_id)
-     VALUES (?, ?, ?, ?, ?, ?)`,
-  );
-  for (const rule of rules) {
-    insert.run(
-      grant.id,
-      rule.capability,
-      rule.sourceMode,
-      JSON.stringify(rule.sourceIds),
-      rule.releaseMode,
-      rule.policyFamilyId,
+  return withScopePolicyMutation(db, "grant", grant.id, () => {
+    db.prepare("DELETE FROM access_grant_capabilities WHERE grant_id = ?").run(grant.id);
+    db.prepare(
+      "DELETE FROM access_scope_capabilities WHERE owner_kind = 'grant' AND owner_id = ?",
+    ).run(grant.id);
+    const insert = db.prepare(
+      `INSERT INTO access_grant_capabilities
+       (grant_id, capability, source_mode, source_ids, release_mode, policy_family_id, watches)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
     );
-  }
-  const updatedCapabilities = getGrantCapabilities(db, grant.id);
-  appendAudit(db, {
-    eventType: "grant-updated",
-    principalId: grant.principal_id,
-    grantId: grant.id,
-    grantRevision: revision,
-    actorTokenId,
-    detail: { rules },
-    now,
+    for (const rule of rules) {
+      writeScopeState(
+        db,
+        "grant",
+        grant.id,
+        rule.capability,
+        rule.filterRevision
+          ? {
+              sourceMode: rule.sourceMode,
+              sourceIds: rule.sourceIds,
+              filterRevision: rule.filterRevision,
+              scopePolicies: rule.scopePolicies ?? [],
+            }
+          : null,
+      );
+      const legacy = conservativeSources({ ...rule, scopePolicies: rule.scopePolicies ?? [] });
+      insert.run(
+        grant.id,
+        rule.capability,
+        legacy.sourceMode,
+        JSON.stringify(legacy.sourceIds),
+        rule.releaseMode,
+        rule.policyFamilyId,
+        rule.watches,
+      );
+    }
+    const updatedCapabilities = getGrantCapabilities(db, grant.id);
+    appendAudit(db, {
+      eventType: "grant-updated",
+      principalId: grant.principal_id,
+      grantId: grant.id,
+      grantRevision: revision,
+      actorTokenId,
+      detail: { rules },
+      now,
+    });
+    return {
+      ok: true,
+      value: { grantId: grant.id, revision, capabilities: updatedCapabilities },
+    };
   });
-  return {
-    ok: true,
-    value: { grantId: grant.id, revision, capabilities: updatedCapabilities },
-  };
 }
 
 /**
@@ -563,7 +675,13 @@ function inLevelTransaction<T>(
   try {
     return db.transaction(body)();
   } catch (error) {
-    if (error instanceof LevelChangeRefusedError) return { ok: false, error: error.code };
+    if (error instanceof ScopePolicyEditError) return { ok: false, error: "invalid-selection" };
+    if (error instanceof LevelChangeRefusedError)
+      return {
+        ok: false,
+        error: error.code,
+        ...(error.detail === undefined ? {} : { message: error.detail }),
+      };
     if (isLevelNameConflict(error)) return { ok: false, error: "level-name-taken" };
     throw error;
   }

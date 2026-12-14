@@ -55,12 +55,13 @@ beforeEach(() => {
     getPendingAccessRequests: vi.fn(async () => ({ pendingRequests: [] as unknown[] })),
     listPrivacyApprovals: vi.fn(async () => approvals(0)),
     listSubscriptionApprovals: vi.fn(async () => approvals(0)),
+    getWatchPendingDecisions: vi.fn(async () => { throw Object.assign(new Error("Not found"), { status: 404 }); }),
   };
   signals = fakePortalSignals();
   seen = {};
 });
-afterEach(() => {
-  render(null, host);
+afterEach(async () => {
+  await act(() => render(null, host));
   vi.unstubAllGlobals();
   vi.useRealTimers();
 });
@@ -117,10 +118,12 @@ describe("what is read, by feature", () => {
     let deliver!: (value: unknown) => void;
     api.cloudPairingConfig.mockReturnValue(new Promise((resolve) => { deliver = resolve; }));
     await show();
-    render(null, host);
-    deliver({ clientId: "fictional-client" });
-    await settle();
-    expect(api.cloudPairingRequests).not.toHaveBeenCalled();
+    await act(async () => {
+      render(null, host);
+      deliver({ clientId: "fictional-client" });
+      await settle();
+      expect(api.cloudPairingRequests).not.toHaveBeenCalled();
+    });
   });
 
   test("both kinds of device count together; answered and lapsed requests do not", async () => {
@@ -146,6 +149,43 @@ describe("what is read, by feature", () => {
     signals.emit("watches");
     await settle();
     expect(api.listSubscriptionApprovals).not.toHaveBeenCalled();
+  });
+
+  test("a single watch decision links to its watch until a second watch needs review", async () => {
+    api.getWatchPendingDecisions.mockResolvedValue({ total: 1, watchIds: ["one"] });
+    await show({ watches: true });
+    expect(seen.watches.watchId).toBe("one");
+    api.getWatchPendingDecisions.mockResolvedValue({ total: 1, taskConfirmations: 1, watchIds: ["one"] });
+    signals.emit("watches");
+    await settle();
+    expect(seen.watches.taskOnly).toBe(true);
+    api.getWatchPendingDecisions.mockResolvedValue({ total: 2, watchIds: ["one", "two"] });
+    signals.emit("watches");
+    await settle();
+    expect(seen.watches.watchId).toBeNull();
+  });
+
+  test("a gateway that counts watch decisions is read once for new watches and instruction changes", async () => {
+    api.getWatchPendingDecisions.mockResolvedValue({ newWatches: 1, instructionChanges: 2, total: 3 });
+    await show({ watches: true });
+    expect(seen.watches.count).toBe(3);
+    expect(api.listSubscriptionApprovals).not.toHaveBeenCalled();
+    resetCalls();
+    signals.emit("watches");
+    await settle();
+    expect(api.getWatchPendingDecisions).toHaveBeenCalledTimes(1);
+    expect(api.listSubscriptionApprovals).not.toHaveBeenCalled();
+  });
+
+  test("an older gateway without the count is asked for its approvals, and the count is not asked again", async () => {
+    api.listSubscriptionApprovals.mockResolvedValue({ ...approvals(2), totalCount: 2 });
+    await show({ watches: true });
+    expect(seen.watches.count).toBe(2);
+    resetCalls();
+    signals.emit("watches");
+    await settle();
+    expect(api.getWatchPendingDecisions).not.toHaveBeenCalled();
+    expect(api.listSubscriptionApprovals).toHaveBeenCalledTimes(1);
   });
 
   test("agents waiting come from the overview's pending requests, lapsed ones left out", async () => {

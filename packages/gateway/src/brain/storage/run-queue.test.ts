@@ -3,6 +3,8 @@
 
 import { existsSync, unlinkSync } from "node:fs";
 import { randomUUID } from "node:crypto";
+import { join as fixtureJoin } from "node:path";
+import { tmpdir as fixtureTmpdir } from "node:os";
 import { describe, test, expect, beforeEach, afterEach } from "vitest";
 type Db = Database.Database;
 import { createFreshTestDatabase } from "../../testing/fresh-database.js";
@@ -29,6 +31,8 @@ import {
   listCognitionRunsByDedupePrefix,
   pullForwardReadyCognitionRun,
   recordSettledCognitionRun,
+  RECENT_SETTLED_COGNITION_RUNS_SQL,
+  listRecentSettledCognitionRuns,
 } from "./run-queue.js";
 import { getCognitionSpendDayTotal, listCognitionSpend } from "./spend.js";
 
@@ -52,8 +56,6 @@ function schedAt(hours: number): number {
 
 import { getRunAttribution } from "./run-attribution.js";
 import type Database from "better-sqlite3";
-import { join as fixtureJoin } from "node:path";
-import { tmpdir as fixtureTmpdir } from "node:os";
 
 describe("Brain run queue", () => {
   let path: string;
@@ -65,6 +67,34 @@ describe("Brain run queue", () => {
   afterEach(() => {
     db.close();
     cleanupDb(path);
+  });
+
+  test("recent outcomes use the global settlement index without sorting run history", () => {
+    for (const [id, settledAt, status] of [
+      ["earlier", 10, "completed"],
+      ["later-a", 20, "failed"],
+      ["later-b", 20, "completed"],
+    ] as const) {
+      enqueueCognitionRun(db, { id, kind: "synthesis", payload: {} }, 1);
+      db.prepare("UPDATE cognition_runs SET status=?,completed_at=? WHERE id=?").run(
+        status,
+        settledAt,
+        id,
+      );
+    }
+    expect(listRecentSettledCognitionRuns(db, 2).map((row) => row.id)).toEqual([
+      "later-b",
+      "later-a",
+    ]);
+    const plan = db
+      .prepare<[number], { detail: string }>(
+        `EXPLAIN QUERY PLAN ${RECENT_SETTLED_COGNITION_RUNS_SQL}`,
+      )
+      .all(2)
+      .map((row) => row.detail)
+      .join("\n");
+    expect(plan).toContain("idx_cognition_runs_retention");
+    expect(plan).not.toContain("TEMP B-TREE");
   });
 
   function maintenanceRun(id: string) {
@@ -1005,6 +1035,35 @@ describe("Brain run queue", () => {
     // The diff must not outlive the run, even a failed one; the doc
     // reference survives.
     expect(row?.payload).toEqual({ docId: "d" });
+  });
+
+  test("finalize terminal failure records usage including tool counts", () => {
+    enqueueCognitionRun(db, { id: "run_term", kind: "data", payload: { docId: "d" } }, 1000);
+    claimDueCognitionRuns(db, { now: 1000 });
+    finalizeCognitionRun(db, {
+      runId: "run_term",
+      now: 2000,
+      day: "2026-07-02",
+      mechanism: "data",
+      modelId: "model-x",
+      usage: { promptTokens: 400, completionTokens: 30, toolCalls: 5, toolErrors: 1 },
+      outcome: {
+        kind: "failed",
+        errorMessage: "context limit reached",
+        failureCode: "context_window_exceeded",
+        terminal: true,
+        nextAttemptAt: 0,
+      },
+    });
+    const row = getCognitionRun(db, "run_term");
+    expect(row?.status).toBe("failed");
+    expect(row?.failureCode).toBe("context_window_exceeded");
+    expect(row?.usage).toEqual({
+      promptTokens: 400,
+      completionTokens: 30,
+      toolCalls: 5,
+      toolErrors: 1,
+    });
   });
 
   test("finalize with an in-flight fold resurrects the row instead of settling it", () => {

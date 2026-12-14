@@ -237,6 +237,18 @@ test("a device waiting for approval is announced above every page, in the page f
     await expect(strip).toContainText(
       "2 devices are waiting for your approval to pair to this gateway.",
     );
+    // Measure once the page itself is in: its view loads separately and can mount after the strip.
+    // The landing page is the one that bleeds over the page padding, so wait for its hero there.
+    if (path === "/portal/") await expect(page.locator("main > .agent-page-hero")).toBeVisible();
+    await expect
+      .poll(() =>
+        strip.evaluate((node) =>
+          [...node.parentElement!.children]
+            .slice(1)
+            .some((item) => item.getBoundingClientRect().height > 0),
+        ),
+      )
+      .toBe(true);
     // It takes its own room at the top of the page: nothing after it starts above its bottom edge.
     const overlap = await strip.evaluate((node) => {
       const bottom = node.getBoundingClientRect().bottom;
@@ -381,10 +393,9 @@ test("a device that joined by signing in has the same actions as any other, all 
   await joined.getByRole("button", { name: "Device actions" }).click();
   const menu = page.getByRole("menu");
   await expect(menu.getByRole("menuitem")).toHaveText(["Repair device", "Revoke device"]);
-  await page.screenshot({
-    path: test.info().outputPath("device-menu-desktop.png"),
-    fullPage: true,
-  });
+  // Viewport-anchored menus close on resize/scroll. Capture the viewport so
+  // full-page screenshot geometry does not dismiss the menu before selection.
+  await page.screenshot({ path: test.info().outputPath("device-menu-desktop.png") });
   // Revoking asks first.
   await menu.getByRole("menuitem", { name: "Revoke device" }).click();
   await expect(page.getByText('Revoke device "Fictional phone"?')).toBeVisible();
@@ -483,7 +494,15 @@ test("remote approval cannot pair a browser until its user confirms the locally 
   await page.setViewportSize({ width: 390, height: 844 });
   await page.screenshot({ path: "/tmp/omnesis-cloud-pairing-browser.png", fullPage: true });
   await page.getByRole("button", { name: "Codes match, pair this device", exact: true }).click();
+  const mobileMenu = page.getByRole("button", { name: "Open navigation", exact: true });
+  await expect(mobileMenu).toBeVisible();
+  await expect(mobileMenu).toHaveAttribute("aria-expanded", "false");
+  await expect(page.getByRole("main", { name: "Ask", exact: true })).toBeVisible();
+  await expect(page.locator(".mobile-location")).toHaveText("Ask");
+  await expect(page.locator("nav.sidebar-nav")).toBeHidden();
+  await mobileMenu.click();
   await expect(page.locator("nav.sidebar-nav")).toBeVisible();
+  await expect(page.locator('nav.sidebar-nav a[aria-current="page"]')).toHaveText("Ask");
   expect(await page.evaluate(() => sessionStorage.getItem("omnesis.google-pairing"))).toBeNull();
 });
 

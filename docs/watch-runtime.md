@@ -31,6 +31,11 @@ Two scheduler tasks, both on the main runner, both writing `watch.db`:
 - **`watchV2.evaluate.tick`** runs each active watch over its own cursor into
   that journal.
 
+The first document or newly committed analytics page wakes an idle drain.
+Further arrivals share its active cadence. A drain that commits new journal
+events wakes evaluation immediately. The periodic timers still handle recovery,
+deferred enrichment and time-based rules without incoming traffic.
+
 They hold separate connections, and they take turns through a shared lease
 rather than meeting in SQLite's busy handler: `better-sqlite3` is synchronous,
 so the loser of a write race would block the event loop rather than yield.
@@ -112,7 +117,9 @@ What "what it reads" covers is exactly what the fingerprint covers, projected
 onto this watch: a source's declared profile and whether it is semantically
 indexed, an analytics table's schema, the people it names. Not a source's
 provider, which is read from the corpus and appears on that source's first
-sync.
+sync. Not a profile's filter declarations either (`filter` on a metadata field,
+the profile's `personFilter`): no node of a watch reads them, so a source that
+starts declaring one moves neither the fingerprint nor any watch's record.
 
 **Drift arrives with the data, not with the deploy.** The ontology is built from
 what the install has actually seen, so a release that adds a table changes

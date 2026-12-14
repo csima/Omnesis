@@ -35,8 +35,10 @@ function sourceFiles(dir: string): string[] {
 import {
   ANCHOR_UNMINTED_NOTE,
   driftNote,
+  ANCHOR_CONNECTION_GONE_NOTE,
   ANCHOR_DEVICE_GONE_NOTE,
   HELD_BY_OPERATOR,
+  PAUSED_BY_AGENT,
   holdUnarmed,
   isUnarmedNote,
   nodeFailedNote,
@@ -116,6 +118,29 @@ describe("an inert layer cannot read as healthy", () => {
     expect(h.active).toBe(1);
     expect(h.stopped.total).toBe(4);
     expect(h.stopped).toMatchObject({ drifted: 2, held: 1, failed: 1, retired: 0 });
+  });
+
+  it("counts a watch somebody paused on purpose apart, and never as a fault", () => {
+    const ownerPaused = watch("paused", HELD_BY_OPERATOR);
+    const agentPaused = watch("paused", PAUSED_BY_AGENT);
+
+    const h = health([ownerPaused, agentPaused]);
+
+    expect(h.paused).toBe(2);
+    expect(h.active).toBe(0);
+    expect(h.stopped.total).toBe(0);
+    expect(h.alarm).toBeNull();
+    // Beside a fault, the fault is still what the alarm names.
+    const mixed = health([ownerPaused, DRIFTED]);
+    expect(mixed.paused).toBe(1);
+    expect(mixed.stopped).toMatchObject({ total: 1, drifted: 1, held: 0 });
+    expect(mixed.alarm).toContain("1 drifted");
+  });
+
+  it("still counts a paused watch whose node failed as failed", () => {
+    const h = health([watch("paused", PAUSED_BY_AGENT, true)]);
+    expect(h.paused).toBe(0);
+    expect(h.stopped.failed).toBe(1);
   });
 
   it("raises the alarm when the whole layer has stopped", () => {
@@ -295,6 +320,7 @@ describe("which fault is said first", () => {
     // with nothing evaluating is worse news than one watch that stopped.
     const alarm = layerAlarm({
       active: 0,
+      paused: 0,
       stopped: { total: 3, drifted: 2, failed: 1, unarmed: 0, held: 0, retired: 0 },
       liveness: {
         lastEvaluatedAt: null,
@@ -334,6 +360,11 @@ describe("every note a pause is written with", () => {
       note: ANCHOR_DEVICE_GONE_NOTE,
       cause: "unarmed",
       what: "the device it wakes was unpaired",
+    },
+    {
+      note: ANCHOR_CONNECTION_GONE_NOTE,
+      cause: "unarmed",
+      what: "the connected app it tells lost its access",
     },
     // The one writer whose note is composed rather than named. Its row is here
     // so the note alone decides: the failure record is a second reading of the

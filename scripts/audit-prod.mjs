@@ -33,11 +33,20 @@ const NODE_TAR_8_ONLY = [
   "GHSA-4pf9-5fpx-xmr6",
   "GHSA-3wwj-8j6r-q339",
   "GHSA-98v3-7xjr-fg83",
+  "GHSA-xm6h-2993-3ch9",
+  "GHSA-9hmx-4f52-v64x",
+  // Quadratic path reservation for deep or long linkpaths happens only while
+  // async extract() unpacks an archive, which the path below never starts.
+  "GHSA-5qxq-cgm8-6j7r",
+  "GHSA-343g-5v7x-x325",
+  // Allocation before decompression checks and buffering after EOF require
+  // archive parsing; the Node-API-only path documented below never starts it.
+  "GHSA-9239-v992-p74f",
 ];
 const NODE_TAR_8_ONLY_REASON =
   "node-tar mis-handles a hostile archive (symlink and linkpath escapes, PAX " +
   "header differentials, resource exhaustion), and only tar 8 fixes it. No " +
-  "production path extracts an archive with the root tar copy. Omnesis never " +
+  "production path lists or extracts an archive with the root tar copy. Omnesis never " +
   "imports tar; its one production importer is cmake-js under " +
   "node-llama-cpp, whose downloadTgz extracts Node or Electron headers from " +
   "nodejs.org or the Electron mirror (or the NVM_NODEJS_ORG_MIRROR / " +

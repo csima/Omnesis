@@ -2,10 +2,19 @@
 // Copyright (c) 2026 Adrien Conrath
 
 import { execFileSync } from "node:child_process";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { expect, test } from "vitest";
-import { parseArgs } from "./conductor.mjs";
+import { afterEach, expect, test } from "vitest";
+import {
+  assertDesktopRecoveryRun,
+  desktopRecoveryArchitectures,
+  parseArgs,
+  readDesktopRecoveryRun,
+  readPendingChangesets,
+  readRepoState,
+} from "./conductor.mjs";
 import { formatReleasePrBody, formatTagDryRun, formatVersionDryRun } from "./plan.mjs";
 
 const scriptDir = dirname(fileURLToPath(import.meta.url));
@@ -39,6 +48,9 @@ test("parses the subcommand, its version argument and every flag", () => {
     subcommand: "sync-main",
     options: { requestedVersion: "0.8.2", dryRun: true },
   });
+  expect(parseArgs(["sync-main", "0.8.2", "--prep-ref", "release-preparation"])).toMatchObject({
+    options: { requestedVersion: "0.8.2", prepRef: "release-preparation" },
+  });
   expect(parseArgs(["tag", "--sign"]).options.sign).toBe(true);
   expect(parseArgs(["tag", "--allow-failed-install-e2e"]).options.allowFailedInstallE2e).toBe(true);
   expect(parseArgs(["status", "--registry", "http://localhost:4873"]).options.registry).toBe(
@@ -57,6 +69,12 @@ test("rejects an unknown flag and a second positional argument", () => {
   expect(() => parseArgs(["plan", "--publish"])).toThrow(/Unknown flag/u);
   expect(() => parseArgs(["tag", "1.2.3", "1.2.4"])).toThrow(/Unexpected argument/u);
   expect(() => parseArgs(["pr", "--base"])).toThrow(/--base needs a value/u);
+  expect(() => parseArgs(["sync-main", "0.8.2", "--prep-ref"])).toThrow(
+    /--prep-ref needs a value/u,
+  );
+  expect(() => parseArgs(["tag", "0.8.2", "--prep-ref", "prep"])).toThrow(
+    /only valid for sync-main/u,
+  );
 });
 
 test("a version dry run prints the exact sequence the real run would execute", () => {
@@ -164,4 +182,180 @@ test("the version command refuses a version that is not strict SemVer", () => {
   const result = runConductor(["version", "1.2", "--dry-run"]);
   expect(result.code).toBe(1);
   expect(result.out).toMatch(/strict SemVer/u);
+});
+
+const desktopRecoveryBinding = { version: "1.2.3", sha: "a".repeat(40) };
+const completedReleaseJobs = [
+  { name: "verify", conclusion: "success" },
+  { name: "packages", conclusion: "success" },
+  { name: "images (gateway, amd64)", conclusion: "success" },
+  { name: "images-manifest (gateway)", conclusion: "success" },
+  { name: "desktop (arm64)", conclusion: "success" },
+  { name: "desktop (x64)", conclusion: "success" },
+];
+test("manual desktop recovery cannot bypass same-run policy, both architectures or source binding", () => {
+  const policy = { ...desktopRecoveryBinding, format: 1, enabled: true };
+  expect(
+    desktopRecoveryArchitectures(completedReleaseJobs, policy, desktopRecoveryBinding),
+  ).toEqual(["arm64", "x64"]);
+  expect(() =>
+    desktopRecoveryArchitectures(completedReleaseJobs, null, desktopRecoveryBinding),
+  ).toThrow(/missing/);
+  expect(() =>
+    desktopRecoveryArchitectures(
+      completedReleaseJobs,
+      { ...policy, sha: "b".repeat(40) },
+      desktopRecoveryBinding,
+    ),
+  ).toThrow(/another release/);
+  expect(() =>
+    desktopRecoveryArchitectures(
+      completedReleaseJobs,
+      { ...policy, enabled: false },
+      desktopRecoveryBinding,
+    ),
+  ).toThrow(/conflicts/);
+  for (const conclusion of ["skipped", "failure"])
+    expect(() =>
+      desktopRecoveryArchitectures(
+        completedReleaseJobs.map((job) =>
+          job.name === "desktop (x64)" ? { ...job, conclusion } : job,
+        ),
+        policy,
+        desktopRecoveryBinding,
+      ),
+    ).toThrow(/desktop/);
+});
+test("legacy and explicitly disabled headless recovery do not require desktop artifacts", () => {
+  const legacy = completedReleaseJobs.filter((job) => !job.name.startsWith("desktop"));
+  expect(desktopRecoveryArchitectures(legacy, null, desktopRecoveryBinding)).toEqual([]);
+  expect(
+    desktopRecoveryArchitectures(
+      legacy,
+      { ...desktopRecoveryBinding, enabled: false },
+      desktopRecoveryBinding,
+    ),
+  ).toEqual([]);
+});
+
+test("desktop recovery rejects foreign-repository and lookalike-workflow evidence", () => {
+  const run = {
+    html_url: "https://github.com/omnesis-dev/Omnesis/actions/runs/123",
+    path: ".github/workflows/release.yml",
+    event: "push",
+    head_sha: desktopRecoveryBinding.sha,
+    head_branch: "v1.2.3",
+  };
+  expect(() => assertDesktopRecoveryRun(run, "123", desktopRecoveryBinding.sha)).not.toThrow();
+  for (const change of [
+    { html_url: "https://github.com/example/fork/actions/runs/123" },
+    { path: ".github/workflows/lookalike.yml" },
+    { head_sha: "b".repeat(40) },
+    { event: "pull_request" },
+    { event: "workflow_dispatch", head_branch: "feature" },
+  ])
+    expect(() =>
+      assertDesktopRecoveryRun({ ...run, ...change }, "123", desktopRecoveryBinding.sha),
+    ).toThrow();
+  expect(() =>
+    assertDesktopRecoveryRun(
+      { ...run, event: "workflow_dispatch", head_branch: "main" },
+      "123",
+      desktopRecoveryBinding.sha,
+    ),
+  ).not.toThrow();
+});
+
+test("enabled recovery replaces hostile default-host success with actual canonical job evidence", () => {
+  const claimed = {
+    workflowName: "release",
+    url: "https://github.com/omnesis-dev/Omnesis/actions/runs/123",
+    jobs: completedReleaseJobs,
+  };
+  const calls = [];
+  const read = (command, args) => {
+    calls.push(args);
+    if (args[0] === "run")
+      return JSON.stringify({
+        ...claimed,
+        jobs: completedReleaseJobs.map((job) =>
+          job.name === "desktop (x64)" ? { ...job, conclusion: "failure" } : job,
+        ),
+      });
+    return JSON.stringify({
+      html_url: claimed.url,
+      path: ".github/workflows/release.yml",
+      event: "push",
+      head_sha: desktopRecoveryBinding.sha,
+    });
+  };
+  expect(() => readDesktopRecoveryRun("123", desktopRecoveryBinding.sha, read)).toThrow(/desktop/);
+  expect(calls[0]).toContain("github.com/omnesis-dev/Omnesis");
+  expect(calls[1][calls[1].indexOf("--hostname") + 1]).toBe("github.com");
+  expect(claimed.jobs.every((job) => job.conclusion === "success")).toBe(true);
+});
+
+const changesetFixtures = [];
+afterEach(() => {
+  for (const root of changesetFixtures.splice(0)) rmSync(root, { recursive: true, force: true });
+});
+
+function changesetWorkspace(frontmatter) {
+  const root = mkdtempSync(join(tmpdir(), "omnesis-release-workspaces-"));
+  changesetFixtures.push(root);
+  mkdirSync(join(root, ".changeset"));
+  writeFileSync(
+    join(root, "package.json"),
+    JSON.stringify({ workspaces: ["packages/*", "extension"] }),
+  );
+  for (const [directory, name] of [
+    ["packages/cli", "omnesis"],
+    ["packages/core", "@omnesis/core"],
+    ["extension", "@omnesis/browser-extension"],
+  ]) {
+    mkdirSync(join(root, directory), { recursive: true });
+    writeFileSync(
+      join(root, directory, "package.json"),
+      JSON.stringify({ name, version: "0.8.1" }),
+    );
+  }
+  writeFileSync(
+    join(root, ".changeset/fixture.md"),
+    `---\n${frontmatter}\n---\n\nInvented release note.\n`,
+  );
+  return root;
+}
+
+test("pending changesets accept actual scoped and unscoped workspace names", () => {
+  const root = changesetWorkspace(
+    'omnesis: minor\n"@omnesis/core": patch\n"@omnesis/browser-extension": none',
+  );
+  expect(readPendingChangesets(root)).toMatchObject([
+    {
+      packages: ["omnesis", "@omnesis/core", "@omnesis/browser-extension"],
+      bumps: ["minor", "patch", "none"],
+    },
+  ]);
+});
+
+test.each(["@omnesis/cli", "nonexistent-package"])(
+  "release state rejects unknown %s before planning or writing versions",
+  (unknown) => {
+    const root = changesetWorkspace(`omnesis: minor\n"${unknown}": patch`);
+    const paths = ["package.json", "packages/cli/package.json", ".changeset/fixture.md"];
+    const before = paths.map((path) => readFileSync(join(root, path), "utf8"));
+    // Native state files deliberately do not exist: invalid package names must
+    // fail in the shared plan/version state reader before later release steps.
+    expect(() => readRepoState(root, "0.9.0")).toThrow(
+      `.changeset/fixture.md names unknown workspace package(s): ${unknown}`,
+    );
+    expect(paths.map((path) => readFileSync(join(root, path), "utf8"))).toEqual(before);
+  },
+);
+
+test("unknown package names cannot hide behind an unrecognized bump", () => {
+  const root = changesetWorkspace('omnesis: minor\n"missing-package": typo');
+  expect(() => readPendingChangesets(root)).toThrow(
+    "unknown workspace package(s): missing-package",
+  );
 });

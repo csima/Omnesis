@@ -24,6 +24,17 @@ It locates JDK 17 (Homebrew `openjdk@17`, keg-only) and the Android SDK
 `sdkmanager` on PATH. Builds use the **committed Gradle wrapper** (`./gradlew`,
 pinned to Gradle 8.11.1) — never a system Gradle.
 
+## Google Play feature policy
+
+The `play` flavor excludes experimental conversation recording. Keep
+`CONVERSATION_RECORDING_ENABLED=false`, its microphone foreground-service
+permission and recording service/activity/tile absent from the merged Play
+manifest, and its routes, session availability and launcher shortcut disabled.
+The `full` flavor retains conversation recording for development and self-built
+installs. Ordinary voice notes, dictation and watch capture remain available in
+both editions; do not gate their microphone permission or capture paths.
+`verifyPlayReleasePolicy` guards the upload bundle against regressions.
+
 ## Build & run
 
 ```bash
@@ -135,6 +146,15 @@ The scratch checkout is kept **warm**: the script rsyncs into a persistent dir (
 Gradle and stages them under `android/build/robolectric-runtime` before JVM tests.
 Robolectric reads that directory without downloading artifacts inside test JVMs;
 Gradle owns dependency caching, repository access and download failures.
+
+Project dependencies try Google's hosted Maven Central mirror before Central;
+plugin repositories retain their separate configuration. Missing mirror metadata
+(404) can fall through to Central, but a mirror server failure can stop resolution.
+Once metadata comes from a repository, Gradle also looks there for its artifacts,
+so an absent artifact does not guarantee fallback to another repository.
+The Android CI repository fixture uses the committed settings and prepared,
+checksummed Gradle distribution with loopback-only artifact servers to verify
+rate-limit isolation, metadata fallback, offline reuse and fail-closed behavior.
 
 The inventory includes explicit test SDKs and the manifest default SDK 26 used
 by library tests without a `@Config` SDK override. When updating Robolectric,

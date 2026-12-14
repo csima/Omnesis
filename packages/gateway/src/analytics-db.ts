@@ -3,6 +3,7 @@
 
 import {
   ensureAnalyticsPageReceipts,
+  readAnalyticsPageReceipt,
   type AnalyticsPageReceipt,
 } from "./analytics/page-receipt-store.js";
 
@@ -101,6 +102,7 @@ export class AnalyticsDb {
   private readonly queries: AnalyticsQueryRunner;
   private readonly watchOutbox: WatchAnalyticsOutboxStore;
   private watchBackfill: ((sourceId: string) => boolean) | null = null;
+  private watchPageCommitted: (() => void) | null = null;
   private watchActive: (() => boolean) | null = null;
   /**
    * Cached `boundDocument` registry, keyed by bare source type. Built
@@ -164,8 +166,11 @@ export class AnalyticsDb {
    * CSV export — see `AnalyticsConnectionPool.exportTablesToCsv` for why the
    * copies must go through this pool. Returns the table names written.
    */
-  async exportTablesToCsv(destDir: string): Promise<string[]> {
-    return this.pool.exportTablesToCsv(destDir);
+  async exportTablesToCsv(
+    destDir: string,
+    encryption?: import("./analytics/export-encrypted-csv.js").EncryptedAnalyticsExport,
+  ): Promise<string[]> {
+    return this.pool.exportTablesToCsv(destDir, encryption);
   }
 
   // ── Table manager ────────────────────────────────────────────────
@@ -217,7 +222,15 @@ export class AnalyticsDb {
     return this.tables.pageRowKeys(page);
   }
 
+  async committedPageReceipt(sourceId: string, streamId: string, receipt: AnalyticsPageReceipt) {
+    return this.pool.withConn(({ conn }) =>
+      readAnalyticsPageReceipt(conn, sourceId, streamId, receipt),
+    );
+  }
+
   async ingestPage(input: {
+    snapshotParamsValid?: () => boolean;
+    negativeParamsValid?: () => boolean;
     receipt?: AnalyticsPageReceipt;
     tableName: string;
     records: Record<string, unknown>[];
@@ -237,9 +250,22 @@ export class AnalyticsDb {
     replica?: AnalyticsReplicaHooks;
     /** The member whose snapshot `presentIds` is, recorded on the absences it marks. */
     observedBy?: string;
-  }): Promise<{ ingested: number; deleted: number; absence?: AnalyticsAbsenceOutcome }> {
-    const { presentIds, presentKeys, absencePolicy, observationId, observedBy, ...dataInput } =
-      input;
+  }): Promise<{
+    ingested: number;
+    deleted: number;
+    absence?: AnalyticsAbsenceOutcome;
+    rejected?: true;
+    reason?: "parameters";
+  }> {
+    const {
+      presentIds,
+      presentKeys,
+      absencePolicy,
+      observationId,
+      observedBy,
+      snapshotParamsValid,
+      ...dataInput
+    } = input;
     const hasDataWork =
       dataInput.receipt !== undefined ||
       dataInput.schema !== undefined ||
@@ -254,10 +280,13 @@ export class AnalyticsDb {
     const dataResult = hasDataWork
       ? await this.noticingProjectionMoves(this.tables.ingestPage({ ...dataInput, watchCapture }))
       : { ingested: 0, deleted: 0, streamRekeyed: false };
-    const { streamRekeyed, ...result } = dataResult;
+    const { streamRekeyed, watchPageAppended, ...result } = dataResult;
+    if (result.rejected) return result;
+    if (watchPageAppended) this.watchPageCommitted?.();
     const absence =
       (presentIds !== undefined || presentKeys !== undefined) && absencePolicy !== undefined
         ? await this.tables.reconcileSnapshot({
+            snapshotParamsValid,
             tableName: input.tableName,
             sourceId: input.sourceId,
             deleteKeyColumn: input.deleteKeyColumn,
@@ -306,14 +335,20 @@ export class AnalyticsDb {
   }
 
   /** Enable durable analytics capture for the experimental Watch runtime. */
-  enableWatchOutbox(backfill: (sourceId: string) => boolean, active?: () => boolean): void {
+  enableWatchOutbox(
+    backfill: (sourceId: string) => boolean,
+    active?: () => boolean,
+    pageCommitted?: () => void,
+  ): void {
     this.watchBackfill = backfill;
     this.watchActive = active ?? null;
+    this.watchPageCommitted = pageCommitted ?? null;
   }
 
   disableWatchOutbox(): void {
     this.watchBackfill = null;
     this.watchActive = null;
+    this.watchPageCommitted = null;
   }
 
   readWatchOutbox(cursor: WatchOutboxCursor, limit: number): Promise<WatchOutboxBatch> {
