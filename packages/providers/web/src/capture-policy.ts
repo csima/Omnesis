@@ -155,7 +155,7 @@ export const DEFAULT_WEB_CAPTURE_RULES: WebCaptureRules = {
  * an owner and a repository — or anywhere below an account area
  * (`/settings/security/passwords`).
  */
-export const GENERIC_SKIP_SEGMENTS: ReadonlySet<string> = new Set([
+const GENERIC_SKIP_SEGMENTS: ReadonlySet<string> = new Set([
   "auth",
   "password",
   "passwords",
@@ -175,7 +175,7 @@ export const GENERIC_SKIP_SEGMENTS: ReadonlySet<string> = new Set([
  * and an ordinary page just as often (`/shop/keys`, `/tokens/northcoin`).
  * They refuse a page only below an account area, or on an application host.
  */
-export const ACCOUNT_SKIP_SEGMENTS: ReadonlySet<string> = new Set([
+const ACCOUNT_SKIP_SEGMENTS: ReadonlySet<string> = new Set([
   "keys",
   "token",
   "tokens",
@@ -287,7 +287,7 @@ export const BUILT_IN_SKIP_DOMAINS: readonly string[] = [
  * Sites whose private messages live under one path of an otherwise public
  * site: every browser skips that path, on the site and its subdomains.
  */
-export const BUILT_IN_SKIP_PAGES: ReadonlyArray<readonly [domain: string, pathPrefix: string]> = [
+const BUILT_IN_SKIP_PAGES: ReadonlyArray<readonly [domain: string, pathPrefix: string]> = [
   ["facebook.com", "/messages"],
   ["linkedin.com", "/messaging"],
   ["x.com", "/messages"],
@@ -298,7 +298,7 @@ export const BUILT_IN_SKIP_PAGES: ReadonlyArray<readonly [domain: string, pathPr
 
 /** A link's keyword segment that is followed by a credential: `/reset/<token>`, `/verify-email/<token>`. */
 const TOKEN_LINK_KEYWORD =
-  /^(?:reset|verify|invite|magic|activate|confirm|accept|accept-invitation|r)(?:[-_](?:password|email|account|link|invite|invitation))?$/;
+  /^(?:reset|verify|invite|magic|activate|confirm|accept|accept-invitation)(?:[-_](?:password|email|account|link|invite|invitation))?$/;
 
 /**
  * Whether a segment looks like a credential rather than a name: at least 16
@@ -354,7 +354,7 @@ export function pathIsSecretLink(pathname: string): boolean {
 }
 
 /** A host as the rules compare it: lowercase, without the trailing dot of a fully qualified name. */
-export function comparableHost(host: string): string {
+function comparableHost(host: string): string {
   return host.trim().toLowerCase().replace(/\.+$/, "");
 }
 
@@ -415,28 +415,15 @@ function segmentNames(segment: string): string[] {
 }
 
 /**
- * Whether any path segment of `pathname` equals one of `segments`
- * (case-insensitive, after decoding), with or without a file extension or
- * matrix parameters: `/login`, `/%4Cogin`, `/login.php` and
- * `/login;jsessionid=x` all match `login`.
- */
-export function pathHasSkippedSegment(pathname: string, segments: readonly string[]): boolean {
-  if (segments.length === 0) return false;
-  const wanted = new Set(segments.map((segment) => segment.toLowerCase()));
-  return pathSegments(pathname).some((segment) =>
-    segmentNames(segment).some((name) => wanted.has(name)),
-  );
-}
-
-/**
  * Whether a path is refused by the segment rules, on a page at `host`: a
  * specific segment (`login`, `api-keys`, `mfa`) anywhere, a pair such as
  * `sessions/new`, `secrets` after a secret store's parent, and the words in
  * {@link GENERIC_SKIP_SEGMENTS} and {@link ACCOUNT_SKIP_SEGMENTS} where an
  * account page puts them. A documentation, wiki or blog page, or a file in a
- * repository, is exempt from those words unless its path holds an account area.
+ * repository, is exempt from every one of those words unless its path holds
+ * an account area: a guide to API keys or multi-factor sign-in is reading.
  */
-export function pathIsSkippedByRules(
+function pathIsSkippedByRules(
   host: string,
   pathname: string,
   segments: readonly string[],
@@ -450,10 +437,14 @@ export function pathIsSkippedByRules(
   );
   const codeHost = CODE_HOST.test(comparable);
   const accountHost = ACCOUNT_HOST.test(comparable);
-  const firstAccountArea = parts.findIndex((part) => ACCOUNT_AREAS.has(part));
   const codeView = parts.some(
     (part, index) =>
       CODE_VIEW_SEGMENTS.has(part) && (codeHost || parts[index - 1] === "-" || index >= 2),
+  );
+  // A file view's first two segments on a code host are its owner and
+  // repository (`kubernetes/dashboard`), never an account area.
+  const firstAccountArea = parts.findIndex(
+    (part, index) => ACCOUNT_AREAS.has(part) && !(codeHost && codeView && index < 2),
   );
   const reading = READING_HOST.test(comparable) || parts.some((part) => READING_SEGMENTS.has(part));
   const exempt = firstAccountArea < 0 && (codeView || reading);
@@ -463,7 +454,7 @@ export function pathIsSkippedByRules(
     }
     if (part === "secrets" && index > 0 && SECRET_STORE_PARENTS.has(parts[index - 1]!)) return true;
     return segmentNames(part).some((name) => {
-      if (specific.has(name)) return true;
+      if (specific.has(name)) return !exempt;
       const generic = GENERIC_SKIP_SEGMENTS.has(name);
       if (!generic && !ACCOUNT_SKIP_SEGMENTS.has(name)) return false;
       if (exempt) return false;
@@ -475,10 +466,11 @@ export function pathIsSkippedByRules(
 }
 
 /**
- * Whether a page's fragment anchor (`#personal-access-tokens`) or one of its
- * query values (`?section=security_credentials`) names a specific credential
- * page. Only the specific segments count here: a generic word in a query
- * names a search as often as a page.
+ * Whether a page's fragment anchor (`#personal-access-tokens`) or a query
+ * value that picks a section of the page (`?section=security_credentials`,
+ * `?tab=api-keys`) names a specific credential page. Only the specific
+ * segments count here, and only under a key that names a section: any other
+ * query, such as a search for `?q=sso`, names what a page is about.
  */
 function extrasNameCredentialPage(url: URL, segments: readonly string[]): boolean {
   const specific = new Set(
@@ -488,11 +480,16 @@ function extrasNameCredentialPage(url: URL, segments: readonly string[]): boolea
   );
   const values: string[] = [];
   for (const target of judgedUrls(url)) {
-    for (const value of target.searchParams.values()) values.push(value);
+    for (const [key, value] of target.searchParams) {
+      if (SECTION_PARAMS.has(key.toLowerCase())) values.push(value);
+    }
     if (target.hash && !/^#!?\//.test(target.hash)) values.push(target.hash.slice(1));
   }
   return values.some((value) => specific.has(value.trim().toLowerCase()));
 }
+
+/** Query keys whose value picks a section, tab or view of the page. */
+const SECTION_PARAMS = new Set(["section", "tab", "page", "view", "panel", "pane", "screen"]);
 
 /**
  * The addresses a page is judged by: its own, and for a single-page app that

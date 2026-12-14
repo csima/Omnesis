@@ -25,6 +25,7 @@
  */
 import { spawnSync } from "node:child_process";
 import { appendFileSync, lstatSync } from "node:fs";
+import { isDesktopNativeContract, isGatewayHttpContract } from "./desktop-native-inputs.mjs";
 
 export const E2E_SHARDS = 8;
 /**
@@ -35,6 +36,7 @@ export const E2E_SHARDS = 8;
  */
 export const MACOS_LANES = [
   "node_macos",
+  "desktop",
   "apple",
   "swift_lint",
   "android_render",
@@ -53,6 +55,7 @@ export const LANES = [
   "portal",
   "embedder",
   "node_macos",
+  "desktop",
   "knip",
   "apple",
   "swift_lint",
@@ -104,7 +107,7 @@ export function pullRequestFullScope(reason, files, bundles = []) {
 /**
  * Whether the plan selected an iOS bundle — an `ios/` change or a gateway wire
  * path the app decodes — so the iOS lane runs despite its macOS runner. A plan
- * that fell back selects every bundle and so says nothing about iOS.
+ * that fell back still selects native bundles by changed path.
  */
 function iosSelected(bundles) {
   return bundles.some((name) => name.startsWith("ios-"));
@@ -125,8 +128,10 @@ const deployment =
   /^(?:Dockerfile$|\.dockerignore$|patches\/|scripts\/release\/|scripts\/install\.sh$|website\/install\.sh$|scripts\/hardened-gateway[^/]*\.sh$|packages\/cli\/src\/(?:service|update|uninstall)\/|packages\/cli\/src\/commands\/uninstall\.ts$)/;
 const appleOnly =
   /^(?:ios\/|\.swiftlint|\.swiftformat|scripts\/run-ios-e2e\.sh$|scripts\/ios-|scripts\/synth-gateway\.sh$|evals\/universes\/e2e-minimal\/)/;
+// The macOS Node lane also covers the E2E reaper's process-group handling,
+// whose kernel answers differ between Linux and macOS.
 const nodeMacOS =
-  /^(?:scripts\/install\.sh$|website\/install\.sh$|packages\/cli\/src\/(?:service|update|uninstall)\/|packages\/cli\/src\/commands\/uninstall\.ts$|packages\/providers\/apple-[^/]+\/)/;
+  /^(?:scripts\/install\.sh$|website\/install\.sh$|packages\/cli\/src\/(?:service|update|uninstall)\/|packages\/cli\/src\/commands\/uninstall\.ts$|packages\/providers\/apple-[^/]+\/|packages\/collector\/src\/e2e\/(?:subprocess-reaper|process-group-members)\.)/;
 const securitySensitive =
   /^packages\/(?:cli|gateway|collector)\/src\/.*(?:keyring|secret|encrypt|backup|restore|recovery|passphrase)/i;
 const harnessPaths =
@@ -145,7 +150,13 @@ export function pathLanes(files) {
   const deploys = any(files, deployment);
   return {
     node_macos: any(files, nodeMacOS),
-    apple: any(files, appleOnly),
+    desktop:
+      files.some(isDesktopNativeContract) ||
+      any(
+        files,
+        /^(?:macos-experimental\/|ios\/Package\.swift$|ios\/Sources\/Omnesis\/|packages\/cli\/src\/desktop\/|packages\/cli\/src\/commands\/desktop\.ts$|packages\/core\/src\/(?:secret-store|secret-file|models\/)|scripts\/(?:desktop\/|macos-|tailnet-helper\/)|\.github\/workflows\/macos-desktop\.yml$)/,
+      ),
+    apple: any(files, appleOnly) || files.some(isGatewayHttpContract),
     swift_lint: any(files, appleOnly),
     android_render: any(files, /^android\//),
     docker_image: deploys || any(files, /^(?:scripts\/docker\/|compose(?:\.[^/]+)?\.yaml$)/),
@@ -191,6 +202,7 @@ export function pullRequestScope(files, plan, bundleFiles, projectCount) {
     return pullRequestFullScope(
       `${plan.fallback.reason}: ${plan.fallback.paths.slice(0, 5).join(", ")}`,
       files,
+      plan.bundles,
     );
   const shared = files.filter((file) => sharedInputs.test(file));
   if (shared.length)
@@ -207,9 +219,10 @@ export function pullRequestScope(files, plan, bundleFiles, projectCount) {
     ),
   ];
   const sharded = e2eFiles.filter((file) => !EMBEDDER_E2E.includes(file));
+  const paths = pathLanes(files);
   const lanes = {
-    ...pathLanes(files),
-    apple: any(files, appleOnly) || iosSelected(plan.bundles),
+    ...paths,
+    apple: paths.apple || iosSelected(plan.bundles),
     unit: projects.length > 0,
     portal:
       projects.includes("@omnesis/gateway") ||
@@ -231,7 +244,7 @@ export function pullRequestScope(files, plan, bundleFiles, projectCount) {
 }
 
 function isNativeBundle(name) {
-  return /^(?:ios|android)-/.test(name);
+  return /^(?:ios|macos|android)-/.test(name);
 }
 
 /** The pull-request scope of the checked-out merge commit against its first parent. */
@@ -245,9 +258,14 @@ export async function planScope(event = process.env.EVENT, lanes = process.env.L
     return scope;
   }
   try {
-    const { buildPlan, workspaceProjects } = await import("./checks.mjs");
+    const { buildPlan, releasePlanning, workspaceProjects } = await import("./checks.mjs");
     const { bundleTestArgs } = await import("./bundles.mjs");
-    const plan = buildPlan({ base: "HEAD^1" });
+    let plan;
+    try {
+      plan = await buildPlan({ base: "HEAD^1" });
+    } finally {
+      releasePlanning();
+    }
     if (plan.files.length === 0) return fullScope("no changed files were found against the base");
     return pullRequestScope(
       plan.files,

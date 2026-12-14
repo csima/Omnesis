@@ -28,6 +28,7 @@ import androidx.compose.material.icons.outlined.PauseCircle
 import androidx.compose.material.icons.outlined.PlayCircle
 import androidx.compose.material.icons.outlined.RestartAlt
 import androidx.compose.material.icons.outlined.Sync
+import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material3.AlertDialog
@@ -71,6 +72,7 @@ import dev.omnesis.android.designsystem.components.NoticeUi
 import dev.omnesis.android.designsystem.components.OmnesisStatePill
 import dev.omnesis.android.designsystem.components.SourceIcon
 import dev.omnesis.android.designsystem.components.SourceIconModel
+import dev.omnesis.android.designsystem.components.SyncProgressIndicator
 import dev.omnesis.android.designsystem.theme.OmSpacing
 import dev.omnesis.android.designsystem.theme.OmTheme
 import dev.omnesis.android.designsystem.theme.OmnesisTheme
@@ -84,6 +86,7 @@ fun SourceDetailScreen(
     onBack: () -> Unit,
     onOpenRecent: (String) -> Unit,
     onOpenSettings: () -> Unit = {},
+    onOpenSourceSettings: (String) -> Unit = {},
     vm: SourceDetailViewModel = hiltViewModel(),
 ) {
     val state by vm.state.collectAsStateWithLifecycle()
@@ -93,6 +96,7 @@ fun SourceDetailScreen(
         onRetry = vm::load,
         onOpenRecent = { onOpenRecent(vm.sourceId) },
         onOpenSettings = onOpenSettings,
+        onOpenSourceSettings = { onOpenSourceSettings(vm.sourceId) },
         onSyncNow = vm::syncNow,
         onTogglePause = vm::togglePause,
         onResync = vm::resync,
@@ -109,6 +113,7 @@ fun SourceDetailContent(
     onRetry: () -> Unit,
     onOpenRecent: () -> Unit,
     onOpenSettings: () -> Unit = {},
+    onOpenSourceSettings: () -> Unit = {},
     onSyncNow: () -> Unit = {},
     onTogglePause: () -> Unit = {},
     onResync: (ResyncMode) -> Unit = {},
@@ -156,6 +161,7 @@ fun SourceDetailContent(
                 state.value,
                 Modifier.padding(padding),
                 onOpenRecent = onOpenRecent,
+                onOpenSourceSettings = onOpenSourceSettings,
                 onSyncNow = onSyncNow,
                 onTogglePause = onTogglePause,
                 onResync = onResync,
@@ -172,6 +178,7 @@ private fun DetailBody(
     detail: SourceDetailUi,
     modifier: Modifier,
     onOpenRecent: () -> Unit,
+    onOpenSourceSettings: () -> Unit,
     onSyncNow: () -> Unit,
     onTogglePause: () -> Unit,
     onResync: (ResyncMode) -> Unit,
@@ -216,12 +223,14 @@ private fun DetailBody(
             isInternal = detail.isInternal,
             archived = detail.archived,
             resync = detail.resync,
+            settingsAvailable = detail.settingsAvailable,
             onSyncNow = onSyncNow,
             onTogglePause = onTogglePause,
             onDebug = { showDebug = true; onLoadDebug() },
             onResync = { showResyncConfirm = true },
             onRemove = { showRemoveConfirm = true },
             onOpenRecent = onOpenRecent,
+            onOpenSettings = onOpenSourceSettings,
         )
 
         detail.actionError?.let { ErrorLabel(it) }
@@ -314,17 +323,15 @@ private fun StatusSection(detail: SourceDetailUi, onOpenSourceNotices: () -> Uni
         }
         detail.lastSyncAt?.let { KV("Last sync", formatTimeAgo(it) ?: it) }
         detail.unit?.let { KV("Unit", it) }
-        if (detail.syncState == "syncing") {
-            val progressText = when {
-                detail.progressTotal != null && detail.progressDone != null -> "${detail.progressDone} / ${detail.progressTotal}"
-                detail.progressDone != null -> "${detail.progressDone} processed"
-                else -> null
-            }
-            progressText?.let { KV("Progress", it) }
-            detail.progressPercent?.let { OmProgressBar(it) }
-            detail.progressMessage?.let {
-                Text(it, fontSize = 11.sp, color = c.textMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
+        if (detail.syncState == "syncing" &&
+            (detail.progressPercent != null || detail.progressDone != null || detail.progressMessage != null)
+        ) {
+            SyncProgressIndicator(
+                label = detail.progressMessage,
+                processed = detail.progressDone ?: 0,
+                total = detail.progressTotal,
+                fraction = detail.progressPercent?.let { (it / 100.0).toFloat() },
+            )
         }
         detail.percentIndexed?.let { pct ->
             val p = pct.coerceIn(0.0, 100.0)
@@ -352,12 +359,14 @@ private fun ActionsSection(
     isInternal: Boolean = false,
     archived: Boolean = false,
     resync: ResyncOffer,
+    settingsAvailable: Boolean = false,
     onSyncNow: () -> Unit,
     onTogglePause: () -> Unit,
     onDebug: () -> Unit,
     onResync: () -> Unit,
     onRemove: () -> Unit,
     onOpenRecent: () -> Unit,
+    onOpenSettings: () -> Unit = {},
 ) {
     val c = OmTheme.colors
     // Gateway-internal sources have no sync engine, registration or host
@@ -386,6 +395,18 @@ private fun ActionsSection(
                 onClick = onTogglePause,
             )
             ActionDivider()
+            }
+            if (settingsAvailable) {
+                ActionRow(
+                    icon = Icons.Outlined.Tune,
+                    label = "Settings",
+                    labelColor = c.textPrimary,
+                    iconColor = c.textPrimary,
+                    showChevron = true,
+                    enabled = true,
+                    onClick = onOpenSettings,
+                )
+                ActionDivider()
             }
             ActionRow(
                 icon = Icons.Outlined.BugReport,
@@ -494,7 +515,7 @@ private fun AboutSection(detail: SourceDetailUi, onOpenDeviceNotices: (String) -
  * optional trailing slot (the STATUS pill). Ports the iOS `FlatSectionHeader`.
  */
 @Composable
-private fun SectionHeaderRule(title: String, trailing: (@Composable () -> Unit)? = null) {
+internal fun SectionHeaderRule(title: String, trailing: (@Composable () -> Unit)? = null) {
     val c = OmTheme.colors
     Row(
         Modifier.fillMaxWidth().padding(top = OmSpacing.md),

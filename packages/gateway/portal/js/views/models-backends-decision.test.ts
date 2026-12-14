@@ -22,6 +22,7 @@ const api = vi.hoisted(() => ({
 }));
 vi.mock("../api.js", async (importOriginal) => ({ ...(await importOriginal()), ...api }));
 import { ModelsView } from "./models.js";
+import { DecisionProviderPicker } from "./decision-models.js";
 import { CAPABILITY_METADATA } from "@omnesis/core";
 
 const DECISION = CAPABILITY_METADATA.decision;
@@ -164,8 +165,8 @@ describe("Models — backends that serve decisions", () => {
     api.verifyBackendDecision.mockReset().mockResolvedValue({ ok: true, answeredBy: "kev", latencyMs: 240 });
     api.verifyTypeSafeDecision.mockReset().mockResolvedValue({ ok: true, latencyMs: 300 });
   });
-  afterEach(() => {
-    render(null, host);
+  afterEach(async () => {
+    await act(() => render(null, host));
     if (originalDocument === undefined) delete globalThis.document; else globalThis.document = originalDocument;
     if (originalWindow === undefined) delete globalThis.window; else globalThis.window = originalWindow;
   });
@@ -180,6 +181,20 @@ describe("Models — backends that serve decisions", () => {
       expect(card("Ollaya").textContent).toContain("On this host");
       expect(card("Fireworks AI").textContent).toContain("Uses your existing key");
       expect(cardTitles(groups[1])).toEqual(["TypeSafe", "Add a provider"]);
+    });
+
+    it("heads the chat-model group plainly, with no Experimental pill", async () => {
+      await act(async () => {
+        render(h(DecisionProviderPicker, {
+          overview: overviewWith(),
+          chatGrid: h("div", { class: "chat-grid-stand-in" }),
+          onPickBackend: () => {}, onPickTypeSafe: () => {}, onAddProvider: () => {},
+        }), host);
+      });
+      const headings = [...host.querySelectorAll(".decision-provider-heading")].map((node) => node.textContent);
+      expect(headings).toContain("Chat models");
+      expect(host.textContent).not.toContain("Experimental");
+      expect(host.querySelector(".chat-grid-stand-in")).not.toBeNull();
     });
 
     it("opens TypeSafe's own pane", async () => {

@@ -62,6 +62,7 @@
 import { parentPort } from "node:worker_threads";
 
 import { assertNever } from "@omnesis/core";
+import { registerFilterSqlFunctions } from "../access/filter-people.js";
 import { runCandidateGen } from "../search/candidate-gen.js";
 import {
   parseTemporalIntent,
@@ -116,6 +117,8 @@ function openSearchIndexConn(
     ...(indexDbKeyHex ? { encryptionKey: Buffer.from(indexDbKeyHex, "hex") } : {}),
   });
   db.exec("PRAGMA temp_store = MEMORY");
+  // A filtered search's candidate statements use the filter check's functions.
+  registerFilterSqlFunctions(db);
   return db;
 }
 
@@ -165,6 +168,9 @@ async function handleInit(init: SearchInit): Promise<void> {
           `lexical index catch-up failed: ${err instanceof Error ? err.message : String(err)}`,
         ),
       onAlert: (alert) => post({ type: "lexicalIndexAlert", alert }),
+      ...(init.lexicalDeltaMaxPostings !== undefined
+        ? { maxDeltaPostings: init.lexicalDeltaMaxPostings }
+        : {}),
     });
     state = { indexDb, usearchRead, lexical, heartbeatInterval, shuttingDown: false };
     if (pendingLexical) attachLexicalIndex(pendingLexical);
@@ -271,11 +277,11 @@ function answer(
     });
     return;
   }
-  const cpuBefore = process.cpuUsage();
+  const cpuBefore = process.threadCpuUsage();
   try {
     const value = run(state);
     const execMs = Date.now() - dequeueMs;
-    const cpuDelta = process.cpuUsage(cpuBefore);
+    const cpuDelta = process.threadCpuUsage(cpuBefore);
     post({
       type: "result",
       id,
@@ -289,7 +295,7 @@ function answer(
   } catch (err) {
     const error = err instanceof Error ? (err.stack ?? err.message) : String(err);
     const execMs = Date.now() - dequeueMs;
-    const cpuDelta = process.cpuUsage(cpuBefore);
+    const cpuDelta = process.threadCpuUsage(cpuBefore);
     post({
       type: "result",
       id,

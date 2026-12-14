@@ -31,6 +31,10 @@ import { z } from "zod";
 import { MULTI_DEVICE_MODES } from "@omnesis/types";
 import { connectionPathSchema } from "./connection-path.js";
 import { sourceContractWireRangeSchema } from "./source-contract-wire.js";
+import {
+  sourcePermissionsRequestSchema,
+  sourcePermissionsResponseSchema,
+} from "./source-permissions.js";
 import { syncRemediationSchema } from "./sync-remediation.js";
 import { syncIssuesSchema, syncIssueAssessmentsSchema } from "./sync-issues.js";
 import { trySourceType } from "./ids.js";
@@ -98,6 +102,7 @@ const sourceTypeSchema = z.string().transform((s, ctx) => {
 /** DeviceCapability is an open record; allow forward-compatible fields. */
 const deviceCapabilitySchema = z
   .object({
+    requiresEncryptedStorage: z.literal(true).optional(),
     sourceContract: sourceContractWireRangeSchema.optional(),
     hostableSourceTypes: z.array(sourceTypeSchema).optional(),
     pushBasedSourceTypes: z.array(sourceTypeSchema).optional(),
@@ -106,6 +111,9 @@ const deviceCapabilitySchema = z
     memberScopedParams: z.record(sourceTypeSchema, z.array(z.string().min(1).max(128))).optional(),
     syncLease: z.boolean().optional(),
     deviceDoctor: z.literal(true).optional(),
+    sourcePermissions: z.literal(true).optional(),
+    sourceSettings: z.literal(true).optional(),
+    watchApprovalNotifications: z.boolean().optional(),
     pushAppId: z.string().trim().min(1).max(255).optional(),
     agentIntegration: z
       .object({
@@ -213,6 +221,12 @@ const sourceAddRequest = z.object({
   descriptorId: z.string().min(1),
   accountIds: z.array(z.string().min(1)).min(1),
   params: z.record(z.string(), z.string()).optional(),
+  /**
+   * Omnesis's own settings chosen while adding, applied before the first
+   * sync. Only sent to a collector that announces `sourceSettings`: an older
+   * one would drop the field unread and sync with the defaults.
+   */
+  settings: z.record(z.string(), z.unknown()).optional(),
 });
 const sourceAddResponse = z.object({
   sourceIds: z.array(z.string()),
@@ -684,6 +698,7 @@ export const wsCommandSchemas = {
   hello: command(helloRequest, helloResponse),
   "source.descriptors": command(sourceDescriptorsRequest, sourceDescriptorsResponse),
   "source.validate-param": command(sourceValidateParamRequest, sourceValidateParamResponse),
+  "source.permissions": command(sourcePermissionsRequestSchema, sourcePermissionsResponseSchema),
   "source.discover": command(sourceDiscoverRequest, sourceDiscoverResponse),
   "source.resolve-account": command(sourceResolveAccountRequest, sourceResolveAccountResponse),
   "sources.snapshot.request": command(
@@ -925,6 +940,29 @@ export const deviceUpdateResultEvent = z.union([
   z.object({ version: productVersionSchema, ...deviceUpdateResultFields }).strict(),
   z.object({ commit: sourceCommitSchema, ...deviceUpdateResultFields }).strict(),
 ]);
+
+/**
+ * A device's own account of its commanded self-update, sent in every hello
+ * by a device that keeps one. `running` names the update it is running now;
+ * `result` is the outcome of the last one when no connection has carried it
+ * yet — the gateway restarted while the update ran. Its presence alone says
+ * the device reports both, so a hello without `running` or `result` means no
+ * update is under way there and none has an outcome still to tell.
+ *
+ * Read from the hello's open capability bag rather than declared in its
+ * schema: a malformed status from a newer device must not fail the hello, so
+ * it is parsed where it is used and ignored when it does not parse.
+ */
+export const deviceSelfUpdateStatusSchema = z.object({
+  running: z
+    .union([
+      z.object({ version: productVersionSchema }).strict(),
+      z.object({ commit: sourceCommitSchema }).strict(),
+    ])
+    .optional(),
+  result: deviceUpdateResultEvent.optional(),
+});
+export type DeviceSelfUpdateStatus = z.infer<typeof deviceSelfUpdateStatusSchema>;
 
 const deviceDoctorResultEvent = z.union([
   z.object({ runId: doctorRunIdSchema, report: doctorReportSchema }).strict(),

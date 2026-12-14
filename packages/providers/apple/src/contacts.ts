@@ -13,9 +13,11 @@ import {
 import { emptySync, SnapshotEnumeration } from "@omnesis/source-sdk";
 import { SourceId, ProviderId } from "@omnesis/types";
 import { validateAppleContactsSyncCursor } from "./types.js";
+import { snapshotRefreshDue } from "./snapshot-refresh.js";
 import { coreDataToISO } from "./note-parser.js";
 import { contactsDbFile } from "./paths.js";
 import { throwOnOpenFailure } from "./db-helpers/internal.js";
+import { cycleProcessedAfter, cycleProcessedBefore } from "./cycle-progress.js";
 import type { SnapshotClaim, SyncCursor, SyncResult } from "@omnesis/source-sdk";
 import type { AppleProvider } from "./provider.js";
 import type { CountryCode } from "libphonenumber-js";
@@ -241,6 +243,10 @@ export class AppleContactsSource {
     // every source DB) once on the first page and pin it in the cursor so
     // pages 2+ don't re-count. Same shape as the Notes/Reminders sources.
     let pinnedQueueTotal: number | undefined = state?.cycleQueueTotal;
+    const processedBefore = cycleProcessedBefore(
+      pinnedQueueTotal !== undefined,
+      state?.cycleProcessed,
+    );
 
     for (let i = 0; i < dbs.length; i++) {
       const db = dbs[i];
@@ -451,6 +457,18 @@ export class AppleContactsSource {
     const maxModified = lastPageRow ? lastPageRow.modificationDate : lastModified;
     const maxUniqueId = lastPageRow ? lastPageRow.uniqueId : lastUniqueId;
 
+    // The queue total counts each address book's rows, duplicates included, so
+    // the rows this page consumed are every fetched row at or below the new
+    // watermark, from every book: the next page resumes after it in each one.
+    const rowsRead = lastPageRow
+      ? allRows.filter(
+          (row) =>
+            row.modificationDate < maxModified ||
+            (row.modificationDate === maxModified && row.uniqueId <= maxUniqueId),
+        ).length
+      : 0;
+    const processed = cycleProcessedAfter(processedBefore, rowsRead, totalContacts);
+
     const documents: DocumentInput[] = [];
 
     for (const row of pageRows) {
@@ -648,7 +666,7 @@ export class AppleContactsSource {
     const startedAsBootstrap = lastModified === 0;
     const inBootstrap = startedAsBootstrap || (state?.bootstrapInProgress ?? false);
     // Snapshot reconciliation: only emit on the final page of the sync run,
-    // and only when the snapshot actually changed since last cycle. The
+    // when the snapshot changed or its daily refresh is due. The
     // signature is one `<book>=<addressBookSignature>` term per readable
     // address book, sorted so it does not depend on the order the books
     // happened to open.
@@ -660,6 +678,7 @@ export class AppleContactsSource {
     let issues: SyncIssue[] | undefined;
     let presentClaims: SnapshotClaim[] | undefined;
     let snapshotSignature = state?.lastSnapshotSignature;
+    let lastSnapshotListedAt = state?.lastSnapshotListedAt;
     if (!hasMore) {
       // Keyed by address book so the signature identifies which books it
       // describes, rather than being a positional list of whichever ones were
@@ -678,7 +697,12 @@ export class AppleContactsSource {
       // — a degraded cycle whose readable stores happen to be unchanged would
       // otherwise pass in silence.
       const degraded = stores.some((s) => s.kind === "unavailable");
-      if (degraded || newSignature !== state?.lastSnapshotSignature) {
+      const now = Date.now();
+      if (
+        degraded ||
+        newSignature !== state?.lastSnapshotSignature ||
+        snapshotRefreshDue(lastSnapshotListedAt, now)
+      ) {
         const snapshot = new SnapshotEnumeration(stores.map((s) => s.key));
         for (const store of stores) {
           if (store.kind === "unavailable") {
@@ -710,8 +734,12 @@ export class AppleContactsSource {
           // Only a cycle that vouched for every book advances the signature,
           // so a degraded one keeps comparing against the last complete read.
           snapshotSignature = newSignature;
+          lastSnapshotListedAt = now;
         } else {
-          presentClaims = snapshot.claims();
+          presentClaims = snapshot.claims().map((claim) => ({
+            ...claim,
+            membershipCoverage: "all-history" as const,
+          }));
           log.warn(snapshot.withheldReason()!);
         }
       }
@@ -724,6 +752,7 @@ export class AppleContactsSource {
       documents,
       deletedExternalIds,
       presentExternalIds,
+      ...(presentExternalIds !== undefined ? { membershipCoverage: "all-history" as const } : {}),
       presentClaims,
       issues,
       cursor: {
@@ -737,13 +766,15 @@ export class AppleContactsSource {
         // Pin the queue total across the cycle so pages 2+ skip the
         // re-count (the count is one extra SELECT per source DB).
         cycleQueueTotal: hasMore ? pinnedQueueTotal : undefined,
+        cycleProcessed: hasMore ? processed : undefined,
         lastSnapshotSignature: snapshotSignature,
+        lastSnapshotListedAt,
       } satisfies AppleContactsSyncCursor,
       hasMore,
       progress: inBootstrap
         ? {
             phase: "bootstrap",
-            processed: documents.length,
+            processed,
             total: totalContacts,
           }
         : undefined,

@@ -2,10 +2,12 @@
 // Copyright (c) 2026 Caleb Sima
 
 import { createLogger, computeContentHash } from "@omnesis/core";
-import { syncPage } from "@omnesis/source-sdk";
+import { FilterListNotReadyError, syncPage } from "@omnesis/source-sdk";
 import { SyncError } from "@omnesis/types";
 import { SlackClient, AUTH_REMEDIATION } from "./client.js";
-import { normalizeDay } from "./normalizer.js";
+import { slackConversationItems } from "./conversation-list.js";
+import { botUserIds, messageRow, selfThreadStarts } from "./message-row.js";
+import { normalizeDay, referencedUsers } from "./normalizer.js";
 import { readPositions } from "./read-positions.js";
 import { schemasFor } from "./schemas.js";
 import {
@@ -13,7 +15,6 @@ import {
   conversationSchema,
   DAY,
   messageSchema,
-  permalink,
   slackTs,
   tsMs,
   userSchema,
@@ -24,9 +25,9 @@ import type {
   StructuredSyncResult,
   TableWrite,
 } from "@omnesis/source-sdk";
-import type { SourceId, ProviderId, SyncErrorKind } from "@omnesis/types";
+import type { FilterListItem, SourceId, ProviderId, SyncErrorKind } from "@omnesis/types";
 import type { SlackCursor } from "./state.js";
-import type { Credential, Identity, Message, SlackUser } from "./types.js";
+import type { Conversation, Credential, Identity, Message, SlackUser } from "./types.js";
 
 const log = createLogger("source:slack");
 const sql = (s: string): string => `'${s.replaceAll("'", "''")}'`;
@@ -40,6 +41,13 @@ const storedMessage = (row: Record<string, unknown>): Message =>
 const STRIKES = 3;
 const QUERY_ROW_LIMIT = 10_000;
 const STRIKE_KINDS: ReadonlySet<SyncErrorKind> = new Set(["transient", "network", "unknown"]);
+/**
+ * How long the workspace's people listing is reused. users.list is Tier 2 and
+ * pages 200 people at a time, so re-reading it every cycle would spend the
+ * method's budget on a list that rarely changes; someone it does not know
+ * yet triggers an earlier refresh.
+ */
+export const USERS_TTL_MS = DAY;
 type Pending = NonNullable<SlackCursor["pending"]>;
 export interface SlackSourceOptions {
   accountId: string;
@@ -56,7 +64,19 @@ export class SlackSource {
   get analyticsSchemas() {
     return schemasFor(this.options.session);
   }
-  private runtime?: { client: SlackClient; identity: Identity; users?: SlackUser[] };
+  private runtime?: { client: SlackClient; identity: Identity };
+  /**
+   * The people listing, kept across cycles for this process's lifetime. `absent`
+   * holds ids the latest listing did not contain (external or deactivated
+   * people), so they do not trigger another refresh before the listing expires.
+   */
+  private people?: { at: number; users: SlackUser[]; ids: Set<string>; absent: Set<string> };
+  /**
+   * Every conversation the account is a member of, archived ones included,
+   * as the latest cycle start listed them. Kept for the conversation list a
+   * filter offers.
+   */
+  private conversations?: Conversation[];
   private strike?: { key: string; count: number };
   private workspace?: string;
   constructor(private readonly options: SlackSourceOptions) {}
@@ -67,6 +87,19 @@ export class SlackSource {
   get workspaceName(): string | undefined {
     return this.workspace;
   }
+  /**
+   * The conversations of the account, for the list published for
+   * `extra.channelId`. Built from the listing a cycle makes when it starts and
+   * the people listing it keeps, so it costs no request of its own. Before a
+   * cycle has started in this process there is nothing whole to publish.
+   */
+  listConversations(): FilterListItem[] {
+    if (!this.conversations || !this.people) {
+      throw new FilterListNotReadyError("Slack conversations are listed when a sync cycle starts");
+    }
+    return slackConversationItems(this.conversations, this.people.users);
+  }
+
   async sync(cursor: SlackCursor | null, opts?: SyncOptions) {
     const r = await this.syncStructured(cursor, opts);
     return syncPage(r.documents ?? [], r.cursor, {
@@ -130,6 +163,25 @@ export class SlackSource {
         `Conversation failed ${STRIKES} times in a row; skipped this cycle and its prior history was preserved`,
       );
     }
+  }
+  /**
+   * Read the people listing. A refresh for `unseen` ids keeps the listing's
+   * age and its known absences, so absent ids are remembered until the
+   * listing expires; an expiry refresh starts both afresh.
+   */
+  private async refreshPeople(
+    client: SlackClient,
+    now: number,
+    signal?: AbortSignal,
+    unseen?: string[],
+  ): Promise<void> {
+    const users = await listUsers(client, signal);
+    const ids = new Set(users.map((u) => u.id));
+    const prior = unseen && this.people;
+    const absent = new Set(
+      [...(prior ? prior.absent : []), ...(unseen ?? [])].filter((id) => !ids.has(id)),
+    );
+    this.people = { at: prior ? prior.at : now, users, ids, absent };
   }
   private async query(query: string): Promise<Record<string, unknown>[] | null> {
     if (!this.options.host.analytics)
@@ -216,21 +268,23 @@ export class SlackSource {
     }
     const runtime = this.runtime;
     const { client, identity } = runtime;
-    if (!cur.pending || !runtime.users) runtime.users = await listUsers(client, signal);
-    const users = runtime.users;
+    if (!this.people || now - this.people.at >= USERS_TTL_MS)
+      await this.refreshPeople(client, now, signal);
     const owner = o.accountId;
     const ownerWhere = `source_account_id=${sql(owner)}`;
     if (!cur.pending) {
-      const conversations = (
+      // Archived conversations are listed too: nothing new is read from them,
+      // but their days stay in the index, so a filter must be able to name them.
+      const listed = (
         await client.list(
           "users.conversations",
           "channels",
-          { types: "public_channel,private_channel,im,mpim", exclude_archived: "true" },
+          { types: "public_channel,private_channel,im,mpim", exclude_archived: "false" },
           signal,
         )
-      )
-        .map((v) => conversationSchema.parse(v))
-        .filter((c) => !c.is_archived);
+      ).map((v) => conversationSchema.parse(v));
+      this.conversations = listed;
+      const conversations = listed.filter((c) => !c.is_archived);
       const active = new Set(
         Object.entries(cur.channels)
           .filter(([, s]) => s.newest && tsMs(s.newest) >= now - 30 * DAY)
@@ -407,7 +461,12 @@ export class SlackSource {
     }
     // Roots aged 7–14 days also need reply checks between daily deep reads.
     // They are scheduled below as complete day reads, avoiding partial rollups.
-    const document = normalizeDay(c, day, messages, users, identity, {
+    const people = this.people!;
+    const unseen = referencedUsers(c, messages).filter(
+      (id) => !people.ids.has(id) && !people.absent.has(id),
+    );
+    if (unseen.length) await this.refreshPeople(client, now, signal, unseen);
+    const document = normalizeDay(c, day, messages, this.people!.users, identity, {
       providerId: o.providerId,
       sourceId: o.sourceId,
       session: o.session,
@@ -420,6 +479,8 @@ export class SlackSource {
     const changed = hashes[0]?.hash !== hash;
     const analytics: TableWrite[] = [];
     if (changed) {
+      const bots = botUserIds(this.people!.users);
+      const selfThreads = selfThreadStarts(messages, identity);
       analytics.push({
         tableName: "slack_messages",
         deletedKeys: [{ source_account_id: owner, conversation_id: c.id, day }],
@@ -427,19 +488,7 @@ export class SlackSource {
       if (messages.length)
         analytics.push({
           tableName: "slack_messages",
-          records: messages.map((m) => ({
-            source_account_id: owner,
-            conversation_id: c.id,
-            day,
-            ts: m.ts,
-            thread_ts: m.thread_ts ?? m.ts,
-            user_id: m.user ?? null,
-            text: m.text,
-            raw: JSON.stringify(m),
-            posted_at: new Date(tsMs(m.ts)).toISOString(),
-            source_url: permalink(identity, c.id, m.ts, m.thread_ts),
-            self_id: identity.user_id,
-          })),
+          records: messages.map((m) => messageRow(m, c, day, identity, owner, bots, selfThreads)),
         });
       analytics.push({
         tableName: "slack_days",

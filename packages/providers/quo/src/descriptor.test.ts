@@ -21,7 +21,7 @@ import {
 } from "@omnesis/source-sdk/testing";
 import { ProviderId, SourceId } from "@omnesis/types";
 import { QuoClient } from "./client.js";
-import { FAKE_API_KEY, FAKE_ORG_ID, FakeQuo, JAMIE, MAYA } from "./fake-quo.js";
+import { FAKE_API_KEY, FAKE_ORG_ID, FakeQuo, JAMIE, MAYA } from "./testing/fake-quo.js";
 import { QuoMessagesSource } from "./source.js";
 import { quoMessagesStateSpec } from "./state.js";
 import quoProvider from "./index.js";
@@ -152,6 +152,17 @@ describe("quo-messages descriptor", () => {
           1: (state) => expect(state).toEqual({ v: 2 }),
         },
         refusedStateFixtures: ["unreadable", { v: 3 }],
+      },
+      "quo-calls": {
+        stateFixtures: {
+          1: {
+            v: 1,
+            watermark: { at: "2026-10-01T09:00:00.000Z", ids: ["ACcall0001"] },
+            walk: { below: { at: "2026-10-05T09:00:00.000Z", ids: ["ACcall0009"] } },
+            pending: [{ id: "ACcall0001", at: "2026-10-01T09:00:00.000Z", hash: "abc123" }],
+          },
+        },
+        refusedStateFixtures: ["unreadable", { v: 2 }],
       },
     });
     for (const report of reports)

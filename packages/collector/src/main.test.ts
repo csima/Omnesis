@@ -169,7 +169,7 @@ describe("waitForGateway", () => {
     await vi.advanceTimersByTimeAsync(1_000);
 
     await expect(waiting).resolves.toBe("https://localhost:7600");
-    expect(fetchMock).toHaveBeenCalledWith("https://omnesis.local:7600/health");
+    expect(fetchMock).toHaveBeenCalledWith("https://omnesis.local:7600/health", expect.anything());
     expect(localUrlMock).toHaveBeenCalledWith("https://omnesis.local:7600", "/cfg");
   });
 
@@ -187,8 +187,11 @@ describe("waitForGateway", () => {
     await expect(
       waitForGateway("https://gateway.example.org:7600", "/cfg", undefined),
     ).resolves.toBe("https://gateway.example.org:7600");
-    expect(fetchMock).toHaveBeenCalledWith("https://localhost:7600/health");
-    expect(fetchMock).toHaveBeenCalledWith("https://gateway.example.org:7600/health");
+    expect(fetchMock).toHaveBeenCalledWith("https://localhost:7600/health", expect.anything());
+    expect(fetchMock).toHaveBeenCalledWith(
+      "https://gateway.example.org:7600/health",
+      expect.anything(),
+    );
   });
 
   test("a gateway on another machine is reached at the recorded address", async () => {
@@ -198,7 +201,39 @@ describe("waitForGateway", () => {
     await expect(
       waitForGateway("https://gateway.example.org:7600", "/cfg", undefined),
     ).resolves.toBe("https://gateway.example.org:7600");
-    expect(fetchMock).toHaveBeenCalledWith("https://gateway.example.org:7600/health");
+    expect(fetchMock).toHaveBeenCalledWith(
+      "https://gateway.example.org:7600/health",
+      expect.anything(),
+    );
+  });
+
+  // A connection the gateway accepted but never answered neither succeeds nor
+  // fails; unbounded, it held a collector's start-up for good.
+  test("abandons a probe the gateway never answers and tries again on a fresh request", async () => {
+    vi.useFakeTimers();
+    let calls = 0;
+    const fetchMock = vi.fn((_input: string, init?: { signal?: AbortSignal }) => {
+      calls += 1;
+      if (calls > 1) return Promise.resolve(new Response("{}", { status: 200 }));
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(init.signal!.reason));
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    let settled = false;
+    const waiting = waitForGateway("https://gateway.example.org:7600", "/cfg", undefined).finally(
+      () => {
+        settled = true;
+      },
+    );
+    await vi.advanceTimersByTimeAsync(14_999);
+    expect(settled).toBe(false);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1 + 1_000);
+
+    await expect(waiting).resolves.toBe("https://gateway.example.org:7600");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 });
 
@@ -371,6 +406,22 @@ describe("resolveCollectorToken", () => {
     expect(await resolveCollectorToken(process.env.OMNESIS_GATEWAY_REQUEST_URL, dir)).toEqual({
       outcome: "needs-pairing",
     });
+  });
+
+  test("explicit collector restart never self-pairs a refused credential with the bootstrap token", async () => {
+    writeCollectorTokenFile("omn_saved", dir);
+    recordAuthenticated("omn_saved");
+    process.env.OMNESIS_TOKEN = "omn_fictional_admin";
+    const requests: string[] = [];
+    const replies = answer({ config: 401 });
+    globalThis.fetch = async (input, init) => {
+      requests.push(String(input));
+      return replies(input, init);
+    };
+    expect(await resolveCollectorToken(GATEWAY, dir, { allowSelfPair: false })).toEqual({
+      outcome: "needs-pairing",
+    });
+    expect(requests.every((url) => !url.includes("/admin/devices"))).toBe(true);
   });
 
   test("keeps a saved token the gateway still accepts, and records that it worked", async () => {

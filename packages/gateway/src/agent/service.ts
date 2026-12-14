@@ -67,6 +67,7 @@ import {
   buildEvidencePacket,
   type DeepResearchResult,
 } from "./deep-research.js";
+import type { SupportedLocale } from "@omnesis/core/i18n";
 import type { ConversationRetentionCandidate } from "./conversation-retention.js";
 import type { HistoryCleanupOutcome } from "../storage/history-cleanup-types.js";
 import type { NoteHandoff } from "../brain/note-agent/handoffs.js";
@@ -144,6 +145,7 @@ import type { ConversationReadStatePort } from "./conversation-read-state-servic
 import type { ConversationNotification } from "./conversation-notifier.js";
 import type { FiringAnswerEvidence } from "../privacy/firing-evidence.js";
 import type { CorpusAuthorization } from "../access/corpus-authorization.js";
+import type { AnswerScopeReadObserver } from "../privacy/answer-scope.js";
 import type { AnswerCitation } from "@omnesis/types/privacy";
 import { withActivity } from "../observability/main-activity.js";
 import { RetrievalCriticTurn, withRetrievalCritic } from "./retrieval-critic.js";
@@ -168,6 +170,7 @@ export interface AgentPromptContext {
    * leaves the builder on the host's zone.
    */
   timeZone?: string;
+  locale?: SupportedLocale;
 }
 export const MAX_READ_ONLY_ANSWER_CANDIDATE_CHARS = 200_000;
 const MAX_ACTIVE_TURN_REPLAY_EVENTS = 256;
@@ -289,7 +292,10 @@ export interface AgentServiceDeps {
     | string
     | ((profile: AgentPromptProfile, context: AgentPromptContext) => string | Promise<string>);
   /** Fail-closed model boundary for externally authorized Answer runs. */
-  externalAnswerScope?: (authorization: CorpusAuthorization) => Promise<{
+  externalAnswerScope?: (
+    authorization: CorpusAuthorization,
+    scopeReads?: AnswerScopeReadObserver,
+  ) => Promise<{
     tools: readonly ToolHandle[];
     systemPrompt: string;
   }>;
@@ -486,6 +492,7 @@ export interface CreateSessionOptions {
    * disk-resumed session.
    */
   timeZone?: string;
+  locale?: SupportedLocale;
   /**
    * Who this session speaks for, as the boundary that opened it resolved them.
    * Rides every tool call, so a tool that scopes what it returns by audience
@@ -873,6 +880,7 @@ interface LiveSessionEntry {
   /** Controls safe for unrelated transcript saves; tentative mutations never escape their transaction. */
   committedControls?: ConversationControlState;
   session: AgentSession;
+  locale?: SupportedLocale;
   callerId: CallerId;
   lastActive: number;
   timer: ReturnType<typeof setTimeout> | null;
@@ -937,12 +945,7 @@ export class AgentService {
   private readonly systemPrompt:
     | string
     | ((profile: AgentPromptProfile, context: AgentPromptContext) => string | Promise<string>);
-  private readonly externalAnswerScope:
-    | ((authorization: CorpusAuthorization) => Promise<{
-        tools: readonly ToolHandle[];
-        systemPrompt: string;
-      }>)
-    | undefined;
+  private readonly externalAnswerScope: AgentServiceDeps["externalAnswerScope"];
   private readonly broadcastEvent: ((event: WsEvent) => void) | undefined;
   private readonly sessionIdGen: () => string;
   private readonly idleTimeoutMs: number;
@@ -1011,6 +1014,8 @@ export class AgentService {
   private readonly sessionRateLimitPatience = new Map<string, RateLimitPatience>();
   /** Per-caller event listeners (SSE clients). Outer key = callerId. */
   private readonly listeners = new Map<CallerId, Set<AgentEventListener>>();
+  /** How to end each listener's stream when this service is disposed. */
+  private readonly listenerEnds = new Map<AgentEventListener, () => void>();
   private readonly realtimeOwners = new Map<string, symbol>();
   private readonly voiceOwners = new Map<string, symbol>();
   private readonly voiceSubmissionIds = new Map<string, Set<string>>();
@@ -1378,6 +1383,7 @@ export class AgentService {
           // that update when a caller cancels a queued voice/profile switch.
           const prompt = await this.resolveChatPrompt(requested, {
             timeZone: live.session.timeZone,
+            ...(live.locale ? { locale: live.locale } : {}),
           });
           if (live.session.busy || this.deepResearchActive.has(opts.resumeFromId)) {
             live.pendingProfileSwap = { profile: requested, systemPrompt: prompt };
@@ -1484,7 +1490,10 @@ export class AgentService {
 
     // Where the caller is, for both consumers of the zone: the prompt text and
     // (via the session) every tool call the turn makes.
-    const promptContext: AgentPromptContext = { timeZone: opts.timeZone };
+    const promptContext: AgentPromptContext = {
+      timeZone: opts.timeZone,
+      ...(opts.locale ? { locale: opts.locale } : {}),
+    };
     let backend: ChatBackend;
     let systemPrompt: string;
     let tools: readonly ToolHandle[];
@@ -1531,6 +1540,7 @@ export class AgentService {
           }
         : {}),
       timeZone: opts.timeZone,
+      ...(opts.locale ? { locale: opts.locale } : {}),
       caller: opts.caller,
     });
     const meta = {
@@ -1546,6 +1556,7 @@ export class AgentService {
     this.attachSessionEvents(sessionId, session);
     this.sessions.set(sessionId, {
       session,
+      ...(opts.locale ? { locale: opts.locale } : {}),
       callerId,
       lastActive: Date.now(),
       timer: this.scheduleEviction(sessionId),
@@ -1657,6 +1668,7 @@ export class AgentService {
         const profile = entry.pendingProfileSwap?.profile ?? entry.promptProfile;
         const systemPrompt = await this.resolveChatPrompt(profile, {
           timeZone: entry.session.timeZone,
+          ...(entry.locale ? { locale: entry.locale } : {}),
         });
         if (generation !== this.labRefreshGeneration) return;
         if (this.sessions.get(sessionId) !== entry) break;
@@ -3111,6 +3123,7 @@ export class AgentService {
       evidenceDocumentIds?: readonly string[];
       firingEvidence?: FiringAnswerEvidence;
       corpusAuthorization?: CorpusAuthorization;
+      scopeReads?: AnswerScopeReadObserver;
       /**
        * Profiling sink for the MCP Answer `profiling` flag. Absent for
        * every other caller (interactive sessions never profile).
@@ -3126,7 +3139,7 @@ export class AgentService {
     // for themselves rather than for a person at a device. The prompt falls back
     // to the host's zone and marks it as a default rather than as the reader's.
     const externalScope = options?.corpusAuthorization?.restricted
-      ? await this.externalAnswerScope?.(options.corpusAuthorization)
+      ? await this.externalAnswerScope?.(options.corpusAuthorization, options.scopeReads)
       : null;
     if (options?.corpusAuthorization?.restricted && !externalScope) {
       throw new AgentError("agent_unavailable", "restricted Answer scope is unavailable");
@@ -3153,7 +3166,19 @@ export class AgentService {
     // none of these tools can reach outside the sandbox, so what research adds
     // is what the answer may say rather than where it may go.
     const tools = externalScope?.tools
-      ? [...externalScope.tools]
+      ? externalScope.tools.map((handle): ToolHandle => {
+          const observer = options?.scopeReads;
+          if (!observer?.assertCurrent) return handle;
+          return {
+            ...handle,
+            async invoke(args, context) {
+              observer.assertCurrent?.();
+              const result = await handle.invoke(args, context);
+              observer.assertCurrent?.();
+              return result;
+            },
+          };
+        })
       : selectSharedTools(selectDocumentCitationTools(selectSubagentTools(this.activeTools())));
     const userMessage = privateEvidence
       ? [
@@ -3247,6 +3272,7 @@ export class AgentService {
       this.answerTraceSinks.set(sessionId, (event) => childTrace.capture(event));
       this.sessionRateLimitPatience.set(sessionId, BACKGROUND_RATE_LIMIT_PATIENCE);
       const profiler = options?.profiler;
+      options?.scopeReads?.assertCurrent?.();
       const started = session.send(userMessage, {
         signal,
         ...(profiler ? { llmProbe: (timing) => profiler.recordLlmCall("agent", timing) } : {}),
@@ -4262,8 +4288,23 @@ export class AgentService {
    * If the gap predates the buffer's oldest entry the missed events are
    * gone; `fn` is handed a single `agent.resync` control event (seq 0) and
    * the client reconciles from the persisted transcript instead.
+   *
+   * `onEnd` ends the subscriber's stream when this service is disposed — on
+   * shutdown, or when a model change replaces it with another service. No
+   * event reaches a disposed service's listeners again, so a stream left open
+   * would stay silent forever; ending it makes the client reconnect to the
+   * service that now answers. A subscription made while disposing ends at once.
    */
-  subscribe(callerId: CallerId, fn: AgentEventListener, sinceSeq?: number): () => void {
+  subscribe(
+    callerId: CallerId,
+    fn: AgentEventListener,
+    sinceSeq?: number,
+    onEnd?: () => void,
+  ): () => void {
+    if (this.disposing) {
+      onEnd?.();
+      return () => {};
+    }
     let set = this.listeners.get(callerId);
     if (!set) {
       set = new Set();
@@ -4279,7 +4320,9 @@ export class AgentService {
       this.replayFrom(sinceSeq, fn);
     }
     set.add(fn);
+    if (onEnd) this.listenerEnds.set(fn, onEnd);
     return () => {
+      this.listenerEnds.delete(fn);
       const s = this.listeners.get(callerId);
       if (!s) return;
       s.delete(fn);
@@ -4776,6 +4819,15 @@ export class AgentService {
     this.activeTurnCompletions.clear();
     this.conversationDeletionTombstones.clear();
     this.listeners.clear();
+    const ends = [...this.listenerEnds.values()];
+    this.listenerEnds.clear();
+    for (const end of ends) {
+      try {
+        end();
+      } catch (err) {
+        log.warn(`agent listener end threw: ${(err as Error).message ?? err}`);
+      }
+    }
     this.conversationListSnapshots.clear();
     this.eventBuffer.length = 0;
     if (turnSettlements.length === 0) await Promise.all(disposals);

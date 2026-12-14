@@ -12,6 +12,8 @@
  *   tag                  preflight, then create the annotated tag — never pushed
  *   status               where the released artifacts currently stand
  *   github-release       create the release page a workflow run could not
+ *   sync-main <x.y.z>    commit a patch release's changelog and version onto a
+ *                        branch off main — never pushed
  *
  * Every subcommand takes `--dry-run` and every subcommand is re-runnable: each
  * one inspects the tree, does only what is still missing, and says so when
@@ -25,8 +27,16 @@
  * knows in through `--store-versions`, and its absence changes nothing.
  */
 
-import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import {
+  existsSync,
+  globSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -49,9 +59,17 @@ import {
   releasePrRefusal,
   resolveTargetVersion,
 } from "./plan.mjs";
-import { releaseRunEvidence, writeReleaseFiles } from "./github-release.mjs";
+import {
+  publishDesktopGitHubRelease,
+  releaseRunEvidence,
+  writeReleaseFiles,
+} from "./github-release.mjs";
+import { readDesktopReleasePolicy } from "./desktop-artifacts.mjs";
+import { isHighestStable } from "./highest-version.mjs";
 import { OVERRIDE_FLAG as ALLOW_FAILED_INSTALL_E2E } from "./install-e2e-gate.mjs";
-import { preflightTag } from "./preflight-tag.mjs";
+import { ALLOW_SCHEMA_CHANGE_FLAG } from "./patch-schema-check.mjs";
+import { foreignLineTags, preflightTag } from "./preflight-tag.mjs";
+import { RELEASED_SURFACE_FILE, setWorkspaceVersions, syncMain } from "./sync-main.mjs";
 import { syncPluginVersions } from "./sync-plugin-versions.mjs";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -70,6 +88,12 @@ function capture(command, args, { quiet = false } = {}) {
 /** Run a command for its effect, streaming its output. */
 function run(command, args) {
   execFileSync(command, args, { cwd: repoRoot, stdio: "inherit" });
+}
+
+/** Run git for its result, failure included, as the release checks expect. */
+function runGit(root, args) {
+  const result = spawnSync("git", args, { cwd: root, encoding: "utf8" });
+  return { code: result.status ?? 1, stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
 }
 
 /** Run a command whose failure is information rather than an error. */
@@ -98,9 +122,16 @@ function cliPackageName(root) {
  * it would make the plan report fewer pending changes than `changeset version`
  * is about to apply.
  */
-function readPendingChangesets(root) {
+export function readPendingChangesets(root) {
   const dir = join(root, ".changeset");
   if (!existsSync(dir)) return [];
+  const manifest = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
+  const workspaceNames = new Set(
+    globSync(
+      manifest.workspaces.map((pattern) => `${pattern}/package.json`),
+      { cwd: root },
+    ).map((path) => JSON.parse(readFileSync(join(root, path), "utf8")).name),
+  );
   return readdirSync(dir)
     .filter((name) => name.endsWith(".md") && name !== "README.md")
     .map((name) => {
@@ -111,6 +142,12 @@ function readPendingChangesets(root) {
       if (entry.bumps.length === 0) {
         throw new Error(`.changeset/${name} declares no patch/minor/major bump`);
       }
+      const unknown = entry.packages.filter((name) => !workspaceNames.has(name));
+      if (unknown.length > 0) {
+        throw new Error(
+          `.changeset/${name} names unknown workspace package(s): ${unknown.join(", ")}`,
+        );
+      }
       return entry;
     });
 }
@@ -120,7 +157,7 @@ function readPendingChangesets(root) {
  * is the one network call here: only `plan`, which reports on the tag step,
  * needs to know whether origin already carries the tag.
  */
-function readRepoState(root, requestedVersion, { probeRemote = false } = {}) {
+export function readRepoState(root, requestedVersion, { probeRemote = false, base } = {}) {
   const productVersion = readProductVersion(root);
   const pendingChangesets = readPendingChangesets(root);
   const target = resolveTargetVersion({ productVersion, pendingChangesets, requestedVersion });
@@ -131,12 +168,19 @@ function readRepoState(root, requestedVersion, { probeRemote = false } = {}) {
     pendingChangesets,
     nativeVersions: planNativeVersionWrites(root, target),
     branch: tryCapture("git", ["rev-parse", "--abbrev-ref", "HEAD"]) ?? "(detached)",
+    base,
     treeClean: (tryCapture("git", ["status", "--porcelain"]) ?? "dirty") === "",
     localTagExists: tryCapture("git", ["rev-parse", "--verify", `refs/tags/${tag}`]) !== null,
     remoteTagExists:
       probeRemote &&
       Boolean(tryCapture("git", ["ls-remote", "--tags", "--refs", "origin", `refs/tags/${tag}`])),
     changelogSection: readChangelogSection(root, target),
+    foreignLineTags: foreignLineTags(
+      root,
+      runGit,
+      tag,
+      (tryCapture("git", ["tag", "--list", "v*"]) ?? "").split(/\r?\n/u).filter(Boolean),
+    ),
   };
 }
 
@@ -150,11 +194,11 @@ function repoOwner() {
 
 // ── plan ────────────────────────────────────────────────────────────────
 
-function commandPlan({ requestedVersion }) {
+function commandPlan({ requestedVersion, base }) {
   // A report, never a gate: it exits 0 even when it lists blockers, because
   // the blockers are the answer. `version` and `tag` are the commands that
   // refuse.
-  const state = readRepoState(repoRoot, requestedVersion, { probeRemote: true });
+  const state = readRepoState(repoRoot, requestedVersion, { probeRemote: true, base });
   console.log(formatPlan(buildReleasePlan(state)));
   return 0;
 }
@@ -202,37 +246,71 @@ function commandVersion({ requestedVersion, dryRun }) {
   }
 
   if (state.pendingChangesets.length > 0) run("npx", ["changeset", "version"]);
-  // Re-synchronized even when the manifests already carry the target: a plugin
-  // manifest or lockfile that drifted is exactly what this command exists to
-  // repair, and both steps are idempotent.
-  syncPluginVersions(repoRoot);
-  if (!settled) run("npm", ["install", "--package-lock-only"]);
-  const written = writeNativeVersions(repoRoot, requestedVersion);
-  for (const path of written) console.log(`  wrote ${requestedVersion} into ${path}`);
-  // The installer served from main installs this release once it is tagged,
-  // so its CLI surface becomes the one the installer's calls are held to.
-  run(process.execPath, [
-    join(repoRoot, "scripts", "release", "cli-surface.mjs"),
-    "--write",
-    join(repoRoot, "scripts", "release", "released-cli-surface.json"),
-  ]);
-  checkProductVersion(repoRoot, `v${requestedVersion}`);
-  console.log(`Product version ${requestedVersion} is consistent across the repository.`);
+  writeVersionFields(requestedVersion, { settled });
   if (settled) return 0;
   console.log("Next: commit the release, open the PR with `npm run release -- pr`.");
   return 0;
 }
 
+/**
+ * Write `version` into everything that carries it once the workspace manifests
+ * do: the plugin, extension and contract manifests, the lockfile, the native
+ * project files, the recorded CLI surface and migrations, and the lockstep
+ * guard. The surface and migrations are this tree's own unless `surface` names
+ * another release's, whose migrations its caller has already recorded.
+ */
+function writeVersionFields(version, { settled = false, surface = null } = {}) {
+  // Re-synchronized even when the manifests already carry the target: a plugin
+  // manifest or lockfile that drifted is exactly what this command exists to
+  // repair, and both steps are idempotent.
+  syncPluginVersions(repoRoot);
+  if (!settled) run("npm", ["install", "--package-lock-only"]);
+  const written = writeNativeVersions(repoRoot, version);
+  for (const path of written) console.log(`  wrote ${version} into ${path}`);
+  // The installer served from main installs this release once it is tagged,
+  // so its CLI surface becomes the one the installer's calls are held to.
+  if (surface === null) {
+    run(process.execPath, [
+      join(repoRoot, "scripts", "release", "cli-surface.mjs"),
+      "--write",
+      join(repoRoot, RELEASED_SURFACE_FILE),
+    ]);
+  } else {
+    writeFileSync(join(repoRoot, RELEASED_SURFACE_FILE), surface);
+  }
+  // The migrations this release applies, in its order, so main's convergence
+  // test replays the path a database it migrated takes. A patch carried onto
+  // main by sync-main brings its own entry instead.
+  if (surface === null) {
+    run(process.execPath, [
+      join(repoRoot, "scripts", "release", "released-migrations.mjs"),
+      "record",
+      version,
+    ]);
+    run(process.execPath, [
+      join(repoRoot, "scripts", "release", "released-http.mjs"),
+      "record",
+      version,
+    ]);
+  }
+  checkProductVersion(repoRoot, `v${version}`);
+  console.log(`Product version ${version} is consistent across the repository.`);
+}
+
 // ── pr ──────────────────────────────────────────────────────────────────
 
-function commandPr({ dryRun }) {
+/**
+ * `base` is the branch the release commit lands on: `main`, or the release
+ * branch a patch release is cut from (`--base release/0.8`).
+ */
+function commandPr({ dryRun, base = "main" }) {
   // The PR describes the version the branch actually carries; there is no
   // target to resolve, because `version` has already run by this point.
   const version = readProductVersion(repoRoot);
   const branch = tryCapture("git", ["rev-parse", "--abbrev-ref", "HEAD"]) ?? "(detached)";
-  const refusal = releasePrRefusal(branch);
+  const refusal = releasePrRefusal(branch, base);
   if (refusal) throw new Error(refusal);
-  const body = formatReleasePrBody(version, readChangelogSection(repoRoot, version));
+  const body = formatReleasePrBody(version, readChangelogSection(repoRoot, version), base);
   const title = `Release v${version}`;
   const existing = tryCapture("gh", [
     "pr",
@@ -248,7 +326,7 @@ function commandPr({ dryRun }) {
     console.log(
       existing
         ? `Would push ${branch} and refresh ${existingUrl}`
-        : `Would push ${branch} and open "${title}" (${branch} → main)`,
+        : `Would push ${branch} and open "${title}" (${branch} → ${base})`,
     );
     console.log("");
     console.log(body);
@@ -280,7 +358,7 @@ function commandPr({ dryRun }) {
       ]);
       console.log(`Refreshed ${existingUrl}`);
     } else {
-      run("gh", ["pr", "create", "--base", "main", "--title", title, "--body-file", bodyFile]);
+      run("gh", ["pr", "create", "--base", base, "--title", title, "--body-file", bodyFile]);
     }
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -295,7 +373,7 @@ function commandPr({ dryRun }) {
  * to the operator: the push is what arms every downstream publication, so it
  * stays one deliberate, separately typed command.
  */
-function commandTag({ requestedVersion, dryRun, sign, allowFailedInstallE2e }) {
+function commandTag({ requestedVersion, dryRun, sign, allowFailedInstallE2e, allowSchemaChange }) {
   const version = requestedVersion ?? readProductVersion(repoRoot);
   assertStrictSemver(version);
   const tag = `v${version}`;
@@ -316,11 +394,14 @@ function commandTag({ requestedVersion, dryRun, sign, allowFailedInstallE2e }) {
   }
 
   if (dryRun) {
-    console.log(formatTagDryRun({ tag, version, sign, allowFailedInstallE2e }));
+    console.log(formatTagDryRun({ tag, version, sign, allowFailedInstallE2e, allowSchemaChange }));
     return 0;
   }
 
-  const { sha, notes } = preflightTag(repoRoot, tag, { allowFailedInstallE2e });
+  const { sha, notes } = preflightTag(repoRoot, tag, {
+    allowFailedInstallE2e,
+    allowSchemaChange,
+  });
   for (const line of notes) console.log(line);
   run("git", ["tag", sign ? "-s" : "-a", tag, "-m", `Omnesis ${version}`, sha]);
   console.log(`Created ${sign ? "signed " : ""}annotated tag ${tag} at ${sha}.`);
@@ -417,6 +498,69 @@ function commandStatus({ registry, storeVersions }) {
  * It uses that run's own artifacts and the same notes code as the workflow,
  * and the operator's `gh` login instead of the run's token.
  */
+export function assertDesktopRecoveryRun(run, runId, sha) {
+  if (
+    run.html_url !== `https://github.com/omnesis-dev/Omnesis/actions/runs/${runId}` ||
+    run.path !== ".github/workflows/release.yml" ||
+    !["push", "workflow_dispatch"].includes(run.event) ||
+    (run.event === "push" ? run.head_sha !== sha : run.head_branch !== "main")
+  )
+    throw new Error("Desktop recovery requires the canonical stable-tag release workflow run.");
+}
+
+/** Refetch enabled recovery evidence from GitHub.com, never from inherited GH_HOST/default-repo metadata. */
+export function readDesktopRecoveryRun(runId, sha, read = capture) {
+  if (!/^\d+$/u.test(runId) || !/^[a-f0-9]{40}$/u.test(sha))
+    throw new Error("Invalid desktop recovery run binding.");
+  const run = JSON.parse(
+    read(
+      "gh",
+      [
+        "run",
+        "view",
+        runId,
+        "--repo",
+        "github.com/omnesis-dev/Omnesis",
+        "--json",
+        "workflowName,headBranch,event,jobs,url",
+      ],
+      { quiet: true },
+    ),
+  );
+  if (
+    run.url !== `https://github.com/omnesis-dev/Omnesis/actions/runs/${runId}` ||
+    run.workflowName !== "release"
+  )
+    throw new Error("Desktop recovery cannot consume another repository's artifacts.");
+  const metadata = JSON.parse(
+    read(
+      "gh",
+      ["api", "--hostname", "github.com", `repos/omnesis-dev/Omnesis/actions/runs/${runId}`],
+      { quiet: true },
+    ),
+  );
+  assertDesktopRecoveryRun(metadata, runId, sha);
+  const evidence = releaseRunEvidence(run.jobs, true);
+  if (evidence.refusal) throw new Error(evidence.refusal);
+  return { run, evidence };
+}
+
+export function desktopRecoveryArchitectures(jobs, policy, { version, sha }) {
+  const desktopJobs = jobs.filter((job) => /^desktop \((?:arm64|x64)\)$/u.test(job.name));
+  if (desktopJobs.length && !policy)
+    throw new Error("This release run is missing its desktop publication policy.");
+  if (policy && (policy.version !== version || policy.sha !== sha))
+    throw new Error("This run's desktop policy belongs to another release.");
+  if (policy?.enabled) {
+    const evidence = releaseRunEvidence(jobs, true);
+    if (evidence.refusal) throw new Error(evidence.refusal);
+    return ["arm64", "x64"];
+  }
+  if (desktopJobs.some((job) => job.conclusion !== "skipped"))
+    throw new Error("Desktop run evidence conflicts with its disabled policy.");
+  return [];
+}
+
 function commandGithubRelease({ requestedVersion, runId, dryRun }) {
   const version = requestedVersion ?? readProductVersion(repoRoot);
   assertStrictSemver(version);
@@ -424,19 +568,23 @@ function commandGithubRelease({ requestedVersion, runId, dryRun }) {
   if (!runId || !/^\d+$/u.test(runId)) {
     throw new Error("Usage: release github-release [x.y.z] --run <release workflow run id>");
   }
-  const existing = tryCapture("gh", ["release", "view", tag, "--json", "url", "--jq", ".url"]);
-  if (existing) {
-    console.log(`${tag} already has its release page: ${existing}`);
-    return 0;
-  }
 
   const remote = (ref) =>
     tryCapture("git", ["ls-remote", "--tags", "origin", ref])?.split(/\s+/u)[0] || null;
   const sha = remote(`refs/tags/${tag}^{}`) ?? remote(`refs/tags/${tag}`);
   if (!sha) throw new Error(`${tag} does not exist on origin.`);
+  // GitHub marks a new release Latest unless told otherwise; only the highest
+  // stable version takes it.
+  const latest = isHighestStable(
+    version,
+    capture("git", ["ls-remote", "--tags", "--refs", "origin", "refs/tags/v*"], { quiet: true })
+      .split("\n")
+      .map((line) => line.match(/\trefs\/tags\/(\S+)$/u)?.[1])
+      .filter(Boolean),
+  );
 
-  const workflowRun = JSON.parse(
-    capture("gh", ["run", "view", runId, "--json", "workflowName,headBranch,event,jobs"]),
+  let workflowRun = JSON.parse(
+    capture("gh", ["run", "view", runId, "--json", "workflowName,headBranch,event,jobs,url"]),
   );
   if (workflowRun.workflowName !== "release") {
     throw new Error(`Run ${runId} is a ${workflowRun.workflowName} run, not a release run.`);
@@ -446,14 +594,60 @@ function commandGithubRelease({ requestedVersion, runId, dryRun }) {
   if (workflowRun.event === "push" && workflowRun.headBranch !== tag) {
     throw new Error(`Run ${runId} was started by ${workflowRun.headBranch}, not ${tag}.`);
   }
-  const evidence = releaseRunEvidence(workflowRun.jobs);
+  let evidence = releaseRunEvidence(workflowRun.jobs);
   if (evidence.refusal) throw new Error(`Run ${runId} cannot be finished: ${evidence.refusal}.`);
+  const desktopJobs = workflowRun.jobs.filter((job) =>
+    /^desktop \((?:arm64|x64)\)$/u.test(job.name),
+  );
+  // Legacy/headless completion preserves its existing non-mutating already-published shortcut.
+  if (desktopJobs.length === 0) {
+    const existing = tryCapture("gh", ["release", "view", tag, "--json", "url", "--jq", ".url"]);
+    if (existing) {
+      console.log(`${tag} already has its release page: ${existing}`);
+      return 0;
+    }
+  }
 
   const dir = mkdtempSync(join(tmpdir(), "omnesis-github-release-"));
   try {
-    capture("gh", ["run", "download", runId, "--name", "release-artifacts", "--dir", dir], {
-      quiet: true,
-    });
+    const repositoryFlags =
+      workflowRun.url === `https://github.com/omnesis-dev/Omnesis/actions/runs/${runId}`
+        ? ["--repo", "github.com/omnesis-dev/Omnesis"]
+        : [];
+    capture(
+      "gh",
+      ["run", "download", runId, ...repositoryFlags, "--name", "release-artifacts", "--dir", dir],
+      {
+        quiet: true,
+      },
+    );
+    const policy = readDesktopReleasePolicy(dir);
+    if (policy?.enabled) {
+      // Initial artifacts already use the canonical repo when their claimed URL is canonical;
+      // reject a different context and replace every job/arming fact with canonical evidence.
+      if (workflowRun.url !== `https://github.com/omnesis-dev/Omnesis/actions/runs/${runId}`)
+        throw new Error("Desktop recovery cannot consume another repository's artifacts.");
+      const canonical = readDesktopRecoveryRun(runId, sha);
+      workflowRun = canonical.run;
+      evidence = canonical.evidence;
+    }
+    const architectures = desktopRecoveryArchitectures(workflowRun.jobs, policy, { version, sha });
+    for (const arch of architectures)
+      capture(
+        "gh",
+        [
+          "run",
+          "download",
+          runId,
+          "--repo",
+          "github.com/omnesis-dev/Omnesis",
+          "--name",
+          `desktop-release-${arch}`,
+          "--dir",
+          join(dir, "desktop", arch),
+        ],
+        { quiet: true },
+      );
     const tarballs = existsSync(join(dir, "tarballs")) ? readdirSync(join(dir, "tarballs")) : [];
     if (tarballs.length === 0 || tarballs.some((name) => !name.endsWith(`-${version}.tgz`))) {
       throw new Error(`Run ${runId}'s release artifacts were not built for ${version}.`);
@@ -464,6 +658,7 @@ function commandGithubRelease({ requestedVersion, runId, dryRun }) {
       dir,
       extractChangelogSection(changelog, version),
       evidence.packagesPublished,
+      { version, sha },
     );
     const args = [
       "release",
@@ -476,20 +671,56 @@ function commandGithubRelease({ requestedVersion, runId, dryRun }) {
       `Omnesis ${version}`,
       "--notes-file",
       join(dir, "NOTES.md"),
+      `--latest=${latest}`,
       join(dir, "artifacts/install.sh"),
       join(dir, "SHA256SUMS.txt"),
     ];
     if (dryRun) {
       console.log(notes);
-      console.log(`Would create the ${tag} release at ${sha} from run ${runId}.`);
+      console.log(
+        `Would create the ${tag} release at ${sha} from run ${runId}` +
+          (latest ? ", marked Latest." : ", not marked Latest: a higher release exists."),
+      );
       console.log("Dry run — nothing created.");
       return 0;
     }
-    run("gh", args);
+    if (policy?.enabled) publishDesktopGitHubRelease({ directory: dir, version, sha });
+    else {
+      const existing = tryCapture("gh", ["release", "view", tag, "--json", "url", "--jq", ".url"]);
+      if (!existing) run("gh", args);
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
   console.log(`Created the ${tag} release page.`);
+  return 0;
+}
+
+// ── sync-main ───────────────────────────────────────────────────────────
+
+/**
+ * Carry a patch release cut on another branch onto `main` (sync-main.mjs):
+ * commit, on a new branch off origin/main, the release's changelog sections
+ * and migration order, its version while main is below it, and the deletion
+ * of the changesets it consumed. It reads the release from its tag and never
+ * pushes; the pull
+ * request is opened by the operator with the command it prints.
+ */
+function commandSyncMain({ requestedVersion, dryRun, prepRef }) {
+  if (!requestedVersion)
+    throw new Error("Usage: release sync-main <x.y.z> [--prep-ref <ref>] [--dry-run]");
+  assertStrictSemver(requestedVersion);
+  syncMain(repoRoot, requestedVersion, {
+    git: runGit,
+    dryRun,
+    prepRef,
+    applyVersion: (root, from, version, surface) => {
+      setWorkspaceVersions(root, from, version);
+      // Only workspace lock records change: a metadata carry-forward must
+      // not resolve dependencies again or consume main's pending changesets.
+      writeVersionFields(version, { surface, settled: true });
+    },
+  });
   return 0;
 }
 
@@ -502,29 +733,45 @@ const SUBCOMMANDS = {
   tag: commandTag,
   status: commandStatus,
   "github-release": commandGithubRelease,
+  "sync-main": commandSyncMain,
+};
+
+const VALUE_FLAGS = {
+  "--registry": "registry",
+  "--store-versions": "storeVersions",
+  "--run": "runId",
+  "--base": "base",
+  "--prep-ref": "prepRef",
 };
 
 export function parseArgs(argv) {
   const [subcommand, ...rest] = argv;
-  const options = { dryRun: false, sign: false, allowFailedInstallE2e: false };
+  const options = {
+    dryRun: false,
+    sign: false,
+    allowFailedInstallE2e: false,
+    allowSchemaChange: false,
+  };
   const positional = [];
   for (let index = 0; index < rest.length; index++) {
     const arg = rest[index];
     if (arg === "--dry-run") options.dryRun = true;
     else if (arg === "--sign") options.sign = true;
     else if (arg === ALLOW_FAILED_INSTALL_E2E) options.allowFailedInstallE2e = true;
-    else if (arg === "--registry" || arg === "--store-versions" || arg === "--run") {
+    else if (arg === ALLOW_SCHEMA_CHANGE_FLAG) options.allowSchemaChange = true;
+    else if (VALUE_FLAGS[arg]) {
       const value = rest[++index];
       if (value === undefined || value.startsWith("--")) {
         throw new Error(`${arg} needs a value`);
       }
-      options[
-        { "--registry": "registry", "--store-versions": "storeVersions", "--run": "runId" }[arg]
-      ] = value;
+      options[VALUE_FLAGS[arg]] = value;
     } else if (arg.startsWith("-")) throw new Error(`Unknown flag: ${arg}`);
     else positional.push(arg);
   }
   if (positional.length > 1) throw new Error(`Unexpected argument: ${positional[1]}`);
+  if (options.prepRef !== undefined && subcommand !== "sync-main") {
+    throw new Error("--prep-ref is only valid for sync-main");
+  }
   options.requestedVersion = positional[0];
   return { subcommand, options };
 }
@@ -540,10 +787,20 @@ function usage() {
     "  status              current tag, npm dist-tags, image tags, store versions",
     "  github-release [x.y.z] --run <id>",
     "                      create the release page a release run could not",
+    "  sync-main <x.y.z>   commit a patch release's changelog, version and consumed",
+    "                      changesets onto a new branch off origin/main (never pushed)",
+    "",
+    "A release may be cut on any branch: a patch release is cut on a branch started",
+    "at an earlier release tag (git switch -c release/0.8 v0.8.1), with --base",
+    "release/0.8 for its pull request.",
     "",
     "  --dry-run           print what would happen; change nothing",
+    "  --base <branch>     (plan, pr) the branch the release commit lands on (default main)",
+    "  --prep-ref <ref>    (sync-main) preparation history whose tree equals the release tag",
     "  --sign              (tag) sign the tag with your configured release key",
     `  ${ALLOW_FAILED_INSTALL_E2E}  (tag) release although the install/update lanes are red`,
+    `  ${ALLOW_SCHEMA_CHANGE_FLAG}     (tag) release a commit main lacks although it changes the`,
+    "                      gateway's schema version since its base release",
     "  --registry <url>    (status) query this registry instead of the default",
     "  --store-versions    (status) JSON object of store versions from a wrapper",
     "  --run <id>          (github-release) the release workflow run to finish",

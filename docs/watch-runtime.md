@@ -31,6 +31,11 @@ Two scheduler tasks, both on the main runner, both writing `watch.db`:
 - **`watchV2.evaluate.tick`** runs each active watch over its own cursor into
   that journal.
 
+The first document or newly committed analytics page wakes an idle drain.
+Further arrivals share its active cadence. A drain that commits new journal
+events wakes evaluation immediately. The periodic timers still handle recovery,
+deferred enrichment and time-based rules without incoming traffic.
+
 They hold separate connections, and they take turns through a shared lease
 rather than meeting in SQLite's busy handler: `better-sqlite3` is synchronous,
 so the loser of a write race would block the event loop rather than yield.
@@ -112,7 +117,9 @@ What "what it reads" covers is exactly what the fingerprint covers, projected
 onto this watch: a source's declared profile and whether it is semantically
 indexed, an analytics table's schema, the people it names. Not a source's
 provider, which is read from the corpus and appears on that source's first
-sync.
+sync. Not a profile's filter declarations either (`filter` on a metadata field,
+the profile's `personFilter`): no node of a watch reads them, so a source that
+starts declaring one moves neither the fingerprint nor any watch's record.
 
 **Drift arrives with the data, not with the deploy.** The ontology is built from
 what the install has actually seen, so a release that adds a table changes
@@ -120,11 +127,15 @@ nothing until the first row of it lands — which can be hours or days later. A
 fingerprint check run as part of a deploy will pass, and the pause, if there is
 one, comes afterwards with no deploy near it.
 
-`omnesis watch restamp` remains the operator-driven form of the same thing, and
-is what to reach for after a move that pauses watches: it re-validates every
-watch, re-stamps and resumes the ones that still hold, and leaves the rest
-paused and unchanged with their diagnostics — so a watch is never stamped as
-"checked against this world" unless it was.
+`omnesis watch restamp` (`POST /admin/watch/restamp`) remains the bulk operator-driven
+form of the same thing, and `POST /admin/watch/watches/:id/restamp` does the same for a
+single watch — backing the per-watch **Accept & resume** / **Re-stamp** action in the
+portal's Watches detail banner (which also shows which source profile, metadata field,
+analytics table or person entry moved on that watch's surface) and the **Re-stamp all**
+summary banner on the Watches list. Both routes re-validate first, re-stamp and resume
+what still holds, and leave anything that no longer validates paused and unchanged with
+its diagnostics — so a watch is never stamped as "checked against this world" unless it
+was.
 
 A watch added today starts at the **journal head**. "Tell me when someone emails
 about X" is a claim about what happens next, and a watch that woke on four years
@@ -852,9 +863,9 @@ All under `gateway.watch` in `config.json`, all optional.
 | `idleIntervalMs`            | 15000   | And when nothing is arriving                                       |
 | `batchSize`                 | 500     | Journal events written per drain                                   |
 | `queueCapacity`             | 50000   | Captured document events that may wait in memory                   |
-| `evaluateIntervalMs`        | 5000    | How often the watches are evaluated                                |
+| `evaluateIntervalMs`        | 1000    | How often the watches are evaluated                                |
 | `idleEvaluateIntervalMs`    | 30000   | And when there is nothing to read — also how late a timer can fire |
-| `eventsPerWatch`            | 200     | Journal events handed to one watch per evaluation                  |
+| `eventsPerWatch`            | 1000    | Journal events handed to one watch per evaluation                  |
 | `traceRetained`             | 2000    | Trace records kept per watch — how much of a week stays reviewable |
 | `judge.dailyCap`            | 200     | Judge calls per UTC day across every watch; 0 or at least 2        |
 | `judge.perWatchDailyCap`    | 50      | And for any one watch; 0 or at least 2                             |

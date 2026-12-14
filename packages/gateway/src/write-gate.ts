@@ -1,6 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 Adrien Conrath
 
+import { markWatchApprovalNotificationReady } from "./push/watch-approval-delivery.js";
+import {
+  membershipInventoryContext,
+  pruneMembershipInventories,
+  type InventoryScope,
+} from "./data/repositories/MembershipInventoryRepository.js";
+import type {
+  MembershipInventoryContext,
+  AccountDescriptor,
+  SourceSyncMeta,
+  SyncCursor,
+} from "@omnesis/source-sdk";
+import type { AbsenceImportWindow } from "./absence/import-window.js";
 import {
   reconcileStorageRetentionBindings,
   bindStorageRetentionPolicy,
@@ -26,6 +39,7 @@ import {
   type FailStorageTrimJob,
 } from "./storage/trim-job-store.js";
 import { initializeLabFlags, setLabFlag, type LabFeatureId, type LabFlags } from "./lab/store.js";
+import { reconcileSourceFilterIndexing } from "./access/filter-indexing.js";
 
 import {
   reserveNoteHandoff,
@@ -107,6 +121,7 @@ import type {
   AccountId,
   MultiDeviceMode,
   TokenId,
+  FilterListOutcome,
 } from "@omnesis/types";
 import {
   preparePendingSourcePage,
@@ -215,6 +230,7 @@ import type {
   McpToolInvocationAuditInput,
 } from "./access/types.js";
 
+import { completeFilterIndexQueue, type FilterCopyQueueEntry } from "./indexer/filter-copy.js";
 import {
   upsertDocuments,
   upsertWithCursor,
@@ -449,7 +465,60 @@ import {
   finalizeSubscriptionFiringAnswerEgress,
   expireSubscriptions,
   reconcileSubscriptionsPolicy,
+  retireConnectionSubscriptions,
+  finalizeConnectionFiringAnswerEgress,
 } from "./subscriptions/store-mutations.js";
+import {
+  claimFiringFollowUps,
+  recordFiringOwnerTold,
+  type FiringFollowUp,
+  type FiringFollowUpReason,
+} from "./subscriptions/store-firing-delivery.js";
+import {
+  removeConnectionHook,
+  setConnectionHook,
+  type SetConnectionHookResult,
+} from "./mcp/events/connection-hook.js";
+import {
+  confirmWatchHook,
+  proposeWatchHook,
+  removeWatchHook,
+  setWatchHook,
+  type ProposeWatchHookResult,
+  type SetWatchHookResult,
+  type WatchHook,
+} from "./mcp/events/watch-hook.js";
+import {
+  decideWatchInstructionsChange,
+  removeWatchInstructions,
+  requestWatchInstructionsChange,
+  saveWatchInstructions,
+  type DecideWatchInstructionsChangeResult,
+  type RequestWatchInstructionsChangeResult,
+} from "./subscriptions/watch-instructions.js";
+import { removeWatchCompileEstimate, recordWatchLifecycle } from "./mcp/events/lifecycle.js";
+import {
+  claimWebhookDeliveries,
+  pruneMcpEvents,
+  settleWebhookDelivery,
+  subscribeWebhook,
+  unsubscribeWebhook,
+  type ClaimedWebhookDelivery,
+  type SuspendedWebhook,
+  type WebhookAttemptOutcome,
+  type WebhookDeliveryTiming,
+  type WebhookSubscribeInput,
+  type WebhookSubscribeResult,
+} from "./mcp/events/store.js";
+import {
+  closeAllEventStreams,
+  closeEventStream,
+  issueEventTicket,
+  openEventStream,
+  recordStreamDeliveries,
+  revokeEventTickets,
+  type IssuedEventTicket,
+} from "./mcp/events/stream-store.js";
 import type {
   AuthorizeSubscriptionDeliveryCommitMutation,
   AuthorizeSubscriptionDeliveryCommitMutationResult,
@@ -477,7 +546,12 @@ import type {
   RevokeSubscriptionMutationResult,
   ReviseSubscriptionMutation,
   ReviseSubscriptionMutationResult,
+  SetSubscriptionStatusMutation,
   SetSubscriptionStatusMutationResult,
+  RetireConnectionSubscriptionsMutation,
+  RetireConnectionSubscriptionsMutationResult,
+  FinalizeConnectionFiringAnswerEgressMutation,
+  FinalizeConnectionFiringAnswerEgressMutationResult,
   SettleSubscriptionDeliveryMutation,
   SettleSubscriptionDeliveryMutationResult,
   SettleSubscriptionEvaluationMutation,
@@ -496,7 +570,8 @@ import {
 } from "./data/repositories/PersonRepository.js";
 import { upsertSqliteTableStats, type SqliteTableStatsRow } from "./sqlite-catalog.js";
 import { refreshPlannerStatistics } from "./data/planner-statistics.js";
-import { reconcileSelfFromConfig } from "./domain/SelfIdentity.js";
+import { electSelf, reconcileSelfFromConfig } from "./domain/SelfIdentity.js";
+import type { ElectedSelf, SelfChoice } from "./domain/SelfIdentity.js";
 import type { SelfIdentitySource } from "./self-identity-sources.js";
 import {
   type AgentIntegrationPairingResult,
@@ -504,6 +579,8 @@ import {
   type PendingPairing,
   type DevicePairingRedemption,
   type DeviceTokenRotation,
+  type DeviceKeyBinding,
+  type DeviceRevocationInitiator,
   bootstrapSelfFromDevices,
   clearApnsToken,
   clearFcmToken,
@@ -525,6 +602,7 @@ import {
   consumePairing,
   redeemDevicePairing,
   rotateDeviceToken,
+  bindDeviceKey,
   revokePairing,
   redeemAgentIntegrationPairing,
   cleanupExpiredPairings,
@@ -596,8 +674,13 @@ import {
   setRecordingSpeaker,
   setRecordingVoiceProfile,
   deleteRecordingVoiceProfile,
+  setRecordingKnownVoice,
+  deleteRecordingKnownVoices,
+  type RecordingKnownVoice,
   type RecordingSpeakerMapping,
+  type RecordingVoiceMatch,
   type RecordingVoiceProfile,
+  type RecordingVoiceProfileScope,
   addRecordingParticipant,
   removeRecordingParticipant,
   type NewRecordingParticipant,
@@ -742,7 +825,7 @@ import {
   markSourceRemoved,
   markSourceCleanupDone,
   clearSourceRemoved,
-  clearSourceRemovedIfCleanupDone,
+  clearRemovedSourcesHostedBy,
 } from "./data/repositories/SourceRepository.js";
 import type {
   RemoveSourceMemberResult,
@@ -767,6 +850,19 @@ import {
   upsertSourceDocumentProfiles,
   type SourceDocumentProfileEntry,
 } from "./data/repositories/SourceDocumentProfileRepository.js";
+import {
+  deleteFilterLists,
+  stageFilterListPart,
+  sweepFilterListRows,
+  type FilterListKey,
+  type StageFilterListPartArgs,
+} from "./data/repositories/SourceFilterListRepository.js";
+import {
+  advanceFilterValuePasses,
+  applyFilterValueWork,
+  mergeFilterPostings,
+  type FilterValueWork,
+} from "./access/filter-values.js";
 import { buildSafeUrlCanonicalizerRegistry } from "./known-url-pattern-safety.js";
 import { getUrlCanonicalizers, getUrlCanonicalizerSpecs } from "./url-canonicalizers.js";
 import type { UrlCanonicalizerSpec } from "@omnesis/core";
@@ -890,6 +986,8 @@ export interface WriteGate extends KnowledgeWriteGate {
    * nothing until the sweep finds its deadline spent. `expectedWipeEpoch`
    * fences the plan against a wipe that landed after the diff was taken.
    */
+  membershipInventoryContext(args: InventoryScope): Promise<MembershipInventoryContext>;
+  pruneMembershipInventories(): Promise<number>;
   applySnapshotAbsencePlan(
     plan: SnapshotAbsencePlan,
     expectedWipeEpoch?: number,
@@ -917,7 +1015,12 @@ export interface WriteGate extends KnowledgeWriteGate {
    */
   sweepDueAbsences(
     documentIds: string[],
-    opts: { minObservations: number; dueBefore: number; now: number },
+    opts: {
+      minObservations: number;
+      dueBefore: number;
+      now: number;
+      importWindows?: readonly AbsenceImportWindow[];
+    },
   ): Promise<AbsenceSweepBatch>;
   acknowledgeAbsenceCascade(id: number, part: "index" | "cognition"): Promise<void>;
   deleteAllBySource(sourceId: string): Promise<number>;
@@ -952,8 +1055,8 @@ export interface WriteGate extends KnowledgeWriteGate {
   abandonPendingSourcePage(args: Omit<PreparePendingSourcePage, "payload">): Promise<boolean>;
   /** Revoke `expectedEpoch` only when no newer attempt has claimed that row. */
   revokeSyncAttempt(sourceId: string, expectedEpoch: number, cursorRow?: string): Promise<boolean>;
-  /** Send one member's cursor row back to a bootstrap: no cursor, its epoch advanced, the row kept. */
-  resetMemberCursor(sourceId: string, deviceId: string): Promise<void>;
+  /** Reset one member's checkpoint; false also discards the identity seed for a from-scratch wipe. */
+  resetMemberCursor(sourceId: string, deviceId: string, retainCursor?: boolean): Promise<void>;
   /**
    * Send every cursor row of a source back to a bootstrap, deleting nothing.
    * `memberRows` says its members each sync on a row of their own.
@@ -1095,6 +1198,12 @@ export interface WriteGate extends KnowledgeWriteGate {
     configSelf:
       { name?: string; emails?: readonly string[]; phones?: readonly string[] } | undefined,
   ): Promise<string | null>;
+  /**
+   * Make the owner's choice the canonical self at once: an existing person, or
+   * the person known by an address or number (a new self when nobody is).
+   * Resolves to the self's own identity, for `config.self`.
+   */
+  electSelf(choice: SelfChoice): Promise<ElectedSelf>;
   mergePeople(winnerId: string, loserId: string): Promise<void>;
   runMergePass(): Promise<{ merged: number }>;
   /**
@@ -1485,6 +1594,7 @@ export interface WriteGate extends KnowledgeWriteGate {
     id: DeviceId,
     pairingFence?: PairingGenerationFence,
     expectedImpactFingerprint?: string,
+    revokedBy?: DeviceRevocationInitiator,
   ): Promise<boolean>;
   /** Display rename; refused when the name is taken. See renameDevice. */
   renameDevice(id: DeviceId, name: string): Promise<RenameDeviceResult>;
@@ -1601,6 +1711,8 @@ export interface WriteGate extends KnowledgeWriteGate {
   }): Promise<DevicePairingRedemption>;
   revokePairing(pairingCode: string): Promise<boolean>;
   rotateDeviceToken(input: Parameters<typeof rotateDeviceToken>[1]): Promise<DeviceTokenRotation>;
+  /** Put a paired device's proven key on its own row. See bindDeviceKey. */
+  bindDeviceKey(id: DeviceId, devicePublicKey: string): Promise<DeviceKeyBinding>;
   redeemAgentIntegrationPairing(
     input: Parameters<typeof redeemAgentIntegrationPairing>[1],
   ): Promise<AgentIntegrationPairingResult>;
@@ -1710,6 +1822,8 @@ export interface WriteGate extends KnowledgeWriteGate {
     id: SourceId,
     patch: {
       config?: Record<string, unknown>;
+      memberConfigOverride?: Record<string, unknown>;
+      expectedRevision?: string;
       enabled?: boolean;
       deviceId?: DeviceId;
       expectDeviceId?: DeviceId;
@@ -1746,6 +1860,7 @@ export interface WriteGate extends KnowledgeWriteGate {
     configOverride: Record<string, unknown>,
     memberScopedParams: readonly string[],
     pairingFence?: PairingGenerationFence,
+    expectedRevision?: string,
   ): Promise<boolean>;
   /** Detach a device from a source; ownership passes to the oldest remaining member. */
   removeSourceMember(
@@ -1775,15 +1890,32 @@ export interface WriteGate extends KnowledgeWriteGate {
   recordSourceStreamCleanupFailure(job: SourceStreamCleanupJob, message: string): Promise<boolean>;
   completeSourceStreamCleanup(job: SourceStreamCleanupJob): Promise<boolean>;
   /** Capture former members, delete the live row and establish its tombstone atomically. */
-  removeSource(id: SourceId, pairingFence?: PairingGenerationFence): Promise<RemovedSource | null>;
+  removeSource(
+    id: SourceId,
+    pairingFence?: PairingGenerationFence,
+    expectedRevision?: string,
+  ): Promise<RemovedSource | null>;
   /** Record a durable removal tombstone for `id` (see SourceRepository). */
   markSourceRemoved(id: SourceId, opts?: { cleanupPending?: boolean }): Promise<void>;
   /** Record that the post-removal sweep for `id` has finished. */
   markSourceCleanupDone(id: SourceId): Promise<void>;
   /** Clear the removal tombstone for `id` (explicit re-enable). */
   clearSourceRemoved(id: SourceId): Promise<void>;
-  /** Clear only a completed tombstone; a concurrent pending removal wins. */
-  clearSourceRemovedIfCleanupDone(id: SourceId): Promise<boolean>;
+  /**
+   * Lift the completed tombstones of sources `deviceId` hosted when they were
+   * removed, limited to `sourceTypes`; returns the ids cleared.
+   */
+  clearRemovedSourcesHostedBy(
+    deviceId: DeviceId,
+    sourceTypes: readonly string[],
+  ): Promise<SourceId[]>;
+  /**
+   * Forget queued version-only changes the indexer has copied into the
+   * search index, each only while its document keeps the version copied.
+   * One batch of at most a few hundred entries.
+   */
+  completeFilterIndexQueue(entries: readonly FilterCopyQueueEntry[]): Promise<void>;
+
   /**
    * Replace the stored per-source-type document-event profiles with the
    * publishing collector's full declaration. See
@@ -1792,7 +1924,25 @@ export interface WriteGate extends KnowledgeWriteGate {
   upsertSourceDocumentProfiles(
     entries: readonly SourceDocumentProfileEntry[],
     publishedAt: number,
-  ): Promise<{ stored: number }>;
+  ): Promise<{ stored: number; skipped: number }>;
+  /**
+   * Apply one page of a published filter list, in bounded sub-batches. See
+   * `data/repositories/SourceFilterListRepository.ts`.
+   */
+  stageFilterListPart(args: Omit<StageFilterListPartArgs, "resume">): Promise<FilterListOutcome>;
+  /** Forget the filter lists of a source, or of one of its devices. Returns the lists dropped. */
+  deleteFilterLists(sourceId: string, deviceId?: string): Promise<number>;
+  /** Delete a bounded number of filter-list rows no read can reach, from `cursor` on. */
+  sweepFilterListRows(
+    cursor: FilterListKey | null,
+    limit: number,
+  ): Promise<{ deleted: number; cursor: FilterListKey | null }>;
+  /** Apply the filter rows a reader cut for queued records; see `access/filter-values.ts`. */
+  applyFilterValueWork(work: FilterValueWork[]): Promise<{ applied: number }>;
+  /** Queue the next records of an account whose filter rows must be cut again. */
+  advanceFilterValuePasses(limit: number): Promise<{ queued: number; changed: boolean }>;
+  /** Move the filter postings of a full level into the next. */
+  mergeFilterPostings(level: number): Promise<void>;
 
   // ── briefs (the Brain run queue) ─────────────────────────────
   /** Enqueue one Brain run (or fold into a pending row by dedupe key). */
@@ -2058,14 +2208,9 @@ export interface WriteGate extends KnowledgeWriteGate {
   settleAnswerCompletionDelivery(input: SettleAnswerCompletionDeliveryInput): Promise<boolean>;
   /** Subscription lifecycle and semantic-evaluation writes. */
   createSubscription(input: CreateSubscriptionMutation): Promise<CreateSubscriptionMutationResult>;
-  setSubscriptionStatus(input: {
-    subscriptionId: string;
-    integrationDeviceId: string;
-    expectedRevision: number;
-    status: "active" | "paused";
-    policyRevision: string;
-    updatedAt: number;
-  }): Promise<SetSubscriptionStatusMutationResult>;
+  setSubscriptionStatus(
+    input: SetSubscriptionStatusMutation,
+  ): Promise<SetSubscriptionStatusMutationResult>;
   resolveSubscriptionApproval(
     input: ResolveSubscriptionApprovalMutation,
   ): Promise<ResolveSubscriptionApprovalMutationResult>;
@@ -2103,6 +2248,87 @@ export interface WriteGate extends KnowledgeWriteGate {
     input: FinalizeSubscriptionFiringAnswerEgressMutation,
   ): Promise<FinalizeSubscriptionFiringAnswerEgressMutationResult>;
   expireSubscriptions(now: number): Promise<number>;
+  /** Revoke and terminate what connections that lost their access still hold; bounded. */
+  retireConnectionSubscriptions(
+    input: RetireConnectionSubscriptionsMutation,
+  ): Promise<RetireConnectionSubscriptionsMutationResult>;
+  /** Release a connection's Answer about a firing, revalidated with its egress in one commit. */
+  finalizeConnectionFiringAnswerEgress(
+    input: FinalizeConnectionFiringAnswerEgressMutation,
+  ): Promise<FinalizeConnectionFiringAnswerEgressMutationResult>;
+  /** Register or refresh an MCP Events webhook, enqueueing any replay. */
+  subscribeWebhook(input: WebhookSubscribeInput): Promise<WebhookSubscribeResult>;
+  unsubscribeWebhook(input: { id: string; grantId: string; now: number }): Promise<boolean>;
+  /** Save, move or re-key the hook the owner set on a connection. */
+  setConnectionHook(input: {
+    grantId: string;
+    url: string;
+    secret: string;
+    rotate: boolean;
+    actorTokenId: string | null;
+    now: number;
+  }): Promise<SetConnectionHookResult>;
+  /** Remove the hook the owner set on a connection; whether there was one. */
+  removeConnectionHook(input: {
+    grantId: string;
+    actorTokenId: string | null;
+    now: number;
+  }): Promise<boolean>;
+  /** Save a watch's own hook as the owner sets it: a signed webhook or a Claude task. */
+  setWatchHook(input: Parameters<typeof setWatchHook>[1]): Promise<SetWatchHookResult>;
+  /** Record the Claude task an agent supplied for its watch, waiting for the owner. */
+  proposeWatchHook(input: Parameters<typeof proposeWatchHook>[1]): Promise<ProposeWatchHookResult>;
+  /** The owner confirms the Claude task an agent supplied; null when none waits. */
+  confirmWatchHook(input: Parameters<typeof confirmWatchHook>[1]): Promise<WatchHook | null>;
+  /** Remove a watch's own hook; whether there was one. */
+  removeWatchHook(input: Parameters<typeof removeWatchHook>[1]): Promise<boolean>;
+  /** Keep the instructions a watch was created with; whether it saved them. */
+  saveWatchInstructions(input: Parameters<typeof saveWatchInstructions>[1]): Promise<boolean>;
+  /** Ask the owner to change a watch's instructions; the current version keeps serving. */
+  requestWatchInstructionsChange(
+    input: Parameters<typeof requestWatchInstructionsChange>[1],
+  ): Promise<RequestWatchInstructionsChangeResult>;
+  /** The owner approves the change that waits, or keeps the current instructions. */
+  decideWatchInstructionsChange(
+    input: Parameters<typeof decideWatchInstructionsChange>[1],
+  ): Promise<DecideWatchInstructionsChangeResult>;
+  /** Forget a watch's instructions; whether it had any. */
+  removeWatchInstructions(input: Parameters<typeof removeWatchInstructions>[1]): Promise<boolean>;
+  /** Claim due webhook messages; bounded by `limit`. */
+  claimWebhookDeliveries(input: { now: number; limit: number }): Promise<ClaimedWebhookDelivery[]>;
+  settleWebhookDelivery(input: {
+    deliveryId: string;
+    attempts: number;
+    outcome: WebhookAttemptOutcome;
+    now: number;
+    timing?: WebhookDeliveryTiming;
+  }): Promise<{ suspended: SuspendedWebhook | null }>;
+  /** Bounded retention for the MCP event log and webhook outbox. */
+  pruneMcpEvents(input: { now: number; limit: number }): Promise<number>;
+  /** A delivery ticket for one watch; the bearer is returned once and never stored. */
+  markWatchApprovalNotificationReady(
+    input: Parameters<typeof markWatchApprovalNotificationReady>[1],
+  ): Promise<void>;
+  removeWatchCompileEstimate(input: { watchId: string }): Promise<void>;
+  recordWatchLifecycle(input: Parameters<typeof recordWatchLifecycle>[1]): Promise<void>;
+  issueMcpEventTicket(input: Parameters<typeof issueEventTicket>[1]): Promise<IssuedEventTicket>;
+  revokeMcpEventTickets(input: Parameters<typeof revokeEventTickets>[1]): Promise<number>;
+  /** Record a push stream a client opened, closed, or every stream closed at start. */
+  openMcpEventStream(input: Parameters<typeof openEventStream>[1]): Promise<void>;
+  closeMcpEventStream(input: { id: string; now: number }): Promise<void>;
+  closeAllMcpEventStreams(now: number): Promise<number>;
+  /** Firings a push stream wrote out, each delivered the first time. */
+  recordMcpStreamDeliveries(input: { firingIds: readonly string[]; now: number }): Promise<void>;
+  claimFiringFollowUps(input: {
+    now: number;
+    limit: number;
+    streamClosedMs?: number;
+  }): Promise<FiringFollowUp[]>;
+  recordFiringOwnerTold(input: {
+    firingId: string;
+    reason: FiringFollowUpReason;
+    now: number;
+  }): Promise<void>;
   reconcileSubscriptionsPolicy(policyRevision: string, reconciledAt: number): Promise<number>;
   /**
    * LLM temporal-annotation ops. This is the only mutable temporal store:
@@ -2406,17 +2632,22 @@ export interface WriteGate extends KnowledgeWriteGate {
   markRecordingSessionProjected(id: string, revision: number): Promise<void>;
   /**
    * Record a session's grouped speakers and delete its voice vectors; the
-   * new speakers in `selfSpeakers` are mapped as the owner, recognised by voice.
+   * new speakers in `matches` are mapped as the enrolled voice they were
+   * recognised as: the owner's, or someone else's.
    */
   assignRecordingVoices(
     sessionId: string,
     chunks: Array<{ seq: number; windows: VoiceWindow[] }>,
-    selfSpeakers?: number[],
+    matches?: RecordingVoiceMatch[],
   ): Promise<void>;
-  /** Keep the owner's enrolled voice, replacing any before. */
+  /** Keep the owner's voice enrolled on a device, replacing the one before there. */
   setRecordingVoiceProfile(profile: RecordingVoiceProfile): Promise<void>;
-  /** Delete the owner's enrolled voice; false when there was none. */
-  deleteRecordingVoiceProfile(): Promise<boolean>;
+  /** Delete the owner's enrolled voices in `scope`; false when there was none. */
+  deleteRecordingVoiceProfile(scope: RecordingVoiceProfileScope): Promise<boolean>;
+  /** Keep someone else's enrolled voice, replacing the one with its id. */
+  setRecordingKnownVoice(voice: RecordingKnownVoice): Promise<void>;
+  /** Delete one enrolled voice of someone else, or all without `id`; how many went. */
+  deleteRecordingKnownVoices(id?: string): Promise<number>;
   /** Record conversations closed in a session; how many were recorded or extended. */
   closeRecordingConversations(
     sessionId: string,
@@ -2512,8 +2743,9 @@ export interface WriteGate extends KnowledgeWriteGate {
    */
   nearDupAlgoSweepStep(config: ResolvedNearDupConfig): Promise<{ cleared: number; done: boolean }>;
   /**
-   * Reclaim one chunk of a superseded DF generation. Cheap where
-   * `nearDupAlgoSweepStep` is not, so the periodic task repeats this one.
+   * Reclaim one chunk of a superseded DF generation. Owed after every
+   * rebuild rather than only after a bump, so the periodic task repeats
+   * this one.
    */
   nearDupGenerationSweepStep(
     config: ResolvedNearDupConfig,
@@ -2539,7 +2771,6 @@ import type {
 } from "./brain/storage/types.js";
 import type { StoredHistoryCleanupJob } from "./storage/history-cleanup-types.js";
 import type { KnowledgeCanonicalFence } from "./brain/knowledge/canonical-fence.js";
-import type { AccountDescriptor, SourceSyncMeta, SyncCursor } from "@omnesis/source-sdk";
 import type Database from "better-sqlite3";
 /**
  * Dispatch function signature — takes an op name + positional args and
@@ -2669,6 +2900,8 @@ export function writeGateFromCall(call: WriterCallFn): WriteGate {
       call("db.deleteDocumentForRetention", [providerId, sourceId, externalId]),
     completeDocumentRetention: (providerId, sourceId, externalId) =>
       call("db.completeDocumentRetention", [providerId, sourceId, externalId]),
+    membershipInventoryContext: (args) => call("db.membershipInventoryContext", [args]),
+    pruneMembershipInventories: () => call("db.pruneMembershipInventories", []),
     applySnapshotAbsencePlan: (plan, expectedWipeEpoch, cursorRow) =>
       call("db.applySnapshotAbsencePlan", [plan, expectedWipeEpoch, cursorRow]),
     applyReplicaOmissions: (args) => call("db.applyReplicaOmissions", [args]),
@@ -2696,7 +2929,8 @@ export function writeGateFromCall(call: WriterCallFn): WriteGate {
     abandonPendingSourcePage: (args) => call("db.abandonPendingSourcePage", [args]),
     revokeSyncAttempt: (sourceId, expectedEpoch, cursorRow) =>
       call("db.revokeSyncAttempt", [sourceId, expectedEpoch, cursorRow]),
-    resetMemberCursor: (sourceId, deviceId) => call("db.resetMemberCursor", [sourceId, deviceId]),
+    resetMemberCursor: (sourceId, deviceId, retainCursor) =>
+      call("db.resetMemberCursor", [sourceId, deviceId, retainCursor]),
     resetSourceCursors: (sourceId, memberRows) =>
       call("db.resetSourceCursors", [sourceId, memberRows]),
 
@@ -2747,6 +2981,7 @@ export function writeGateFromCall(call: WriterCallFn): WriteGate {
     upsertSeedFromContacts: (plan) => call("people.upsertSeedFromContacts", [plan]),
     detectSelfFromSourceIds: (hooks) => call("people.detectSelfFromSourceIds", [hooks]),
     bootstrapSelfFromConfig: (configSelf) => call("people.bootstrapSelfFromConfig", [configSelf]),
+    electSelf: (choice) => call("people.electSelf", [choice]),
     mergePeople: (winnerId, loserId) => call("people.mergePeople", [winnerId, loserId]),
     runMergePass: () => call("people.runMergePass", []),
     collapseTransitiveChains: () => call("people.collapseTransitiveChains", []),
@@ -2842,8 +3077,8 @@ export function writeGateFromCall(call: WriterCallFn): WriteGate {
     createDevice: (opts) => call("devices.createDevice", [opts]),
     createOrAdoptDevice: (input) => call("devices.createOrAdoptDevice", [input]),
     deleteDevice: (id, options) => call("devices.deleteDevice", [id, options]),
-    revokeDevice: (id, pairingFence, expectedImpactFingerprint) =>
-      call("devices.revokeDevice", [id, pairingFence, expectedImpactFingerprint]),
+    revokeDevice: (id, pairingFence, expectedImpactFingerprint, revokedBy) =>
+      call("devices.revokeDevice", [id, pairingFence, expectedImpactFingerprint, revokedBy]),
     renameDevice: (id, name) => call("devices.renameDevice", [id, name]),
     replaceDeviceForRepair: (oldId, opts) => call("devices.replaceDeviceForRepair", [oldId, opts]),
     updateDeviceCapabilities: (id, caps, protocolVersion) =>
@@ -2880,6 +3115,7 @@ export function writeGateFromCall(call: WriterCallFn): WriteGate {
       call("devices.consumePairing", [pairingCode, expectedKind]),
     redeemDevicePairing: (input) => call("devices.redeemDevicePairing", [input]),
     rotateDeviceToken: (input) => call("devices.rotateDeviceToken", [input]),
+    bindDeviceKey: (id, devicePublicKey) => call("devices.bindDeviceKey", [id, devicePublicKey]),
     revokePairing: (pairingCode) => call("devices.revokePairing", [pairingCode]),
     redeemAgentIntegrationPairing: (input) =>
       call("devices.redeemAgentIntegrationPairing", [input]),
@@ -2950,6 +3186,7 @@ export function writeGateFromCall(call: WriterCallFn): WriteGate {
       configOverride,
       memberScopedParams,
       pairingFence,
+      expectedRevision,
     ) =>
       call("sources.updateMemberConfig", [
         id,
@@ -2957,6 +3194,7 @@ export function writeGateFromCall(call: WriterCallFn): WriteGate {
         configOverride,
         memberScopedParams,
         pairingFence,
+        expectedRevision,
       ]),
     removeSourceMember: (id, deviceId, pairingFence) =>
       call("sources.removeMember", [id, deviceId, pairingFence]),
@@ -2989,13 +3227,25 @@ export function writeGateFromCall(call: WriterCallFn): WriteGate {
     recordSourceStreamCleanupFailure: (job, message) =>
       call("sources.failStreamCleanup", [job, message]),
     completeSourceStreamCleanup: (job) => call("sources.completeStreamCleanup", [job]),
-    removeSource: (id, pairingFence) => call("sources.removeSource", [id, pairingFence]),
+    removeSource: (id, pairingFence, expectedRevision) =>
+      call("sources.removeSource", [id, pairingFence, expectedRevision]),
     markSourceRemoved: (id, opts) => call("sources.markSourceRemoved", [id, opts]),
     markSourceCleanupDone: (id) => call("sources.markSourceCleanupDone", [id]),
     clearSourceRemoved: (id) => call("sources.clearSourceRemoved", [id]),
-    clearSourceRemovedIfCleanupDone: (id) => call("sources.clearSourceRemovedIfCleanupDone", [id]),
+    clearRemovedSourcesHostedBy: (deviceId, sourceTypes) =>
+      call("sources.clearRemovedSourcesHostedBy", [deviceId, [...sourceTypes]]),
     upsertSourceDocumentProfiles: (entries, publishedAt) =>
       call("sources.upsertDocumentProfiles", [entries, publishedAt]),
+    completeFilterIndexQueue: (entries) =>
+      call("documents.completeFilterIndexQueue", [[...entries]]),
+    stageFilterListPart: (args) => call("filterLists.stagePart", [args]),
+    deleteFilterLists: (sourceId, deviceId) => call("filterLists.delete", [sourceId, deviceId]),
+    sweepFilterListRows: (cursor, limit) => call("filterLists.sweep", [cursor, limit]),
+    applyFilterValueWork: (work) => call("filterValues.apply", [work]),
+    advanceFilterValuePasses: (limit) => call("filterValues.advancePasses", [limit]),
+    mergeFilterPostings: async (level) => {
+      await call("filterValues.mergePostings", [level]);
+    },
 
     enqueueCognitionRun: (input, now) => call("cognition.enqueue", [input, now]),
     claimDueCognitionRuns: (opts) => call("cognition.claimDue", [opts]),
@@ -3100,6 +3350,36 @@ export function writeGateFromCall(call: WriterCallFn): WriteGate {
     finalizeSubscriptionFiringAnswerEgress: (input) =>
       call("subscriptions.answerEgressFinalize", [input]),
     expireSubscriptions: (now) => call("subscriptions.expire", [now]),
+    retireConnectionSubscriptions: (input) => call("subscriptions.retireConnections", [input]),
+    finalizeConnectionFiringAnswerEgress: (input) =>
+      call("subscriptions.connectionAnswerEgressFinalize", [input]),
+    subscribeWebhook: (input) => call("mcpEvents.subscribe", [input]),
+    unsubscribeWebhook: (input) => call("mcpEvents.unsubscribe", [input]),
+    setConnectionHook: (input) => call("mcpEvents.setConnectionHook", [input]),
+    removeConnectionHook: (input) => call("mcpEvents.removeConnectionHook", [input]),
+    setWatchHook: (input) => call("mcpEvents.setWatchHook", [input]),
+    proposeWatchHook: (input) => call("mcpEvents.proposeWatchHook", [input]),
+    confirmWatchHook: (input) => call("mcpEvents.confirmWatchHook", [input]),
+    removeWatchHook: (input) => call("mcpEvents.removeWatchHook", [input]),
+    saveWatchInstructions: (input) => call("watchInstructions.save", [input]),
+    requestWatchInstructionsChange: (input) => call("watchInstructions.requestChange", [input]),
+    decideWatchInstructionsChange: (input) => call("watchInstructions.decide", [input]),
+    removeWatchInstructions: (input) => call("watchInstructions.remove", [input]),
+    claimWebhookDeliveries: (input) => call("mcpEvents.claim", [input]),
+    settleWebhookDelivery: (input) => call("mcpEvents.settle", [input]),
+    pruneMcpEvents: (input) => call("mcpEvents.prune", [input]),
+    markWatchApprovalNotificationReady: (input) =>
+      call("subscriptions.markApprovalNotificationReady", [input]),
+    removeWatchCompileEstimate: (input) => call("mcpEvents.removeCompileEstimate", [input]),
+    recordWatchLifecycle: (input) => call("mcpEvents.watchLifecycle", [input]),
+    issueMcpEventTicket: (input) => call("mcpEvents.issueTicket", [input]),
+    revokeMcpEventTickets: (input) => call("mcpEvents.revokeTickets", [input]),
+    openMcpEventStream: (input) => call("mcpEvents.openStream", [input]),
+    closeMcpEventStream: (input) => call("mcpEvents.closeStream", [input]),
+    closeAllMcpEventStreams: (now) => call("mcpEvents.closeAllStreams", [now]),
+    recordMcpStreamDeliveries: (input) => call("mcpEvents.recordStreamDeliveries", [input]),
+    claimFiringFollowUps: (input) => call("subscriptions.claimFiringFollowUps", [input]),
+    recordFiringOwnerTold: (input) => call("subscriptions.recordFiringOwnerTold", [input]),
     reconcileSubscriptionsPolicy: (policyRevision, reconciledAt) =>
       call("subscriptions.reconcilePolicy", [policyRevision, reconciledAt]),
     markDocsBootstrapProcessed: (docIds, nowIso) =>
@@ -3203,10 +3483,13 @@ export function writeGateFromCall(call: WriterCallFn): WriteGate {
       call("recordings.dismissSuggestion", [sessionId, key, dismissedAt]),
     markRecordingSessionProjected: (id, revision) =>
       call("recordings.markProjected", [id, revision]),
-    assignRecordingVoices: (sessionId, chunks, selfSpeakers) =>
-      call("recordings.assignVoices", [sessionId, chunks, selfSpeakers ?? []]),
+    assignRecordingVoices: (sessionId, chunks, matches) =>
+      call("recordings.assignVoices", [sessionId, chunks, matches ?? []]),
     setRecordingVoiceProfile: (profile) => call("recordings.setVoiceProfile", [profile]),
-    deleteRecordingVoiceProfile: () => call("recordings.deleteVoiceProfile", []),
+    deleteRecordingVoiceProfile: (scope) => call("recordings.deleteVoiceProfile", [scope]),
+    setRecordingKnownVoice: (voice) => call("recordings.setKnownVoice", [voice]),
+    deleteRecordingKnownVoices: (id) =>
+      call("recordings.deleteKnownVoices", id === undefined ? [] : [id]),
     closeRecordingConversations: (sessionId, spans, closedAt) =>
       call("recordings.closeConversations", [sessionId, spans, closedAt]),
     setRecordingConversationTitle: (sessionId, n, title) =>
@@ -3304,6 +3587,9 @@ export function directWriteGate(db: Db): WriteGate {
       deleteDocumentForRetention(db, providerId, sourceId, externalId),
     completeDocumentRetention: async (providerId, sourceId, externalId) =>
       completeDocumentRetention(db, providerId, sourceId, externalId),
+    membershipInventoryContext: async (args) =>
+      db.transaction(() => membershipInventoryContext(db, args))(),
+    pruneMembershipInventories: async () => pruneMembershipInventories(db),
     applySnapshotAbsencePlan: async (plan, expectedWipeEpoch, cursorRow) =>
       applySnapshotAbsencePlan(db, plan, expectedWipeEpoch, cursorRow ?? ""),
     applyReplicaOmissions: async (args) => applyReplicaOmissions(db, args),
@@ -3337,8 +3623,8 @@ export function directWriteGate(db: Db): WriteGate {
     abandonPendingSourcePage: async (args) => abandonPendingSourcePage(db, args),
     revokeSyncAttempt: async (sourceId, expectedEpoch, cursorRow) =>
       revokeSyncAttempt(db, sourceId, expectedEpoch, cursorRow ?? ""),
-    resetMemberCursor: async (sourceId, deviceId) => {
-      resetMemberCursor(db, sourceId, deviceId);
+    resetMemberCursor: async (sourceId, deviceId, retainCursor) => {
+      resetMemberCursor(db, sourceId, deviceId, retainCursor);
     },
     resetSourceCursors: async (sourceId, memberRows) => {
       resetSourceCursors(db, sourceId, memberRows);
@@ -3407,6 +3693,7 @@ export function directWriteGate(db: Db): WriteGate {
     upsertSeedFromContacts: async (plan) => upsertSeedFromContacts(db, plan),
     detectSelfFromSourceIds: async (hooks) => detectSelfFromSourceIds(db, hooks),
     bootstrapSelfFromConfig: async (configSelf) => reconcileSelfFromConfig(db, configSelf),
+    electSelf: async (choice) => electSelf(db, choice),
     mergePeople: async (winnerId, loserId) => {
       mergePeople(db, winnerId, loserId);
     },
@@ -3526,9 +3813,15 @@ export function directWriteGate(db: Db): WriteGate {
     createDevice: async (opts) => createDevice(db, opts),
     createOrAdoptDevice: async (input) => createOrAdoptDevice(db, input),
     deleteDevice: async (id, options) => forgetDeviceWithPermissionInvalidation(db, id, options),
-    revokeDevice: async (id, pairingFence, expectedImpactFingerprint) =>
+    revokeDevice: async (id, pairingFence, expectedImpactFingerprint, revokedBy) =>
       withPairingGenerationFence(db, pairingFence, () =>
-        revokeDeviceWithPermissionInvalidation(db, id, Date.now(), expectedImpactFingerprint),
+        revokeDeviceWithPermissionInvalidation(
+          db,
+          id,
+          Date.now(),
+          expectedImpactFingerprint,
+          revokedBy,
+        ),
       ),
     renameDevice: async (id, name) => renameDevice(db, id, name),
     replaceDeviceForRepair: async (oldId, opts) => replaceDeviceForRepair(db, oldId, opts),
@@ -3581,6 +3874,7 @@ export function directWriteGate(db: Db): WriteGate {
       consumePairing(db, pairingCode, expectedKind),
     redeemDevicePairing: async (input) => redeemDevicePairing(db, input),
     rotateDeviceToken: async (input) => rotateDeviceToken(db, input),
+    bindDeviceKey: async (id, devicePublicKey) => bindDeviceKey(db, id, devicePublicKey),
     revokePairing: async (pairingCode) => revokePairing(db, pairingCode),
     redeemAgentIntegrationPairing: async (input) => redeemAgentIntegrationPairing(db, input),
     cleanupExpiredPairings: async () => cleanupExpiredPairings(db),
@@ -3666,6 +3960,7 @@ export function directWriteGate(db: Db): WriteGate {
       configOverride,
       memberScopedParams,
       pairingFence,
+      expectedRevision,
     ) =>
       withPairingGenerationFence(db, pairingFence, () =>
         updateExistingSourceMemberConfigOverride(
@@ -3674,6 +3969,7 @@ export function directWriteGate(db: Db): WriteGate {
           deviceId,
           configOverride,
           memberScopedParams,
+          expectedRevision,
         ),
       ),
     removeSourceMember: async (id, deviceId, pairingFence) =>
@@ -3713,16 +4009,33 @@ export function directWriteGate(db: Db): WriteGate {
       recordSourceStreamCleanupFailure(db, job, message),
     completeSourceStreamCleanup: async (job) => completeSourceStreamCleanup(db, job),
     deleteSource: async (id) => deleteSourceWithPermissionInvalidation(db, id),
-    removeSource: async (id, pairingFence) =>
+    removeSource: async (id, pairingFence, expectedRevision) =>
       withPairingGenerationFence(db, pairingFence, () =>
-        removeSourceWithPermissionInvalidation(db, id),
+        removeSourceWithPermissionInvalidation(db, id, Date.now(), expectedRevision),
       ),
     markSourceRemoved: async (id, opts) => markSourceRemoved(db, id, opts),
     markSourceCleanupDone: async (id) => markSourceCleanupDone(db, id),
     clearSourceRemoved: async (id) => clearSourceRemoved(db, id),
-    clearSourceRemovedIfCleanupDone: async (id) => clearSourceRemovedIfCleanupDone(db, id),
+    clearRemovedSourcesHostedBy: async (deviceId, sourceTypes) =>
+      clearRemovedSourcesHostedBy(db, deviceId, sourceTypes),
     upsertSourceDocumentProfiles: async (entries, publishedAt) =>
       upsertSourceDocumentProfiles(db, entries, publishedAt),
+    completeFilterIndexQueue: async (entries) => completeFilterIndexQueue(db, entries),
+    stageFilterListPart: async (args) => {
+      let resume: StageFilterListPartArgs["resume"];
+      for (;;) {
+        const result = stageFilterListPart(db, { ...args, resume });
+        if (result.kind === "done") return result.outcome;
+        resume = result.resume;
+      }
+    },
+    deleteFilterLists: async (sourceId, deviceId) => deleteFilterLists(db, sourceId, deviceId),
+    sweepFilterListRows: async (cursor, limit) => sweepFilterListRows(db, cursor, limit),
+    applyFilterValueWork: async (work) => ({ applied: applyFilterValueWork(db, work).applied }),
+    advanceFilterValuePasses: async (limit) => advanceFilterValuePasses(db, limit),
+    mergeFilterPostings: async (level) => {
+      mergeFilterPostings(db, level);
+    },
 
     enqueueCognitionRun: async (input, now) => enqueueCognitionRun(db, input, now),
     claimDueCognitionRuns: async (opts) => claimDueCognitionRuns(db, opts),
@@ -3831,8 +4144,13 @@ export function directWriteGate(db: Db): WriteGate {
     createDevAnnotation: async (input, now) => createDevAnnotation(db, input, now),
     resolveDevAnnotation: async (id, now, resolvedNote) =>
       resolveDevAnnotation(db, id, now, resolvedNote),
-    initializeLabFlags: async (flags) => initializeLabFlags(db, flags),
-    setLabFlag: async (id, enabled) => setLabFlag(db, id, enabled),
+    initializeLabFlags: async (flags) => {
+      initializeLabFlags(db, flags);
+      reconcileSourceFilterIndexing(db);
+    },
+    setLabFlag: async (id, enabled) => {
+      setLabFlag(db, id, enabled);
+    },
     deleteDevAnnotation: async (id) => deleteDevAnnotation(db, id),
     beginAnswerTask: async (input) => beginAnswerTask(db, input),
     completeAnswerTask: async (input) => completeAnswerTask(db, input),
@@ -3884,6 +4202,36 @@ export function directWriteGate(db: Db): WriteGate {
     finalizeSubscriptionFiringAnswerEgress: async (input) =>
       finalizeSubscriptionFiringAnswerEgress(db, input),
     expireSubscriptions: async (now) => expireSubscriptions(db, now),
+    retireConnectionSubscriptions: async (input) => retireConnectionSubscriptions(db, input),
+    finalizeConnectionFiringAnswerEgress: async (input) =>
+      finalizeConnectionFiringAnswerEgress(db, input),
+    subscribeWebhook: async (input) => subscribeWebhook(db, input),
+    unsubscribeWebhook: async (input) => unsubscribeWebhook(db, input),
+    setConnectionHook: async (input) => setConnectionHook(db, input),
+    removeConnectionHook: async (input) => removeConnectionHook(db, input),
+    setWatchHook: async (input) => setWatchHook(db, input),
+    proposeWatchHook: async (input) => proposeWatchHook(db, input),
+    confirmWatchHook: async (input) => confirmWatchHook(db, input),
+    removeWatchHook: async (input) => removeWatchHook(db, input),
+    saveWatchInstructions: async (input) => saveWatchInstructions(db, input),
+    requestWatchInstructionsChange: async (input) => requestWatchInstructionsChange(db, input),
+    decideWatchInstructionsChange: async (input) => decideWatchInstructionsChange(db, input),
+    removeWatchInstructions: async (input) => removeWatchInstructions(db, input),
+    claimWebhookDeliveries: async (input) => claimWebhookDeliveries(db, input),
+    settleWebhookDelivery: async (input) => settleWebhookDelivery(db, input),
+    pruneMcpEvents: async (input) => pruneMcpEvents(db, input),
+    markWatchApprovalNotificationReady: async (input) =>
+      markWatchApprovalNotificationReady(db, input),
+    removeWatchCompileEstimate: async (input) => removeWatchCompileEstimate(db, input),
+    recordWatchLifecycle: async (input) => recordWatchLifecycle(db, input),
+    issueMcpEventTicket: async (input) => issueEventTicket(db, input),
+    revokeMcpEventTickets: async (input) => revokeEventTickets(db, input),
+    openMcpEventStream: async (input) => openEventStream(db, input),
+    closeMcpEventStream: async (input) => closeEventStream(db, input),
+    closeAllMcpEventStreams: async (now) => closeAllEventStreams(db, now),
+    recordMcpStreamDeliveries: async (input) => recordStreamDeliveries(db, input),
+    claimFiringFollowUps: async (input) => claimFiringFollowUps(db, input),
+    recordFiringOwnerTold: async (input) => recordFiringOwnerTold(db, input),
     reconcileSubscriptionsPolicy: async (policyRevision, reconciledAt) =>
       reconcileSubscriptionsPolicy(db, policyRevision, reconciledAt),
     markDocsBootstrapProcessed: async (docIds, nowIso) =>
@@ -3985,10 +4333,12 @@ export function directWriteGate(db: Db): WriteGate {
       dismissRecordingSuggestion(db, sessionId, key, dismissedAt),
     markRecordingSessionProjected: async (id, revision) =>
       markRecordingSessionProjected(db, id, revision),
-    assignRecordingVoices: async (sessionId, chunks, selfSpeakers) =>
-      assignRecordingVoices(db, sessionId, chunks, selfSpeakers),
+    assignRecordingVoices: async (sessionId, chunks, matches) =>
+      assignRecordingVoices(db, sessionId, chunks, matches),
     setRecordingVoiceProfile: async (profile) => setRecordingVoiceProfile(db, profile),
-    deleteRecordingVoiceProfile: async () => deleteRecordingVoiceProfile(db),
+    deleteRecordingVoiceProfile: async (scope) => deleteRecordingVoiceProfile(db, scope),
+    setRecordingKnownVoice: async (voice) => setRecordingKnownVoice(db, voice),
+    deleteRecordingKnownVoices: async (id) => deleteRecordingKnownVoices(db, id),
     closeRecordingConversations: async (sessionId, spans, closedAt) =>
       closeRecordingConversations(db, sessionId, spans, closedAt),
     setRecordingConversationTitle: async (sessionId, n, title) =>

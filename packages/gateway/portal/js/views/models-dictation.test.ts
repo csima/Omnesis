@@ -32,8 +32,8 @@ describe("Gateway dictation setting", () => {
     api.getStatus.mockReset();
     api.patchAdminConfig.mockReset().mockResolvedValue({ ok: true });
   });
-  afterEach(() => {
-    render(null, host);
+  afterEach(async () => {
+    await act(() => render(null, host));
     if (originalDocument === undefined) delete globalThis.document; else globalThis.document = originalDocument;
     if (originalWindow === undefined) delete globalThis.window; else globalThis.window = originalWindow;
   });
@@ -52,7 +52,7 @@ describe("Gateway dictation setting", () => {
     api.getStatus.mockResolvedValue({ experimental: false, dictation: dictation({ enabled: true, active: true }) });
     await mount();
     expect(toggle().getAttribute("aria-checked")).toBe("true");
-    expect(host.querySelector(".experimental-tag")).toBeNull();
+    expect(host.textContent).not.toContain("Experimental");
   });
 
   it("switches the opt-in on through the config and shows the gateway's new state", async () => {

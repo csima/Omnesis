@@ -36,6 +36,7 @@ import { createAccessTables } from "../access/store.js";
 import { createAnswerPrivacyTables, createDirectAuditTables } from "../privacy/store.js";
 import { createSubscriptionTables } from "../subscriptions/store-schema.js";
 import { createTranscriptionVocabularyTables } from "../transcribe/vocabulary/storage.js";
+import { createDocumentFilterValueTables } from "../access/filter-values.js";
 import { addStorageAuthority } from "./migration-219-storage-authority.js";
 import { createDeviceRetirementTables } from "./migration-222-device-retirement.js";
 import { addHistoryCleanup } from "./migration-220-history-cleanup.js";
@@ -47,6 +48,10 @@ import { indexDocumentsBySourceExternalId } from "./migration-187-documents-sour
 import { indexDocumentsByIdAndType } from "./migration-216-documents-id-type-index.js";
 import { indexPersonNameAliases } from "./migration-218-person-name-alias-index.js";
 import { indexDocumentsBySourceCreatedRevision } from "./migration-208-documents-source-created-revision-index.js";
+import {
+  createDocumentFilterIndexQueue,
+  createSourceVersionCounts,
+} from "./migration-source-version.js";
 import { addPendingSourcePages } from "./migration-178-pending-source-pages.js";
 import { addSourceWireContracts } from "./migration-177-source-wire-contract.js";
 import { installCollectorRosterRevision, installMutableListRevisions } from "./list-revisions.js";
@@ -54,6 +59,7 @@ import { createCanonicalizationStateTable } from "./repositories/Canonicalizatio
 import { createReauthRemindersTable } from "./repositories/ReauthRemindersRepository.js";
 import { createMobilePermissionHealthTable } from "./repositories/MobilePermissionHealthRepository.js";
 import { createSourceDocumentProfilesTable } from "./repositories/SourceDocumentProfileRepository.js";
+import { createSourceFilterListTables } from "./repositories/SourceFilterListRepository.js";
 import { createSourceStreamCleanupTable } from "./repositories/SourceStreamCleanupRepository.js";
 import {
   createSourceModeTransitionIndexes,
@@ -61,8 +67,11 @@ import {
   createSourceModeTransitionTable,
 } from "./repositories/SourceModeTransitionRepository.js";
 import { createSourceMemberConfigContractTable } from "./repositories/SourceMemberConfigContractRepository.js";
+import { createMembershipInventoryTables } from "./repositories/MembershipInventoryRepository.js";
 import { createReplicaDeletionClaimsTable } from "./repositories/ReplicaDeletionClaimRepository.js";
 import { createDeviceDoctorRunsTable } from "./repositories/DeviceDoctorRunRepository.js";
+import { createAppliedMigrationsTable } from "./keyed-migrations.js";
+import { createDocumentDeletionsTable } from "./document-deletions.js";
 import type Database from "better-sqlite3";
 
 type Db = Database.Database;
@@ -119,7 +128,7 @@ function ensureAttachmentContentHashIndex(db: Db): void {
  *
  * Multi-step shape changes that idempotent CREATEs cannot express
  * (column rename, CHECK widen, back-fill) live in `migrations.ts` and
- * run after this function via the `PRAGMA user_version` runner.
+ * run after this function via the migration runner.
  */
 export function runSchemaSetup(db: Db): void {
   db.transaction(() => runSchemaSetupInTxn(db))();
@@ -161,6 +170,10 @@ function runSchemaSetupInTxn(db: Db): void {
       -- per-partition snapshot claim can be acted on; the empty string (a
       -- source with one backing store) is the overwhelming majority.
       partition_key TEXT NOT NULL DEFAULT '',
+      -- The highest version of its source's output this document was written
+      -- or re-read at. 0 is a document stored without one: written before
+      -- versions were stored, or by a host that sends none.
+      source_version INTEGER NOT NULL DEFAULT 0,
       UNIQUE(provider_id, source_id, external_id, stream_id)
     )
   `);
@@ -274,6 +287,7 @@ function runSchemaSetupInTxn(db: Db): void {
       source_id TEXT NOT NULL,
       device_id TEXT NOT NULL DEFAULT '',
       cursor TEXT NOT NULL DEFAULT '{}',
+      reset_cursor TEXT,
       last_synced_at TEXT,
       icon TEXT,
       label TEXT,
@@ -288,6 +302,9 @@ function runSchemaSetupInTxn(db: Db): void {
       consent_expires_at TEXT,
       last_document_at TEXT,
       minimum_gateway_version INTEGER NOT NULL DEFAULT 0,
+      cursor_compat_keys TEXT NOT NULL DEFAULT '',
+      -- The source version of the last page committed on this cursor row.
+      source_version INTEGER NOT NULL DEFAULT 0,
       PRIMARY KEY (source_id, device_id)
     )
   `);
@@ -305,7 +322,8 @@ function runSchemaSetupInTxn(db: Db): void {
       label TEXT,
       bg_color TEXT,
       accent_color TEXT,
-      updated_at TEXT NOT NULL
+      updated_at TEXT NOT NULL,
+      resync_cost TEXT
     )
   `);
 
@@ -591,14 +609,16 @@ function runSchemaSetupInTxn(db: Db): void {
   createSourceModeTransitionTable(db);
   createSourceModeTransitionPublicationTable(db);
   createReplicaDeletionClaimsTable(db);
+  createMembershipInventoryTables(db);
 
   // Durable removal tombstones for push sources (browser, Apple Health,
   // Health Connect). A push source is operated by the device, not the
   // gateway, so deleting its `sources` row doesn't stop it — the next
   // ingest would auto-recreate it. A row here makes removal stick: ingest
   // rejects pushes for the id and auto-register refuses to resurrect it,
-  // until an explicit re-enable (re-pair / re-opt-in / portal Add) clears
-  // the tombstone. See `SourceRepository` removal-tombstone helpers.
+  // until an explicit re-enable (re-pairing a device that hosted it, the
+  // device re-adding it, or portal Add) clears the tombstone. See the
+  // `SourceRepository` removal-tombstone helpers.
   db.exec(`
     CREATE TABLE IF NOT EXISTS removed_sources (
       id TEXT PRIMARY KEY,
@@ -608,6 +628,21 @@ function runSchemaSetupInTxn(db: Db): void {
       cleanup_done_at INTEGER
     )
   `);
+  // The devices that hosted a source when it was removed: its owner and every
+  // member. Pairing one of those devices again lifts the tombstone for the
+  // source types that device may write (the documented way to resume a
+  // removed push source); pairing any other device leaves it in place. The
+  // rows go with their tombstone (see the SourceRepository helpers).
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS removed_source_hosts (
+      source_id TEXT NOT NULL,
+      device_id TEXT NOT NULL,
+      PRIMARY KEY (source_id, device_id)
+    )
+  `);
+  db.exec(
+    "CREATE INDEX IF NOT EXISTS idx_removed_source_hosts_device ON removed_source_hosts(device_id)",
+  );
 
   // Durable per-document tombstones for the single-document privacy delete
   // (`DELETE /documents/:id`). A document's natural dedup key is
@@ -657,7 +692,9 @@ function runSchemaSetupInTxn(db: Db): void {
       first_absent_at INTEGER NOT NULL,
       last_absent_at INTEGER NOT NULL,
       observations INTEGER NOT NULL,
-      observed_by TEXT NOT NULL DEFAULT ''
+      observed_by TEXT NOT NULL DEFAULT '',
+      membership_coverage TEXT CHECK (membership_coverage IS NULL OR membership_coverage = 'all-history'),
+      membership_coverage_nonce TEXT
     )
   `);
   // Reconcile and cleanup seek one scope generation at a time. The due sweep
@@ -723,6 +760,13 @@ function runSchemaSetupInTxn(db: Db): void {
         ON documents(provider_id, source_id, stream_id, partition_key, id)
     `);
   }
+  createDocumentDeletionsTable(db);
+  // Schema setup precedes migrations on an upgrade, so the column the counts
+  // are kept from may not be there yet; the migration that adds it creates
+  // them, filled from the documents already stored.
+  createSourceVersionCounts(db);
+  createDocumentFilterIndexQueue(db);
+  createDocumentFilterValueTables(db);
   db.exec(`
     CREATE TABLE IF NOT EXISTS snapshot_absence_cascade_outbox (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1070,6 +1114,14 @@ function runSchemaSetupInTxn(db: Db): void {
   );
   db.exec(
     "CREATE INDEX IF NOT EXISTS idx_near_dup_edges_b ON near_dup_edges(doc_b, algo_version, jaccard DESC)",
+  );
+  // Serves only the near-dup sweep's search for edges of a version other than
+  // the active one (`STALE_ALGO_DELETE_SQL`), which filters on the same
+  // `+algo_version` expression. An index on the bare column would also match
+  // `algo_version = ? AND (doc_a = ? OR doc_b = ?)`, and SQLite would pick it
+  // over the two indexes above, reading every edge instead of one document's.
+  db.exec(
+    "CREATE INDEX IF NOT EXISTS idx_near_dup_edges_stale_algo ON near_dup_edges(+algo_version)",
   );
 
   db.exec(`
@@ -1514,6 +1566,7 @@ function runSchemaSetupInTxn(db: Db): void {
   // each source's documents can be asked about. Persisted so a restart before
   // the collector reconnects doesn't read as "the source was removed".
   createSourceDocumentProfilesTable(db);
+  createSourceFilterListTables(db);
 
   // Briefs / Brain storage (experimental): open loops, briefs,
   // the agent run queue, spend tracking, agent notes.
@@ -1589,4 +1642,7 @@ function runSchemaSetupInTxn(db: Db): void {
       duration_ms INTEGER NOT NULL
     )
   `);
+  // applied_migrations records the keyed migrations, which follow the
+  // numbered chain that schema_migrations logs.
+  createAppliedMigrationsTable(db);
 }

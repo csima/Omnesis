@@ -64,17 +64,17 @@ import { SyntheticE2EHarness } from "./synth-harness.js";
  *       re-pair: the version it reports on its probe and its pushes replaces
  *       the one it paired with, a malformed report changes nothing, and a
  *       repeated identical report writes nothing;
- *   (9) the operator's own sites, set once in the gateway's config, are in the
- *       policy every browser reads, and the built-in mail, messaging and
+ *   (9) a page screenshot is refused while the shared policy has screenshots
+ *       off, is stored behind its page once they are on, is served back with
+ *       its type and an ETag and named on the document, and is deleted with
+ *       its page — deleted for good, or purged with an excluded domain;
+ *   (10) the operator's own sites, set once in the gateway's config, are in
+ *       the policy every browser reads, and the built-in mail, messaging and
  *       password-manager sites and credential paths are refused with no
  *       policy entry at all — by the browser's judge and again by the
  *       gateway on ingest;
- *   (10) a page pushed with credentials in its text — by a browser that did not
- *       redact them — is stored with them redacted, on both planes;
- *   (11) a page screenshot is refused while the shared policy has screenshots
- *       off, is stored behind its page once they are on, is served back with
- *       its type and an ETag and named on the document, and is deleted with
- *       its page — deleted for good, or purged with an excluded domain.
+ *   (11) a page pushed with credentials in its text — by a browser that did
+ *       not redact them — is stored with them redacted, on both planes.
  *
  * All fixtures are invented (example.com hosts, fictional titles/text) — never
  * real corpus.
@@ -660,7 +660,7 @@ describe("Browser-capture push path (spawned gateway)", () => {
     ).toBe(1);
     expect((await searchDocs("soup recipe")).some((d) => d.source_id === "web")).toBe(true);
   });
-  test("(11) a page screenshot is stored behind its page, served back, and deleted with it", async () => {
+  test("(9) a page screenshot is stored behind its page, served back, and deleted with it", async () => {
     const policy = new CapturePolicyClient(gatewayUrl, webToken, nodeFetch);
     expect((await policy.read()).screenshots).toEqual({ enabled: false });
 
@@ -914,7 +914,7 @@ describe("Browser-capture push path (spawned gateway)", () => {
     expect(sibling?.version ?? null).not.toBe(nextVersion);
   });
 
-  test("(9) own sites come from the gateway's config; built-in sites and credential paths need no entry", async () => {
+  test("(10) own sites come from the gateway's config; built-in sites and credential paths need no entry", async () => {
     const policy = await new CapturePolicyClient(gatewayUrl, webToken, nodeFetch).read();
     expect(policy.ownSites).toEqual(OWN_SITES);
     const context = { gatewayHost: new URL(gatewayUrl).hostname, now: Date.now() };
@@ -936,7 +936,10 @@ describe("Browser-capture push path (spawned gateway)", () => {
     // The gateway applies the same verdicts on ingest: a browser that ignored
     // them gets its page turned away, like one deleted for good.
     const pusher = newClient(new MemStore());
-    for (const url of ["https://agents.example.net/browser", "https://vault.bitwarden.com/vault"]) {
+    for (const url of [
+      "https://www.linkedin.com/messaging/thread/1",
+      "https://vault.bitwarden.com/vault",
+    ]) {
       await pusher.enqueueDocument(
         await buildWebPageDocument({
           normalizedUrl: url,
@@ -964,7 +967,7 @@ describe("Browser-capture push path (spawned gateway)", () => {
     }
   });
 
-  test("(10) credentials a browser did not redact are redacted on ingest, on both planes", async () => {
+  test("(11) credentials a browser did not redact are redacted on ingest, on both planes", async () => {
     const client = newClient(new MemStore());
     const url = "https://wiki.example.org/runbooks/fictional-deploy";
     const title = `Deploy runbook ${FAKE_GITHUB_TOKEN}`;

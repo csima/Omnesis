@@ -204,6 +204,12 @@ export interface StoredChat {
   participants?: string[];
   /** Last time the roster was refreshed (unix seconds). */
   participantsFetchedAt?: number;
+  /**
+   * True once WhatsApp has delivered the group's whole roster, so that
+   * `participants` names every member. Absent while the roster is only what
+   * membership events added to it, which may leave members out.
+   */
+  rosterComplete?: boolean;
 }
 
 /** Contact info */
@@ -239,8 +245,11 @@ export interface LidMappingStoreLike {
 
 /** What `SocketFactory.createSocket()` returns, sync or async. */
 export interface SocketFactoryResult {
-  /** Persist a link verdict only while this socket's credential generation is current. */
-  setLinkedState?(linked: boolean): Promise<void>;
+  /**
+   * Persist a link verdict only while this socket's credential generation is
+   * current, with the status code WhatsApp refused the link with, if any.
+   */
+  setLinkedState?(linked: boolean, refusalStatusCode?: number): Promise<void>;
   sock: {
     ev: any;
     end: (reason?: any) => void | Promise<void>;
@@ -283,6 +292,11 @@ export interface SocketFactoryResult {
    * mirroring Baileys's in-place mutation of `state.creds`.
    */
   creds: { me?: { id: string; lid?: string } };
+  /**
+   * The WhatsApp Web client version this socket advertises (`2.3000.N`), for
+   * diagnostics. Optional so mocks can omit it.
+   */
+  clientVersion?: string;
 }
 
 /**
@@ -299,4 +313,9 @@ export interface SocketFactoryResult {
  */
 export interface SocketFactory {
   createSocket(authDir?: string): SocketFactoryResult | Promise<SocketFactoryResult>;
+  /**
+   * WhatsApp refused the client version a socket from this factory advertised
+   * (`clientVersion`), so the next `createSocket()` must not reuse it blindly.
+   */
+  clientVersionRejected?(clientVersion: string | undefined): void;
 }

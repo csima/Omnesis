@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 Adrien Conrath
 
+import { REQUEST_BODY_INCOMPLETE, REQUEST_BODY_INCOMPLETE_MESSAGE } from "./incomplete-body.js";
 import type { ServerType } from "@hono/node-server";
 import type { Duplex } from "node:stream";
+
+/** Parser-error replies are small; a peer that cannot accept one must not retain its socket. */
+const ERROR_FLUSH_TIMEOUT_MS = 1_000;
 
 /**
  * Answer a request whose body was cut off by the client closing its side of
@@ -13,21 +17,34 @@ import type { Duplex } from "node:stream";
  * no `clientError` listener Node writes a bare `400 Bad Request`. A client
  * cannot tell that from a verdict on its payload, and the phone gives up on a
  * batch that keeps drawing one. The body was never wrong, only incomplete, so
- * the answer is the one the request-body check in `validateJson` gives for
- * the same cause. Every other parser error keeps Node's own response.
+ * the answer is the 408 the app gives a body that stopped arriving (see
+ * `incomplete-body.ts`). Every other parser error keeps Node's own response.
  */
 export function attachClientErrorResponses(server: ServerType): void {
   server.on("clientError", (err: NodeJS.ErrnoException, socket: Duplex) => {
     // As Node does: answer only while nothing of a response has gone out.
     const response = (socket as Duplex & { _httpMessage?: { headersSent?: boolean } })._httpMessage;
-    if (socket.writable && !response?.headersSent) socket.write(responseFor(err.code));
-    socket.destroy(err);
+    if (socket.writable && !response?.headersSent) {
+      // Ending flushes queued TLS/socket writes; destroying immediately after
+      // write() can discard the response before the peer receives it.
+      const deadline = setTimeout(() => socket.destroy(), ERROR_FLUSH_TIMEOUT_MS);
+      deadline.unref();
+      const clearDeadline = () => clearTimeout(deadline);
+      socket.once("close", clearDeadline);
+      socket.end(responseFor(err.code), () => {
+        socket.off("close", clearDeadline);
+        clearDeadline();
+        socket.destroy();
+      });
+    } else {
+      socket.destroy(err);
+    }
   });
 }
 
 const INCOMPLETE_BODY = JSON.stringify({
-  error: "Request body ended before it was complete",
-  code: "REQUEST_BODY_INCOMPLETE",
+  error: REQUEST_BODY_INCOMPLETE_MESSAGE,
+  code: REQUEST_BODY_INCOMPLETE,
 });
 
 function responseFor(code: string | undefined): string {

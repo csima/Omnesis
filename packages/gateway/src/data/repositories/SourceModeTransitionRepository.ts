@@ -694,15 +694,16 @@ export function finalizeSourceModeTransition(
           }
         }
       }
-      db.prepare(
-        `INSERT INTO sync_state (
+      const cursorTransfer = db
+        .prepare(
+          `INSERT INTO sync_state (
            source_id, device_id, cursor, last_synced_at, icon, label, url_patterns,
            last_error, errored_at, bg_color, accent_color, content_retention,
-           consent_expires_at, last_document_at, minimum_gateway_version
+           consent_expires_at, last_document_at, minimum_gateway_version, cursor_compat_keys
          )
          SELECT source_id, ?, cursor, last_synced_at, icon, label, url_patterns,
                 last_error, errored_at, bg_color, accent_color, content_retention,
-                consent_expires_at, last_document_at, minimum_gateway_version
+                consent_expires_at, last_document_at, minimum_gateway_version, cursor_compat_keys
            FROM sync_state WHERE source_id = ? AND device_id = ''
          ON CONFLICT(source_id, device_id) DO UPDATE SET
            cursor = excluded.cursor,
@@ -717,19 +718,33 @@ export function finalizeSourceModeTransition(
            content_retention = excluded.content_retention,
            consent_expires_at = excluded.consent_expires_at,
            last_document_at = excluded.last_document_at,
-           minimum_gateway_version = excluded.minimum_gateway_version`,
-      ).run(owner, sourceId);
+           minimum_gateway_version = excluded.minimum_gateway_version,
+           cursor_compat_keys = excluded.cursor_compat_keys`,
+        )
+        .run(owner, sourceId);
+      if (cursorTransfer.changes > 0) {
+        // The compatibility-stamp update above deliberately invalidates any
+        // prior target seed. Transfer this cursor's seed afterwards, within
+        // the same fenced transaction, before releasing the shared authority.
+        db.prepare(
+          `UPDATE sync_state SET reset_cursor=(
+          SELECT reset_cursor FROM sync_state WHERE source_id=? AND device_id=''
+        ) WHERE source_id=? AND device_id=?`,
+        ).run(sourceId, sourceId, owner);
+      }
       // The shared row is also the source's presentation-metadata home. Keep
       // it, but clear the cursor/sync authority that moved to the owner row.
       db.prepare(
         `UPDATE sync_state
             SET cursor = '{}',
+                reset_cursor = NULL,
                 last_synced_at = NULL,
                 last_error = NULL,
                 errored_at = NULL,
                 consent_expires_at = NULL,
                 last_document_at = NULL,
-                minimum_gateway_version = 0
+                minimum_gateway_version = 0,
+                cursor_compat_keys = ''
           WHERE source_id = ? AND device_id = ''`,
       ).run(sourceId);
       db.prepare("UPDATE sources SET multi_device_mode = ?, updated_at = ? WHERE id = ?").run(

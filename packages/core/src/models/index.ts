@@ -133,15 +133,45 @@ export {
   classifyInferenceIp,
   isLoopbackInferenceUrl,
   fetchWithInferenceUrlPolicy,
+  sealedRequestFetch,
 } from "./inference-url-policy.js";
 
 export { fetchAllowingSlowResponse } from "./slow-response-fetch.js";
+
+export {
+  ConfidentialInferenceError,
+  confidentialAttestation,
+  verifyConfidentialChannel,
+  sameConfidentialConfig,
+  confidentialSignature,
+  setConfidentialChannelFactoryForTests,
+  summarizeTinfoilVerification,
+  TINFOIL_ROUTER_REPO,
+} from "./confidential-inference.js";
+
+export type {
+  ConfidentialInferenceConfig,
+  ConfidentialProvider,
+  ConfidentialAttestation,
+  ConfidentialAttestationReport,
+  ConfidentialChannel,
+  ConfidentialChannelFactory,
+  ConfidentialVerificationStep,
+} from "./confidential-inference.js";
 
 export type {
   InferenceAddressClass,
   InferenceFetchPolicy,
   InferenceUrlPolicy,
 } from "./inference-url-policy.js";
+
+export {
+  AUTO_LOCAL_ROLES,
+  LOCAL_MODEL_DISK_RESERVE_BYTES,
+  localModelMemoryBudgetGb,
+  planLocalModel,
+} from "./local-model-plan.js";
+export type { AutoLocalRole, HostResources, LocalModelPlan } from "./local-model-plan.js";
 
 export {
   CATALOG,
@@ -177,6 +207,7 @@ export type {
   DecisionPresetUrlParam,
   DecisionProtocol,
   DecisionScoreField,
+  DecisionInputFormat,
 } from "./decision-api.js";
 export { decisionUrlPlaceholders, isWorkersAiModelId } from "./decision-api.js";
 export type { ProviderDecisionPreset, ProviderPreset } from "./provider-presets.js";
@@ -184,6 +215,7 @@ export {
   PROVIDER_PRESETS,
   fillDecisionPresetUrl,
   findPreset,
+  backendConfidential,
   getPreset,
   getPresetByUrl,
   providerPresetView,

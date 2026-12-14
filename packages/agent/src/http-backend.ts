@@ -13,6 +13,7 @@ import {
   type AgentProviderFailureDetail,
   type RateLimitPatience,
   type ToolResult,
+  type ConfidentialInferenceConfig,
 } from "@omnesis/core";
 
 import { invokeToolHandle } from "./invoke-tool.js";
@@ -178,9 +179,27 @@ function reasoningDetails(raw: unknown): unknown[] | undefined {
     : undefined;
 }
 
+/**
+ * A failure the provider reported inside an open response stream. Only its
+ * identifier fields are kept: providers can echo the prompt into the message.
+ */
+class StreamReportedError extends Error {
+  constructor(error: NonNullable<OpenAIStreamChunk["error"]>) {
+    const ids = [
+      sanitizeProviderFailureField(error.code === undefined ? undefined : String(error.code)),
+      sanitizeProviderFailureField(error.type),
+    ].filter(Boolean);
+    super(ids.length > 0 ? ids.join(" · ") : "no identifier");
+    this.name = "StreamReportedError";
+  }
+}
+
 interface OpenAIStreamChunk {
-  choices: OpenAIStreamChoice[];
+  /** Absent on a frame that is not a completion chunk, such as an `error` event. */
+  choices?: OpenAIStreamChoice[];
   usage?: OpenAIUsage;
+  /** A failure the server reports inside an open stream. */
+  error?: { message?: string; code?: number | string; type?: string };
 }
 
 /** Non-streamed `/chat/completions` body (used by the non-streaming fallback). */
@@ -257,9 +276,13 @@ export interface HttpChatBackendOptions {
   timeoutMs?: number;
   apiKey?: string;
   allowRemoteInference?: boolean;
+  /** Set when the backend is confidential: requests go only to its verified enclave, sealed. */
+  confidential?: ConfidentialInferenceConfig;
   modelLimits?: ModelTokenLimits;
   modelControls?: ModelControls;
   modelBehavior?: ModelBehaviorValues;
+  /** Send `reasoning_effort: "none"` and suppress `thinking` blocks (fails open). */
+  disableThinking?: boolean;
 }
 
 export class HttpChatBackend implements ChatBackend {
@@ -273,9 +296,11 @@ export class HttpChatBackend implements ChatBackend {
   private readonly extendedOutputTimeoutMs: number;
   private readonly apiKey?: string;
   private readonly allowRemoteInference: boolean;
+  private readonly confidential?: ConfidentialInferenceConfig;
   private readonly modelLimits: ModelTokenLimits;
   private readonly modelControls?: ModelControls;
   private readonly modelBehavior?: ModelBehaviorValues;
+  private readonly disableThinking: boolean;
   /** Monotonic runtime capability learned from reasoning output or empty exhaustion. */
   private extendedOutputObserved = false;
 
@@ -283,6 +308,7 @@ export class HttpChatBackend implements ChatBackend {
   // a request shape this provider has already rejected.
   private streamOptionsUnsupported = false;
   private streamingUnsupported = false;
+  private reasoningEffortUnsupported = false;
   /**
    * Set once this server has answered that it does not take a `thinking` block,
    * so later requests on this backend stop offering one. Its life is the
@@ -324,9 +350,11 @@ export class HttpChatBackend implements ChatBackend {
     this.timeoutMs = opts.timeoutMs ?? ORDINARY_HTTP_TIMEOUT_MS;
     this.apiKey = opts.apiKey;
     this.allowRemoteInference = opts.allowRemoteInference === true;
+    this.confidential = opts.confidential;
     this.modelLimits = opts.modelLimits ?? {};
     this.modelControls = opts.modelControls;
     this.modelBehavior = opts.modelBehavior;
+    this.disableThinking = opts.disableThinking === true;
   }
 
   async *runTurn(input: TurnInput, signal?: AbortSignal): AsyncIterable<AgentEvent> {
@@ -428,6 +456,7 @@ export class HttpChatBackend implements ChatBackend {
           : this.timeoutMs,
         input.reasoning,
         input.rateLimitPatience,
+        input.requestHeaders,
       );
 
       if (attempt.kind === "error") {
@@ -534,6 +563,13 @@ export class HttpChatBackend implements ChatBackend {
               });
             }
 
+            // A server can report a failure inside an open stream, as an
+            // `error` event in place of a chunk; anything else without
+            // choices (a status or keep-alive frame) carries nothing to use.
+            if (!Array.isArray(chunk.choices)) {
+              if (chunk.error) throw new StreamReportedError(chunk.error);
+              continue;
+            }
             const choice = chunk.choices[0];
             if (!choice) continue;
 
@@ -635,6 +671,13 @@ export class HttpChatBackend implements ChatBackend {
           }
         } catch (err) {
           streamError = err instanceof Error ? err : new Error(String(err));
+          // Never the error text: it can carry bytes of the model's answer,
+          // which is corpus-derived. A provider's report gives identifiers only.
+          log.warn(
+            streamError instanceof StreamReportedError
+              ? `Response stream from ${this.model} failed: the provider reported an error (${streamError.message})`
+              : `Response stream from ${this.model} failed (${streamError.name})`,
+          );
         }
         totalUsage.inputTokens += Math.max(0, iterationUsage.prompt - iterationUsage.cachedInput);
         totalUsage.cacheReadTokens += iterationUsage.cachedInput;
@@ -1098,6 +1141,7 @@ export class HttpChatBackend implements ChatBackend {
     timeoutMs: number,
     reasoning?: ReasoningBound,
     rateLimitPatience?: RateLimitPatience,
+    requestHeaders?: Record<string, string>,
   ): Promise<CompletionAttempt> {
     let selectedFields: Record<string, unknown>;
     try {
@@ -1134,6 +1178,7 @@ export class HttpChatBackend implements ChatBackend {
      * on one ambiguous answer.
      */
     let withdrewThinking = false;
+    let withdrewReasoningEffort = false;
     for (const v of variants) {
       while (true) {
         const body: Record<string, unknown> = {
@@ -1147,6 +1192,14 @@ export class HttpChatBackend implements ChatBackend {
         // `TurnInput.promptCacheKey` is deliberately not sent: this backend
         // serves many OpenAI-compatible servers, and some reject unknown fields.
         Object.assign(body, selectedFields);
+        if (
+          this.disableThinking &&
+          !selected &&
+          !this.reasoningEffortUnsupported &&
+          !withdrewReasoningEffort
+        ) {
+          body.reasoning_effort = "none";
+        }
         // Reasoning and the answer share `outputTokenBudget`, so the budget is
         // computed against it rather than against what the caller asked for: a
         // bound set at the whole budget relocates the failure instead of
@@ -1158,7 +1211,7 @@ export class HttpChatBackend implements ChatBackend {
         // `undefined` means no bound worth having fits, and the request goes out
         // unbounded rather than under one nobody chose.
         const thinkingBudget =
-          selected || this.thinkingBudgetUnsupported || withdrewThinking
+          this.disableThinking || selected || this.thinkingBudgetUnsupported || withdrewThinking
             ? undefined
             : thinkingBudgetTokens(reasoning, outputTokenBudget);
         if (thinkingBudget !== undefined) {
@@ -1189,7 +1242,7 @@ export class HttpChatBackend implements ChatBackend {
           res = await retryRateLimitedRequest(
             (attempt) => {
               if (attempt > 1) deadline = AbortSignal.timeout(timeoutMs);
-              return this.post(body, signal, deadline);
+              return this.post(body, signal, deadline, requestHeaders);
             },
             {
               ...rateLimitPatience,
@@ -1293,6 +1346,20 @@ export class HttpChatBackend implements ChatBackend {
         // ladder and take the turn down with it. That would make an opt-in
         // latency knob into a switch that breaks every compile on such a server,
         // which is the one outcome a bound must never produce.
+        if (
+          body.reasoning_effort === "none" &&
+          this.disableThinking &&
+          !selected &&
+          (lastError.status === 400 || lastError.status === 422)
+        ) {
+          if (lastError.param === "reasoning_effort" || lastError.unsupportedThinkingField) {
+            this.reasoningEffortUnsupported = true;
+          } else {
+            withdrewReasoningEffort = true;
+          }
+          log.info(`model=${this.model} rejected reasoning_effort=none; retrying without it`);
+          continue;
+        }
         if (body.thinking !== undefined && !selected) {
           if (lastError.unsupportedThinkingField) {
             this.thinkingBudgetUnsupported = true;
@@ -1399,8 +1466,12 @@ export class HttpChatBackend implements ChatBackend {
     body: Record<string, unknown>,
     signal?: AbortSignal,
     deadline = AbortSignal.timeout(this.timeoutMs),
+    requestHeaders?: Record<string, string>,
   ): Promise<Response> {
-    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    const headers: Record<string, string> = {
+      ...(requestHeaders ?? {}),
+      "Content-Type": "application/json",
+    };
     if (this.apiKey) headers["Authorization"] = `Bearer ${this.apiKey}`;
     return fetchWithInferenceUrlPolicy(
       `${this.baseUrl}${this.apiPathPrefix}/chat/completions`,
@@ -1410,7 +1481,7 @@ export class HttpChatBackend implements ChatBackend {
         body: JSON.stringify(body),
         signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
       },
-      { allowRemoteInference: this.allowRemoteInference },
+      { allowRemoteInference: this.allowRemoteInference, confidential: this.confidential },
     );
   }
 }

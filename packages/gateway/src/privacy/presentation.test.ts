@@ -189,6 +189,34 @@ describe("privacy exchange presentation", () => {
     expect(statements.join("\n")).not.toContain("response_json");
   });
 
+  it("links a question about a watch firing to that firing, and nothing else to one", () => {
+    const plain = begin("When is the fictional planning review?");
+    const asked = begin("What did this watch firing see?");
+    db.prepare("UPDATE answer_tasks SET subscription_firing_id = ? WHERE id = ?").run(
+      "firing-1",
+      asked.taskId,
+    );
+    // A store without watches presents no firing, rather than failing the page.
+    expect(exchanges(asked.conversationId)[0]?.watchFiring).toBeNull();
+
+    db.exec(`
+      CREATE TABLE subscription_firings (id TEXT PRIMARY KEY, subscription_id TEXT NOT NULL);
+      CREATE TABLE mcp_events (firing_id TEXT, watch_id TEXT NOT NULL);
+      INSERT INTO subscription_firings (id, subscription_id) VALUES ('firing-1', 'sub-1');
+      INSERT INTO mcp_events (firing_id, watch_id) VALUES ('firing-1', 'watch-1');
+    `);
+    expect(exchanges(asked.conversationId)[0]?.watchFiring).toEqual({
+      firingId: "firing-1",
+      subscriptionId: "sub-1",
+      watchId: "watch-1",
+    });
+    expect(exchanges(plain.conversationId)[0]?.watchFiring).toBeNull();
+    const feed = listPrivacyExchangeFeed(db, {}, FIXTURE_NOW).exchanges;
+    expect(feed.find((row) => row.taskId === asked.taskId)?.watchFiring).toMatchObject({
+      firingId: "firing-1",
+    });
+  });
+
   it("surfaces a safe failed-answer reason without exposing an audit payload", () => {
     const failed = begin("Can the fictional plan be summarized?");
     failAnswerTask(db, failed.taskId, "token:external-token", 150, {
@@ -860,6 +888,8 @@ describe("privacy exchange presentation", () => {
 
     expect(exchanges(reduced.conversationId)[0]).toMatchObject({
       outcome: "ready",
+      // Released, so nothing waits on the owner: the agent has yet to collect it.
+      waitingOn: "agent",
       sharedAnswer: null,
       sharedAt: null,
       pendingCandidate: null,
@@ -874,6 +904,7 @@ describe("privacy exchange presentation", () => {
     });
     expect(exchanges(reduced.conversationId)[0]).toMatchObject({
       outcome: "shared_with_reductions",
+      waitingOn: null,
       sharedAnswer: "Available later this week.",
       sharedAt: 260,
       pendingCandidate: null,
@@ -903,6 +934,7 @@ describe("privacy exchange presentation", () => {
 
     expect(exchanges(pending.conversationId)[0]).toMatchObject({
       outcome: "needs_review",
+      waitingOn: "owner",
       sharedAnswer: null,
       pendingCandidate: candidate,
       approval: { id: "approval-pending", status: "pending" },
@@ -995,6 +1027,43 @@ describe("privacy exchange presentation", () => {
     expect(identities.get("token:token-loose")).toMatchObject({ displayName: "Loose script" });
     expect(identities.get("token:token-loose")?.deviceKind).toBeUndefined();
     withDevices.close();
+  });
+
+  it("names a watch firing's question after the connection that owns the watch, with its app", () => {
+    const withGrants = new Database(":memory:");
+    withGrants.exec(`
+      CREATE TABLE access_principals (id TEXT PRIMARY KEY, name TEXT NOT NULL);
+      CREATE TABLE access_grants (id TEXT PRIMARY KEY, principal_id TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1);
+      CREATE TABLE principal_credentials (
+        id TEXT PRIMARY KEY, grant_id TEXT NOT NULL, oauth_client_id TEXT NOT NULL, label TEXT NOT NULL,
+        created_at INTEGER NOT NULL, last_used_at INTEGER, revoked_at INTEGER
+      );
+      CREATE TABLE oauth_clients (client_id TEXT PRIMARY KEY, client_name TEXT);
+      INSERT INTO access_principals VALUES ('principal-1', 'Assistant'), ('principal-2', 'Loner');
+      INSERT INTO access_grants (id, principal_id) VALUES ('grant-1', 'principal-1'), ('grant-2', 'principal-2');
+      INSERT INTO oauth_clients VALUES ('client-old', 'Legacy'), ('client-new', 'Newer');
+      INSERT INTO principal_credentials VALUES
+        ('cred-old', 'grant-1', 'client-old', 'Old laptop', 10, 20, 30),
+        ('cred-new', 'grant-1', 'client-new', 'Work chat', 40, 50, NULL);
+    `);
+    const identities = privacyExternalAgentIdentities(withGrants, [
+      "access-grant:grant-1",
+      "access-grant:grant-2",
+      "access-grant:missing",
+    ]);
+    expect(identities.get("access-grant:grant-1")).toMatchObject({
+      displayName: "Assistant",
+      connectionName: "Work chat",
+      clientName: "Newer",
+      source: "principal",
+    });
+    expect(identities.get("access-grant:grant-2")).toMatchObject({
+      displayName: "Loner",
+      connectionName: null,
+      clientName: null,
+    });
+    expect(identities.get("access-grant:missing")?.source).toBe("fallback");
+    withGrants.close();
   });
 
   describe("the caller's name", () => {

@@ -103,6 +103,15 @@ export function checkProductVersion(root = defaultRoot, expectedTag) {
     mismatches.push(`invalid iOS build ${iosBuild}`);
   if (iosVersion !== productVersion) mismatches.push(`ios/project.yml: ${iosVersion}`);
 
+  const macos = readFileSync(join(root, "macos-experimental/project.yml"), "utf8");
+  const macosVersion = capture(
+    macos,
+    /MARKETING_VERSION:\s*["']?([^"'\s]+)/,
+    "macOS marketing version",
+  );
+  if (macosVersion !== productVersion)
+    mismatches.push(`macos-experimental/project.yml: ${macosVersion}`);
+
   const android = readFileSync(join(root, "android/app/build.gradle.kts"), "utf8");
   const androidVersion = capture(android, /versionName\s*=\s*"([^"]+)"/, "Android version name");
   const androidCode = capture(android, /versionCode\s*=\s*(\d+)/, "Android version code");
@@ -115,6 +124,13 @@ export function checkProductVersion(root = defaultRoot, expectedTag) {
   const surfaceVersion = readJson(root, "scripts/release/released-cli-surface.json").version;
   if (surfaceVersion !== productVersion) {
     mismatches.push(`scripts/release/released-cli-surface.json: ${surfaceVersion}`);
+  }
+
+  // Every release records the migrations it applies, in its order, for the
+  // convergence test (`npm run release -- version`).
+  const releasedMigrations = readJson(root, "scripts/release/released-migrations.json");
+  if (!releasedMigrations.releases?.[`v${productVersion}`]) {
+    mismatches.push(`scripts/release/released-migrations.json: no v${productVersion} entry`);
   }
 
   if (expectedTag !== `v${productVersion}`) {

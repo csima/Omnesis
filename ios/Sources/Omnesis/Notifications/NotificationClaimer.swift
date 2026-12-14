@@ -6,12 +6,17 @@ import Foundation
 import UserNotifications
 #endif
 
+public enum NotificationApprovalKind: String, Codable, Equatable, Sendable {
+    case answer
+    case watch
+}
+
 public enum ClaimedNotificationRoute: Equatable, Sendable, Decodable {
     case agentAnswer(conversationId: String)
     case conversation(conversationId: String)
-    case watch(watchId: String, firingKey: String, conversationId: String?)
+    case watch(watchId: String, firingKey: String?, conversationId: String?)
     case needsAuth(sourceId: String, providerId: String?)
-    case privacyApproval(approvalId: String)
+    case privacyApproval(approvalId: String, approvalKind: NotificationApprovalKind = .answer)
     case accessAuthorization
     /// A device waiting for the owner's OK; newer gateways name the request.
     case devicePairing(requestId: String? = nil)
@@ -19,7 +24,7 @@ public enum ClaimedNotificationRoute: Equatable, Sendable, Decodable {
 
     private enum CodingKeys: String, CodingKey {
         case kind, conversationId, watchId, firingKey
-        case sourceId, providerId, approvalId, requestId
+        case sourceId, providerId, approvalId, approvalKind, requestId
     }
 
     public init(from decoder: Decoder) throws {
@@ -38,11 +43,11 @@ public enum ClaimedNotificationRoute: Equatable, Sendable, Decodable {
                 self = .unknown
             }
         case "watch":
-            if let watchId = try? values.decode(String.self, forKey: .watchId),
-               let firingKey = try? values.decode(String.self, forKey: .firingKey) {
+            // A notification about the watch itself names no firing.
+            if let watchId = try? values.decode(String.self, forKey: .watchId) {
                 self = .watch(
                     watchId: watchId,
-                    firingKey: firingKey,
+                    firingKey: try? values.decodeIfPresent(String.self, forKey: .firingKey),
                     conversationId: try? values.decodeIfPresent(String.self, forKey: .conversationId)
                 )
             } else {
@@ -59,7 +64,11 @@ public enum ClaimedNotificationRoute: Equatable, Sendable, Decodable {
             }
         case "privacy-approval":
             if let id = try? values.decode(String.self, forKey: .approvalId) {
-                self = .privacyApproval(approvalId: id)
+                self = try .privacyApproval(
+                    approvalId: id,
+                    approvalKind: values.contains(.approvalKind) ? values
+                        .decode(NotificationApprovalKind.self, forKey: .approvalKind) : .answer
+                )
             } else {
                 self = .unknown
             }
@@ -132,7 +141,7 @@ public struct ClaimedNotification: Decodable, Equatable, Sendable {
                  ("conversation", .conversation(_)),
                  ("watch", .watch(_, _, _)),
                  ("needs-auth", .needsAuth(_, _)),
-                 ("privacy-approval", .privacyApproval(_)),
+                 ("privacy-approval", .privacyApproval(_, _)),
                  ("access-authorization", .accessAuthorization),
                  ("device-pairing", .devicePairing(_)):
                 route
@@ -151,13 +160,17 @@ public struct ClaimedNotification: Decodable, Equatable, Sendable {
             // lands on the firing's line of the watch's ledger.
             if let conversationId, !conversationId.isEmpty {
                 ["kind": "agent-answer", "targetId": conversationId]
-            } else {
+            } else if let firingKey, !firingKey.isEmpty {
                 ["kind": "watch-firing", "watchId": watchId, "firingKey": firingKey]
+            } else {
+                ["kind": "watch", "targetId": watchId]
             }
         case .needsAuth(let sourceId, _):
             ["kind": "needs-auth", "targetId": sourceId]
-        case .privacyApproval(let approvalId):
-            ["kind": "privacy-approval", "targetId": approvalId]
+        case .privacyApproval(let approvalId, let approvalKind):
+            approvalKind == .watch
+                ? ["kind": "privacy-approval", "targetId": approvalId, "approvalKind": "watch"]
+                : ["kind": "privacy-approval", "targetId": approvalId]
         case .accessAuthorization:
             ["kind": "access-authorization", "targetId": "access"]
         case .devicePairing:
@@ -477,6 +490,7 @@ public struct NotificationClaimer: Sendable {
             // join through Tailscale. A gateway that never sends them ignores the headers.
             urlRequest.setValue("1", forHTTPHeaderField: "X-Omnesis-Pairing-Notifications")
             urlRequest.setValue("1", forHTTPHeaderField: "X-Omnesis-Tailscale-Join-Notifications")
+            urlRequest.setValue("1", forHTTPHeaderField: "X-Omnesis-Watch-Approval-Notifications")
         }
         urlRequest.httpBody = try JSONEncoder().encode(body)
         let (data, response) = try await request(urlRequest)

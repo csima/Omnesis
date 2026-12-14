@@ -602,7 +602,7 @@ struct SourceRecentPreviewWrapper: View {
                 } else {
                     VStack(spacing: 10) {
                         Image(systemName: "tray")
-                            .scaledFont(size: 36)
+                            .font(.system(size: 36))
                             .foregroundStyle(Theme.textMuted)
                         Text("No recent items yet")
                             .font(.headline)

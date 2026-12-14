@@ -15,8 +15,13 @@
  * Stateless per call: there's no model to load or free, so `dispose` is a no-op.
  */
 
-import { createLogger, fetchWithInferenceUrlPolicy, retryRateLimitedRequest } from "@omnesis/core";
-import type { OcrCapability, OcrResult } from "@omnesis/core";
+import {
+  createLogger,
+  fetchWithInferenceUrlPolicy,
+  normalizeApiPathPrefix,
+  retryRateLimitedRequest,
+} from "@omnesis/core";
+import type { ConfidentialInferenceConfig, OcrCapability, OcrResult } from "@omnesis/core";
 
 const log = createLogger("gateway:ocr:http");
 
@@ -34,8 +39,10 @@ const MAX_OCR_TOKENS = 4096;
 export type FetchFn = typeof fetch;
 
 export interface HttpVlmOcrOptions {
-  /** Base URL of the OpenAI-compatible backend (without a trailing `/v1`). */
+  /** Base URL of the OpenAI-compatible backend, without its API path prefix. */
   url: string;
+  /** The backend's API path prefix, e.g. `/v1beta/openai`. Defaults to `/v1`. */
+  apiPathPrefix?: string;
   /** Served model id to call. */
   model: string;
   /** Bearer token for the backend, when one is configured. */
@@ -44,6 +51,8 @@ export interface HttpVlmOcrOptions {
   fetchFn?: FetchFn;
   /** Permit non-loopback HTTP inference. Defaults off. */
   allowRemoteInference?: boolean;
+  /** Set when the backend is confidential: requests go only to its verified enclave, sealed. */
+  confidential?: ConfidentialInferenceConfig;
   /** Per-request timeout. Vision generation on a big page can be slow. */
   timeoutMs?: number;
 }
@@ -97,16 +106,18 @@ export class HttpVlmOcr implements OcrCapability {
   private readonly apiKey?: string;
   private readonly fetchFn: FetchFn;
   private readonly allowRemoteInference: boolean;
+  private readonly confidential?: ConfidentialInferenceConfig;
   private readonly timeoutMs: number;
 
   constructor(opts: HttpVlmOcrOptions) {
-    this.endpoint = `${opts.url.replace(/\/+$/, "")}/v1/chat/completions`;
+    this.endpoint = `${opts.url.replace(/\/+$/, "")}${normalizeApiPathPrefix(opts.apiPathPrefix)}/chat/completions`;
     this.model = opts.model;
     this.modelId = opts.model;
     this.name = `vlm-ocr:${opts.model}`;
     this.apiKey = opts.apiKey;
     this.fetchFn = opts.fetchFn ?? fetch;
     this.allowRemoteInference = opts.allowRemoteInference === true;
+    this.confidential = opts.confidential;
     this.timeoutMs = opts.timeoutMs ?? 120_000;
   }
 
@@ -140,7 +151,11 @@ export class HttpVlmOcr implements OcrCapability {
         fetchWithInferenceUrlPolicy(
           this.endpoint,
           { method: "POST", headers, body, signal: deadline },
-          { allowRemoteInference: this.allowRemoteInference, fetchFn: this.fetchFn },
+          {
+            allowRemoteInference: this.allowRemoteInference,
+            fetchFn: this.fetchFn,
+            confidential: this.confidential,
+          },
         ),
       {
         signal: deadline,

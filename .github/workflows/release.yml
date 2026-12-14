@@ -41,9 +41,14 @@ env:
 
 jobs:
   # ------------------------------------------------------------------
-  # verify — the tag says what the tree says, and a full-validation run
-  # on main (or a manual one) passed at this exact commit. Nothing is built
-  # until both hold.
+  # verify — the tag says what the tree says, and a scheduled or all-lanes
+  # manual full-validation run passed at this exact commit, on whichever
+  # branch carries it. Nothing is built until both hold. It also reports
+  # which moving pointers this release takes: the highest stable version
+  # keeps them (scripts/release/highest-version.mjs), so a patch to an older
+  # line never moves an install backwards. Each job that moves a pointer
+  # decides again from the remote's tags right before it writes, so a rerun
+  # or a release pushed meanwhile is accounted for.
   # ------------------------------------------------------------------
   verify:
     runs-on: ubuntu-latest
@@ -56,6 +61,7 @@ jobs:
       # Decided in a step: in an expression an unset variable is null, and
       # null != '0' is false, which silently disabled image publication.
       images_armed: ${{ steps.arming.outputs.images }}
+      desktop_armed: ${{ steps.arming.outputs.desktop }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -63,7 +69,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
 
@@ -85,16 +91,6 @@ jobs:
           echo "sha=$target_sha" >> "$GITHUB_OUTPUT"
           echo "short_sha=${target_sha:0:7}" >> "$GITHUB_OUTPUT"
 
-      - name: The tagged commit is on main
-        env:
-          REPOSITORY_TOKEN: ${{ github.token }}
-        run: |
-          auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$REPOSITORY_TOKEN" | base64 | tr -d '\n')"
-          git -c "http.${GITHUB_SERVER_URL}/.extraheader=$auth_header" \
-            fetch origin main:refs/remotes/origin/main
-          git merge-base --is-ancestor "${{ steps.version.outputs.sha }}" origin/main \
-            || { echo "The tagged commit is not an ancestor of main."; exit 1; }
-
       - name: Full validation passed at the tagged commit
         env:
           GH_TOKEN: ${{ github.token }}
@@ -107,11 +103,38 @@ jobs:
       - name: The published installer mirrors the canonical one
         run: cmp scripts/install.sh website/install.sh
 
+      - name: Historical upgrades passed at the tagged commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_SHA: ${{ steps.version.outputs.sha }}
+        run: |
+          set -o pipefail
+          gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/upgrade-compatibility.yml/runs?head_sha=${TARGET_SHA}&per_page=100" \
+            | node scripts/release/upgrade-compat-gate.mjs "$TARGET_SHA"
+
+      # The checkout fetched every tag. A lower version released after a
+      # higher one publishes under its line's npm dist-tag, leaves the
+      # repository's Latest release alone, and moves its images' major.minor
+      # tag only when it is the highest of its line.
+      - name: Report the moving release pointers
+        run: |
+          node scripts/release/highest-version.mjs pointers "$RELEASE_TAG" > "$RUNNER_TEMP/pointers"
+          echo "::notice::Pointers for $RELEASE_TAG: $(tr '\n' ' ' < "$RUNNER_TEMP/pointers")"
+
       - name: Report the arming state
         id: arming
         env:
           IMAGE_PUBLISH: ${{ vars.OMNESIS_IMAGE_PUBLISH }}
+          OMNESIS_DESKTOP_RELEASE: ${{ vars.OMNESIS_DESKTOP_RELEASE }}
         run: |
+          case "${OMNESIS_DESKTOP_RELEASE:-0}" in
+            0|"") echo "desktop=false" >> "$GITHUB_OUTPUT" ;;
+            1)
+              node --input-type=module -e 'import { assertDesktopReleaseContext } from "./scripts/desktop/release-build.mjs"; assertDesktopReleaseContext(process.env);'
+              echo "desktop=true" >> "$GITHUB_OUTPUT"
+              ;;
+            *) echo "OMNESIS_DESKTOP_RELEASE must be 0 or 1" >&2; exit 1 ;;
+          esac
           if [ "$ARMED" = "true" ]; then
             echo "::notice::npm publication is ARMED."
           else
@@ -125,13 +148,101 @@ jobs:
             echo "images=true" >> "$GITHUB_OUTPUT"
           fi
 
+  # Both native installers must be signed and notarized before any channel publishes.
+  desktop:
+    name: desktop (${{ matrix.arch }})
+    needs: verify
+    if: ${{ needs.verify.outputs.desktop_armed == 'true' }}
+    environment: desktop-release
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            os: macos-26
+          - arch: x64
+            os: macos-26-intel
+    env:
+      RELEASE_SHA: ${{ needs.verify.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.verify.outputs.sha }}
+          persist-credentials: false
+      - name: Verify fixed release revision and native architecture
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
+          test "$(uname -m)" = "$(test "$EXPECTED_ARCH" = arm64 && echo arm64 || echo x86_64)"
+      - name: Read pinned runtime version
+        id: runtime
+        run: echo "node=$(python3 -c 'import json; print(json.load(open("scripts/desktop/node-runtime.json"))["version"])')" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ steps.runtime.outputs.node }}
+          cache: npm
+      - name: Validate desktop credential configuration before building or publishing
+        env:
+          OMNESIS_DESKTOP_SIGNING_P12_BASE64: ${{ secrets.OMNESIS_DESKTOP_SIGNING_P12_BASE64 }}
+          OMNESIS_DESKTOP_SIGNING_P12_PASSWORD: ${{ secrets.OMNESIS_DESKTOP_SIGNING_P12_PASSWORD }}
+          OMNESIS_DESKTOP_SIGNING_IDENTITY: ${{ vars.OMNESIS_DESKTOP_SIGNING_IDENTITY }}
+          OMNESIS_DESKTOP_TEAM_ID: ${{ vars.OMNESIS_DESKTOP_TEAM_ID }}
+          OMNESIS_DESKTOP_NOTARY_PRIVATE_KEY: ${{ secrets.OMNESIS_DESKTOP_NOTARY_PRIVATE_KEY }}
+          OMNESIS_DESKTOP_NOTARY_KEY_ID: ${{ vars.OMNESIS_DESKTOP_NOTARY_KEY_ID }}
+          OMNESIS_DESKTOP_NOTARY_ISSUER_ID: ${{ vars.OMNESIS_DESKTOP_NOTARY_ISSUER_ID }}
+        run: node scripts/desktop/release-build.mjs --mode preflight
+      - name: Install production build tools
+        # XcodeGen generates the project that is signed and notarized, so the release takes one
+        # pinned version and verifies its archive rather than whatever Homebrew serves that day.
+        env:
+          XCODEGEN_VERSION: 2.48.0
+          XCODEGEN_SHA256: 620c9f0dc10849f94728ab5df52d225ebab8187439dd6fee1925e59e80dff892
+        run: |
+          scripts/ci/npm-ci.sh
+          archive="$RUNNER_TEMP/xcodegen.zip"
+          curl --fail --silent --show-error --location --proto '=https' --output "$archive" \
+            "https://github.com/yonaskolb/XcodeGen/releases/download/${XCODEGEN_VERSION}/xcodegen.zip"
+          echo "${XCODEGEN_SHA256}  ${archive}" | shasum -a 256 --check
+          unzip -q "$archive" -d "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
+      - name: Assemble and qualify the complete unsigned Release app
+        id: build
+        env:
+          DESKTOP_ARCH: ${{ matrix.arch }}
+        run: node scripts/desktop/release-build.mjs --mode build --arch "$DESKTOP_ARCH" --out "$RUNNER_TEMP/desktop-build"
+      - name: Sign, qualify and notarize the app and installer
+        id: sign
+        env:
+          DESKTOP_ARCH: ${{ matrix.arch }}
+          OMNESIS_DESKTOP_SIGNING_P12_BASE64: ${{ secrets.OMNESIS_DESKTOP_SIGNING_P12_BASE64 }}
+          OMNESIS_DESKTOP_SIGNING_P12_PASSWORD: ${{ secrets.OMNESIS_DESKTOP_SIGNING_P12_PASSWORD }}
+          OMNESIS_DESKTOP_SIGNING_IDENTITY: ${{ vars.OMNESIS_DESKTOP_SIGNING_IDENTITY }}
+          OMNESIS_DESKTOP_TEAM_ID: ${{ vars.OMNESIS_DESKTOP_TEAM_ID }}
+          OMNESIS_DESKTOP_NOTARY_PRIVATE_KEY: ${{ secrets.OMNESIS_DESKTOP_NOTARY_PRIVATE_KEY }}
+          OMNESIS_DESKTOP_NOTARY_KEY_ID: ${{ vars.OMNESIS_DESKTOP_NOTARY_KEY_ID }}
+          OMNESIS_DESKTOP_NOTARY_ISSUER_ID: ${{ vars.OMNESIS_DESKTOP_NOTARY_ISSUER_ID }}
+        run: node scripts/desktop/release-build.mjs --mode sign --arch "$DESKTOP_ARCH" --build "$RUNNER_TEMP/desktop-build" --out "$RUNNER_TEMP/desktop-artifacts"
+      - name: Remove only this attempt's signing credentials
+        if: ${{ always() && steps.sign.outcome != 'skipped' && steps.sign.outcome != '' }}
+        run: node scripts/desktop/release-build.mjs --mode cleanup --build "$RUNNER_TEMP/desktop-build"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: desktop-release-${{ matrix.arch }}
+          path: ${{ runner.temp }}/desktop-artifacts/*
+          if-no-files-found: error
+          retention-days: 7
+
   # ------------------------------------------------------------------
   # packages — build, prove the artifact against a local registry, then
   # publish it. The local round-trip runs whether or not publication is
   # armed: it is the check that the staged graph installs and runs.
   # ------------------------------------------------------------------
   packages:
-    needs: verify
+    needs: [verify, desktop]
+    if: ${{ !cancelled() && needs.verify.result == 'success' && (needs.desktop.result == 'success' || (needs.verify.outputs.desktop_armed == 'false' && needs.desktop.result == 'skipped')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
@@ -151,7 +262,7 @@ jobs:
           TARGET_SHA: ${{ needs.verify.outputs.sha }}
         run: test "$(git rev-parse HEAD)" = "$TARGET_SHA"
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
 
@@ -208,6 +319,8 @@ jobs:
             sleep 1
           done
 
+      # The throwaway registry holds only this version, so `latest` names it
+      # there, which is what the package install below resolves.
       - name: Local-registry round trip
         run: |
           npm set "//localhost:$VERDACCIO_PORT/:_authToken" "verdaccio-release"
@@ -254,7 +367,7 @@ jobs:
 
       - name: Configure the publication registry
         if: needs.verify.outputs.armed == 'true'
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           registry-url: ${{ env.PACKAGE_REGISTRY }}
@@ -274,6 +387,13 @@ jobs:
             echo "Remote tag $RELEASE_TAG no longer resolves to the verified commit."
             exit 1
           }
+          # The npm dist-tag, decided from the remote's tags now: a rerun or a
+          # release pushed since verify must not move `latest` backwards.
+          GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" GIT_CONFIG_VALUE_0="$auth_header" \
+            node scripts/release/highest-version.mjs pointers "$RELEASE_TAG" --remote > "$RUNNER_TEMP/pointers"
+          dist_tag=$(sed -n 's/^npm_dist_tag=//p' "$RUNNER_TEMP/pointers")
+          [ -n "$dist_tag" ] || { echo "Could not decide the npm dist-tag."; exit 1; }
+          echo "NPM_DIST_TAG=$dist_tag" >> "$GITHUB_ENV"
 
       - name: Publish to configured registry
         if: needs.verify.outputs.armed == 'true' && vars.OMNESIS_RELEASE_REGISTRY != ''
@@ -284,7 +404,7 @@ jobs:
             || { echo "OMNESIS_RELEASE_REGISTRY_TOKEN is required for configured-registry publication."; exit 1; }
           npm run release:publish -- \
             --registry "$PACKAGE_REGISTRY" \
-            --tag latest \
+            --tag "$NPM_DIST_TAG" \
             --access public
 
       - name: Re-attest remote tag before npmjs publication
@@ -302,6 +422,13 @@ jobs:
             echo "Remote tag $RELEASE_TAG no longer resolves to the verified commit."
             exit 1
           }
+          # The npm dist-tag, decided from the remote's tags now: a rerun or a
+          # release pushed since verify must not move `latest` backwards.
+          GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" GIT_CONFIG_VALUE_0="$auth_header" \
+            node scripts/release/highest-version.mjs pointers "$RELEASE_TAG" --remote > "$RUNNER_TEMP/pointers"
+          dist_tag=$(sed -n 's/^npm_dist_tag=//p' "$RUNNER_TEMP/pointers")
+          [ -n "$dist_tag" ] || { echo "Could not decide the npm dist-tag."; exit 1; }
+          echo "NPM_DIST_TAG=$dist_tag" >> "$GITHUB_ENV"
 
       - name: Publish to npmjs with provenance
         if: needs.verify.outputs.armed == 'true' && vars.OMNESIS_RELEASE_REGISTRY == ''
@@ -312,7 +439,7 @@ jobs:
         run: |
           npm run release:publish -- \
             --registry https://registry.npmjs.org \
-            --tag latest \
+            --tag "$NPM_DIST_TAG" \
             --access public
 
       - name: Publication dry run (not armed)
@@ -321,6 +448,18 @@ jobs:
           echo "Publication is not armed; the staged graph was packed and verified against a"
           echo "local registry, and nothing was sent to the configured package registry."
 
+      - name: Record this run's desktop release policy
+        env:
+          OMNESIS_DESKTOP_RELEASE: ${{ needs.verify.outputs.desktop_armed == 'true' && '1' || '0' }}
+          RELEASE_SHA: ${{ needs.verify.outputs.sha }}
+        run: |
+          if [ -f scripts/release/desktop-artifacts.mjs ]; then
+            node scripts/release/desktop-artifacts.mjs policy release
+          else
+            # Main's workflow can finish a legacy headless tag without new desktop scripts.
+            [ "$OMNESIS_DESKTOP_RELEASE" = "0" ] || { echo "Enabled desktop release scripts are missing" >&2; exit 1; }
+            node --input-type=module -e 'import { writeFileSync } from "node:fs"; const version = process.env.RELEASE_TAG?.replace(/^v/u, ""), sha = process.env.RELEASE_SHA; if (!/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/u.test(version) || !/^[a-f0-9]{40}$/u.test(sha)) throw new Error("Invalid legacy release binding"); writeFileSync("release/desktop-release.json", JSON.stringify({format:1, enabled:false, version, sha}) + "\n", {flag:"wx"});'
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: release-artifacts
@@ -328,6 +467,7 @@ jobs:
             release/tarballs/*.tgz
             release/artifacts/install.sh
             release/SHA256SUMS.txt
+            release/desktop-release.json
 
       - name: Cleanup
         if: always()
@@ -387,7 +527,11 @@ jobs:
         run: test "$(git rev-parse HEAD)" = "$TARGET_SHA"
 
       - name: Record content-bound telemetry build provenance
-        run: node scripts/release/telemetry-build.mjs --write-proof
+        run: |
+          # Historical release tags predate the telemetry provenance helper.
+          if [ -f scripts/release/telemetry-build.mjs ]; then
+            node scripts/release/telemetry-build.mjs --write-proof
+          fi
 
       # A hosted runner's free disk varies, and an image built twice (loaded
       # for the boot test, then exported) can exceed it: release 0.7.5's
@@ -521,15 +665,32 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # Whether the major.minor tag moves, decided from the remote's tags now.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+
+      - name: Decide the line tag
+        id: pointers
+        env:
+          REPOSITORY_TOKEN: ${{ github.token }}
+        run: |
+          auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$REPOSITORY_TOKEN" | base64 | tr -d '\n')"
+          GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" GIT_CONFIG_VALUE_0="$auth_header" \
+            node scripts/release/highest-version.mjs pointers "$RELEASE_TAG" --remote > "$RUNNER_TEMP/pointers"
+          grep -q '^line_tag=\(true\|false\)$' "$RUNNER_TEMP/pointers"
+          cat "$RUNNER_TEMP/pointers" >> "$GITHUB_OUTPUT"
+
       - name: Compute image tags
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
         with:
           images: ${{ env.IMAGE_REPOSITORY }}
           flavor: latest=false
+          # The major.minor tag follows the highest release of its line.
           tags: |
             type=semver,pattern={{version}},value=${{ env.RELEASE_TAG }}
-            type=semver,pattern={{major}}.{{minor}},value=${{ env.RELEASE_TAG }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ env.RELEASE_TAG }},enable=${{ steps.pointers.outputs.line_tag == 'true' }}
             type=raw,value=sha-${{ needs.verify.outputs.short_sha }}
 
       - name: Re-attest remote tag before image tagging
@@ -567,8 +728,8 @@ jobs:
           fi
 
   github-release:
-    needs: [verify, packages, images, images-manifest]
-    if: ${{ !cancelled() && needs.verify.result == 'success' && needs.packages.result == 'success' && needs.images.result == 'success' && (needs.images-manifest.result == 'success' || needs.images-manifest.result == 'skipped') }}
+    needs: [verify, desktop, packages, images, images-manifest]
+    if: ${{ !cancelled() && needs.verify.result == 'success' && needs.packages.result == 'success' && needs.images.result == 'success' && (needs.images-manifest.result == 'success' || needs.images-manifest.result == 'skipped') && (needs.desktop.result == 'success' || (needs.verify.outputs.desktop_armed == 'false' && needs.desktop.result == 'skipped')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -584,7 +745,7 @@ jobs:
           TARGET_SHA: ${{ needs.verify.outputs.sha }}
         run: test "$(git rev-parse HEAD)" = "$TARGET_SHA"
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
 
@@ -593,14 +754,33 @@ jobs:
           name: release-artifacts
           path: release
 
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.verify.outputs.desktop_armed == 'true'
+        with:
+          name: desktop-release-arm64
+          path: release/desktop/arm64
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.verify.outputs.desktop_armed == 'true'
+        with:
+          name: desktop-release-x64
+          path: release/desktop/x64
       - name: Compose the release notes
         env:
           PACKAGES_PUBLISHED: ${{ needs.verify.outputs.armed }}
+          RELEASE_SHA: ${{ needs.verify.outputs.sha }}
         # Shared with `npm run release -- github-release`, which finishes a run
         # whose own release step could not create the page.
         run: node scripts/release/github-release.mjs release
 
+      - name: Publish complete verified desktop release from a draft
+        if: needs.verify.outputs.desktop_armed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_SHA: ${{ needs.verify.outputs.sha }}
+          PACKAGES_PUBLISHED: ${{ needs.verify.outputs.armed }}
+        run: node scripts/release/github-release.mjs release --publish-desktop
       - name: Create the GitHub Release
+        if: needs.verify.outputs.desktop_armed != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           REPOSITORY_TOKEN: ${{ github.token }}
@@ -614,10 +794,17 @@ jobs:
             echo "Remote tag $RELEASE_TAG no longer resolves to the verified commit."
             exit 1
           }
+          # GitHub marks a new release Latest unless told otherwise; only the
+          # highest stable version takes it, decided from the remote's tags now.
+          GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" GIT_CONFIG_VALUE_0="$auth_header" \
+            node scripts/release/highest-version.mjs pointers "$RELEASE_TAG" --remote > "$RUNNER_TEMP/pointers"
+          latest=$(sed -n 's/^latest=//p' "$RUNNER_TEMP/pointers")
+          [ "$latest" = true ] || [ "$latest" = false ] || { echo "Could not decide Latest."; exit 1; }
           gh release create "$RELEASE_TAG" \
             --verify-tag \
             --target "${{ needs.verify.outputs.sha }}" \
             --title "Omnesis ${RELEASE_TAG#v}" \
+            --latest="$latest" \
             --notes-file release/NOTES.md \
             release/artifacts/install.sh \
             release/SHA256SUMS.txt

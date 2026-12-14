@@ -13,6 +13,14 @@
  * {@link LexicalIndexServiceOptions.maxAgeMs}. A failed build is retried with
  * exponential backoff; until a build lands, BM25 ranks with FTS5.
  *
+ * It also completes a keyword-index rebuild to a new lexical version (see
+ * indexer/lexical-index-store.ts). When the indexer reports that the new
+ * version's index holds every chunk, the service builds the in-memory index
+ * from it first, then asks for the switch, and publishes that index the moment
+ * the switch lands, so search never falls back to slow FTS5 ranking for the
+ * new version. Until then the current in-memory index keeps serving by its own
+ * version's rules.
+ *
  * Each ranker also reports through {@link LexicalIndexService.report} when its
  * delta passes half its cap and when it gives up — its delta full, or its
  * change log pruned past it — after which BM25 ranks with FTS5, which on a
@@ -25,14 +33,6 @@
  * index keeps serving until the new one is published, so a rebuild briefly
  * holds two indexes, as every rebuild does; never more, since one build runs
  * at a time.
- *
- * It also completes a keyword-index rebuild to a new lexical version (see
- * indexer/lexical-index-store.ts). When the indexer reports that the new
- * version's index holds every chunk, the service builds the in-memory index
- * from it first, then asks for the switch, and publishes that index the moment
- * the switch lands, so search never falls back to slow FTS5 ranking for the
- * new version. Until then the current in-memory index keeps serving by its own
- * version's rules.
  */
 
 import { createLogger } from "@omnesis/core";
@@ -128,55 +128,6 @@ export class LexicalIndexService {
   }
 
   /**
-   * A ranker's alert, from `from` (the main thread, or a search worker). One
-   * about the published index asks for a rebuild; one about an index already
-   * replaced is only logged.
-   */
-  report(alert: LexicalIndexAlert, from: string): void {
-    if (this.stopped) return;
-    const published = this.current?.data.changeSeq === alert.changeSeq;
-    const key = `${alert.changeSeq}:${alert.reason}`;
-    if (!this.alerted.has(key)) {
-      if (this.alerted.size >= 64) this.alerted.clear();
-      this.alerted.add(key);
-      const line = `${describeAlert(alert)} (${from}${published ? "" : "; a newer index is already published"})`;
-      if (alert.reason === "delta-filling") log.info(line);
-      else log.warn(line);
-    }
-    if (!published) return;
-    this.wanted ??= describeAlert(alert);
-    this.rebuildWanted();
-  }
-
-  /**
-   * Start the rebuild a ranker asked for, or schedule it for when the spacing
-   * after the last build and any failure backoff allow. A build in progress
-   * replaces the index the ranker reported on, so it settles the request; a
-   * version switch that publishes its index does too, and one that does not
-   * leaves the request to be started when the switch ends.
-   */
-  private rebuildWanted(): void {
-    if (this.stopped || this.wanted === null || this.building || this.wantedTimer) return;
-    if (this.switching !== null) return;
-    const last = this.lastBuild;
-    const notBefore = Math.max(
-      this.retryAt,
-      last ? last.endedAt + Math.max(this.minRebuildGapMs, last.ms) : 0,
-    );
-    const wait = notBefore - Date.now();
-    if (wait <= 0) {
-      void this.rebuild(this.wanted);
-      return;
-    }
-    log.info(`lexical index rebuild in ${Math.ceil(wait / 1000)}s, spaced after the last build`);
-    this.wantedTimer = setTimeout(() => {
-      this.wantedTimer = null;
-      this.rebuildWanted();
-    }, wait);
-    this.wantedTimer.unref?.();
-  }
-
-  /**
    * Complete the rebuild to `version`, which holds every chunk: build its
    * in-memory index, switch, publish. Called each time the indexer reports the
    * rebuild waiting. A call that finds the service busy is remembered and
@@ -234,6 +185,7 @@ export class LexicalIndexService {
       this.current = { data: built.data, builtAt: Date.now() };
       this.failures = 0;
       this.retryAt = 0;
+      // The index a ranker asked to replace has just been replaced.
       this.wanted = null;
       this.opts.publish(built.data);
       log.info(
@@ -248,10 +200,10 @@ export class LexicalIndexService {
     } finally {
       this.switching = null;
       if (rebuildAfter) void this.rebuild("keyword index switched to a new version");
-      else {
-        this.preparePendingSwitch();
-        this.rebuildWanted();
-      }
+      else this.preparePendingSwitch();
+      // A ranker asked for a rebuild while the switch ran, and the switch did
+      // not replace its index.
+      this.rebuildWanted();
     }
   }
 
@@ -259,6 +211,60 @@ export class LexicalIndexService {
     const version = this.pendingSwitch;
     this.pendingSwitch = null;
     if (version !== null) void this.prepareSwitch(version);
+  }
+
+  /**
+   * A ranker's alert, from `from` (the main thread, or a search worker). One
+   * about the published index asks for a rebuild; one about an index already
+   * replaced is only logged.
+   */
+  report(alert: LexicalIndexAlert, from: string): void {
+    if (this.stopped) return;
+    const published = this.current?.data.changeSeq === alert.changeSeq;
+    const key = `${alert.changeSeq}:${alert.reason}`;
+    if (!this.alerted.has(key)) {
+      if (this.alerted.size >= 64) this.alerted.clear();
+      this.alerted.add(key);
+      const line = `${describeAlert(alert)} (${from}${published ? "" : "; a newer index is already published"})`;
+      if (alert.reason === "delta-filling") log.info(line);
+      else log.warn(line);
+    }
+    if (!published) return;
+    this.wanted ??= describeAlert(alert);
+    this.rebuildWanted();
+  }
+
+  /**
+   * Start the rebuild a ranker asked for, or schedule it for when the spacing
+   * after the last build and any failure backoff allow. A build in progress
+   * replaces the index the ranker reported on, so it settles the request.
+   */
+  private rebuildWanted(): void {
+    if (
+      this.stopped ||
+      this.wanted === null ||
+      this.building ||
+      this.switching !== null ||
+      this.wantedTimer
+    ) {
+      return;
+    }
+    const last = this.lastBuild;
+    const notBefore = Math.max(
+      this.retryAt,
+      last ? last.endedAt + Math.max(this.minRebuildGapMs, last.ms) : 0,
+    );
+    const wait = notBefore - Date.now();
+    if (wait <= 0) {
+      void this.rebuild(this.wanted);
+      return;
+    }
+    log.info(`lexical index rebuild in ${Math.ceil(wait / 1000)}s, spaced after the last build`);
+    this.wantedTimer = setTimeout(() => {
+      this.wantedTimer = null;
+      this.rebuildWanted();
+    }, wait);
+    this.wantedTimer.unref?.();
   }
 
   private checkDue(): void {

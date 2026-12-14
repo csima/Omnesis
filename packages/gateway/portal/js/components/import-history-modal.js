@@ -13,15 +13,18 @@
 // filesystem), so they render as text inputs — not a browser file upload.
 
 import { html } from "htm/preact";
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useId, useRef, useState } from "preact/hooks";
+import { useDialogFocus } from "./dialog-focus.js";
+import { t, tRich } from "../lib/i18n.js";
 import { startSourceHistoryImport, cancelSourceHistoryImport } from "../api.js";
 import { hasMissingRequired, importValues, visibleImportFields } from "./import-history-fields.js";
 
-function FieldInput({ field, value, onInput }) {
+function FieldInput({ field, value, onInput, id }) {
+  const metadata = { id, required: Boolean(field.required), "aria-describedby": field.help ? `${id}-help` : undefined };
   if (field.type === "select") {
     return html`
-      <select value=${value} onChange=${(e) => onInput(e.target.value)}>
-        <option value="" disabled selected=${!value}>Choose…</option>
+      <select ...${metadata} value=${value} onChange=${(e) => onInput(e.target.value)}>
+        <option value="" disabled selected=${!value}>${t("content.importHistory.choose")}</option>
         ${(field.options || []).map(
           (o) => html`<option value=${o.value} selected=${o.value === value}>${o.label}</option>`,
         )}
@@ -31,9 +34,9 @@ function FieldInput({ field, value, onInput }) {
   const type = field.type === "secret" ? "password" : "text";
   return html`
     <input
+      ...${metadata}
       type=${type}
       value=${value}
-      placeholder=${field.help || ""}
       autocomplete=${field.type === "secret" ? "off" : undefined}
       onInput=${(e) => onInput(e.target.value)}
     />
@@ -56,15 +59,11 @@ export function ImportHistoryModal({ sourceId, spec, onClose, onComplete }) {
   // Tear down the event stream on unmount.
   useEffect(() => () => esRef.current?.close(), []);
 
-  // Escape closes when nothing is in flight (mid-import requires explicit
-  // Cancel so a stray keypress can't silently abandon a running import).
-  useEffect(() => {
-    const onKey = (e) => {
-      if (e.key === "Escape" && phase !== "running") onClose?.();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [phase, onClose]);
+  const modalRef = useRef(null);
+  const titleId = useId();
+  const descriptionId = useId();
+  const fieldsId = useId();
+  useDialogFocus({ panelRef: modalRef, onClose, closeDisabled: phase === "running" });
 
   const missingRequired = hasMissingRequired(spec.fields, values);
 
@@ -88,7 +87,7 @@ export function ImportHistoryModal({ sourceId, spec, onClose, onComplete }) {
       return;
     }
     if (!flowId) {
-      setErrorMsg("Import did not start.");
+      setErrorMsg(t("content.importHistory.didNotStart"));
       setPhase("error");
       return;
     }
@@ -146,7 +145,7 @@ export function ImportHistoryModal({ sourceId, spec, onClose, onComplete }) {
         /* collector may already be gone */
       }
     }
-    setErrorMsg("Import cancelled.");
+    setErrorMsg(t("content.importHistory.cancelled"));
     setPhase("error");
   }
 
@@ -159,14 +158,11 @@ export function ImportHistoryModal({ sourceId, spec, onClose, onComplete }) {
   return html`
     <div
       class="confirm-modal-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="import-modal-title"
-      onClick=${() => phase !== "running" && onClose?.()}
+      onClick=${(event) => { event.stopPropagation(); if (phase !== "running") onClose?.(); }}
     >
-      <div class="confirm-modal import-modal" onClick=${(e) => e.stopPropagation()}>
-        <div id="import-modal-title" class="confirm-modal-title">${spec.label}</div>
-        <div class="confirm-modal-body">${spec.description}</div>
+      <div ref=${modalRef} tabindex="-1" role="dialog" aria-modal="true" aria-labelledby=${titleId} aria-describedby=${descriptionId} class="confirm-modal import-modal" onClick=${(e) => e.stopPropagation()}>
+        <div id=${titleId} class="confirm-modal-title">${spec.label}</div>
+        <div id=${descriptionId} class="confirm-modal-body">${spec.description}</div>
 
         ${phase === "form" &&
         html`
@@ -174,63 +170,63 @@ export function ImportHistoryModal({ sourceId, spec, onClose, onComplete }) {
             ${visibleImportFields(spec.fields, values).map(
               (f) => html`
                 <div class="form-group" key=${f.key}>
-                  <label>${f.label}${f.required ? "" : html` <span class="dim">(optional)</span>`}</label>
-                  <${FieldInput} field=${f} value=${values[f.key]} onInput=${(v) => setField(f.key, v)} />
-                  ${f.help && html`<div class="form-hint">${f.help}</div>`}
+                  <label for=${`${fieldsId}-${f.key}`}>${f.label}${f.required ? "" : html` <span class="dim">${t("content.importHistory.optional")}</span>`}</label>
+                  <${FieldInput} field=${f} id=${`${fieldsId}-${f.key}`} value=${values[f.key]} onInput=${(v) => setField(f.key, v)} />
+                  ${f.help && html`<div id=${`${fieldsId}-${f.key}-help`} class="form-hint">${f.help}</div>`}
                 </div>
               `,
             )}
             <div class="form-hint import-path-note">
-              File and folder paths refer to the machine running this source's collector.
+              ${t("content.importHistory.pathNote")}
             </div>
           </div>
         `}
 
         ${phase === "running" &&
         html`
-          <div class="import-progress">
+          <div class="import-progress" role="status" aria-live="polite">
             <div class="import-progress-phase">
-              ${progress?.phase ? `${progress.phase}…` : "Starting…"}
+              ${progress?.phase ? `${progress.phase}…` : t("content.importHistory.starting")}
             </div>
             ${pct != null
               ? html`
-                  <div class="index-pctbar ${tone}" title=${`${Math.round(pct)}%`}>
+                  <div class="index-pctbar ${tone}" role="progressbar" aria-label=${t("content.importHistory.progressAria")} aria-valuemin="0" aria-valuemax="100" aria-valuenow=${Math.round(pct)} title=${`${Math.round(pct)}%`}>
                     <div class="index-pctbar-fill" style=${`width:${pct}%`}></div>
                   </div>
                   <div class="import-progress-text">${progress.processed} / ${progress.total}</div>
                 `
               : progress?.processed != null
-                ? html`<div class="import-progress-text">${progress.processed} processed</div>`
-                : html`<div class="import-progress-text dim">Working…</div>`}
+                ? html`<div class="import-progress-text">${t("content.importHistory.processedCount", { count: progress.processed })}</div>`
+                : html`<div class="import-progress-text dim">${t("content.importHistory.working")}</div>`}
             ${progress?.detail && html`<div class="form-hint">${progress.detail}</div>`}
           </div>
         `}
 
         ${phase === "done" &&
         html`
-          <div class="import-result ok">
-            <div class="import-result-headline">Import complete</div>
+          <div class="import-result ok" role="status">
+            <div class="import-result-headline">${t("content.importHistory.complete")}</div>
             <div class="import-result-stats">
-              <span><strong>${summary.imported}</strong> imported</span>
-              <span><strong>${summary.merged}</strong> already present</span>
-              <span><strong>${summary.skipped}</strong> skipped</span>
+              <span>${tRich("content.importHistory.statImported", { count: html`<strong>${summary.imported}</strong>` })}</span>
+              <span>${tRich("content.importHistory.statMerged", { count: html`<strong>${summary.merged}</strong>` })}</span>
+              <span>${tRich("content.importHistory.statSkipped", { count: html`<strong>${summary.skipped}</strong>` })}</span>
             </div>
           </div>
         `}
 
         ${phase === "error" &&
-        html`<div class="sources-banner-v2 error import-result-error">${errorMsg}</div>`}
+        html`<div class="sources-banner-v2 error import-result-error" role="alert">${errorMsg}</div>`}
 
         <div class="confirm-modal-actions">
           ${phase === "form" &&
           html`
-            <button class="btn-ghost" onClick=${onClose}>Cancel</button>
-            <button class="btn-primary" disabled=${missingRequired} onClick=${start}>Import</button>
+            <button class="btn-ghost" onClick=${onClose}>${t("content.importHistory.cancel")}</button>
+            <button class="btn-primary" disabled=${missingRequired} onClick=${start}>${t("content.importHistory.importBtn")}</button>
           `}
           ${phase === "running" &&
-          html`<button class="btn-ghost" onClick=${cancel}>Cancel import</button>`}
+          html`<button class="btn-ghost" onClick=${cancel}>${t("content.importHistory.cancelImport")}</button>`}
           ${(phase === "done" || phase === "error") &&
-          html`<button class="btn-primary" onClick=${onClose}>Close</button>`}
+          html`<button class="btn-primary" onClick=${onClose}>${t("content.importHistory.close")}</button>`}
         </div>
       </div>
     </div>

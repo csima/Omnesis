@@ -152,6 +152,20 @@ class NotificationDispatchTest {
     }
 
     @Test
+    fun a_watch_route_without_a_firing_opens_the_watch() {
+        val notification = notification("watch", "watch_fallback").copy(
+            route = Json.parseToJsonElement(
+                """{"kind":"watch","watchId":"watch_example"}""",
+            ).jsonObject,
+        )
+
+        assertEquals(
+            ClaimedPushAction("watch", NotificationTarget.WatchFiring("watch_example", null)),
+            notificationAction(notification),
+        )
+    }
+
+    @Test
     fun lease_retry_keeps_one_stable_local_notification_identity() {
         val firstLease = notification("conversation", "conv_example")
         val retryLease = firstLease.copy(id = "00000000-0000-4000-8000-000000000099")
@@ -247,6 +261,27 @@ class NotificationDispatchTest {
         assertEquals("nonce_fictional", relayChallengeNonce(challenge))
         assertFalse(isContentFreeWake(challenge))
         assertNull(relayChallengeNonce(mapOf("kind" to "relay-enrol-challenge", "nonce" to "")))
+    }
+
+    @Test
+    fun watch_approvals_use_the_shared_route_and_unknown_kinds_fail_closed() {
+        assertEquals(
+            ClaimedPushAction("privacy-approval", NotificationTarget.PrivacyApproval("approval-watch", NotificationApprovalKind.WATCH)),
+            notificationAction(notification("privacy-approval", "fallback", """{"kind":"privacy-approval","approvalId":"approval-watch","approvalKind":"watch"}""")),
+        )
+        listOf("\"future\"", "null", "{}", "1").forEach { kind ->
+            assertNull(notificationAction(notification("privacy-approval", "approval-example", """{"kind":"privacy-approval","approvalId":"approval-example","approvalKind":$kind}""")))
+        }
+    }
+
+    @Test
+    fun unsupported_watch_pushes_cannot_turn_into_an_answer_approval() {
+        assertNull(notificationAction(notification("watch-task", "id", """{"kind":"watch-task","watchId":"example"}""")))
+        assertNull(notificationAction(notification("privacy-approval", "id", """{"kind":"privacy-approval","approvalKind":"task"}""")))
+        assertEquals(
+            ClaimedPushAction("watch", NotificationTarget.App),
+            notificationAction(notification("watch", "legacy")),
+        )
     }
 
     private fun notification(kind: String, targetId: String, route: String? = null) =

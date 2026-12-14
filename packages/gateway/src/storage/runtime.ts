@@ -34,6 +34,7 @@ const ACCOUNTING_FRESH_MS = 30_000;
 export const STARTUP_CAPACITY_WAIT_MS = 10_000;
 export interface StorageRuntimeDeps {
   layout: DiskUsageLayout;
+  verifyStorageRoot: () => Promise<void>;
   configStore: ConfigStore;
   scheduler: Scheduler;
   reads: StorageAccountingReads;
@@ -59,6 +60,9 @@ export class StorageRuntime {
   private accountingAttemptAt = 0;
   private accountingError: string | null = null;
   private disposed = false;
+  private readonly firstAdmission = Promise.withResolvers<void>();
+  /** A one-time start signal for boot jobs, never a substitute for per-write admission. */
+  readonly whenGrowthAllowed = this.firstAdmission.promise;
   private firstMeasurement: Promise<void> = Promise.resolve();
   private closing: Promise<void> | null = null;
   private allocationInFlight: Promise<void> | null = null;
@@ -113,8 +117,10 @@ export class StorageRuntime {
       getPolicy: () =>
         resolveStoragePolicy(deps.configStore.get().gateway?.storage, deps.getMinFreeDiskMb()),
       measure: async () => {
+        await deps.verifyStorageRoot();
         const footprint = await measureDiskUsage(deps.layout, () => new Date(), { strict: true });
         const volumes = await measureStorageVolumes(Object.values(deps.layout));
+        await deps.verifyStorageRoot();
         this.physical = footprint;
         return {
           usageBytes: footprint.totalBytes,
@@ -410,9 +416,8 @@ export class StorageRuntime {
   private publishPressure(): void {
     if (this.disposed) return;
     const pressure = this.pressure.snapshot();
-    this.deps.setStoragePressure(
-      pressure.state === "blocked" || pressure.state === "unknown",
-      pressure.validUntil,
-    );
+    const blocked = pressure.state === "blocked" || pressure.state === "unknown";
+    this.deps.setStoragePressure(blocked, pressure.validUntil);
+    if (!blocked) this.firstAdmission.resolve();
   }
 }

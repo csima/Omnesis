@@ -60,13 +60,21 @@ export class FakeNativeApp {
   /** The gateway no longer accepts the credential the app holds. */
   credentialRefused = false;
   policy = capturePolicy();
+  /** False for an app that predates the screenshot upload and refuses it. */
+  allowsPreviews = true;
   readonly requests: NativeRequest[] = [];
   statusReads = 0;
+  /** What each website-access report said, in order. */
+  readonly accessReports: boolean[] = [];
 
   readonly send = (message: NativeMessage): Promise<unknown> => {
     if (message.type === "status") {
       this.statusReads += 1;
       return Promise.resolve(this.pairing ? { paired: true, ...this.pairing } : { paired: false });
+    }
+    if (message.type === "access") {
+      this.accessReports.push(message.websites);
+      return Promise.resolve({ ok: true });
     }
     if (!this.pairing || message.deviceId !== this.pairing.deviceId) {
       return Promise.resolve({ ok: false, reason: "unpaired" });
@@ -115,6 +123,9 @@ export class FakeNativeApp {
       return ok({ ingested: (body as { documents: unknown[] }).documents.length });
     }
     if (method === "POST" && path === "/analytics/ingest") return ok({ ingested: 1, deleted: 0 });
+    if (method === "PUT" && path === "/documents/preview" && this.allowsPreviews) {
+      return ok({ stored: true, preview: {} });
+    }
     return { ok: false, reason: "refused" };
   }
 

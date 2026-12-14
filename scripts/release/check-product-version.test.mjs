@@ -44,6 +44,10 @@ function makeFixture() {
   for (const path of yamlPlugins) write(path, "name: fixture\nversion: 0.3.0\n");
   for (const path of productVersionContracts) writeJson(path, { productVersion: "0.3.0" });
   write("ios/project.yml", 'MARKETING_VERSION: "0.3.0"\nCURRENT_PROJECT_VERSION: "236"\n');
+  write(
+    "macos-experimental/project.yml",
+    'MARKETING_VERSION: "0.3.0"\nCURRENT_PROJECT_VERSION: "1"\n',
+  );
   for (const path of ["ios/Info.plist", "ios/Info-Demo.plist"]) {
     write(
       path,
@@ -53,6 +57,11 @@ function makeFixture() {
   }
   write("android/app/build.gradle.kts", 'versionCode = 1\nversionName = "0.3.0"\n');
   writeJson("scripts/release/released-cli-surface.json", { version: "0.3.0", commands: {} });
+  writeJson("scripts/release/released-migrations.json", {
+    format: 1,
+    releases: { "v0.3.0": { numberedHead: 12, keyed: [] } },
+    forks: {},
+  });
   return fixture;
 }
 
@@ -113,6 +122,20 @@ test("fails when the recorded CLI surface is not this release's", () => {
   );
 });
 
+test("fails when the release's migrations are not recorded", () => {
+  // The convergence test replays every release's order of migrations, so a
+  // release missing from the file is a path it never checks.
+  makeFixture();
+  writeJson("scripts/release/released-migrations.json", {
+    format: 1,
+    releases: { "v0.2.0": { numberedHead: 12, keyed: [] } },
+    forks: {},
+  });
+  expect(() => checkProductVersion(fixture, "v0.3.0")).toThrow(
+    /released-migrations\.json: no v0\.3\.0 entry/u,
+  );
+});
+
 test("fails when a workspace is absent from the lockfile", () => {
   makeFixture();
   const lock = JSON.parse(readFileSync(join(fixture, "package-lock.json"), "utf8"));
@@ -142,6 +165,17 @@ test("requires strict SemVer and an explicit tag", () => {
   expect(() => checkProductVersion(fixture)).toThrow(/Expected release tag/u);
   writeJson("packages/cli/package.json", { version: "01.3.0" });
   expect(() => checkProductVersion(fixture, "v01.3.0")).toThrow(/not strict SemVer/u);
+});
+
+test("requires the macOS shell and bundled runtime to share the product version", () => {
+  makeFixture();
+  write(
+    "macos-experimental/project.yml",
+    'MARKETING_VERSION: "0.2.0"\nCURRENT_PROJECT_VERSION: "1"\n',
+  );
+  expect(() => checkProductVersion(fixture, "v0.3.0")).toThrow(
+    /macos-experimental\/project.yml: 0\.2\.0/u,
+  );
 });
 
 test("rejects platform-invalid native build counters before native tests are omitted", () => {

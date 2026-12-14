@@ -56,19 +56,8 @@ expect(extension_group, app_group, "app and notification extension Keychain grou
 if not app_group.endswith(f"{base}.notifications"):
     raise SystemExit(f"Keychain group does not end in {base}.notifications: {app_group!r}")
 
-safari_group = info["OmnesisSafariAccessGroup"]
-expect(
-    read_plist(app / "PlugIns" / "OmnesisSafariExtension.appex")["OmnesisSafariAccessGroup"],
-    safari_group,
-    "app and Safari extension Keychain group",
-)
-if not safari_group.endswith(f"{base}.safari"):
-    raise SystemExit(f"Keychain group does not end in {base}.safari: {safari_group!r}")
-if not (app / "PlugIns" / "OmnesisSafariExtension.appex" / "manifest.json").is_file():
-    raise SystemExit("Safari extension bundle has no manifest.json at its root")
-
 # Every build reaches its gateway on the home network and signs in to the cloud
-# account through the browser, so the app and its extensions explain local
+# account through the browser, so the app and every extension explain local
 # network use and the app also registers the Google callback scheme: the
 # reversed client ID it was built with.
 bundles = {"app": info}
@@ -82,5 +71,15 @@ callback = ".".join(reversed(client_id.split(".")))
 expect(callback.startswith("com.googleusercontent.apps."), True, "Google client ID is an iOS OAuth client")
 expect(schemes, ["omnesis", callback], "app URL schemes")
 expect(info.get("OmnesisCloudRelayURL", "").startswith("https://"), True, "cloud relay URL is HTTPS")
+safari_group = info["OmnesisSafariAccessGroup"]
+expect(
+    read_plist(app / "PlugIns" / "OmnesisSafariExtension.appex")["OmnesisSafariAccessGroup"],
+    safari_group,
+    "app and Safari extension Keychain group",
+)
+if not safari_group.endswith(f"{base}.safari"):
+    raise SystemExit(f"Keychain group does not end in {base}.safari: {safari_group!r}")
+if not (app / "PlugIns" / "OmnesisSafariExtension.appex" / "manifest.json").is_file():
+    raise SystemExit("Safari extension bundle has no manifest.json at its root")
 
 print(f"Verified processed app, extension, widget and Watch identities for {base}")

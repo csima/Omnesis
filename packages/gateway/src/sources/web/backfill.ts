@@ -6,7 +6,7 @@ import { redactShapedSecrets } from "@omnesis/provider-web/redact-secrets";
 import { documentsMetadataCodec } from "../../data/json-columns.js";
 import { createCanonicalizationStateTable } from "../../data/repositories/CanonicalizationStateRepository.js";
 import { WEB_PROVIDER_ID } from "../../web-dataset.js";
-import { isWebSourceId, redactWebDocument } from "./ingest.js";
+import { isWebSourceId, redactStoredWebDocument } from "./ingest.js";
 import type { DocumentInput } from "@omnesis/types";
 import type { AnalyticsDb } from "../../analytics-db.js";
 import type { Db } from "../../data/types.js";
@@ -129,7 +129,7 @@ export function planWebRedactionPage(db: Db, prior?: WebRedactionCursor): WebRed
       contentHash: row.content_hash,
       metadata,
     } as unknown as DocumentInput;
-    const redacted = redactWebDocument(stored, redactShapedSecrets);
+    const redacted = redactStoredWebDocument(stored);
     if (redacted === stored) continue;
     mutations.push({
       id: row.id,

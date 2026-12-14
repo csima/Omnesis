@@ -1,6 +1,7 @@
 node_modules/
 dist/
 coverage/
+/evidence/
 test-results/
 *.tsbuildinfo
 
@@ -14,6 +15,18 @@ ios/build/
 ios/Omnesis.xcodeproj/
 ios/DerivedData/
 
+# macOS build outputs and integrity-verified native fixture payloads
+macos-experimental/.build/
+macos-experimental/.swiftpm/
+macos-experimental/build/
+macos-experimental/DerivedData/
+macos-experimental/OmnesisDesktop.xcodeproj/
+macos-experimental/.node-fixture/
+macos-experimental/.codex-keychain-fixture/
+macos-experimental/.codex-backend-fixture/
+macos-experimental/.analytics-build-fixture/
+macos-experimental/.package-build-fixture/
+
 # Generated SwiftLint baseline — managed by `swiftlint`, not prettier
 .swiftlint-baseline.json
 
@@ -21,6 +34,7 @@ ios/DerivedData/
 # Its generator and parity tests own the JSON serialization.
 wire-fixtures/*.json
 ios/Tests/OmnesisTests/wire-fixtures/*.json
+macos/Tests/OmnesisDesktopTests/wire-fixtures/*.json
 
 # The Safari extension's resources are built by `npm run build:safari -w
 # extension`; `extension/src/safari/bundle.test.ts` compares them byte for byte.
@@ -65,3 +79,9 @@ packages/gateway/src/domain/merge/__fixtures__/rule-groups-parity.*.json
 # models.dev's decision catalog, kept byte-for-byte as served so its recorded
 # sha256 (decision-snapshot.json) matches upstream.
 packages/gateway/models-dev/decision.json
+
+# Written by `npm run release -- version` and `release -- sync-main`;
+# scripts/release/released-migrations.mjs owns its serialization.
+scripts/release/released-migrations.json
+# http-history.mjs writes one declaration per line.
+scripts/release/released-http.json

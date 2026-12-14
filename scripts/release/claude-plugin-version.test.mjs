@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 Adrien Conrath
 
-import { readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, test } from "vitest";
@@ -11,9 +11,10 @@ const readJson = (path) => JSON.parse(readFileSync(join(repoRoot, path), "utf8")
 
 describe("Claude plugin release", () => {
   test("stays in lockstep with the Omnesis product version", () => {
-    const plugin = readJson("plugins/omnesis-claude/.claude-plugin/plugin.json");
     const cli = readJson("packages/cli/package.json");
-    expect(plugin.version).toBe(cli.version);
+    for (const path of ["plugins/omnesis-claude/.claude-plugin/plugin.json"]) {
+      expect(readJson(path).version).toBe(cli.version);
+    }
   });
 
   test("provides one native HTTP MCP server for both grant capabilities", () => {
@@ -66,5 +67,18 @@ describe("Claude plugin release", () => {
     expect(resolved.mcpServers).toEqual({
       omnesis: { type: "http", url: configuredUrl },
     });
+  });
+
+  test("includes watch delivery in the same plugin and uses the same MCP configuration", () => {
+    const manifest = readJson("plugins/omnesis-claude/.claude-plugin/plugin.json");
+    const pluginRoot = join(repoRoot, "plugins", "omnesis-claude");
+    expect(manifest.name).toBe("omnesis");
+    expect(manifest).not.toHaveProperty("dependencies");
+    expect(readJson("plugins/omnesis-claude/hooks/hooks.json")).toEqual({
+      hooks: {},
+      modules: ["./register.ts"],
+    });
+    expect(existsSync(join(pluginRoot, "helper", "omnesis-events.mjs"))).toBe(true);
+    expect(existsSync(join(repoRoot, "plugins", "omnesis-watches"))).toBe(false);
   });
 });

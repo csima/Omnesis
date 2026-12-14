@@ -9,6 +9,7 @@ exports[`Golden-corpus regression net (e2e-minimal) > Jane Doe — full person c
     ],
     "lid": [
       "100200301@lid",
+      "beeper:@linkedin_p-jane:beeper.example",
       "github:jane-doe",
     ],
     "name": [
@@ -25,29 +26,39 @@ exports[`Golden-corpus regression net (e2e-minimal) > Jane Doe — full person c
 exports[`Golden-corpus regression net (e2e-minimal) > people graph — top non-self people by document count + alias signature 1`] = `
 [
   {
-    "aliasCount": 6,
-    "documentCount": 22,
+    "aliasCount": 7,
+    "documentCount": 24,
     "identifyingName": "Jane Doe",
   },
   {
-    "aliasCount": 4,
-    "documentCount": 19,
+    "aliasCount": 7,
+    "documentCount": 24,
     "identifyingName": "John Smith",
   },
   {
-    "aliasCount": 5,
-    "documentCount": 17,
+    "aliasCount": 6,
+    "documentCount": 18,
     "identifyingName": "Emma Park",
   },
   {
-    "aliasCount": 5,
-    "documentCount": 10,
+    "aliasCount": 6,
+    "documentCount": 11,
     "identifyingName": "Alex Chen",
   },
   {
-    "aliasCount": 5,
-    "documentCount": 5,
+    "aliasCount": 3,
+    "documentCount": 10,
+    "identifyingName": "<unknown>",
+  },
+  {
+    "aliasCount": 6,
+    "documentCount": 6,
     "identifyingName": "Dave Ortiz",
+  },
+  {
+    "aliasCount": 4,
+    "documentCount": 5,
+    "identifyingName": "Carol Nakamura",
   },
   {
     "aliasCount": 4,
@@ -55,19 +66,14 @@ exports[`Golden-corpus regression net (e2e-minimal) > people graph — top non-s
     "identifyingName": "Claire Smith",
   },
   {
-    "aliasCount": 3,
-    "documentCount": 4,
-    "identifyingName": "Carol Nakamura",
+    "aliasCount": 2,
+    "documentCount": 5,
+    "identifyingName": "Jamie Lopez",
   },
   {
-    "aliasCount": 3,
-    "documentCount": 3,
-    "identifyingName": "Daniel Harper",
-  },
-  {
-    "aliasCount": 3,
-    "documentCount": 1,
-    "identifyingName": "River Example",
+    "aliasCount": 2,
+    "documentCount": 5,
+    "identifyingName": "Maya Reeves",
   },
 ]
 `;
@@ -83,6 +89,9 @@ exports[`Golden-corpus regression net (e2e-minimal) > per-source document count 
     "apple-notes:john.smith@icloud.example": 3,
     "apple-reminders:john.smith@icloud.example": 3,
     "apple-voicemail:john.smith@icloud.example": 3,
+    "beeper:instagramgo": 1,
+    "beeper:linkedin": 3,
+    "beeper:whatsapp": 1,
     "browser-history:chrome": 3,
     "chrome-bookmarks:john.smith@example.com": 3,
     "coinbase:cb-portfolio-john": 3,
@@ -95,6 +104,7 @@ exports[`Golden-corpus regression net (e2e-minimal) > per-source document count 
     "google-contacts:john.smith@example.com": 3,
     "google-drive:john.smith@example.com": 3,
     "granola-meetings:john.smith@example.com": 3,
+    "kondo:900000101": 5,
     "lunchflow-accounts:default": 4,
     "maildir:mail-synth-johnsmith": 3,
     "notion-databases:user_john_smith": 4,
@@ -104,13 +114,15 @@ exports[`Golden-corpus regression net (e2e-minimal) > per-source document count 
     "outlook-calendar:john.smith@example.com": 5,
     "outlook-email:john.smith@example.com": 3,
     "plaid:plaid-item-johnsmith": 2,
+    "quo-calls:ORexample01": 3,
+    "quo-messages:ORexample01": 7,
     "screen-time:john.smith@icloud.example": 3,
     "slack:TEXAMPLE-USELF00": 1,
     "strava-activities:7000000": 3,
     "things:local": 3,
     "whatsapp-messages:+15550100": 3,
   },
-  "total": 106,
+  "total": 126,
 }
 `;
 
@@ -200,6 +212,9 @@ exports[`Golden-corpus regression net (e2e-minimal) > the source list contains e
   "apple-notes:john.smith@icloud.example",
   "apple-reminders:john.smith@icloud.example",
   "apple-voicemail:john.smith@icloud.example",
+  "beeper:instagramgo",
+  "beeper:linkedin",
+  "beeper:whatsapp",
   "browser-history:chrome",
   "chrome-bookmarks:john.smith@example.com",
   "coinbase:cb-portfolio-john",
@@ -213,6 +228,7 @@ exports[`Golden-corpus regression net (e2e-minimal) > the source list contains e
   "google-drive:john.smith@example.com",
   "granola-meetings:john.smith@example.com",
   "health-connect:android-synth-johnsmith",
+  "kondo:900000101",
   "lunchflow-accounts:default",
   "maildir:mail-synth-johnsmith",
   "notion-databases:user_john_smith",
@@ -222,6 +238,8 @@ exports[`Golden-corpus regression net (e2e-minimal) > the source list contains e
   "outlook-calendar:john.smith@example.com",
   "outlook-email:john.smith@example.com",
   "plaid:plaid-item-johnsmith",
+  "quo-calls:ORexample01",
+  "quo-messages:ORexample01",
   "screen-time:john.smith@icloud.example",
   "slack:TEXAMPLE-USELF00",
   "strava-activities:7000000",

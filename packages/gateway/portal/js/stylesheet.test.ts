@@ -10,7 +10,7 @@
 // a broken stylesheet. Nothing else in this repo would notice: the portal has
 // no build step to parse it and no test mounts a real browser.
 
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, test } from "vitest";
 
@@ -53,6 +53,14 @@ describe("the portal stylesheet", () => {
     expect(px(column, "width")).toBeGreaterThanOrEqual(
       px(".notes-table .row-action-trigger", "width") + px(column, "padding-left"),
     );
+  });
+
+  test("paints a confirmation's primary action with the action fill its label is made for", () => {
+    // workspace.css forces --on-action on this label, which is only readable
+    // on the --action-primary fill; the lighter --accent fill fails contrast.
+    const rules = [...css.matchAll(/\.confirm-modal-actions \.btn-primary\s*\{([^}]*)\}/g)].map((match) => match[1]);
+    const backgrounds = rules.flatMap((body) => [...body.matchAll(/\bbackground:\s*([^;]+);/g)].map((match) => match[1].trim()));
+    expect(backgrounds).toEqual(["var(--action-primary)"]);
   });
 
   test("closes every rule it opens", () => {
@@ -104,4 +112,26 @@ describe("the portal stylesheet", () => {
       [],
     );
   });
+});
+
+
+describe("authored portal stylesheets", () => {
+  const directory = fileURLToPath(new URL("../css/", import.meta.url));
+  test("the overview spinner leaves space before its counting label", () => {
+    const filters = readFileSync(new URL("../css/source-filters.css", import.meta.url), "utf8");
+    expect(filters).toMatch(/\.account-counting > \.source-filter-spinner[^{]*\{[^}]*margin-(?:inline-end|right):\s*[1-9]\d*px/);
+  });
+
+  for (const name of readdirSync(directory).filter((entry) => entry.endsWith(".css"))) {
+    test(`${name} has balanced rule boundaries`, () => {
+      const content = significant(readFileSync(`${directory}/${name}`, "utf8"));
+      let depth = 0;
+      for (const character of content) {
+        if (character === "{") depth += 1;
+        if (character === "}") depth -= 1;
+        expect(depth, name).toBeGreaterThanOrEqual(0);
+      }
+      expect(depth, name).toBe(0);
+    });
+  }
 });

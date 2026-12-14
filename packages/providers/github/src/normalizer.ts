@@ -30,7 +30,7 @@ export const THREADS_RENDER_VERSION = 5;
  * Commit documents version independently — a thread-render change must not
  * reset the commits cursor (whose re-walk re-fetches one detail per commit).
  */
-export const COMMITS_RENDER_VERSION = 1;
+export const COMMITS_RENDER_VERSION = 2;
 
 /** Files listed in a commit/PR body before eliding. */
 const MAX_FILES_LISTED = 50;
@@ -425,11 +425,11 @@ export function threadToDocument(
   const assigneeLogins = (thread.assignees?.nodes ?? []).flatMap((a) =>
     a?.login ? [a.login] : [],
   );
-  // Users by login, teams by `org/team`: the spelling a review request names.
+  // Users only: a team's name needs organization permissions the token's
+  // setup never grants, so the query selects nothing on a team.
   const requestedReviewers = (pr?.reviewRequests?.nodes ?? []).flatMap((n) => {
-    const r = n?.requestedReviewer;
-    const name = r?.login ?? r?.combinedSlug;
-    return name ? [name] : [];
+    const login = n?.requestedReviewer?.login;
+    return login ? [login] : [];
   });
   const reviewRequestedFromSelf = (pr?.reviewRequests?.nodes ?? []).some((n) =>
     isSelf(n?.requestedReviewer?.login, selfLogin),

@@ -109,7 +109,7 @@ describe("popupModel", () => {
       reason: "sensitive-field",
     });
     expect(signIn.headline).toBe("This page is not captured");
-    expect(signIn.detail).toContain("sign-in");
+    expect(signIn.detail).toBe("Pages with a password, code or card field are never read.");
     expect(
       popupModel(paired, "https://news.example.org/story", NOW, { state: "watching" }).headline,
     ).toBe("Saving pages you read");

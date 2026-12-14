@@ -51,6 +51,7 @@ export const CONFIG_DEFAULTS = {
   backupRetention: {
     preUpdateCount: 2,
   },
+  locale: "auto",
   releaseCheck: true,
   telemetry: {
     enabled: true,
@@ -208,6 +209,8 @@ export const CONFIG_DEFAULTS = {
       relevanceBoostWeight: 0.3,
     },
     vector: {
+      filteredMinSimilarity: 0.4,
+      filteredAnnMaxCandidates: 25_000,
       hnswOverFetch: 10,
       alwaysOverFetch: true,
     },
@@ -224,6 +227,9 @@ export const CONFIG_DEFAULTS = {
     bm25: {
       commonTokenThreshold: 0.1,
       memoryIndex: true,
+    },
+    lexicalIndex: {
+      deltaMaxPostings: 2_000_000,
     },
     snapshot: {
       enabled: true,
@@ -252,6 +258,9 @@ export const CONFIG_DEFAULTS = {
     pushWakeRetry: DEFAULT_PUSH_WAKE_RETRY_SETTINGS,
     // Mirrors DEFAULTS.ioReservedUserSlots in the gateway's runtime-settings.
     ioReservedUserSlots: 1,
+    // Mirrors SQL_TIMEOUT_DEFAULT_MS in the gateway's sql-query-runner; the
+    // cross-check test pins the two together.
+    sql: { timeout: "15s" },
     // Mirrors DEFAULTS.readCacheSizeBytes / ioReadCacheSizeBytes in the
     // gateway's runtime-settings (config can't import from gateway).
     readHandle: {
@@ -261,6 +270,7 @@ export const CONFIG_DEFAULTS = {
     // Mirrors DEFAULTS.searchWorker* in the gateway's runtime-settings (config
     // can't import from gateway); the cross-check test pins the two together.
     searchWorker: {
+      filteredTimeoutMs: 30_000,
       cacheSizeBytes: 64 * 1024 * 1024,
     },
     minFreeDiskMb: 500,
@@ -330,7 +340,17 @@ export const CONFIG_DEFAULTS = {
       interactionScores: { interval: "60s", idleDelay: "5m" },
       mergeRulesEval: { interval: "60s", idleDelay: "5m" },
       autoDetect: { interval: "5m" },
-      mergeCandidates: { interval: "5m", idleDelay: "30m", judge: "off" },
+      mergeCandidates: {
+        interval: "5m",
+        idleDelay: "30m",
+        judge: "off",
+        judgeThresholds: {
+          samePersonMergeAt: 3,
+          samePersonDismissAt: 0.5,
+          individualsMergeAt: 0.8,
+          individualsDismissAt: 0.1,
+        },
+      },
     },
     sharedAddressDemotion: { nameThreshold: 15, maxEmails: 5 },
     reauthReminders: {
@@ -362,6 +382,7 @@ export const CONFIG_DEFAULTS = {
       idleEvaluateIntervalMs: 30_000,
       eventsPerWatch: 200,
       traceRetained: 2_000,
+      maxAutoApprovedFiringsPerDay: 10,
       promptPeople: 200,
       compileTimeoutMs: 180_000,
       judge: {
@@ -537,6 +558,7 @@ export const NO_STATIC_DEFAULT_PATHS: readonly string[] = [
   "/gateway/watchV2/idleEvaluateIntervalMs",
   "/gateway/watchV2/eventsPerWatch",
   "/gateway/watchV2/traceRetained",
+  "/gateway/watchV2/maxAutoApprovedFiringsPerDay",
   "/gateway/watchV2/compileTimeoutMs",
   "/gateway/watchV2/promptPeople",
   "/gateway/watchV2/compileReasoningTokens",
@@ -635,7 +657,7 @@ const CONFIG_UNSET_DESCRIPTIONS: Readonly<Record<string, string>> = {
 
 const SOURCE_UNSET_DESCRIPTIONS: Readonly<Record<string, string>> = {
   syncInterval:
-    "Effective precedence: account setting, source-type setting, sources.default.syncInterval, OMNESIS_SYNC_INTERVAL, then 5 minutes.",
+    "Effective precedence: account setting, source-type setting, the source's own default interval, sources.default.syncInterval, OMNESIS_SYNC_INTERVAL, then 5 minutes. A source a device pushes has no interval.",
   extractAttachments:
     "Effective precedence: account setting, source-type setting, sources.default.extractAttachments, then the source's built-in attachment behavior.",
   attachmentMaxSizeBytes:
@@ -644,6 +666,8 @@ const SOURCE_UNSET_DESCRIPTIONS: Readonly<Record<string, string>> = {
     "Effective precedence: account setting, source-type setting, sources.default.attachmentTypes, then the extractor's built-in document and image types (plus audio when transcription is enabled).",
   attachmentMaxTextLength:
     "Effective precedence: account setting, source-type setting, sources.default.attachmentMaxTextLength, then 512000 characters.",
+  documentPreviews:
+    "Effective precedence: account setting, source-type setting, sources.default.documentPreviews, then on for a source that makes previews.",
   maxAge:
     'Effective precedence: account setting, source-type setting, sources.default.maxAge, then dataRetention.maxAge; without any of them, there is no age limit. "unlimited" sets no age limit whatever a broader setting says.',
 };

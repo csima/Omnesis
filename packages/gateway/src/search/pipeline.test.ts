@@ -240,6 +240,13 @@ describe("SearchPipeline (no embedder — BM25 only)", () => {
     }
   });
 
+  test("a literal query keeps its filter-like words as text", async () => {
+    const response = await pipeline.search({ text: "type:email #budget", literal: true });
+    expect(response.query.parsedFilters ?? {}).toEqual({});
+    const typed = await pipeline.search({ text: "type:email #budget" });
+    expect(typed.query.parsedFilters).toMatchObject({ documentTypes: ["email"], tags: ["budget"] });
+  });
+
   test("filters by source ID", async () => {
     const response = await pipeline.search({
       text: "budget",
@@ -967,6 +974,45 @@ describe("SearchPipeline typed index previews", () => {
       expect(snapshotRefreshes).toBe(1);
       expect(before.models?.embedding).toBe("fixture-old-model");
       expect(after.models?.embedding).toBe("fixture-new-model");
+    } finally {
+      finish.resolve(vector);
+      closeTempDb(db);
+    }
+  });
+
+  test("a search withdrawn while it waited for a publication does no work afterwards", async () => {
+    const { db } = createTestDb();
+    const started = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<Float32Array>();
+    const vector = new Float32Array(EMBEDDING_DIM).fill(0.01);
+    let embedded = 0;
+    const pipeline = new SearchPipeline({
+      indexDb: db,
+      embedder: {
+        async embed() {
+          return [vector];
+        },
+        async embedQuery() {
+          embedded++;
+          started.resolve();
+          return finish.promise;
+        },
+      },
+    });
+    try {
+      const oldSearch = pipeline.search({ text: "budget", limit: 5 });
+      await started.promise;
+      const publication = pipeline.publishEmbeddingTransition(() => {});
+      const caller = new AbortController();
+      const withdrawn = pipeline.search({ text: "budget", limit: 5 }, undefined, {
+        signal: caller.signal,
+      });
+      const refused = expect(withdrawn).rejects.toThrow("withdrawn by its caller");
+      await Promise.resolve();
+      caller.abort(new Error("withdrawn by its caller"));
+      finish.resolve(vector);
+      await Promise.all([oldSearch, publication, refused]);
+      expect(embedded).toBe(1);
     } finally {
       finish.resolve(vector);
       closeTempDb(db);

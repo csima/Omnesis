@@ -67,6 +67,8 @@ export interface WatchV2HostOptions {
   readonly signals: SyncPhaseSignals;
   /** The journal's own storage key, or null on a plaintext install. */
   readonly storageKey: Buffer | null;
+  readonly wakeDrain?: () => void;
+  readonly wakeEvaluation?: () => void;
   readonly tunables?: WatchV2Tunables;
   /** Overridable so a test can drive the gate without setting an env var. */
   readonly enabled?: () => boolean;
@@ -136,20 +138,28 @@ export function startWatchV2(options: WatchV2HostOptions): WatchV2Host | null {
     documentProfile: (sourceType) => getSourceDocumentProfile(options.db, sourceType),
   });
 
-  // Both handlers reduce the event to the fields the drain needs and append.
-  // No read, no hash, no allocation beyond the captured record — the bus runs
-  // them synchronously on the main thread right after the writer commits, so
-  // every instruction here is on the ingest path.
+  // Only interrupt idle backoff. Once busy, keep batching at the configured
+  // cadence even under continuous ingest. No reads or writes on the bus.
+  let idle = true;
+  let receivedInput = false;
+  const notifyInput = () => {
+    receivedInput = true;
+    if (!idle) return;
+    idle = false;
+    options.wakeDrain?.();
+  };
   const unsubscribeDocuments = options.bus.on("document.upserted", (event) => {
     if (!active()) {
       queue.take();
       return;
     }
     queue.pushDocument(capture(event, Date.now()));
+    notifyInput();
   });
   options.analyticsDb?.enableWatchOutbox(
     (sourceId) => isReplayingHistory(options.signals, sourceId),
     active,
+    notifyInput,
   );
 
   let reportedDrops = 0;
@@ -158,6 +168,7 @@ export function startWatchV2(options: WatchV2HostOptions): WatchV2Host | null {
     documents: 0,
     rows: 0,
     indexed: 0,
+    deleted: 0,
     recovered: 0,
     deferred: 0,
     pending: 0,
@@ -183,9 +194,13 @@ export function startWatchV2(options: WatchV2HostOptions): WatchV2Host | null {
     isIdle: (result) => result.idle,
     async run(): Promise<TaskOutcome<unknown, DrainResult>> {
       const started = Date.now();
+      idle = false;
+
       try {
         if (!active()) {
           queue.take();
+          receivedInput = false;
+          idle = true;
           await pruneOutbox();
           return { kind: "done", value: idleResult() };
         }
@@ -203,6 +218,15 @@ export function startWatchV2(options: WatchV2HostOptions): WatchV2Host | null {
           }
           return materializer.drain(analyticsBatch);
         });
+        if (
+          result.documents ||
+          result.rows ||
+          result.indexed ||
+          result.deleted ||
+          result.recovered
+        ) {
+          options.wakeEvaluation?.();
+        }
         const afterOutboxCursor = materializer.outboxCursor();
         if (
           options.analyticsDb &&
@@ -214,7 +238,7 @@ export function startWatchV2(options: WatchV2HostOptions): WatchV2Host | null {
         await pruneOutbox();
         if (!result.idle) {
           log.debug(
-            `materialized ${result.documents} doc, ${result.rows} row, ${result.indexed} indexed ` +
+            `materialized ${result.documents} doc, ${result.rows} row, ${result.indexed} indexed, ${result.deleted} deleted ` +
               `(${result.deferred} deferred, ${result.pending} queued, ${result.degraded} degraded, ` +
               `${result.droppedRedeliveries} redelivered) in ${Date.now() - started}ms`,
           );
@@ -230,6 +254,11 @@ export function startWatchV2(options: WatchV2HostOptions): WatchV2Host | null {
           );
           reportedDrops = dropped;
         }
+        // Even a duplicate-only burst should stay on the active cadence.
+        // Include arrivals during the drain, after either input snapshot.
+        result.idle &&= !receivedInput;
+        receivedInput = false;
+        idle = result.idle;
         return { kind: "done", value: result };
       } catch (err) {
         log.warn(`materializer drain failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -244,6 +273,7 @@ export function startWatchV2(options: WatchV2HostOptions): WatchV2Host | null {
             documents: 0,
             rows: 0,
             indexed: 0,
+            deleted: 0,
             recovered: 0,
             deferred: 0,
             pending: 0,

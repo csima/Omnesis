@@ -87,6 +87,9 @@ public struct SourceRecord: Decodable, Hashable, Sendable, Identifiable {
     public let dormantHosts: [String]
     public let archived: Bool
     public let archivedDevices: [ArchivedSourceDevice]
+    /// Whether the source has any setting its settings screen can show. Nil
+    /// on a gateway that predates it, which leaves the screen offered.
+    public let hasSettings: Bool?
 
     /// Whether `deviceId` contributes to this source, on gateways with and
     /// without membership.
@@ -119,7 +122,8 @@ public struct SourceRecord: Decodable, Hashable, Sendable, Identifiable {
         resyncModes: [String]? = nil,
         dormantHosts: [String] = [],
         archived: Bool = false,
-        archivedDevices: [ArchivedSourceDevice] = []
+        archivedDevices: [ArchivedSourceDevice] = [],
+        hasSettings: Bool? = nil
     ) {
         self.id = id
         self.type = type
@@ -135,11 +139,12 @@ public struct SourceRecord: Decodable, Hashable, Sendable, Identifiable {
         self.dormantHosts = dormantHosts
         self.archived = archived
         self.archivedDevices = archivedDevices
+        self.hasSettings = hasSettings
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, type, accountId, deviceId, config, enabled, createdAt, updatedAt
-        case members, multiDeviceMode, resyncModes, dormantHosts, archived, archivedDevices
+        case members, multiDeviceMode, resyncModes, dormantHosts, archived, archivedDevices, hasSettings
     }
 
     public init(from decoder: Decoder) throws {
@@ -158,6 +163,7 @@ public struct SourceRecord: Decodable, Hashable, Sendable, Identifiable {
         dormantHosts = try container.decodeIfPresent([String].self, forKey: .dormantHosts) ?? []
         archived = try container.decodeIfPresent(Bool.self, forKey: .archived) ?? false
         archivedDevices = try container.decodeIfPresent([ArchivedSourceDevice].self, forKey: .archivedDevices) ?? []
+        hasSettings = try container.decodeIfPresent(Bool.self, forKey: .hasSettings)
     }
 }
 
@@ -583,6 +589,9 @@ public struct SerializedDescriptor: Decodable, Equatable, Sendable, Identifiable
     /// gateway rasterises a hosted URL into `imageDataUri` before serving
     /// this, so a consumer never has to fetch one.
     public let icon: Icon?
+    /// Experimental source, advertised only when the operator opted in.
+    /// Nil on a gateway that predates the field.
+    public let experimental: Bool?
     public struct Provider: Decodable, Equatable, Sendable {
         public let id: String
         public let name: String
@@ -606,5 +615,6 @@ public struct SerializedDescriptor: Decodable, Equatable, Sendable, Identifiable
         case provider
         case unitName
         case icon
+        case experimental
     }
 }

@@ -52,6 +52,31 @@ reads as a spurious failure unrelated to what you changed.
 or `rm -f out.log` before the redirect. Appends (`>>`) are unaffected. Prefer
 `>!`/`rm -f` over assuming a clean working dir.
 
+## zsh does not split unquoted variables
+
+**Trap.** `FILES="a.ts b.ts"; npx vitest run $FILES` passes one argument,
+`a.ts b.ts`, in zsh; a loop over `$LIST` runs once. The command usually still
+exits 0 having matched nothing.
+
+**Fix.** Use an array (`files=(a.ts b.ts); npx vitest run "${files[@]}"`), or
+`${=FILES}` to split on purpose. Check the count a filter matched before
+believing a green result.
+
+## Interactive `cp`, `mv` and `rm` aliases
+
+**Trap.** A shell profile that aliases `cp`, `mv` or `rm` to their `-i` forms
+makes them wait for an answer no agent shell can give. The command hangs, or
+returns having skipped the file.
+
+**Fix.** `command cp -f src dst </dev/null` (likewise `command mv -f`, `rm -f`),
+and check the result with `ls`.
+
+## A commit touching many files and the ESLint hook
+
+The pre-commit hook lints the staged files in one type-aware ESLint process
+with an 8 GiB heap. If a very large commit still runs out of memory, commit it
+in parts; do not pass `--no-verify`.
+
 ## Playwright `networkidle` never fires on SSE pages
 
 **Trap.** `waitForLoadState("networkidle")` (and `waitUntil: "networkidle"`)
@@ -79,13 +104,27 @@ pass green against stale source.
 
 **Fix.** Run `scripts/setup-worktree.sh` from inside the worktree. It builds a
 symlink **farm**, not a single symlink: every third-party top-level entry is
-shared from the primary (so nothing re-downloads), while `@omnesis`, the
-unscoped `omnesis` entry package, and its `.bin/omnesis` executable resolve into
-**this** worktree's `packages/*`. The `@omnesis` links are read from this
-worktree's own workspace manifests, so a workspace package the primary has not
-installed yet still resolves. A new third-party dependency does not: it exists
-only once the primary runs `npm install`. Re-run the script after the primary
-installs (the shared third-party links can shift underneath you).
+shared, while `@omnesis`, the unscoped `omnesis` entry package, and its
+`.bin/omnesis` executable resolve into **this** worktree's `packages/*`. The
+`@omnesis` links are read from this worktree's own workspace manifests, so a
+workspace package the primary has not installed yet still resolves.
+
+**Trap.** The primary checkout's install can be weeks behind the lockfile a
+branch carries. Tests then run against other versions of third-party packages
+than CI installs, and fail (or pass) for reasons that have nothing to do with
+the change.
+
+**Fix.** The script compares the primary's install with this worktree's
+`package-lock.json`. When they match it shares the primary's. When they do not,
+it shares a store built once with `npm ci` for that exact lockfile and platform,
+under `~/.cache/omnesis/worktree-deps/` (`OMNESIS_WORKTREE_DEPS_DIR` moves it);
+every worktree on the same lockfile reuses it, and a store nobody used for two
+weeks is removed. It prints which one it used. Run the script again after a
+merge or rebase that changes the lockfile. `node scripts/check-worktree-deps.mjs`
+lists the packages whose installed version differs from the lockfile: run it
+before investigating a local failure that looks unrelated to your change. Never
+run `npm install` inside a farmed worktree: it writes through the links into
+the shared install.
 
 ## `actions/setup-node`'s `cache: npm` and the persistent-runner trap
 
@@ -217,31 +256,18 @@ build is sufficient; do not suppress the unresolved-import rule or copy another
 worktree's compiled files. Extra heap permits ESLint's type-aware program to
 fit but does not reserve physical memory against concurrent jobs.
 
-## Migration numbers collide after rebasing
+## A migration on a branch after rebasing
 
-**Trap.** A branch appends a migration while another change takes the same next
-schema version on `main`. Keeping both entries at that version or overwriting
-the migration already on `main` breaks the append-only upgrade chain.
+**Trap.** The numbered migration chain is closed, so a branch that appends to
+`MIGRATIONS` fails `schema.migration.test.ts`; and renaming a keyed migration's
+key after it ran anywhere makes databases that applied it run it again.
 
-**Fix.** Rebase onto the current `main` and preserve every migration already
-there. Renumber only your branch's unshipped additions, in their original order:
-
-1. Read `LATEST_SCHEMA_VERSION` in
-   `packages/gateway/src/data/schema-version.ts` on the updated base; assign your
-   additions consecutive versions immediately after that head.
-2. Update their entries in `packages/gateway/src/data/migrations.ts`, any numbered
-   helper and test filenames, imports, exported names, and version-specific test
-   expectations. Set `LATEST_SCHEMA_VERSION` to the final appended version.
-3. Advance the pinned seed in
-   `packages/gateway/src/data/migration-idempotency-seed.ts` as required by
-   `docs/conventions.md`, preserving an accurate historical schema at least
-   three versions behind the new head. Update DDL and expected transforms when
-   needed; never just relabel a schema that does not match that version.
-4. Run your migration tests plus `schema.migration.test.ts` and
-   `migration-idempotency.test.ts` through `npm run test:unit:vitest -- <paths>`.
-   The former checks contiguity and head consistency; the latter checks real
-   first-boot upgrade and second-boot idempotency. Complete the final full gates.
-
-If the old branch migration ran in your disposable development instance,
-recreate that instance's test state before testing the renumbered chain. Never
-rewrite a live database's version or renumber a migration already shipped.
+**Fix.** Add migrations to `KEYED_MIGRATIONS` in
+`packages/gateway/src/data/keyed-migrations.ts`. Keys never collide, so a rebase
+needs no renumbering: keep your key, and keep your entry after the ones already
+on `main`. List order, not the date in a key, is the order a fresh database
+runs them, so a rebased key may be dated before the entry above it. Ported fork migrations keep the fork's key. Then run your migration's
+tests plus `keyed-migrations.test.ts`, `migration-convergence.test.ts` and
+`migration-idempotency.test.ts` through `npm run test:unit:vitest -- <paths>`;
+the convergence test fails when a recorded release applied migrations in an
+order under which yours reaches a different schema.

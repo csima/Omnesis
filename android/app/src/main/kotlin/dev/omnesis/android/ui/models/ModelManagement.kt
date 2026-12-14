@@ -70,6 +70,7 @@ object ModelManagement {
         "embedder" -> "embed"
         "agent" -> "agent"
         "privacy-reviewer" -> "agent"
+        "watch-compiler" -> "agent"
         "watch-judge" -> "agent"
         "transcriber" -> "transcribe"
         else -> null
@@ -98,6 +99,8 @@ object ModelManagement {
         /** Short qualifier line ("Local downloaded", "Cloud", the backend URL). */
         val detail: String,
         val apply: Apply,
+        /** Whether the model runs on a confidential backend. */
+        val confidential: Boolean = false,
     )
 
     /**
@@ -177,6 +180,7 @@ object ModelManagement {
                             label = model,
                             detail = backend.url ?: key,
                             apply = Apply.Assign(value = "$key/$model"),
+                            confidential = backend.isConfidential,
                         )
                     }
             }
@@ -205,6 +209,8 @@ object ModelManagement {
         val optionCount: Int,
         /** True for a user-managed HTTP backend (enables the typed custom model id). */
         val isHttp: Boolean,
+        /** Whether the backend is confidential. */
+        val confidential: Boolean = false,
     )
 
     /**
@@ -259,6 +265,7 @@ object ModelManagement {
                 url = backend.status.url,
                 optionCount = counts[backend.key] ?: 0,
                 isHttp = true,
+                confidential = backend.status.isConfidential,
             )
         }
         return out
@@ -346,6 +353,7 @@ object ModelManagement {
                         catalogRole = catalogRole,
                         capabilityRole = capabilityRole,
                     ),
+                    confidential = entry.confidential,
                 )
             }
             "assign" -> {
@@ -356,6 +364,7 @@ object ModelManagement {
                     label = entry.modelName.ifBlank { entry.assignment },
                     detail = entry.providerLabel,
                     apply = Apply.Assign(value = value),
+                    confidential = entry.confidential,
                 )
             }
             else -> null
@@ -467,6 +476,7 @@ object ModelManagement {
         "embedder",
         "agent",
         "privacy-reviewer",
+        "watch-compiler",
         "watch-judge",
     )
 
@@ -479,6 +489,7 @@ object ModelManagement {
         "embedder" -> "Embedder"
         "agent" -> "Agent"
         "privacy-reviewer" -> "Privacy reviewer"
+        "watch-compiler" -> "Watch compiler"
         "watch-judge" -> "Watch judge"
         "transcriber" -> "Transcriber"
         "ocr" -> "OCR"

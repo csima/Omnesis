@@ -5,7 +5,6 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import type Database from "better-sqlite3";
 type Db = Database.Database;
 import {
   createIndexDatabase,
@@ -22,6 +21,7 @@ import { lexicalVersion } from "./lexical-versions.js";
 const VERSION_0 = lexicalVersion(0)!;
 import { LexicalIndex, type LexicalIndexAlert } from "./lexical-index.js";
 import { closeTempDb } from "./test-utils.js";
+import type Database from "better-sqlite3";
 
 let db: Db;
 let directory: string;
@@ -205,6 +205,29 @@ describe("LexicalIndex", () => {
   test("declines a word FTS5 reads as a phrase, like foo_bar", () => {
     seedCorpus(10);
     expect(LexicalIndex.build(db).rank(db, "budget_review notes", 10)).toBeNull();
+  });
+
+  test("with wordsOnly it scores a multi-token word's tokens and serves a quoted query", () => {
+    seedCorpus(40);
+    const index = LexicalIndex.build(db);
+    const plain = index.rank(db, "budget review notes", 10);
+    expect(plain?.length).toBeGreaterThan(0);
+    expect(index.rank(db, "budget_review notes", 10, { wordsOnly: true })).toEqual(plain);
+    expect(index.rank(db, '"budget review notes"', 10, { wordsOnly: true })).toEqual(plain);
+    expect(index.rank(db, "budget review _ notes", 10, { wordsOnly: true })).toEqual(plain);
+  });
+
+  test("bm25Search hands wordsOnly to the ranker, which then serves what it would decline", () => {
+    seedCorpus(40);
+    const index = LexicalIndex.build(db);
+    expect(bm25Search(db, "budget_review notes", {}, 10, { ranker: index }).ranker).toBe("fts5");
+    const words = bm25Search(db, "budget_review notes", {}, 10, { ranker: index, wordsOnly: true });
+    expect(words.ranker).toBe("memory");
+    expect(words.candidates.map((c) => c.chunkRowid)).toEqual(
+      bm25Search(db, "budget review notes", {}, 10, { ranker: index }).candidates.map(
+        (c) => c.chunkRowid,
+      ),
+    );
   });
 
   test("follows a chunk rewritten in place: new words match, old words stop matching", () => {
@@ -783,6 +806,30 @@ describe("bm25Search — rank-first", () => {
     };
     bm25Search(db, "budget", {}, 300, { ranker: recording });
     expect(windows).toEqual([1_200]);
+  });
+
+  test("a tag filter still narrows the ranking by the predicates a ranker can apply", () => {
+    seedCorpus(40);
+    const asked: { k: number; filter: unknown }[] = [];
+    const recording: LexicalRanker = {
+      rules: VERSION_0,
+      rank: (_db, _q, k, opts) => {
+        asked.push({ k, filter: opts?.filter });
+        return [];
+      },
+    };
+    const result = bm25Search(
+      db,
+      "budget",
+      { documentTypes: ["email"], sourceIds: ["notes"], tags: ["urgent"], includeHidden: true },
+      10,
+      { ranker: recording },
+    );
+    expect(asked).toEqual([{ k: 200, filter: { documentTypes: ["email"], sourceIds: ["notes"] } }]);
+    expect(result).toMatchObject({ candidates: [], ranker: "memory" });
+    asked.length = 0;
+    bm25Search(db, "budget", { tags: ["urgent"], includeHidden: true }, 10, { ranker: recording });
+    expect(asked).toEqual([{ k: 200, filter: undefined }]);
   });
 
   test("a ranker that throws hands the query to FTS5", () => {

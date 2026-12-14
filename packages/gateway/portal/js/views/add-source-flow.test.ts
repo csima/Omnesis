@@ -34,7 +34,7 @@ const api = vi.hoisted(() => ({
 vi.mock("../api.js", () => api);
 
 // @ts-expect-error — portal is plain JS without sibling declarations.
-import { AddSourceModal } from "./add-source.js";
+import { AddSourceFlow } from "./add-source.js";
 
 const descriptor = {
   id: "notes-synth",
@@ -68,9 +68,44 @@ const accountA = {
   pushBased: false,
 };
 
-describe("AddSourceModal single-instance account routing", () => {
+describe("AddSourceFlow single-instance account routing", () => {
   let host: HTMLElement;
   let onAdded: ReturnType<typeof vi.fn>;
+  let onSelectType: ReturnType<typeof vi.fn>;
+
+  /**
+   * Render the flow at an address, as the routed page does: a tile asks for
+   * its type through `onSelectType`, and the address answering is a new flow
+   * for that `sourceType`.
+   */
+  async function mount(sourceType: string | null = null) {
+    await act(async () =>
+      render(
+        h(AddSourceFlow, {
+          key: sourceType ?? "",
+          sourceType,
+          onAdded,
+          onSelectType,
+          onBackToCatalogue: vi.fn(),
+          onLeave: vi.fn(),
+          onFinish: vi.fn(),
+        }),
+        host,
+      ),
+    );
+    await settleEffects();
+  }
+
+  async function pickTile(name: string) {
+    const tile = [...host.querySelectorAll("button")].find((button) =>
+      button.textContent?.includes(name),
+    ) as HTMLButtonElement;
+    expect(tile).toBeTruthy();
+    await act(async () => tile.click());
+    const [type] = onSelectType.mock.calls.at(-1) ?? [];
+    expect(type).toBeTruthy();
+    await mount(type);
+  }
   let originalDocument: typeof globalThis.document | undefined;
   let originalWindow: typeof globalThis.window | undefined;
 
@@ -88,8 +123,8 @@ describe("AddSourceModal single-instance account routing", () => {
     api.addSource.mockResolvedValue({ sourceIds: ["notes-synth:jamie@example.org"] });
     api.joinSourceMember.mockResolvedValue({ members: ["owner", "fresh"] });
     onAdded = vi.fn();
-    await act(async () => render(h(AddSourceModal, { onClose: vi.fn(), onAdded }), host));
-    await settleEffects();
+    onSelectType = vi.fn();
+    await mount();
   });
 
   async function settleEffects() {
@@ -98,8 +133,8 @@ describe("AddSourceModal single-instance account routing", () => {
     });
   }
 
-  afterEach(() => {
-    render(null, host);
+  afterEach(async () => {
+    await act(() => render(null, host));
     if (originalDocument === undefined) delete (globalThis as { document?: unknown }).document;
     else globalThis.document = originalDocument;
     if (originalWindow === undefined) delete (globalThis as { window?: unknown }).window;
@@ -108,11 +143,7 @@ describe("AddSourceModal single-instance account routing", () => {
 
   async function chooseAndContinue(accountId: string) {
     api.discoverSourceAccounts.mockResolvedValue({ accounts: [accountId] });
-    const tile = [...host.querySelectorAll("button")].find((button) =>
-      button.textContent?.includes("Synthetic notes"),
-    ) as HTMLButtonElement;
-    await act(async () => tile.click());
-    await settleEffects();
+    await pickTile("Synthetic notes");
     expect(api.getSourcesSnapshot).toHaveBeenCalledWith("fresh");
     expect(api.discoverSourceAccounts).toHaveBeenCalledWith("notes-synth", "fresh");
     const continueButton = [...host.querySelectorAll("button")].find(
@@ -156,8 +187,7 @@ describe("AddSourceModal single-instance account routing", () => {
         finishJoin = resolve;
       }),
     );
-    await act(async () => render(h(AddSourceModal, { onClose: vi.fn(), onAdded }), host));
-    await settleEffects();
+    await mount();
 
     await chooseAndContinue("maya@example.com");
     expect(api.enableSourceMultiDeviceMode).not.toHaveBeenCalled();
@@ -188,8 +218,7 @@ describe("AddSourceModal single-instance account routing", () => {
     api.getAdminSources.mockResolvedValue({ items: [legacy] });
     api.enableSourceMultiDeviceMode.mockResolvedValue({});
     api.joinSourceMember.mockRejectedValue(new Error("synthetic join refusal"));
-    await act(async () => render(h(AddSourceModal, { onClose: vi.fn(), onAdded }), host));
-    await settleEffects();
+    await mount();
 
     await chooseAndContinue("maya@example.com");
     const enableButton = [...host.querySelectorAll("button")].find((button) =>
@@ -204,7 +233,7 @@ describe("AddSourceModal single-instance account routing", () => {
     );
   });
 
-  test.each([false, true])("an external source with a browser install guide opens the shared extension card (pushBased=%s)", async (pushBased) => {
+  test.each([false, true])("an external source renders its declared companion guide (pushBased=%s)", async (pushBased) => {
     render(null, host);
     api.getSourceDescriptorsUnion.mockResolvedValue({ items: [{
       ...descriptor,
@@ -212,25 +241,56 @@ describe("AddSourceModal single-instance account routing", () => {
       name: "Captured pages",
       execution: "external",
       pushBased,
-      setupGuide: "browser-extension",
+      setupGuide: "invented-companion",
+      setupGuideContent: { version: 1, title: "Install the invented companion", paragraphs: ["Install, then connect it."],
+        links: [{ label: "Install companion", url: "https://companion.example.com/install" }],
+        pairing: { deviceKind: "browser", label: "Pair companion" } },
       devices: [],
     }] });
     api.getAdminSources.mockResolvedValue({ items: [] });
     api.listDevices.mockResolvedValue({ items: [] });
-    await act(async () => render(h(AddSourceModal, { onClose: vi.fn(), onAdded }), host));
-    await settleEffects();
-    const tile = [...host.querySelectorAll("button")].find((button) => button.textContent?.includes("Captured pages")) as HTMLButtonElement;
-    expect(tile).toBeTruthy();
-    await act(async () => tile.click());
-    expect(host.textContent).toContain("Install the Chrome extension");
+    await mount();
+    await pickTile("Captured pages");
+    expect(host.textContent).toContain("Install the invented companion");
     expect(host.textContent).not.toContain("No online collector");
-    const learnMore = host.querySelector(".ext-promo-open") as HTMLButtonElement;
-    await act(async () => learnMore.click());
-    expect(host.querySelector("a.ext-promo-install")?.getAttribute("href")).toContain("chromewebstore.google.com");
-    expect(host.querySelector("a.ext-promo-pair")).toBeTruthy();
+    expect(host.querySelector("a[data-setup-install]")?.getAttribute("href")).toBe("https://companion.example.com/install");
+    expect(host.querySelector("a[data-setup-pairing]")?.getAttribute("href")).toBe("/portal/settings/devices?pair=browser");
     expect(api.getSourcesSnapshot).not.toHaveBeenCalled();
     expect(api.addSource).not.toHaveBeenCalled();
     expect(api.startAuthFlow).not.toHaveBeenCalled();
   });
+
+  test.each([undefined, { version: 2 }, { version: 1, title: 42 }])("legacy or unsupported guide content never enters collector setup: %j", async (content) => {
+    render(null, host);
+    api.getSourceDescriptorsUnion.mockResolvedValue({ items: [{ ...descriptor, id: "other-companion", name: "Other companion",
+      execution: "external", setupGuide: "unknown-companion", setupGuideContent: content, devices: [] }] });
+    api.getAdminSources.mockResolvedValue({ items: [] });
+    api.listDevices.mockResolvedValue({ items: [] });
+    await mount();
+    await pickTile("Other companion");
+    expect(host.querySelector('[data-setup-guide="unavailable"]')).toBeTruthy();
+    expect(host.querySelector("a[data-setup-install]")).toBeNull();
+    expect(api.addSource).not.toHaveBeenCalled();
+    expect(api.startAuthFlow).not.toHaveBeenCalled();
+    expect(api.getSourcesSnapshot).not.toHaveBeenCalled();
+    expect(onAdded).not.toHaveBeenCalled();
+  });
+
+  test.each([{ setupGuide: null }, { setupGuideContent: null }, { setupGuideContent: "malformed" },
+    { setupGuideContent: { version: 1, title: "Install companion", paragraphs: ["Use companion setup."], links: [] } }])(
+    "declared null/content-only guide cannot fall through collector setup: %j", async (declaration) => {
+      render(null, host);
+      api.getSourceDescriptorsUnion.mockResolvedValue({ items: [{ ...descriptor, id: "declared-companion", name: "Declared companion",
+        execution: "external", devices: [], ...declaration }] });
+      api.getAdminSources.mockResolvedValue({ items: [] });
+      api.listDevices.mockResolvedValue({ items: [] });
+      await mount();
+      await pickTile("Declared companion");
+      expect(host.querySelector('[data-setup-guide="unavailable"]')).toBeTruthy();
+      expect(api.getSourcesSnapshot).not.toHaveBeenCalled();
+      expect(api.startAuthFlow).not.toHaveBeenCalled();
+      expect(api.addSource).not.toHaveBeenCalled();
+      expect(onAdded).not.toHaveBeenCalled();
+    });
 
 });

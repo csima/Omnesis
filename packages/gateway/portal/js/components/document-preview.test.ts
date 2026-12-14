@@ -6,17 +6,8 @@ import { act } from "preact/test-utils";
 import { parseHTML } from "linkedom";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
-vi.mock("../api.js", () => ({
-  getWebCapturePolicy: vi.fn(),
-  setWebCaptureScreenshots: vi.fn(),
-}));
-
 // @ts-expect-error — portal is plain JS without sibling declarations.
 import { DocumentPreview, PreviewThumbnail, previewSrc } from "./document-preview.js";
-// @ts-expect-error — portal is plain JS without sibling declarations.
-import { BrowserCaptureSettings, hasPairedBrowser } from "./browser-capture-settings.js";
-// @ts-expect-error — portal is plain JS without sibling declarations.
-import { getWebCapturePolicy, setWebCaptureScreenshots } from "../api.js";
 
 const PREVIEW = {
   url: "/documents/1b2c3d4e-0000-4000-8000-000000000001/preview",
@@ -37,15 +28,6 @@ describe("previewSrc", () => {
   });
 });
 
-describe("hasPairedBrowser", () => {
-  test("is true only for an unrevoked browser device", () => {
-    expect(hasPairedBrowser([{ kind: "browser" }])).toBe(true);
-    expect(hasPairedBrowser([{ kind: "browser", revokedAt: 5 }])).toBe(false);
-    expect(hasPairedBrowser([{ kind: "ios" }])).toBe(false);
-    expect(hasPairedBrowser(undefined)).toBe(false);
-  });
-});
-
 describe("rendered", () => {
   let host: HTMLElement;
   let originalDocument: Document | undefined;
@@ -59,8 +41,8 @@ describe("rendered", () => {
     host = parsed.document.querySelector("#root") as unknown as HTMLElement;
   });
 
-  afterEach(() => {
-    render(null, host);
+  afterEach(async () => {
+    await act(() => render(null, host));
     if (originalDocument === undefined) delete (globalThis as { document?: unknown }).document;
     else globalThis.document = originalDocument;
     if (originalWindow === undefined) delete (globalThis as { window?: unknown }).window;
@@ -80,78 +62,6 @@ describe("rendered", () => {
   test("no preview renders nothing", () => {
     act(() => render(h(DocumentPreview, { preview: undefined, title: "x" }), host));
     expect(host.innerHTML).toBe("");
-  });
-
-  test("the browser capture card shows the shared switch and flips it", async () => {
-    (getWebCapturePolicy as ReturnType<typeof vi.fn>).mockResolvedValue({
-      screenshots: { enabled: false },
-    });
-    (setWebCaptureScreenshots as ReturnType<typeof vi.fn>).mockResolvedValue({
-      screenshots: { enabled: true },
-    });
-    await act(async () => {
-      render(h(BrowserCaptureSettings, {}), host);
-    });
-    await vi.waitFor(() =>
-      expect(Boolean((host.querySelector("input[type=checkbox]") as HTMLInputElement).disabled)).toBe(
-        false,
-      ),
-    );
-    const box = host.querySelector("input[type=checkbox]") as HTMLInputElement;
-    // linkedom reports an unset boolean property as undefined; a browser says false.
-    expect(Boolean(box.checked)).toBe(false);
-    expect(Boolean(box.disabled)).toBe(false);
-    expect(host.textContent).toContain("Screenshots are not redacted");
-    box.checked = true;
-    await act(async () => {
-      box.dispatchEvent(new (globalThis.window as unknown as typeof globalThis).Event("change"));
-    });
-    expect(setWebCaptureScreenshots).toHaveBeenCalledWith(true);
-    expect(Boolean((host.querySelector("input[type=checkbox]") as HTMLInputElement).checked)).toBe(
-      true,
-    );
-  });
-
-  test("a gateway without its preview store shows screenshots as unavailable", async () => {
-    (getWebCapturePolicy as ReturnType<typeof vi.fn>).mockResolvedValue({
-      screenshots: { enabled: false, available: false },
-    });
-    await act(async () => {
-      render(h(BrowserCaptureSettings, {}), host);
-    });
-    await vi.waitFor(() =>
-      expect(host.querySelector("[role=status]")?.textContent).toContain(
-        "The preview store could not be opened",
-      ),
-    );
-    expect(Boolean((host.querySelector("input[type=checkbox]") as HTMLInputElement).disabled)).toBe(
-      true,
-    );
-  });
-
-  test("a refused edit is shown", async () => {
-    (getWebCapturePolicy as ReturnType<typeof vi.fn>).mockResolvedValue({
-      screenshots: { enabled: false },
-    });
-    (setWebCaptureScreenshots as ReturnType<typeof vi.fn>).mockRejectedValue(
-      new Error("Pair a browser before changing its capture settings"),
-    );
-    await act(async () => {
-      render(h(BrowserCaptureSettings, {}), host);
-    });
-    await vi.waitFor(() =>
-      expect(Boolean((host.querySelector("input[type=checkbox]") as HTMLInputElement).disabled)).toBe(
-        false,
-      ),
-    );
-    const box = host.querySelector("input[type=checkbox]") as HTMLInputElement;
-    box.checked = true;
-    await act(async () => {
-      box.dispatchEvent(new (globalThis.window as unknown as typeof globalThis).Event("change"));
-    });
-    expect(host.querySelector("[role=alert]")?.textContent).toBe(
-      "Pair a browser before changing its capture settings",
-    );
   });
 });
 
@@ -173,7 +83,7 @@ describe("PreviewThumbnail", () => {
       expect(host.querySelector("img")).toBeNull();
       expect(host.querySelector(".fb")).not.toBeNull();
     } finally {
-      render(null, host);
+      act(() => render(null, host));
       Object.assign(globalThis, saved);
     }
   });

@@ -3,7 +3,7 @@
   "owner": {
     "name": "Adrien Conrath"
   },
-  "description": "Index and search your entire digital life — fully local, fully private.",
+  "description": "Index and search your entire digital life \u2014 fully local, fully private.",
   "plugins": [
     {
       "name": "omnesis",

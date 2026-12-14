@@ -15,7 +15,7 @@ import { existsSync, rmSync, unlinkSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { join as fixtureJoin } from "node:path";
 import { tmpdir as fixtureTmpdir } from "node:os";
-import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import {
   DEFAULT_WEB_CAPTURE_RULES,
   REMOVED_PAGES_RESPONSE_CAP,
@@ -23,6 +23,7 @@ import {
 } from "@omnesis/provider-web/capture-policy";
 import { SCOPE_ADMIN, SCOPE_READ, SCOPE_WRITE_ALL, SourceType, writeScope } from "@omnesis/types";
 import { SourceId, type Scope } from "@omnesis/types";
+import { MAX_CAPTURED_TEXT_CHARS } from "@omnesis/provider-web/redact-secrets";
 import { createFreshTestDatabase } from "../../testing/fresh-database.js";
 import { createServer } from "../../server.js";
 import { DocumentPreviewStore } from "../../previews/store.js";
@@ -31,9 +32,17 @@ import { resetOwnedWebDomains, setOwnedWebDomains } from "../../owned-web-domain
 import { createDevice } from "../../data/repositories/DeviceRepository.js";
 import { getSource } from "../../data/repositories/SourceRepository.js";
 import { createToken } from "../../data/repositories/TokenRepository.js";
+import { redactWebVisitRecords } from "../../sources/web/ingest.js";
 import type { AnalyticsTableSchema } from "@omnesis/source-sdk";
 import type { OmnesisConfig } from "@omnesis/config";
 import type Database from "better-sqlite3";
+
+// The visit redaction runs as it does in production; the spy only records
+// whether a request reached it.
+vi.mock("../../sources/web/ingest.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../sources/web/ingest.js")>();
+  return { ...actual, redactWebVisitRecords: vi.fn(actual.redactWebVisitRecords) };
+});
 
 type Db = Database.Database;
 
@@ -117,7 +126,10 @@ beforeEach(async () => {
   db = createFreshTestDatabase(dbPath);
   analyticsDb = new AnalyticsDb(analyticsPath);
   await analyticsDb.open();
-  previewPath = `/tmp/omnesis-capture-policy-test-${randomUUID()}.previews.db`;
+  previewPath = fixtureJoin(
+    fixtureTmpdir(),
+    `omnesis-capture-policy-test-${randomUUID()}.previews.db`,
+  );
   previewStore = DocumentPreviewStore.open(previewPath, null);
   app = createServer(db, undefined, { analyticsDb, previewStore });
   resetOwnedWebDomains();
@@ -357,6 +369,32 @@ describe("excluded domains", () => {
 });
 
 describe("pause", () => {
+  test("a disabled source overrides capture resume without changing its exclusions or stored pause", async () => {
+    await pushPages("https://initial.example.org/article");
+    await call("/web-capture-policy/excluded-domains", browserToken, {
+      method: "POST",
+      body: JSON.stringify({ domain: "excluded.example.org" }),
+    });
+    db.prepare("UPDATE sources SET enabled = 0 WHERE id = 'web'").run();
+    expect((await policyFor(browserToken)).pause).toEqual({ until: null });
+    const resume = await call("/web-capture-policy/pause", browserToken, { method: "DELETE" });
+    expect(resume.status).toBe(200);
+    expect(((await resume.json()) as WebCapturePolicy).pause).toEqual({ until: null });
+    const pushed = await call("/documents", browserToken, {
+      method: "POST",
+      body: JSON.stringify({ documents: [webPage("https://later.example.org/article")] }),
+    });
+    expect(pushed.status).toBe(200);
+    expect(await pushed.json()).toMatchObject({
+      ingested: 0,
+      rejected: [{ sourceId: "web", reason: "paused" }],
+    });
+    expect(webDocUrls()).toEqual(["https://initial.example.org/article"]);
+    expect((await policyFor(browserToken)).excludedDomains).toEqual(["excluded.example.org"]);
+    db.prepare("UPDATE sources SET enabled = 1 WHERE id = 'web'").run();
+    expect((await policyFor(browserToken)).pause).toBeNull();
+  });
+
   test("a timed pause is shared, reads as resumed once lapsed, and can be cleared", async () => {
     const until = Date.now() + 60 * 60 * 1000;
     const set = await call("/web-capture-policy/pause", browserToken, {
@@ -667,6 +705,11 @@ describe("the backstop on ingest", () => {
         schema: visitsSchema,
         records: [
           {
+            url: "https://online.bank.example/statements",
+            title: "Statements",
+            visited_at: "2026-01-15T10:00:00Z",
+          },
+          {
             url: "https://agents.example.net/browser",
             title: "Agents",
             visited_at: "2026-01-15T10:00:00Z",
@@ -685,6 +728,35 @@ describe("the backstop on ingest", () => {
     expect(rows.map((row) => String(row[0]))).toEqual(["https://blog.example.org/post"]);
   });
 
+  test("a token link is judged by the address it arrived with, before redaction", async () => {
+    const jwt = [
+      "ey",
+      "JhbGciOiJIUzI1NiJ9",
+      ".ey",
+      "JzdWIiOiJmaWN0aW9uYWwifQ",
+      ".c2lnbmF0dXJl",
+    ].join("");
+    const link = `https://app.example.org/magic/${jwt}`;
+    const result = await pushPages(link);
+    expect(result).toMatchObject({ ingested: 0, suppressed: [`id-${link}`] });
+    expect(webDocUrls()).toEqual([]);
+  });
+
+  test("a page longer than the extension's cap is stored cut to it", async () => {
+    const line = "An invented line of a very long fictional page.\n";
+    const page = { ...webPage("https://a.example/long"), content: line.repeat(10_000) };
+    const res = await call("/documents", browserToken, {
+      method: "POST",
+      body: JSON.stringify({ documents: [page] }),
+    });
+    expect(res.status).toBe(200);
+    const stored = db
+      .prepare<[], { content: string }>("SELECT content FROM documents WHERE source_id = 'web'")
+      .get();
+    expect(stored!.content.length).toBeLessThanOrEqual(MAX_CAPTURED_TEXT_CHARS);
+    expect(stored!.content.length).toBeGreaterThan(MAX_CAPTURED_TEXT_CHARS * 0.8);
+  });
+
   test("a web page with no http(s) address is turned away", async () => {
     const page = { ...webPage("https://a.example/x"), metadata: {} };
     const res = await call("/documents", browserToken, {
@@ -698,29 +770,30 @@ describe("the backstop on ingest", () => {
 
   test("a token without the source's scope is refused before its visit rows are read", async () => {
     const notesToken = mintToken("cli", [writeScope(SourceType("notes"))]);
-    const title = "x".repeat(1_000);
-    const started = performance.now();
-    const res = await call("/analytics/ingest", notesToken, {
-      method: "POST",
-      body: JSON.stringify({
-        tableName: "page_visits",
-        sourceId: "web",
-        records: Array.from({ length: 200 }, (_, i) => ({
-          url: `https://a.example/${i}`,
-          title: `${title}eyJ-${"eyJ-".repeat(200)}`,
-          visited_at: "2026-01-15T10:00:00Z",
-        })),
-      }),
+    const body = JSON.stringify({
+      tableName: "page_visits",
+      sourceId: "web",
+      schema: visitsSchema,
+      records: Array.from({ length: 2 }, (_, i) => ({
+        url: `https://a.example/${i}`,
+        title: `Invented page ${i}`,
+        visited_at: "2026-01-15T10:00:00Z",
+      })),
     });
-    expect(res.status).toBe(403);
-    expect(performance.now() - started).toBeLessThan(2_000);
+    vi.mocked(redactWebVisitRecords).mockClear();
+    const refused = await call("/analytics/ingest", notesToken, { method: "POST", body });
+    expect(refused.status).toBe(403);
+    expect(redactWebVisitRecords).not.toHaveBeenCalled();
+    const accepted = await call("/analytics/ingest", browserToken, { method: "POST", body });
+    expect(accepted.status).toBe(200);
+    expect(redactWebVisitRecords).toHaveBeenCalledTimes(1);
   });
 
   test("a page's address and metadata are redacted before they are stored", async () => {
     const page = {
-      ...webPage("https://maya:hunter-two@a.example/#/cb?access_token=abc&tab=2"),
+      ...webPage("https://maya:hunter-two@a.example/cb?access_token=abc&tab=2"),
       metadata: {
-        sourceUrl: "https://maya:hunter-two@a.example/#/cb?access_token=abc&tab=2",
+        sourceUrl: "https://maya:hunter-two@a.example/cb?access_token=abc&tab=2",
         tags: [`tag ${token}`],
         extra: { browserProfileLabel: `Work ${token}` },
       },
@@ -735,7 +808,7 @@ describe("the backstop on ingest", () => {
         "SELECT source_url, metadata FROM documents WHERE source_id = 'web'",
       )
       .get()!;
-    expect(stored.source_url).toBe("https://a.example/#/cb?tab=2");
+    expect(stored.source_url).toBe("https://a.example/cb?tab=2");
     expect(stored.metadata).not.toContain(token);
     expect(stored.metadata).not.toContain("access_token");
     expect(stored.metadata).not.toContain("hunter-two");

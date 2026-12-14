@@ -1,3 +1,4 @@
+@import url("tokens.css");
 @import url("storage.css");
 @import url("telemetry.css");
 @import url("knowledge-connections.css");
@@ -8,9 +9,17 @@
 @import url("knowledge-maintenance.css");
 @import url("tasks.css");
 @import url("brief-thread.css");
+@import url("source-filters.css");
 @import url("../js/shared/agent-ui/styles.css");
+@import url("cognition-workbench.css");
+@import url("cognition-diagnostics.css");
+@import url("cognition-library.css");
+@import url("cognition-activity.css");
+@import url("access-level-flow.css");
+@import url("compact-source-summary.css");
+@import url("document-access.css");
 
-/* Omnesis Portal — Dark Theme Design System */
+/* Omnesis portal — shared component styles. Theme roles live in tokens.css. */
 
 /* Inter — used for assistant prose in the agent transcript so it
    visually contrasts with the user message (which keeps the system
@@ -34,161 +43,6 @@
    editors and the SVG graph — resolves these custom properties at use time,
    flipping the attribute re-themes the whole portal live, with no reload.
    ──────────────────────────────────────────────────────────────────────── */
-:root {
-  color-scheme: dark;
-
-  /* The mark every key on the Watch debug page wears. A token because it is
-     used as a mask in several rules and the shape must not drift between
-     them. */
-  --key-glyph: url("data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%2016%2016'%20fill='none'%20stroke='%23000'%20stroke-width='1.8'%20stroke-linecap='round'%3E%3Ccircle%20cx='4.9'%20cy='8'%20r='3'/%3E%3Cpath%20d='M7.9%208H14.6'/%3E%3Cpath%20d='M11.6%208v2.7'/%3E%3Cpath%20d='M14.2%208v2'/%3E%3C/svg%3E");
-
-  --bg-primary: #0d1117;
-  --bg-secondary: #161b22;
-  --bg-tertiary: #21262d;
-  --bg-hover: #30363d;
-  --border: #30363d;
-  --border-light: #21262d;
-
-  --text-primary: #e6edf3;
-  --text-secondary: #8b949e;
-  --text-muted: #6e7681;
-  --text-link: #58a6ff;
-
-  --accent: #58a6ff;
-  --accent-hover: #79c0ff;
-  /* Text/icons that sit on top of an --accent fill (active tabs, pills). */
-  --on-accent: #ffffff;
-  --highlight: rgba(210, 153, 34, 0.3);
-  --highlight-border: rgba(210, 153, 34, 0.6);
-
-  --type-email: #f78166;
-  --type-note: #7ee787;
-  --type-event: #d2a8ff;
-  --type-conversation: #79c0ff;
-  --type-bookmark: #ffa657;
-  --type-task: #ff7b72;
-  --type-file: #8b949e;
-  --type-default: #58a6ff;
-
-  /* Semantic state colours — status pills, badges, model/sync state, the
-     editor diagnostic underline, debug SLA gauges. Solid (non-tinted) so
-     they read as text/borders on either background. */
-  --success: #3fb950;
-  --danger: #f85149;
-  --warning: #d29922;
-
-  /* Translucent surface washes that must invert between themes: a white
-     wash reads on dark, a black wash on light. Used for hover tints and
-     inline code chips that sit on already-tinted surfaces. */
-  --overlay-subtle: rgba(255, 255, 255, 0.06);
-  --overlay-hover: rgba(255, 255, 255, 0.04);
-  --overlay-strong: rgba(255, 255, 255, 0.08);
-
-  /* Syntax-highlight palette — the SQL CodeMirror editor + the static
-     `.cm-tok-*` highlighter both read these (GitHub-dark here). */
-  --cm-keyword: #ff7b72;
-  --cm-string: #a5d6ff;
-  --cm-number: #79c0ff;
-  --cm-atom: #79c0ff;
-  --cm-comment: #8b949e;
-  --cm-func: #d2a8ff;
-  --cm-type: #ffa657;
-  --cm-selection: rgba(88, 166, 255, 0.25);
-  --cm-active-line: rgba(88, 166, 255, 0.06);
-  --cm-active-line-gutter: rgba(88, 166, 255, 0.08);
-  --cm-search-match: rgba(210, 153, 34, 0.25);
-  --cm-search-match-border: rgba(210, 153, 34, 0.5);
-
-  /* Force-directed graph (debug + document graph) node/edge palette. The
-     renderer applies these via inline `style` so they resolve live. */
-  --graph-person-fill: #1f2d3a;
-  --graph-person-self-fill: #2a3e1f;
-  --graph-doc-fill: #161b22;
-  --graph-person-outline: #8b949e;
-  --graph-doc-outline: #30363d;
-  --graph-edge: #3a4350;
-  --graph-edge-near-dup: #6a8a4a;
-  --graph-edge-people: #5a4a78;
-  --graph-pill-text: #0d1117;
-
-  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
-  --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
-
-  --radius-sm: 4px;
-  --radius-md: 6px;
-  --radius-lg: 8px;
-
-  --shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
-  --shadow-lg: 0 4px 12px rgba(0, 0, 0, 0.4);
-}
-
-/* Light theme — GitHub-light palette, mirroring the iOS app's Theme.swift so
-   the two clients read as the same product. Only colour tokens change; radii,
-   fonts, and layout are shared with `:root`. */
-:root[data-theme="light"] {
-  color-scheme: light;
-
-  --bg-primary: #ffffff;
-  --bg-secondary: #f6f8fa;
-  --bg-tertiary: #eaeef2;
-  --bg-hover: #dfe3e8;
-  --border: #d0d7de;
-  --border-light: #e4e8ec;
-
-  --text-primary: #1f2328;
-  --text-secondary: #59636e;
-  --text-muted: #656d76;
-  --text-link: #0969da;
-
-  --accent: #0969da;
-  --accent-hover: #0860ca;
-  --on-accent: #ffffff;
-  --highlight: rgba(255, 223, 93, 0.55);
-  --highlight-border: rgba(154, 103, 0, 0.45);
-
-  --type-email: #bc4c00;
-  --type-note: #1a7f37;
-  --type-event: #8250df;
-  --type-conversation: #0969da;
-  --type-bookmark: #9a6700;
-  --type-task: #cf222e;
-  --type-file: #59636e;
-  --type-default: #0969da;
-
-  --success: #1a7f37;
-  --danger: #cf222e;
-  --warning: #9a6700;
-
-  --overlay-subtle: rgba(27, 31, 35, 0.05);
-  --overlay-hover: rgba(27, 31, 35, 0.04);
-  --overlay-strong: rgba(27, 31, 35, 0.07);
-
-  --cm-keyword: #cf222e;
-  --cm-string: #0a3069;
-  --cm-number: #0550ae;
-  --cm-atom: #0550ae;
-  --cm-comment: #6e7781;
-  --cm-func: #8250df;
-  --cm-type: #953800;
-  --cm-selection: rgba(9, 105, 218, 0.18);
-  --cm-active-line: rgba(9, 105, 218, 0.06);
-  --cm-active-line-gutter: rgba(9, 105, 218, 0.08);
-  --cm-search-match: rgba(244, 201, 16, 0.45);
-  --cm-search-match-border: rgba(154, 103, 0, 0.5);
-
-  --graph-person-fill: #ddf4ff;
-  --graph-person-self-fill: #dafbe1;
-  --graph-doc-fill: #f6f8fa;
-  --graph-person-outline: #59636e;
-  --graph-doc-outline: #d0d7de;
-  --graph-edge: #afb8c1;
-  --graph-edge-near-dup: #2da44e;
-  --graph-edge-people: #8250df;
-  --graph-pill-text: #ffffff;
-
-  --shadow: 0 1px 3px rgba(31, 35, 40, 0.12);
-  --shadow-lg: 0 8px 24px rgba(31, 35, 40, 0.12);
-}
 
 * { box-sizing: border-box; margin: 0; padding: 0; }
 
@@ -201,11 +55,11 @@
   margin: 80px auto;
   padding: 24px;
   background: var(--bg-secondary);
-  border: 1px solid #fca5a5;
+  border: 1px solid var(--danger-border);
   border-radius: var(--radius-lg);
   text-align: center;
 }
-.error-card h2 { color: #fca5a5; margin-bottom: 8px; }
+.error-card h2 { color: var(--danger); margin-bottom: 8px; }
 .error-card p {
   color: var(--text-secondary);
   margin-bottom: 16px;
@@ -455,23 +309,49 @@ a:hover { text-decoration: underline; }
   padding: 6px 2px;
 }
 .sidebar-convos-search {
-  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 8px;
+  padding: 0 10px;
+  height: 32px;
   box-sizing: border-box;
-  margin: 0 0 6px;
-  padding: 5px 8px;
-  border: 1px solid var(--border);
-  border-radius: 4px;
-  background: var(--bg-primary);
+  border: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: text;
+  transition: border-color 0.15s;
+}
+.sidebar-convos-search:hover {
+  border-color: var(--border);
+}
+.sidebar-convos-search:focus-within {
+  border-color: var(--accent);
+}
+.sidebar-convos-search-icon {
+  display: flex;
+  flex: none;
+}
+.sidebar-convos-search-icon svg {
+  width: 14px;
+  height: 14px;
+}
+.sidebar-convos-search input {
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
   color: var(--text-primary);
   font: inherit;
-  font-size: 12px;
+  font-size: 13px;
 }
-.sidebar-convos-search::placeholder {
+.sidebar-convos-search input::placeholder {
   color: var(--text-muted);
 }
-.sidebar-convos-search:focus {
+.sidebar-convos-search input:focus {
   outline: none;
-  border-color: var(--accent);
 }
 /* A search result shows the passage that matched under its title. */
 .sidebar-convo-row.has-snippet .sidebar-convo-item {
@@ -580,7 +460,7 @@ a:hover { text-decoration: underline; }
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.sidebar-convo-actions {
+.sidebar-convo-actions.btn-tiny {
   position: absolute;
   top: 50%;
   right: 4px;
@@ -645,7 +525,7 @@ a:hover { text-decoration: underline; }
   outline: none;
 }
 .sidebar-convo-menu-item.destructive {
-  color: var(--text-danger, #ff6961);
+  color: var(--danger);
 }
 .sidebar-convo-menu-item.destructive:hover,
 .sidebar-convo-menu-item.destructive:focus-visible {
@@ -693,26 +573,6 @@ a:hover { text-decoration: underline; }
 }
 .sidebar-item:hover .sidebar-icon { color: var(--text-secondary); }
 .sidebar-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-/* Generic "Experimental" pill, shared by any surface that gates on
-   experimental mode (experimental capability model cards, the Watches and
-   Privacy views). */
-.experimental-tag {
-  flex-shrink: 0;
-  display: inline-block;
-  font-size: 9px;
-  font-weight: 600;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-  padding: 1px 5px;
-  border-radius: 6px;
-  color: var(--text-muted);
-  background: var(--bg-tertiary);
-  border: 1px solid var(--border-light);
-  vertical-align: middle;
-}
-.cap-card-title .experimental-tag {
-  margin-left: 6px;
-}
 
 .app-main {
   min-width: 0;
@@ -848,7 +708,7 @@ a:hover { text-decoration: underline; }
   border: 1px solid var(--accent);
   border-radius: 50%;
   background: var(--accent);
-  color: white;
+  color: var(--on-accent);
   font-size: 10px;
   font-weight: 600;
 }
@@ -1025,10 +885,8 @@ a:hover { text-decoration: underline; }
   border-color: color-mix(in srgb, var(--accent) 60%, var(--border));
   box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 12%, transparent);
 }
-/* Approving a connection and editing a grant are focused tasks, not settings
-   panes, so the whole page — its way back, title, metadata and wizard — is one
-   bounded column centred in the tab. Constraining the wizard alone would let
-   the header stretch past it and read as a second container. */
+/* Access decisions keep a bounded content column within the Settings tab.
+   Connection approvals also use this column in their standalone consent view. */
 .access-authorization-page,
 .access-editor-page {
   display: grid;
@@ -1263,8 +1121,6 @@ a:hover { text-decoration: underline; }
 .access-terms-table thead th:first-child { width: 120px; }
 .access-terms-table thead th:nth-child(2) { width: 120px; }
 .access-terms-table tbody th { color: var(--text-primary); font-weight: 500; white-space: nowrap; }
-.access-term-capability { display: inline-flex; align-items: center; gap: 7px; }
-.access-term-icon { display: inline-flex; flex: none; color: var(--text-secondary); }
 .access-permission { display: inline-flex; align-items: center; gap: 6px; color: var(--text-muted); white-space: nowrap; }
 .access-permission.is-granted { color: var(--text-primary); }
 .access-permission-icon { flex: none; color: var(--text-muted); }
@@ -1321,14 +1177,15 @@ a:hover { text-decoration: underline; }
   gap: 4px 12px;
   padding: 8px 14px;
   font-size: 12.5px;
+  align-items: center;
 }
-.access-host-agent { align-items: center; }
 .access-host-agent code { overflow-wrap: anywhere; min-width: 0; }
 .access-host-agent-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .access-host-remove { padding: 5px 10px; font-size: 12px; }
 .access-host-agent + .access-host-agent { border-top: 1px solid var(--border-light); }
 .access-host-default,
-.access-host-new {
+.access-host-new,
+.access-host-new-agent {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -1338,6 +1195,7 @@ a:hover { text-decoration: underline; }
 .access-host-default label,
 .access-host-new label { color: var(--text-secondary); font-weight: 600; }
 .access-host-new input,
+.access-host-new-agent input,
 .access-host-select {
   padding: 6px 10px;
   background: var(--bg-secondary);
@@ -1350,11 +1208,71 @@ a:hover { text-decoration: underline; }
 .access-host-new input { flex: 1 1 200px; min-width: 0; max-width: 340px; }
 .access-host-select { max-width: 100%; min-width: 160px; }
 .access-host-new input:focus,
+.access-host-new-agent input:focus,
 .access-host-select:focus { outline: none; border-color: var(--accent); }
 .access-host-new input:focus-visible,
+.access-host-new-agent input:focus-visible,
 .access-host-select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.access-device-link,
-.access-impact-device {
+.access-host-ceiling { color: var(--text-secondary); font-size: 12px; }
+.access-host-edit { flex: none; padding: 5px 10px; font-size: 12px; }
+.access-host-agent-name { display: grid; gap: 2px; min-width: 0; }
+.access-host-reach { color: var(--warning); font-size: 11.5px; }
+.access-host-default-note { flex-basis: 100%; color: var(--text-muted); font-size: 11.5px; }
+.access-host-default .access-host-reach { flex-basis: 100%; }
+.access-host-new-label { color: var(--text-secondary); font-weight: 600; }
+.access-host-new-agent input { flex: 1 1 180px; min-width: 0; max-width: 340px; }
+.access-host-new-agent .access-field-error { flex-basis: 100%; }
+.access-host-binding .access-host-field { display: grid; gap: 4px; font-size: 13px; }
+.access-host-binding .access-host-field > span { font-weight: 600; }
+.access-host-binding .access-host-field small { color: var(--text-muted); font-size: 11.5px; }
+.access-host-binding input,
+.access-host-binding select {
+  padding: 7px 10px;
+  background: var(--bg-secondary);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 13px;
+  min-width: 0;
+}
+.access-host-binding input:focus,
+.access-host-binding select:focus { outline: none; border-color: var(--accent); }
+.access-host-binding input:focus-visible,
+.access-host-binding select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.access-hook { display: grid; gap: 8px; padding-top: 10px; border-top: 1px solid var(--border-light); font-size: 12.5px; }
+.access-hook-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; min-width: 0; }
+.access-hook-url { overflow-wrap: anywhere; min-width: 0; }
+.access-hook-note,
+.access-hook-facts { margin: 0; color: var(--text-secondary); font-size: 12px; }
+.access-hook-form,
+.access-hook-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.access-hook-form input {
+  flex: 1 1 260px;
+  min-width: 0;
+  max-width: 460px;
+  padding: 6px 10px;
+  background: var(--bg-secondary);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 12.5px;
+}
+.access-hook-form input:focus { outline: none; border-color: var(--accent); }
+.access-hook-form input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.access-hook-actions .btn-secondary { padding: 5px 10px; font-size: 12px; }
+.access-hook-secret { display: grid; gap: 8px; justify-items: start; padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg-secondary); }
+.access-hook-secret p { margin: 0; }
+.access-hook-secret .copy-block { justify-self: stretch; }
+.access-host-check { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; font-size: 12.5px; }
+.access-host-check-ok { color: var(--success); }
+.access-host-check-failed { color: var(--danger); }
+.access-host-warning { margin: 0; color: var(--warning); font-size: 12.5px; }
+.access-host-unbind { margin-right: auto; color: var(--danger); }
+.access-host-unbind-confirm { display: grid; gap: 8px; font-size: 13px; }
+.access-host-unbind-confirm p { margin: 0; }
+.access-device-link {
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -1403,7 +1321,6 @@ a:hover { text-decoration: underline; }
 }
 .access-connection-row.is-active .access-status-dot { background: var(--success); }
 .access-connection-row.is-pending .access-status-dot { background: var(--warning); }
-.access-triad.is-inactive { filter: saturate(0.25); opacity: 0.75; }
 .access-row-actions { display: inline-flex; flex: none; }
 .access-level-group .row-action-menu { flex: none; }
 .access-level-group .row-action-trigger {
@@ -1419,14 +1336,7 @@ a:hover { text-decoration: underline; }
   background: transparent;
   color: var(--text-secondary);
 }
-.access-level-group .row-action-trigger::after {
-  content: "";
-  width: 3px;
-  height: 3px;
-  border-radius: 50%;
-  background: currentColor;
-  box-shadow: -5px 0 currentColor, 5px 0 currentColor;
-}
+
 .access-connection-row .row-action-trigger { width: 26px; height: 26px; border-color: transparent; }
 .access-level-group .row-action-trigger:hover,
 .access-level-group .row-action-trigger:focus-visible {
@@ -1436,6 +1346,7 @@ a:hover { text-decoration: underline; }
 .access-agent-logo { display: inline-flex; flex: none; }
 .access-app-cell { min-width: 0; overflow-wrap: anywhere; color: var(--text-secondary); font-size: 11.5px; }
 .access-connection-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; color: var(--text-secondary); font-size: 11.5px; }
+.access-app-cell + .access-used-cell::before { content: "· "; }
 .access-connection-heading { display: grid; gap: 3px; min-width: 0; }
 .access-cell-lead { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; min-width: 0; }
 /* An agent's or a connection's name is one the client or the owner chose, so
@@ -1459,6 +1370,8 @@ a:hover { text-decoration: underline; }
   gap: 6px;
   min-width: 0;
 }
+/* In a level's title the field stacks under the kicker, where a row basis would read as a height. */
+.access-level-title > .access-rename { flex: 0 0 auto; }
 .access-rename-input {
   flex: 1 1 160px;
   min-width: 0;
@@ -1489,19 +1402,39 @@ a:hover { text-decoration: underline; }
    warning colour. Danger stays with Direct, the capability that actually
    returns raw records — two reds on one row means neither is read as one. */
 .access-unreviewed { color: var(--warning); font-weight: 600; }
-.access-badge.is-unreviewed {
-  color: var(--warning);
-  border-color: color-mix(in srgb, var(--warning) 55%, var(--border));
+/* Three fixed slots, so a capability's position never moves and one glance
+   answers "which of these hold raw access". */
+.capability-pills { display: inline-flex; flex: 0 0 auto; flex-wrap: wrap; align-items: center; gap: 6px; }
+.capability-pill {
+  --capability-hue: var(--capability-off);
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  box-sizing: border-box;
+  height: 20px;
+  padding: 0 7px;
+  border: 1px solid color-mix(in srgb, var(--capability-hue) 45%, transparent);
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--capability-hue) 10%, transparent);
+  color: var(--capability-hue);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.4px;
+  line-height: 1;
+  text-transform: uppercase;
+  white-space: nowrap;
 }
-/* Three fixed slots, so a capability's position never moves and one column
-   answers "which of these hold raw access" at a glance. */
-.access-triad { display: flex; align-items: center; gap: 5px; }
-.access-triad .access-badge { flex: 0 0 auto; }
-/* A capability this row does not hold keeps its slot and goes quiet. */
-.access-badge.is-off {
-  border-color: var(--border);
-  color: var(--text-muted);
-  opacity: 0.35;
+/* Answer reads, Direct reads raw, Notes writes: three hues, because a
+   permission a level does not hold is grey, and a grey Notes would read as
+   withheld. */
+.capability-pill-answer { --capability-hue: var(--success); }
+.capability-pill-direct { --capability-hue: var(--danger); }
+.capability-pill-notes { --capability-hue: var(--accent); }
+/* A permission a level does not hold keeps its slot: muted outline, no fill. */
+.capability-pill.is-off {
+  border-color: color-mix(in srgb, var(--capability-off) 60%, transparent);
+  background: transparent;
+  color: var(--capability-off);
 }
 
 /* A connection's facts, in their own column of the row. */
@@ -1528,27 +1461,19 @@ a:hover { text-decoration: underline; }
 }
 .access-sign-in { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; color: var(--text-secondary); font-size: 11.5px; }
 .access-term-details a { color: inherit; text-decoration: underline; }
-.access-revoked,
-.access-badge {
+.access-revoked {
   display: inline-flex;
   padding: 2px 6px;
-  border: 1px solid var(--border);
+  border: 1px solid color-mix(in srgb, var(--danger) 50%, var(--border));
   border-radius: 999px;
-  color: var(--text-muted);
+  color: var(--danger);
   font-size: 9px;
   font-weight: 600;
   letter-spacing: 0.04em;
   text-transform: uppercase;
+  white-space: nowrap;
 }
-.access-revoked { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 50%, var(--border)); }
 .access-state-pending { color: var(--warning); border-color: color-mix(in srgb, var(--warning) 50%, var(--border)); }
-.access-badge-answer { color: var(--success); border-color: color-mix(in srgb, var(--success) 45%, var(--border)); }
-.access-badge-direct { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 45%, var(--border)); }
-/* Three hues, because a withheld capability is grey: a granted Notes in grey
-   too would look like the one capability this connection does not have.
-   Answer reads, Direct reads raw, Notes writes — the odd one out gets the
-   accent rather than a fourth semantic colour nothing else uses. */
-.access-badge-notes { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); }
 /* Close under the title, with clear air before the step's own heading, so the
    indicator reads as part of the header rather than as a divider. */
 .access-wizard-steps {
@@ -1583,10 +1508,18 @@ a:hover { text-decoration: underline; }
   font-size: 10px;
 }
 .access-wizard-steps button.is-current { background: var(--bg-tertiary); color: var(--text-primary); font-weight: 600; }
-.access-wizard-steps button.is-current span { border-color: var(--accent); background: var(--accent); color: white; }
+.access-wizard-steps button.is-current span { border-color: var(--accent); background: var(--accent); color: var(--on-accent); }
 .access-wizard-steps button.is-complete { color: var(--text-secondary); cursor: pointer; }
 .access-wizard-steps button.is-complete span { border-color: var(--success); color: var(--success); }
-.access-wizard-panel { display: grid; gap: 18px; }
+/* A new level's decisions lay themselves out against the panel's own width. */
+.access-wizard-panel {
+  display: grid;
+  gap: 18px;
+  container-type: inline-size;
+  container-name: guided-task;
+}
+/* The review of the access level, under the connection that uses it. */
+.access-review-decisions { margin-top: 16px; }
 .access-wizard-copy h3 { margin: 0 0 5px; color: var(--text-primary); font-size: 18px; }
 .access-wizard-copy p { margin: 0; color: var(--text-secondary); font-size: 13px; line-height: 1.5; }
 .access-wizard-nav { display: flex; gap: 8px; }
@@ -1626,8 +1559,6 @@ a:hover { text-decoration: underline; }
   font-weight: 700;
 }
 .access-required-note { grid-column: 1 / -1; margin: 0; color: var(--text-muted); font-size: 12px; }
-.access-capability-presets .access-field-error { grid-column: 1 / -1; }
-.access-review-comparison { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 /* The approval's review is a list of facts, one per line, framed like the
    grant editor's review so the two read as the same last look. Terms share a
    column so the values line up down the list. */
@@ -1760,35 +1691,6 @@ a:hover { text-decoration: underline; }
   letter-spacing: 0.12em;
 }
 .qr-canvas-error { margin: 0; color: var(--danger); font-size: 12px; }
-.grant-builder { display: grid; gap: 18px; }
-.grant-data-privacy { display: grid; gap: 14px; }
-/* One boundary or two, as a plain pair of options — the same shape the
-   new-source choice below uses, so the two read as siblings. */
-.grant-builder-link-sources {
-  display: grid;
-  gap: 7px;
-  margin: 0;
-  padding: 12px;
-  border: 1px solid var(--border-light);
-  border-radius: 8px;
-}
-.grant-builder-link-sources legend { padding: 0 5px; color: var(--text-primary); font-size: 12px; font-weight: 600; }
-.grant-builder-link-sources label {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
-  align-items: start;
-  gap: 8px;
-  padding: 7px 8px;
-  border-radius: 6px;
-}
-.grant-builder-link-sources label:has(input:checked) { background: var(--bg-tertiary); }
-.grant-builder-link-sources input { margin-top: 2px; accent-color: var(--accent); }
-.grant-builder-link-sources span { display: grid; gap: 2px; }
-.grant-builder-link-sources strong { color: var(--text-primary); font-size: 12px; }
-.grant-builder-link-sources small { color: var(--text-muted); font-size: 11.5px; line-height: 1.4; }
-.grant-builder-rule { display: grid; grid-template-columns: minmax(0, 1.45fr) minmax(300px, .55fr); gap: 16px; }
-.grant-builder-rule-direct { grid-template-columns: 1fr; }
-.grant-builder-boundary,
 .grant-builder-release {
   min-width: 0;
   margin: 0;
@@ -1797,89 +1699,9 @@ a:hover { text-decoration: underline; }
   border-radius: 10px;
   background: var(--bg-secondary);
 }
-.grant-builder-boundary legend,
 .grant-builder-release legend { padding: 0 5px; color: var(--text-primary); font-size: 13px; font-weight: 700; }
-.grant-builder-guidance { margin: 0 0 11px; color: var(--text-muted); font-size: 12px; }
-/* A boundary's refusal sits with the list that earns it, not at the foot of
-   the step, so the owner reads it where the fix is. */
-.grant-builder-boundary-error { margin: 11px 0 0; }
-.grant-builder-source-tools {
-  display: grid;
-  grid-template-columns: minmax(180px, 1fr) auto auto;
-  align-items: center;
-  gap: 10px;
-  margin-bottom: 9px;
-  color: var(--text-muted);
-  font-size: 11.5px;
-}
-.grant-builder-search input {
-  width: 100%;
-  padding: 8px 10px;
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  outline: none;
-  background: var(--bg-primary);
-  color: var(--text-primary);
-  font: inherit;
-}
-.grant-builder-search input:focus { border-color: var(--accent); }
-.grant-builder-search input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.grant-builder-search input::placeholder { color: var(--text-muted); }
-.grant-builder-mode { margin-bottom: 10px; }
-.grant-builder-mode small,
-.grant-builder-empty { color: var(--text-muted); font-size: 12px; }
-.grant-builder-bulk { display: flex; justify-content: flex-end; gap: 6px; }
-.grant-builder-sources {
-  display: grid;
-  max-height: 360px;
-  overflow: auto;
-  border: 1px solid var(--border-light);
-  border-radius: 8px;
-}
-.grant-builder-source {
-  display: grid;
-  grid-template-columns: auto 24px minmax(0, 1fr) auto;
-  align-items: center;
-  gap: 9px;
-  padding: 10px;
-  border: 0;
-  border-radius: 0;
-  background: var(--bg-primary);
-}
-.grant-builder-source + .grant-builder-source { border-top: 1px solid var(--border-light); }
-.grant-builder-source input,
 .grant-builder-release-choice input { accent-color: var(--accent); }
-.grant-builder-source-icon { display: grid; place-items: center; }
-.grant-builder-source-icon svg,
-.grant-builder-source-icon img { width: 20px; height: 20px; }
-.grant-builder-source span,
 .grant-builder-release-choice span { display: grid; gap: 2px; min-width: 0; }
-.grant-builder-source strong { overflow: hidden; color: var(--text-primary); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
-.grant-builder-source code { overflow: hidden; color: var(--text-muted); font-size: 11px; text-overflow: ellipsis; }
-.grant-builder-source small { color: var(--text-muted); font-size: 11px; }
-.grant-builder-future {
-  display: grid;
-  gap: 7px;
-  margin: 14px 0 0;
-  padding: 12px;
-  border: 1px solid var(--border-light);
-  border-radius: 8px;
-}
-.grant-builder-future legend { padding: 0 5px; color: var(--text-primary); font-size: 12px; font-weight: 600; }
-.grant-builder-future label {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
-  align-items: start;
-  gap: 8px;
-  padding: 7px 8px;
-  border-radius: 6px;
-}
-.grant-builder-future label:has(input:checked) { background: var(--bg-tertiary); }
-.grant-builder-future label.grant-builder-future-risk:has(input:checked) { background: color-mix(in srgb, var(--danger) 8%, transparent); }
-.grant-builder-future input { margin-top: 2px; accent-color: var(--accent); }
-.grant-builder-future span { display: grid; gap: 2px; }
-.grant-builder-future strong { color: var(--text-primary); font-size: 12px; }
-.grant-builder-future small { color: var(--text-muted); font-size: 11.5px; line-height: 1.4; }
 .grant-builder-release { display: flex; flex-direction: column; gap: 9px; }
 .grant-builder-release-choice {
   display: grid;
@@ -1928,12 +1750,10 @@ a:hover { text-decoration: underline; }
    outlined in the warning colour every other mention of it uses. Danger stays
    with Direct, which is the capability that returns raw records. */
 .grant-builder-risk { border-color: color-mix(in srgb, var(--warning) 55%, var(--border)); }
-.access-risk-action { border-color: var(--danger) !important; background: var(--danger) !important; }
 /* A review is the last thing read before access is granted, so it is set on
    the page's own background with a border rather than in a tinted panel, and
    in the body colour rather than the muted one: the wash plus muted text put
    grey on grey exactly where the reader has to be certain. */
-.grant-builder-summary,
 .access-impact {
   display: grid;
   gap: 5px;
@@ -1944,23 +1764,7 @@ a:hover { text-decoration: underline; }
   color: var(--text-secondary);
   font-size: 11.5px;
 }
-.grant-builder-summary strong,
-.grant-builder-summary b,
 .access-impact strong { color: var(--text-primary); }
-.grant-review-row {
-  display: grid;
-  grid-template-columns: 62px minmax(0, 1fr);
-  align-items: baseline;
-  gap: 4px 10px;
-  padding: 8px 0;
-  font-size: 12.5px;
-}
-.grant-review-row + .grant-review-row { border-top: 1px solid var(--border-light); }
-.grant-review-row .access-badge { align-self: start; }
-.grant-review-row small { grid-column: 2; color: var(--text-muted); font-size: 11.5px; }
-/* Unreviewed release is the warning colour everywhere it is named — its badge
-   says so in the same hue, and danger stays with Direct. */
-.grant-review-risk { color: var(--warning); font-weight: 600; }
 .access-impact ul { margin: 2px 0; padding-left: 18px; }
 .access-impact p { margin: 3px 0 0; }
 .access-request-actions {
@@ -2016,21 +1820,15 @@ a:hover { text-decoration: underline; }
   .access-connect-step form { flex-wrap: wrap; }
   .access-connect-step .form-group { flex: 1; }
   .access-code-input { width: 100%; }
-  .access-capability-presets,
-  .access-review-comparison { grid-template-columns: 1fr; }
+  .access-capability-presets { grid-template-columns: 1fr; }
   .access-wizard-steps button { justify-content: center; padding: 8px 9px; font-size: 11.5px; }
   .access-wizard-steps button span { font-size: 10px; }
-  .grant-builder-source-tools { grid-template-columns: 1fr auto; }
-  .grant-builder-source-tools > span { grid-column: 2; grid-row: 1; }
-  .grant-builder-bulk { grid-column: 1 / -1; justify-content: flex-start; }
-  .grant-builder-rule { grid-template-columns: 1fr; }
-  .access-triad { gap: 4px; }
   .access-pending-item { grid-template-columns: minmax(0, 1fr); }
   /* Level names wrap on narrow screens. */
   .access-level-name { white-space: normal; }
   .access-connection-facts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .access-choice-option { grid-template-columns: auto minmax(0, 1fr); }
-  .access-choice-option .access-triad { grid-column: 2; }
+  .access-choice-option .capability-pills { grid-column: 2; }
 }
 
 @media (max-width: 480px) {
@@ -2042,10 +1840,6 @@ a:hover { text-decoration: underline; }
   .access-wizard-nav,
   .access-wizard-nav button { width: 100%; }
   .access-wizard-nav { flex-wrap: wrap; }
-}
-
-@media (max-width: 1100px) {
-  .grant-builder-rule { grid-template-columns: 1fr; }
 }
 
 /* Search view — width inherited from .app-main */
@@ -2090,7 +1884,7 @@ a:hover { text-decoration: underline; }
 .search-submit {
   padding: 0 20px;
   background: var(--accent);
-  color: #fff;
+  color: var(--on-accent);
   border: 1px solid var(--accent);
   border-radius: var(--radius-lg);
   font-size: 15px;
@@ -2161,6 +1955,56 @@ a:hover { text-decoration: underline; }
   flex-wrap: wrap;
 }
 
+/* Source chips under the search box: one row that scrolls sideways rather
+   than wrapping, so a long list of sources never pushes the results down. */
+.search-source-chips {
+  display: flex;
+  gap: 6px;
+  margin-top: 10px;
+  /* The end padding lets the last chip scroll clear of the fade that hints
+     at chips beyond the edge. */
+  padding: 0 24px 4px 0;
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 24px), transparent);
+  mask-image: linear-gradient(to right, #000 calc(100% - 24px), transparent);
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border) transparent;
+}
+.search-source-chip {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 12px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--bg-secondary);
+  color: var(--text-secondary);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 1.4;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color 0.15s, background-color 0.15s, color 0.15s;
+}
+.search-source-chip:hover {
+  border-color: var(--accent);
+  color: var(--text-primary);
+}
+.search-source-chip:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.search-source-chip.selected {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 16%, var(--bg-secondary));
+  color: var(--text-primary);
+}
+.search-source-chip .source-icon {
+  flex-shrink: 0;
+}
+
 /* Segmented control — a connected row of mutually exclusive options. */
 /* A `Segmented` control with a label beside it — the shape every mode toggle
    in the portal takes when the choice needs naming (which store, which
@@ -2201,7 +2045,7 @@ a:hover { text-decoration: underline; }
 }
 .segmented button.active {
   background: var(--accent);
-  color: #fff;
+  color: var(--on-accent);
 }
 .segmented .segmented-count {
   opacity: 0.65;
@@ -2472,8 +2316,8 @@ a:hover { text-decoration: underline; }
   border-color: rgba(248, 81, 73, 0.4);
 }
 .doc-toolbar-btn.danger:hover {
-  color: #fff;
-  background: var(--danger);
+  color: var(--on-danger);
+  background: var(--action-danger);
   border-color: var(--danger);
 }
 
@@ -3628,7 +3472,7 @@ kbd {
 .sql-run-btn {
   padding: 6px 20px;
   background: var(--accent);
-  color: #fff;
+  color: var(--on-accent);
   border: none;
   border-radius: var(--radius-md);
   font-size: 13px;
@@ -3788,7 +3632,7 @@ kbd {
   padding: 10px;
   margin-top: 16px;
   background: var(--accent);
-  color: #fff;
+  color: var(--on-accent);
   border: none;
   border-radius: 6px;
   font-size: 14px;
@@ -4213,7 +4057,7 @@ kbd {
   display: inline-block;
   margin-left: 6px;
   background: var(--accent);
-  color: #fff;
+  color: var(--on-accent);
   font-size: 9px;
   padding: 1px 5px;
   border-radius: 3px;
@@ -4259,7 +4103,7 @@ kbd {
 
 .btn-primary {
   background: var(--accent);
-  color: #fff;
+  color: var(--on-accent);
   border: none;
   border-radius: 6px;
   padding: 8px 16px;
@@ -4281,7 +4125,7 @@ kbd {
   cursor: pointer;
   white-space: nowrap;
 }
-.btn-tiny:hover { background: var(--accent); color: #fff; border-color: var(--accent); }
+.btn-tiny:hover { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
 
 .sparkline {
   display: flex;
@@ -4375,7 +4219,7 @@ kbd {
   min-width: 0;
 }
 .schema-rail-item:hover { background: var(--bg-hover); }
-.schema-rail-item.active { background: var(--accent); color: #fff; }
+.schema-rail-item.active { background: var(--accent); color: var(--on-accent); }
 .schema-rail-item.active .schema-rail-end { color: rgba(255, 255, 255, 0.9); }
 .schema-rail-caret {
   width: 10px;
@@ -4404,7 +4248,7 @@ kbd {
   padding: 0 6px;
   border-radius: 3px;
 }
-.schema-rail-insert:hover { background: var(--accent); color: #fff; }
+.schema-rail-insert:hover { background: var(--accent); color: var(--on-accent); }
 .schema-rail-cols {
   list-style: none;
   padding: 2px 6px 6px 22px;
@@ -4473,7 +4317,7 @@ kbd {
 }
 .sql-run-btn {
   background: var(--accent);
-  color: #fff;
+  color: var(--on-accent);
   border: none;
   border-radius: 6px;
   padding: 6px 18px;
@@ -4765,7 +4609,7 @@ pre.sql-static {
   letter-spacing: 0.5px;
 }
 .source-chip.state-idle { background: var(--bg-tertiary); color: var(--text-secondary); }
-.source-chip.state-syncing { background: rgba(88, 166, 255, 0.15); color: #79c0ff; }
+.source-chip.state-syncing { background: rgba(88, 166, 255, 0.15); color: var(--accent); }
 .source-chip.state-error { background: rgba(248, 81, 73, 0.15); color: var(--danger); }
 .source-chip.state-paused { background: var(--bg-tertiary); color: var(--text-muted); }
 
@@ -4874,7 +4718,7 @@ pre.sql-static {
   justify-content: flex-end;
 }
 .btn-primary.danger { background: #da3633; }
-.btn-primary.danger:hover { background: var(--danger); }
+.btn-primary.danger:hover { background: var(--action-danger); }
 
 /* Toast */
 .toast {
@@ -5654,6 +5498,13 @@ p.devices-pair-expiry {
   margin-bottom: 4px;
 }
 .devices-card-creds-empty { font-size: 12px; }
+/* A device a managing program depends on: why its revoke and token removal are greyed out. */
+.devices-card-managed {
+  margin: 0 0 10px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.devices-token-revoke:disabled { opacity: 0.5; cursor: not-allowed; }
 /* Extra credentials are minted from the CLI; the card only points there. */
 .devices-card-creds-hint {
   font-size: 11px;
@@ -5699,8 +5550,8 @@ p.devices-pair-expiry {
   border-color: rgba(248, 81, 73, 0.4);
 }
 .devices-token-revoke:hover {
-  background: var(--danger);
-  color: #fff !important;
+  background: var(--action-danger);
+  color: var(--on-danger) !important;
   border-color: var(--danger);
 }
 
@@ -5716,9 +5567,9 @@ p.devices-pair-expiry {
   border: 1px solid var(--border);
   color: var(--text-primary);
 }
-.devices-scope.scope-admin { color: #d2a8ff; border-color: rgba(210, 168, 255, 0.4); }
-.devices-scope.scope-read { color: #79c0ff; border-color: rgba(121, 192, 255, 0.4); }
-.devices-scope.scope-write { color: #7ee787; border-color: rgba(126, 231, 135, 0.4); }
+.devices-scope.scope-admin { color: var(--type-event); border-color: color-mix(in srgb, var(--type-event) 40%, transparent); }
+.devices-scope.scope-read { color: var(--accent); border-color: rgba(121, 192, 255, 0.4); }
+.devices-scope.scope-write { color: var(--success); border-color: rgba(126, 231, 135, 0.4); }
 
 .devices-kind-icon {
   flex-shrink: 0;
@@ -5896,7 +5747,7 @@ p.devices-pair-expiry {
 .btn-tiny.active {
   background: var(--accent);
   border-color: var(--accent);
-  color: #fff;
+  color: var(--on-accent);
 }
 
 /* =====================================================
@@ -5988,9 +5839,13 @@ p.devices-pair-expiry {
 .config-tabs {
   display: flex;
   gap: 4px;
+  min-width: 0;
+  overflow-x: auto;
   border-bottom: 1px solid var(--border);
 }
 .config-tab {
+  flex-shrink: 0;
+  white-space: nowrap;
   padding: 8px 16px;
   background: transparent;
   border: none;
@@ -6016,7 +5871,7 @@ p.devices-pair-expiry {
 .config-banner.success {
   background: rgba(126, 231, 135, 0.08);
   border: 1px solid rgba(126, 231, 135, 0.35);
-  color: #7ee787;
+  color: var(--success);
 }
 .config-banner.error {
   background: rgba(248, 81, 73, 0.08);
@@ -6290,7 +6145,7 @@ p.devices-pair-expiry {
 .config-tristate-seg:hover:not(:disabled) { background: var(--bg-secondary); color: var(--text-primary); }
 .config-tristate-seg.active {
   background: var(--accent);
-  color: #fff;
+  color: var(--on-accent);
 }
 .config-tristate-seg:disabled { opacity: 0.5; cursor: default; }
 .config-tristate-def { opacity: 0.75; font-size: 11px; }
@@ -6424,7 +6279,7 @@ p.devices-pair-expiry {
 }
 .config-raw-status.good {
   background: rgba(126, 231, 135, 0.1);
-  color: #7ee787;
+  color: var(--success);
   border: 1px solid rgba(126, 231, 135, 0.35);
 }
 .config-raw-status.bad {
@@ -6686,6 +6541,10 @@ p.devices-pair-expiry {
 
 .privacy-item-status.muted {
   color: var(--text-muted, var(--text-secondary));
+}
+
+.privacy-item-status.warning {
+  color: var(--warning);
 }
 
 .privacy-conflict-actions .btn-secondary {
@@ -6959,13 +6818,34 @@ p.devices-pair-expiry {
 }
 
 .watch-indicator {
-  padding: 1px 7px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 20px;
+  padding: 0 8px;
   border: 1px solid var(--border-subtle, rgb(255 255 255 / 12%));
   border-radius: 999px;
   color: var(--text-muted);
-  font-size: 10.5px;
-  line-height: 1.5;
+  font-size: 11px;
+  line-height: 1;
   white-space: nowrap;
+}
+
+/* An agent's logo inside an indicator: the size of the text's cap height, on
+   its centre line, and never wider than the gap it sits in. */
+.watch-indicator .privacy-caller-logo,
+.watch-indicator .privacy-feed-device {
+  display: inline-flex;
+  width: 12px;
+  height: 12px;
+  margin-left: -1px;
+}
+
+.watch-indicator .privacy-caller-logo img,
+.watch-indicator .privacy-caller-logo svg {
+  display: block;
+  width: 12px;
+  height: 12px;
 }
 
 /*
@@ -7003,19 +6883,67 @@ p.devices-pair-expiry {
 }
 
 /*
- * The disclosure a watch carries, when it wakes an agent. Set apart from the
- * runtime sections above it because it answers a different question — not what
- * the watch does, but what it is allowed to say and to whom.
+ * Drift review banner on the watch detail and list views: stacks what moved
+ * and any inline validation diagnostics on the left, with the re-stamp action
+ * aligned beside it and wrapping cleanly on narrow screens.
  */
-.watch-disclosure {
-  border-left: 2px solid var(--border-subtle, rgb(255 255 255 / 12%));
-  padding-left: 14px;
+.watch-drift-banner {
+  flex-wrap: wrap;
+  align-items: center;
 }
 
-/* The note explaining what a firing may disclose, and the grid of record facts
- * under it, are separate statements — without this they read as one run-on. */
-.watch-disclosure .privacy-subscription-note {
-  margin-bottom: 14px;
+.watch-drift-banner-body {
+  display: flex;
+  flex: 1 1 260px;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.watch-drift-banner-text {
+  margin: 0;
+}
+
+.watch-drift-context {
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.watch-drift-changes,
+.watch-drift-diagnostics {
+  margin: 4px 0 0;
+  padding-left: 18px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.watch-drift-refusal {
+  margin: 2px 0 0;
+  color: var(--danger);
+  font-weight: 500;
+}
+
+.watch-drift-diagnostics {
+  color: var(--danger);
+}
+
+.watch-drift-diagnostics code {
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.watch-drift-banner-actions {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 8px;
+}
+
+.watch-drift-banner-actions .btn-primary,
+.watch-drift-banner-actions .btn-secondary {
+  padding: 5px 12px;
+  white-space: nowrap;
 }
 
 .privacy-subscription-approval-list .privacy-approval-row {
@@ -7034,12 +6962,41 @@ p.devices-pair-expiry {
   flex-direction: column;
 }
 
-/* A request is the one row on this page that wants an answer, so it is the one
-   row that is tinted. Everything below it is a fact; this is a question. */
-.watch-list .privacy-approval-row {
-  border-left: 2px solid var(--accent);
+/* What is still being compiled or waits for a decision sits above the
+   Current/Past tabs; the tabs start a new part of the page, so they keep a
+   clear distance from the last card rather than touching it. */
+.watch-list > .config-tabs:not(:first-child) { margin-top: var(--space-6); }
+.watch-list > .config-tabs + * { margin-top: var(--space-2); }
+
+/* What waits for the owner — a new watch, or a change to one — is tinted, and
+   only that. Everything below it is a fact; these are questions. */
+.watch-list .privacy-approval-row,
+.watch-list .watch-row-needs-decision {
   padding-left: 12px;
-  background: color-mix(in srgb, var(--accent) 7%, transparent);
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+}
+
+.watch-list .watch-row-needs-decision:hover,
+.watch-list .watch-row-needs-decision:focus-visible {
+  background: color-mix(in srgb, var(--accent) 13%, transparent);
+}
+
+/* The sidebar's attention mark with its words: accent, not a warning colour,
+   because nothing is wrong — something is asked. */
+.watch-needs-approval {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--accent);
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.watch-needs-approval .attention-icon svg {
+  width: 16px;
+  height: 16px;
 }
 
 .watch-list .privacy-approval-row:hover,
@@ -7047,7 +7004,35 @@ p.devices-pair-expiry {
   background: color-mix(in srgb, var(--accent) 13%, transparent);
 }
 
+/* On a phone a watch row is read top to bottom: the request in full, then its
+   facts, then its status, so nothing is clipped and the row never pushes the
+   page wider than the screen. */
+@media (max-width: 520px) {
+  .watch-list .privacy-approval-row,
+  .watch-list .privacy-conversation-row {
+    grid-template-columns: minmax(0, 1fr);
+    justify-items: start;
+    gap: 6px;
+    padding-right: 12px;
+  }
+  .watch-list .privacy-conversation-row:not(.watch-row-needs-decision) { padding-left: 6px; }
+  .watch-list .privacy-approval-main strong,
+  .watch-list .privacy-conversation-main strong {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .watch-list .privacy-conversation-meta { display: none; }
+}
+
 /* Recordings (experimental): recorded conversations, their speakers and chunks. */
+/* A restored-history notice is a chip, not a full-width row decoration.
+   Let its text wrap when the recording column is narrower than the notice. */
+.recordings-list .privacy-conversation-main > .watch-indicator {
+  align-self: flex-start;
+  max-width: 100%;
+  white-space: normal;
+}
+
 .recordings-list .privacy-item-status.warning,
 .recording-detail .privacy-item-status.warning {
   color: var(--warning);
@@ -7184,12 +7169,62 @@ p.devices-pair-expiry {
   margin: 0 0 12px;
 }
 
+.recording-known-voice-list {
+  list-style: none;
+  margin: 0 0 12px;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.recording-known-voice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--border-light);
+}
+
 .recording-self-voice-enrol {
   margin-bottom: 4px;
 }
 
 .recording-self-voice-enrol p {
   margin: 0;
+}
+
+.recording-self-voice-devices {
+  margin: 16px 0 0;
+}
+
+.recording-self-voice-devices p {
+  margin: 0 0 6px;
+}
+
+.recording-self-voice-devices ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.recording-self-voice-devices li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--border-light);
+}
+
+.recording-self-voice-devices li:last-child {
+  border-bottom: none;
+}
+
+.recording-self-voice-device {
+  font-weight: 600;
 }
 
 .recording-self-voice-passage {
@@ -7306,7 +7341,6 @@ p.devices-pair-expiry {
   white-space: pre-wrap;
 }
 
-.privacy-subscription-interpretation,
 .privacy-subscription-note {
   margin: 10px 0 0;
   color: var(--text-secondary);
@@ -7348,6 +7382,19 @@ p.devices-pair-expiry {
 /* The quotable half of a failure: Omnesis code, then the provider's own
    disposition. Set quieter than the sentence above it — this is for a bug
    report, not for reading. */
+.privacy-feed-watch-firing { color: var(--text-muted); }
+
+/* Which watch firing an exchange was about, above its telling. */
+.privacy-exchange-watch-firing {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 12px;
+  margin: 0 0 var(--space-3);
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+
 .privacy-feed-failure {
   padding: 0 5px;
   border: 1px solid var(--border-light);
@@ -7755,6 +7802,21 @@ p.devices-pair-expiry {
   background: transparent;
   box-shadow: inset 0 0 0 1.5px var(--privacy-waiting);
 }
+.privacy-status--failed .privacy-status-dot { background: var(--privacy-failed); }
+
+/* A status that asks the owner to look takes the review colour on its label as
+   well as its mark; it stays a mark, not a badge. */
+.privacy-status--review { color: var(--privacy-review); }
+.privacy-status--review .privacy-status-dot { background: var(--privacy-review); }
+
+/* A status this build cannot read, or one with no review behind it: a dashed
+   ring, unlike every settled mark. */
+.privacy-status--unknown .privacy-status-dot {
+  background: transparent;
+  box-shadow: none;
+  outline: 1px dashed var(--privacy-waiting);
+  outline-offset: -1px;
+}
 
 /* ── Actors: one fixed glyph each, always quieter than its label ──────────── */
 
@@ -7891,6 +7953,56 @@ p.devices-pair-expiry {
   gap: 12px;
   margin-bottom: 4px;
 }
+
+
+/* Audit kinds share one chronology and the portal's ordinary form controls. */
+.audit-timeline-controls { --audit-control-height: 44px; }
+.audit-filter-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  box-sizing: border-box;
+  height: var(--audit-control-height);
+  min-height: var(--audit-control-height);
+  max-width: min(280px, 100%);
+  padding: 8px 12px;
+  font: inherit;
+  font-size: 13px;
+  border-radius: var(--radius-md);
+  background: var(--bg-secondary);
+  color: var(--text-secondary);
+}
+.audit-filter-trigger:hover {
+  background: var(--bg-tertiary);
+  color: var(--text-primary);
+  border-color: var(--border-control);
+}
+.audit-filter-value { color: var(--text-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.audit-filter-label { color: var(--text-secondary); }
+.audit-filter-trigger:focus-visible, .audit-filter-option:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.audit-filter-popover { min-width: 200px; }
+.audit-filter-popover .audit-filter-option { min-height: 44px; font-size: 13px; white-space: normal; overflow-wrap: anywhere; }
+.audit-filter-option[aria-checked="true"] { background: var(--bg-tertiary); }
+.audit-filter-option .row-action-check { flex: 0 0 auto; margin-left: auto; }
+.row-action-item-icon { display: inline-flex; flex: none; align-items: center; justify-content: center; width: 16px; height: 16px; color: var(--text-muted); }
+.row-action-item-icon .privacy-glyph { width: 14px; height: 14px; }
+.audit-timeline-controls .segmented {
+  box-sizing: border-box;
+  height: var(--audit-control-height);
+}
+.audit-timeline-controls .segmented button { min-height: 0; height: 100%; }
+.audit-timeline .privacy-feed-meta {
+  flex-wrap: wrap;
+  row-gap: 4px;
+}
+.audit-timeline .privacy-direct-row .privacy-feed-meta > span {
+  flex: 0 0 auto;
+  max-width: 100%;
+}
+
 
 .privacy-feed {
   display: flex;
@@ -9181,14 +9293,12 @@ a.ext-promo-open { text-decoration: none; }
 .agent-promo-marks .provider-icon { display: block; width: 16px; height: 16px; object-fit: contain; }
 .ext-promo-pair { color: var(--text-link); font-size: 13px; }
 
-/* The promo's modal body: the full copy, optional numbered steps, then the
+/* The promo's modal body: the full copy, then the
  * primary link and the pair link on one line.
  */
 .promo-modal { font-size: 13px; line-height: 1.55; color: var(--text-secondary); }
 .promo-modal p { margin: 0 0 12px; }
-.promo-modal-steps { margin: 0 0 12px; padding-left: 20px; }
-.promo-modal-steps li { margin-bottom: 4px; }
-.promo-modal-steps a { color: var(--text-link); }
+.promo-modal p a { color: var(--text-link); }
 .promo-modal-actions {
   display: flex;
   align-items: center;
@@ -9197,30 +9307,38 @@ a.ext-promo-open { text-decoration: none; }
   margin-top: 16px;
 }
 
-/* Sources-page promo row: the install cards (browser extension, iOS app,
- * Android app) sit side by side, each capped at a third of the row net of
- * the two 12px gaps, so all three fit on one line. A lone
- * card stays left-aligned. Cards stack full-width on narrow viewports.
- */
+/* Size suggestions against the content area: one column on phones, two
+ * on laptops, and four only when each card has room for readable copy. */
+.sources-collection-options {
+  container-type: inline-size;
+}
 .sources-promo-row {
-  display: flex;
-  flex-wrap: wrap;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 12px;
 }
 .sources-promo-row > .ext-promo {
-  flex: 1 1 280px;
+  display: grid;
+  grid-template-columns: 54px minmax(0, 1fr);
+  grid-template-rows: 1fr auto;
+  align-items: start;
   min-width: 0;
+  padding: 16px;
 }
-@media (min-width: 900px) {
-  .sources-promo-row > .ext-promo {
-    flex: 0 1 calc((100% - 24px) / 3);
-    max-width: calc((100% - 24px) / 3);
+.sources-promo-row .ext-promo-open {
+  grid-column: 2;
+  justify-self: start;
+}
+@container (min-width: 640px) {
+  .sources-promo-row {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
-@media (min-width: 900px) {
-  .sources-promo-row:has(> .ext-promo:nth-child(4)) > .ext-promo {
-    flex-basis: calc((100% - 36px) / 4);
-    max-width: calc((100% - 36px) / 4);
+@container (min-width: 1280px) {
+  .sources-promo-row {
+    grid-template-columns: none;
+    grid-auto-flow: column;
+    grid-auto-columns: minmax(0, 1fr);
   }
 }
 
@@ -9402,9 +9520,9 @@ a.ext-promo-open { text-decoration: none; }
   letter-spacing: 0.5px;
 }
 .source-discovered-tag {
-  background: rgba(255, 166, 87, 0.15);
-  color: #ffa657;
-  border: 1px solid rgba(255, 166, 87, 0.3);
+  background: var(--warning-soft);
+  color: var(--warning);
+  border: 1px solid var(--warning-border);
 }
 .source-paused-tag {
   background: var(--bg-tertiary);
@@ -9430,7 +9548,7 @@ a.ext-promo-open { text-decoration: none; }
 /* The member line of a multi-device row reads "syncing now" in this colour
    too, so the pill and the line always agree. */
 .sources-state.state-syncing,
-.source-device-member-status.tone-syncing { color: #58a6ff; }
+.source-device-member-status.tone-syncing { color: var(--accent); }
 .sources-state.state-syncing::before {
   content: "";
   width: 6px;
@@ -9440,18 +9558,18 @@ a.ext-promo-open { text-decoration: none; }
   box-shadow: 0 0 6px rgba(88, 166, 255, 0.7);
   animation: overview-pulse 1.6s ease-in-out infinite;
 }
-.sources-state.state-error { color: var(--text-danger, var(--danger)); }
+.sources-state.state-error { color: var(--danger); }
 .sources-state.state-paused { color: var(--text-muted); opacity: 0.6; }
 /* removing: the source is gone but its data is still draining. Same pulsing
    dot as `syncing` — work is genuinely in flight — in the danger colour, so it
    never reads as a source that is still collecting. */
-.sources-state.state-removing { color: var(--text-danger, var(--danger)); }
+.sources-state.state-removing { color: var(--danger); }
 .sources-state.state-removing::before {
   content: "";
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  background: var(--text-danger, var(--danger));
+  background: var(--danger);
   animation: overview-pulse 1.6s ease-in-out infinite;
 }
 /* The line under a removing source's state pill that says what it is waiting
@@ -9497,8 +9615,35 @@ a.ext-promo-open { text-decoration: none; }
 }
 .source-progress-text {
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
   color: var(--text-secondary);
 }
+/* A sync pass draws the indexer's bar, slimmed: it fills when the pass knows
+   its total, and its segment slides instead when it does not (starting, or
+   counting with no total). */
+.source-progress .index-pctbar { height: 6px; flex: none; }
+.source-progress .index-pctbar.indeterminate .index-pctbar-fill {
+  width: 35%;
+  background: var(--accent, #0a84ff);
+  opacity: 0.75;
+  animation: source-progress-slide 1.6s ease-in-out infinite;
+}
+@keyframes source-progress-slide {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(286%); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .source-progress .index-pctbar.indeterminate .index-pctbar-fill {
+    animation: none;
+    width: 100%;
+    opacity: 0.35;
+  }
+}
+/* A member device's own pass, under its line in the Device cell. */
+.source-progress-slim { margin-top: 0; margin-left: 2px; }
+.source-progress-slim .index-pctbar { width: 48px; }
 
 .source-num {
   font-variant-numeric: tabular-nums;
@@ -9576,7 +9721,7 @@ a.ext-promo-open { text-decoration: none; }
   font-variant-numeric: tabular-nums;
   color: var(--text-primary);
 }
-.source-progress-popover-value.error { color: var(--text-danger, #ff6961); }
+.source-progress-popover-value.error { color: var(--danger); }
 .source-progress-popover-note {
   color: var(--text-secondary);
   line-height: 1.4;
@@ -9663,7 +9808,7 @@ a.ext-promo-open { text-decoration: none; }
   border: 1px solid rgba(52, 199, 89, 0.3);
 }
 .source-activity-popover-label.updated {
-  color: #58a6ff;
+  color: var(--accent);
   background: rgba(88, 166, 255, 0.12);
   border: 1px solid rgba(88, 166, 255, 0.3);
 }
@@ -10002,8 +10147,8 @@ div.source-activity-popover-link:hover {
   border-color: rgba(248, 81, 73, 0.4);
 }
 .sources-actions-v2 .btn-tiny.danger:hover {
-  background: var(--danger);
-  color: #fff;
+  background: var(--action-danger);
+  color: var(--on-danger);
   border-color: var(--danger);
 }
 
@@ -10015,7 +10160,7 @@ div.source-activity-popover-link:hover {
 /* Destructive work in progress — matches the `removing` state pill so the
    row reads as one thing rather than two. */
 .source-busy.danger {
-  color: var(--text-danger, var(--danger));
+  color: var(--danger);
 }
 
 /* Kebab (⋯) per-row actions menu */
@@ -10381,9 +10526,9 @@ div.source-activity-popover-link:hover {
   white-space: nowrap;
 }
 
-/* ---- Add Source modal ---- */
+/* ---- Re-authenticate dialog ---- */
 
-.add-source-backdrop {
+.reauth-backdrop {
   position: fixed;
   inset: 0;
   background: rgba(0, 0, 0, 0.15);
@@ -10394,7 +10539,7 @@ div.source-activity-popover-link:hover {
   padding: 64px 16px 16px;
   overflow-y: auto;
 }
-.add-source-modal {
+.reauth-modal {
   background: var(--bg-secondary);
   border: 1px solid var(--border);
   border-radius: 10px;
@@ -10406,7 +10551,7 @@ div.source-activity-popover-link:hover {
   max-height: calc(100vh - 80px);
   overflow: hidden;
 }
-.add-source-header {
+.reauth-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -10417,22 +10562,64 @@ div.source-activity-popover-link:hover {
   background: var(--bg-secondary);
   z-index: 1;
 }
-.add-source-modal:has(.add-source-picker) { max-width: 780px; }
-.add-source-header h3 {
+.reauth-header h3 {
   margin: 0;
   font-size: 15px;
   font-weight: 600;
   color: var(--text-primary);
 }
-.add-source-breadcrumb {
+.reauth-breadcrumb {
   font-size: 12px;
   color: var(--text-muted);
   margin-top: 2px;
 }
-.add-source-body {
+.reauth-body {
   padding: 16px 20px 20px;
   overflow-y: auto;
 }
+
+/* ---- Add a source page (/portal/sources/add[/<type>]) ----
+   The catalogue spans the content width; a type's flow is a readable column
+   that starts at the same left edge as the header above it. */
+
+.add-source-page {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  padding-bottom: 32px;
+}
+.add-source-page-header h1 {
+  margin: 0;
+  color: var(--text-primary);
+  font-size: 22px;
+  font-weight: 600;
+}
+.add-source-page-header h1:focus { outline: none; }
+.add-source-page-title {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.add-source-page-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  flex-shrink: 0;
+  font-size: 22px;
+}
+.add-source-page-icon img.source-icon { width: 26px; height: 26px; }
+.add-source-page-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 4px 0 0;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+.add-source-page:not(.is-catalogue) .add-source-body { max-width: 720px; }
+
 .add-source-loading {
   color: var(--text-secondary);
   font-size: 13px;
@@ -10518,70 +10705,6 @@ div.source-activity-popover-link:hover {
   outline: none;
 }
 .add-source-filter:focus { border-color: var(--accent); }
-.add-source-provider-group {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-.add-source-provider-name {
-  font-size: 11px;
-  text-transform: uppercase;
-  letter-spacing: 0.5px;
-  color: var(--text-muted);
-  font-weight: 600;
-}
-.add-source-descriptor-list { display: flex; flex-direction: column; gap: 4px; }
-.add-source-descriptor {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  background: var(--bg-tertiary);
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  padding: 10px 12px;
-  text-align: left;
-  cursor: pointer;
-  color: var(--text-primary);
-  font-family: inherit;
-  transition: border-color 120ms ease, background 120ms ease;
-}
-.add-source-descriptor:hover { border-color: var(--accent); background: var(--bg-hover); }
-.add-source-descriptor-icon {
-  display: inline-flex;
-  width: 24px;
-  height: 24px;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-}
-.add-source-descriptor-icon img.source-icon { width: 20px; height: 20px; }
-.add-source-descriptor-text { display: flex; flex-direction: column; gap: 2px; flex: 1; min-width: 0; }
-.add-source-descriptor-name {
-  font-size: 13px;
-  font-weight: 500;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-.add-source-descriptor-desc {
-  font-size: 12px;
-  color: var(--text-muted);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.add-source-descriptor-caret { color: var(--text-muted); font-size: 16px; }
-.add-source-existing-tag {
-  background: var(--bg-hover);
-  border: 1px solid var(--border);
-  border-radius: 4px;
-  font-size: 10px;
-  text-transform: uppercase;
-  letter-spacing: 0.5px;
-  padding: 1px 6px;
-  color: var(--text-muted);
-  font-weight: 500;
-}
 .add-source-footer-hint {
   font-size: 12px;
   color: var(--text-muted);
@@ -10663,8 +10786,8 @@ div.source-activity-popover-link:hover {
   font-weight: 600;
   font-variant-numeric: tabular-nums;
 }
-.overview-stat-syncing { color: #58a6ff; }
-.overview-stat-syncing strong { color: #58a6ff; }
+.overview-stat-syncing { color: var(--accent); }
+.overview-stat-syncing strong { color: var(--accent); }
 .overview-stat-syncing .overview-stat-dot {
   width: 6px;
   height: 6px;
@@ -10673,8 +10796,8 @@ div.source-activity-popover-link:hover {
   box-shadow: 0 0 6px rgba(88, 166, 255, 0.7);
   animation: overview-pulse 1.6s ease-in-out infinite;
 }
-.overview-stat-error { color: var(--text-danger, #ff6961); }
-.overview-stat-error strong { color: var(--text-danger, #ff6961); }
+.overview-stat-error { color: var(--danger); }
+.overview-stat-error strong { color: var(--danger); }
 .overview-stat-muted { color: var(--text-muted); }
 .overview-stat-muted strong { color: var(--text-secondary); font-weight: 500; }
 .overview-stat-sub { color: var(--text-muted); font-size: 12px; }
@@ -10856,7 +10979,7 @@ div.source-activity-popover-link:hover {
   color: var(--text-muted);
   border: 1px solid var(--border);
 }
-.index-hero-state.missing .index-hero-state-pill { color: var(--text-danger, #ff6961); border-color: rgba(255, 105, 97, 0.4); }
+.index-hero-state.missing .index-hero-state-pill { color: var(--danger); border-color: rgba(255, 105, 97, 0.4); }
 .index-hero-body p { margin: 8px 0; color: var(--text-secondary); line-height: 1.5; font-size: 13px; }
 .index-install-cmd-wrap {
   position: relative;
@@ -10900,7 +11023,7 @@ div.source-activity-popover-link:hover {
 .index-pctbar.ok .index-pctbar-fill { background: var(--text-success, #34c759); }
 .index-pctbar.partial .index-pctbar-fill { background: var(--text-warning, #ff9f0a); }
 .index-pctbar.zero .index-pctbar-fill { background: var(--text-muted); }
-.index-pctbar-label {
+.index-pctbar-label, .index-pctbar-fill-label {
   position: absolute;
   inset: 0;
   display: flex;
@@ -10910,12 +11033,12 @@ div.source-activity-popover-link:hover {
   font-weight: 500;
   font-size: 11px;
   font-variant-numeric: tabular-nums;
-  text-shadow: 0 0 3px var(--bg-secondary);
+  text-shadow: none;
 }
-/* Add Source compact grid — replaces the per-provider vertical list. */
+/* The catalogue: one grid across the page's width. */
 .add-source-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(120px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
   gap: 8px;
 }
 .add-source-tile {
@@ -11057,6 +11180,9 @@ div.source-activity-popover-link:hover {
   gap: 8px;
   padding-top: 8px;
 }
+.source-setup-guide .btn-primary { color: var(--bg-primary); }
+.source-setup-guide .muted { color: var(--text-secondary); }
+
 .add-source-alreadyadded {
   font-size: 12px;
   color: var(--text-muted);
@@ -11248,8 +11374,9 @@ div.source-activity-popover-link:hover {
   border-color: #c04848;
 }
 .confirm-modal-actions .btn-primary {
-  background: var(--accent);
-  color: white;
+  background: var(--action-primary);
+  border-color: var(--action-primary);
+  color: var(--on-action);
 }
 .confirm-modal-actions .btn-primary:hover { filter: brightness(1.1); }
 .confirm-modal-actions .btn-primary.danger {
@@ -11504,8 +11631,8 @@ div.source-activity-popover-link:hover {
 }
 
 @media (max-width: 600px) {
-  .add-source-backdrop { padding: 16px; }
-  .add-source-modal { max-height: calc(100vh - 32px); }
+  .reauth-backdrop { padding: 16px; }
+  .reauth-modal { max-height: calc(100vh - 32px); }
 }
 
 /* --- Source-recent view (/portal/sources/:id/recent) --- */
@@ -11686,8 +11813,8 @@ div.source-activity-popover-link:hover {
 .source-recent-item-manage:hover { text-decoration: underline; }
 .source-recent-item-delete:hover {
   opacity: 1;
-  color: #fff;
-  background: var(--danger);
+  color: var(--on-danger);
+  background: var(--action-danger);
 }
 .source-recent-item-delete:focus-visible { opacity: 1; outline: 2px solid var(--danger); }
 
@@ -11767,7 +11894,7 @@ div.source-activity-popover-link:hover {
   margin-bottom: 16px;
   padding: 10px 14px;
   background: rgba(239, 68, 68, 0.12);
-  color: #fca5a5;
+  color: var(--danger);
   border-left: 3px solid #ef4444;
   border-radius: 4px;
   font-size: 13px;
@@ -11884,7 +12011,7 @@ div.source-activity-popover-link:hover {
   font-weight: 500;
   letter-spacing: 0.02em;
 }
-.debug-err { color: #fca5a5; }
+.debug-err { color: var(--danger); }
 .debug-empty { padding: 16px; color: var(--text-secondary); font-size: 13px; }
 .debug-footer {
   margin-top: 24px;
@@ -12279,7 +12406,7 @@ div.source-activity-popover-link:hover {
 .calendar-month-day:nth-child(7n) { border-right: 0; }
 .calendar-month-day.outside { opacity: .35; }
 .calendar-month-day.selected { background: color-mix(in srgb, var(--accent) 10%, transparent); }
-.calendar-month-day.today .calendar-month-number { display: inline-grid; place-items: center; width: 22px; height: 22px; border-radius: 50%; background: var(--accent); color: white; }
+.calendar-month-day.today .calendar-month-number { display: inline-grid; place-items: center; width: 22px; height: 22px; border-radius: 50%; background: var(--accent); color: var(--on-accent); }
 .calendar-month-marks { display: flex; align-items: center; gap: 3px; margin-top: 0; }
 .calendar-month-marks > span { width: 8px; height: 8px; border-radius: 50%; background: var(--calendar-kind); }
 .calendar-month-marks small { color: var(--text-muted); }
@@ -12289,7 +12416,7 @@ div.source-activity-popover-link:hover {
 .calendar-upcoming-empty strong { color: var(--text-primary); font-size: 16px; }
 .calendar-upcoming-empty p { margin: 0; }
 .calendar-agent-quote { display: flex; align-items: flex-start; gap: 8px; margin: 0; color: var(--text-primary); line-height: 1.5; }
-.calendar-agent-quote-icon { flex: 0 0 auto; color: #a78bfa; }
+.calendar-agent-quote-icon { flex: 0 0 auto; color: var(--type-event); }
 .calendar-detail { display: grid; gap: 18px; }
 .calendar-detail-close { margin-left: auto; }
 .calendar-detail-summary { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; color: var(--text-secondary); font-size: 12px; }
@@ -12325,7 +12452,7 @@ div.source-activity-popover-link:hover {
 .calendar-origin-pill { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; padding: 1px 6px; background: color-mix(in srgb, currentColor 12%, transparent); font-weight: 650; border-radius: 999px; }
 .calendar-origin-pill--projection { color: #60a5fa; }
 .calendar-origin-pill--mention { color: var(--text-muted); }
-.calendar-origin-pill--annotation { color: #a78bfa; }
+.calendar-origin-pill--annotation { color: var(--type-event); }
 .calendar-mentions { margin-top: 6px; padding-top: 9px; }
 .calendar-mentions > summary { cursor: pointer; font-size: 12px; color: var(--text-secondary); }
 .calendar-mentions > summary > span { margin-left: 6px; color: var(--text-muted); font-size: 11px; }
@@ -12995,7 +13122,7 @@ div.source-activity-popover-link:hover {
   border-radius: var(--radius-md);
   border: none;
   background: var(--accent);
-  color: #fff;
+  color: var(--on-accent);
   font-size: 12.5px;
   font-weight: 600;
   cursor: pointer;
@@ -13170,7 +13297,7 @@ div.source-activity-popover-link:hover {
   border-radius: var(--radius-sm);
   border: none;
   background: var(--accent);
-  color: #fff;
+  color: var(--on-accent);
   font-size: 11.5px;
   font-weight: 600;
   cursor: pointer;
@@ -14113,14 +14240,14 @@ div.source-activity-popover-link:hover {
 .creds-wizard-field-error {
   margin-top: 4px;
   font-size: 11px;
-  color: #ef4444;
+  color: var(--danger);
 }
 .creds-wizard-submit-error {
   padding: 10px 12px;
   background: rgba(239, 68, 68, 0.1);
   border: 1px solid #ef4444;
   border-radius: var(--radius-sm, 6px);
-  color: #ef4444;
+  color: var(--danger);
   font-size: 12px;
   margin-top: 12px;
 }
@@ -14134,7 +14261,7 @@ div.source-activity-popover-link:hover {
 }
 .creds-wizard-btn-primary {
   background: var(--accent, #4f46e5);
-  color: white;
+  color: var(--on-accent);
   border: 1px solid var(--accent, #4f46e5);
 }
 .creds-wizard-btn-primary:hover { background: var(--accent-hover, #4338ca); }
@@ -14239,7 +14366,7 @@ div.source-activity-popover-link:hover {
   height: 24px;
   border-radius: 50%;
   background: var(--success);
-  color: #fff;
+  color: var(--on-success);
   font-size: 14px;
   font-weight: 700;
   flex-shrink: 0;
@@ -14336,7 +14463,7 @@ div.source-activity-popover-link:hover {
   height: 28px;
   border-radius: 50%;
   background: var(--success);
-  color: #fff;
+  color: var(--on-success);
   font-size: 16px;
   font-weight: 700;
   flex-shrink: 0;
@@ -14480,6 +14607,69 @@ div.source-activity-popover-link:hover {
   padding: 1px 7px;
   border-radius: 999px;
 }
+/* The shield after a name served by a confidential backend, and its explanation. */
+.confidential-shield {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  vertical-align: -0.125em;
+  margin-left: 0.3em;
+  font-size: 0.95em;
+  color: var(--success);
+  cursor: help;
+  flex: none;
+}
+.confidential-shield:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 3px; }
+.confidential-shield::after {
+  content: attr(data-tip);
+  display: none;
+  position: absolute;
+  z-index: 20;
+  bottom: calc(100% + 6px);
+  left: 50%;
+  transform: translateX(-50%);
+  width: max-content;
+  max-width: min(280px, 80vw);
+  padding: 7px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-secondary);
+  box-shadow: 0 4px 14px rgb(0 0 0 / 0.18);
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.45;
+  letter-spacing: normal;
+  text-align: left;
+  text-transform: none;
+  white-space: normal;
+  pointer-events: none;
+}
+.confidential-shield:hover::after,
+.confidential-shield:focus-visible::after { display: block; }
+
+/* A confidential backend's enclave verification and its proof. */
+.confidential-evidence { margin-top: 8px; }
+.confidential-evidence-head { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.confidential-pill {
+  font-size: 11px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  color: var(--text-secondary);
+  background: var(--bg-tertiary);
+}
+.confidential-pill[data-state="verified"] { color: var(--success); background: rgba(63, 185, 80, 0.12); }
+.confidential-pill[data-state="failed"] { color: var(--danger); background: rgba(248, 81, 73, 0.12); }
+.confidential-evidence-body { margin-top: 8px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; }
+.confidential-evidence-body .detail-sub { margin: 0 0 8px; }
+.confidential-facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 12px; margin: 0 0 8px; font-size: 12px; }
+.confidential-facts dt { color: var(--text-secondary); }
+.confidential-facts dd { margin: 0; overflow-wrap: anywhere; }
+.confidential-steps { list-style: none; margin: 0 0 8px; padding: 0; font-size: 12px; }
+.confidential-steps li { display: flex; gap: 6px; align-items: baseline; }
+.confidential-steps li[data-status="success"] .confidential-step-mark { color: var(--success); }
+.confidential-steps li[data-status="failed"] .confidential-step-mark { color: var(--danger); }
+.confidential-actions { display: flex; gap: 6px; flex-wrap: wrap; }
 /* A backend row's inline key change. */
 .backend-key-form { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
 .backend-key-form .field-input { flex: 1 1 240px; max-width: 360px; padding: 5px 8px; font-size: 12.5px; }
@@ -15926,7 +16116,7 @@ details[open] > .agent-tool-error-summary .agent-tool-error-chevron { transform:
   border: none;
   border-radius: 6px;
   background: var(--accent);
-  color: white;
+  color: var(--on-accent);
   cursor: pointer;
 }
 .agent-composer-send:hover { opacity: 0.9; }
@@ -16685,7 +16875,7 @@ details[open] > .agent-tool-error-summary .agent-tool-error-chevron { transform:
   border-radius: 8px;
   padding: 8px 12px;
   background: var(--accent);
-  color: white;
+  color: var(--on-accent);
   font: inherit;
   font-size: 13px;
   font-weight: 600;
@@ -16930,7 +17120,7 @@ details[open] > .agent-tool-error-summary .agent-tool-error-chevron { transform:
 
 .graph-debug-run {
   background: var(--accent);
-  color: #0d1117;
+  color: var(--on-accent);
   border: none;
   border-radius: var(--radius-sm);
   padding: 7px 16px;
@@ -16966,7 +17156,7 @@ details[open] > .agent-tool-error-summary .agent-tool-error-chevron { transform:
 }
 
 .graph-debug-warn strong {
-  color: #fbbf24;
+  color: var(--warning);
   font-weight: 600;
 }
 
@@ -17454,7 +17644,7 @@ details[open] > .agent-tool-error-summary .agent-tool-error-chevron { transform:
   max-width: 280px;
   max-height: 220px;
   overflow-y: auto;
-  background: #161b22;
+  background: var(--surface-popup);
   border: 1px solid #30363d;
   border-radius: var(--radius-md);
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.55);
@@ -17671,7 +17861,7 @@ details[open] > .agent-tool-error-summary .agent-tool-error-chevron { transform:
   max-width: 320px;
   max-height: 320px;
   overflow-y: auto;
-  background: #161b22;
+  background: var(--surface-popup);
   border: 1px solid #30363d;
   border-radius: var(--radius-md);
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.5);
@@ -17756,6 +17946,15 @@ details[open] > .agent-tool-error-summary .agent-tool-error-chevron { transform:
     opacity 0.15s ease,
     color 0.15s ease,
     border-color 0.15s ease;
+}
+
+/* On a narrow screen the button sits over the right edge of the content, where
+   a step's footer keeps its primary action: the footer leaves that column to
+   the button, wherever the footer is on screen. */
+@media (max-width: 720px) {
+  :root:has(.dev-annotation-fab) .guided-task-footer {
+    padding-right: 56px;
+  }
 }
 
 .dev-annotation-fab:hover {
@@ -17865,62 +18064,6 @@ details[open] > .agent-tool-error-summary .agent-tool-error-chevron { transform:
 .cognition-provenance-meta {
   color: var(--text-secondary);
   font-size: 12px;
-}
-
-/* ── The watch's own definition ─────────────────────────────────────────
-   Expanded on arrival, with a bounded scroll area for long definitions. */
-.watch-dsl {
-  margin: 16px 0;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: var(--bg-subtle);
-}
-.watch-dsl > summary {
-  cursor: pointer;
-  padding: 10px 14px;
-  font-size: 13px;
-  color: var(--text-secondary);
-  user-select: none;
-}
-.watch-dsl > summary:hover { color: var(--text-primary); }
-.watch-dsl[open] > summary {
-  border-bottom: 1px solid var(--border);
-  color: var(--text-primary);
-}
-.watch-dsl-body { position: relative; }
-/* Sits over the scroll area rather than in the flow, so a long definition
-   does not push the control out of reach. */
-.watch-dsl-copy {
-  position: absolute;
-  top: 8px;
-  right: 8px;
-  z-index: 1;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 32px;
-  height: 32px;
-  padding: 8px;
-  border: 0;
-  background: transparent;
-  color: var(--text-primary);
-  cursor: pointer;
-}
-.watch-dsl-copy:hover { background: transparent; }
-.watch-dsl-copy:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.watch-dsl-pre {
-  margin: 0;
-  padding: 12px 48px 12px 14px;
-  /* The one thing a definition must never do is wrap: its shape is how you
-     read it. Horizontal scroll belongs to this block, never the page. */
-  overflow-x: auto;
-  max-height: 420px;
-  overflow-y: auto;
-  font-family: var(--font-mono);
-  font-size: 12px;
-  line-height: 1.5;
-  color: var(--text-primary);
-  white-space: pre;
 }
 
 /* ── Watch definition canvas (Debug → Watch, experimental) ──────────────────
@@ -18892,102 +19035,35 @@ pre.watch-pane-code.sql-static {
 }
 .watch-firing-record:first-child { margin-left: 0; }
 
-/* ── Installed watch detail ──────────────────────────────────────────────
-   The request and what it does when it comes true, side by side: they are the
-   two halves of one sentence. Plain sections leave the definition as the
-   page’s main bounded surface. One column on a narrow screen. */
-.watch-detail-summary {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 20px 40px;
-  margin: 24px 0;
-}
-.watch-detail-summary > .privacy-section {
-  min-width: 0;
-  margin: 0;
-  border: 0;
-  border-radius: 0;
-  background: transparent;
-  padding: 0;
-}
-.watch-detail-summary .privacy-section-head { margin-bottom: 8px; }
-.watch-detail-summary .privacy-section-head h2 {
-  font-size: 13px;
-  color: var(--text-secondary);
-}
-.watch-detail-summary .privacy-subscription-exact {
-  padding: 0;
-  border: none;
-  border-radius: 0;
-  background: transparent;
-}
+/* Installed watches lead with matched evidence; configuration has its own flat view. */
+.privacy-subscription-detail .privacy-detail-header { align-items: flex-start; gap: 16px; }
+.privacy-subscription-detail .privacy-detail-header h1 { max-width: 58ch; font-size: 22px; line-height: 1.4; }
+.watch-detail-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 18px; margin-top: 12px; color: var(--text-secondary); font-size: 13px; }
+.watch-detail-caller { display: inline-flex; align-items: center; gap: 6px; }
+.watch-route-state.success { color: var(--success); }
+.watch-route-state.warning { color: var(--warning); }
+.watch-firings { border-top: none; padding-top: 0; margin-top: 28px; }
+.watch-firings .privacy-section-head { margin-bottom: 6px; }
+.watch-firings .privacy-section-head h2 { font-size: 18px; }
+.watch-match-list { list-style: none; padding: 0; margin: 20px 0 0; border-top: 1px solid var(--border-light); }
+.watch-match-row { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px 28px; padding: 20px 0; border-bottom: 1px solid var(--border-light); }
+.watch-match-main { min-width: 0; flex: 1 1 auto; }
+.watch-match-subject { color: var(--text-primary); font-size: 15px; line-height: 1.6; }
+.watch-match-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; margin-top: 8px; color: var(--text-secondary); font-size: 13px; line-height: 1.6; }
+.watch-match-meta time { font-variant-numeric: tabular-nums; }
+.watch-match-meta .privacy-item-status { white-space: normal; }
+.watch-match-delivery-help { margin: 8px 0 0; font-size: 13px; color: var(--text-secondary); }
+.watch-match-delivery-note { color: var(--text-secondary); }
+.watch-firing-evidence.is-flat { display: flex; flex-direction: column; align-items: flex-start; margin: 0; padding: 0; border: none; gap: 8px; }
+.watch-match-row .watch-firing-evidence .doc-chip { max-width: 100%; margin: 0; padding: 0; border: none; background: none; font-size: 15px; line-height: 1.6; align-items: baseline; }
+.watch-match-row .doc-chip-title { white-space: normal; overflow-wrap: anywhere; }
+.watch-matches-empty { padding: 40px 0; }
+.watch-matches-empty strong { color: var(--text-primary); font-size: 16px; font-weight: 600; }
+.watch-matches-empty p { max-width: 60ch; margin-top: 8px; color: var(--text-secondary); line-height: 1.6; }
 @media (max-width: 720px) {
-  .watch-detail-summary { grid-template-columns: minmax(0, 1fr); }
-}
-
-/* The definition's own box already closes the section above, so the firings
-   need no rule of their own between them. */
-.watch-firings {
-  border-top: none;
-  padding-top: 0;
-}
-
-/* The firings, one row each, in the portal's shared table. A row is two lines
-   tall — the instant over its sequence — so cells align at the top and the
-   evidence column takes whatever width the fixed ones leave. */
-.watch-firing-table td {
-  padding: 10px 8px;
-  vertical-align: top;
-}
-.watch-firing-table th { padding: 8px 8px; }
-.watch-firing-table .watch-firing-when,
-.watch-firing-table .watch-firing-about,
-.watch-firing-table .watch-firing-records {
-  white-space: nowrap;
-  width: 1%;
-}
-/* A delivery that failed carries the error in its label, and a long one
-   wraps inside its own column rather than squeezing the evidence beside it. */
-.watch-firing-delivery .privacy-item-status { white-space: normal; }
-/* Block children rather than a flex cell: a cell that stops being a table
-   cell loses its column. */
-.watch-firing-when strong {
-  display: block;
-  color: var(--text-primary);
-  font-size: 13px;
-  font-weight: 600;
-}
-.watch-firing-when code {
-  display: block;
-  margin-top: 3px;
-  color: var(--text-muted);
-  font-family: var(--font-mono);
-  font-size: 11px;
-}
-.watch-firing-about {
-  color: var(--text-secondary);
-  font-variant-numeric: tabular-nums;
-}
-.watch-firing-delivery .privacy-item-status + .privacy-item-status { margin-left: 6px; }
-.watch-firing-records { text-align: right; }
-/* The evidence is what a reader scans the ledger for, so it keeps a share of
-   the width whatever a delivery label beside it says. */
-.watch-firing-table .watch-firing-docs { width: 38%; min-width: 220px; }
-/* A cell with nothing to say says so in one dim mark rather than sitting
-   empty, so a blank never reads as a row that failed to render. */
-.watch-firing-none { color: var(--text-muted); }
-/* The documents behind a firing sit directly on the cell: the table already
-   groups them under their row, so the indent rail the block draws elsewhere
-   would only push them off the column. */
-.watch-firing-evidence.is-flat {
-  margin: 0;
-  padding: 0;
-  border-left: none;
-  gap: 4px;
-}
-.watch-firing-evidence.is-flat .doc-chip {
-  padding: 1px 0;
-  font-size: 12px;
+  .privacy-subscription-detail .privacy-detail-header h1 { font-size: 21px; }
+  .watch-match-row { flex-direction: column; gap: 8px; padding: 18px 0; }
+  .watch-match-row .watch-firing-record { min-height: 44px; }
 }
 
 /* ── Sweeps tab ──────────────────────────────────────────────────────────
@@ -20056,7 +20132,7 @@ summary.decision-card-head {
 
 .agent-composer-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
 .agent-composer-actions button, .agent-clarification button { border: 1px solid var(--border); border-radius: 6px; padding: 6px 10px; color: var(--text-primary); background: var(--bg-secondary); cursor: pointer; }
-.agent-composer-actions .agent-composer-submit { background: var(--accent); color: white; }
+.agent-composer-actions .agent-composer-submit { background: var(--accent); color: var(--on-accent); }
 .agent-composer:has(.agent-composer-actions) { padding-bottom: 10px; }
 .agent-clarification { margin: 12px 0; }
 .agent-clarification p { margin: 0 0 8px; }
@@ -20207,8 +20283,8 @@ summary.decision-card-head {
 .remote-access-checks li { display: grid; grid-template-columns: 18px minmax(0, 1fr); gap: 10px; font-size: 12.5px; line-height: 1.5; color: var(--text-secondary); overflow-wrap: anywhere; }
 .remote-access-checks strong { margin-right: 4px; font-weight: 600; color: var(--text-primary); }
 .remote-access-check-mark { display: grid; width: 18px; height: 18px; place-items: center; border: 1px solid var(--border); border-radius: 50%; font-size: 10px; font-weight: 700; color: var(--text-muted); }
-.remote-access-checks .is-ok .remote-access-check-mark { border-color: var(--success); background: var(--success); color: #fff; }
-.remote-access-checks .is-failed .remote-access-check-mark { border-color: var(--danger); background: var(--danger); color: #fff; }
+.remote-access-checks .is-ok .remote-access-check-mark { border-color: var(--success); background: var(--success); color: var(--on-success); }
+.remote-access-checks .is-failed .remote-access-check-mark { border-color: var(--danger); background: var(--action-danger); color: var(--on-danger); }
 .remote-access-command { display: grid; gap: 8px; min-width: 0; font-size: 13px; line-height: 1.55; }
 
 /* The summary once setup is done. */
@@ -20318,6 +20394,8 @@ summary.decision-card-head {
 .relay-hint { font-size: 12px; line-height: 1.55; color: var(--text-muted); }
 .relay-mono { font-family: var(--font-mono); font-size: 12px; overflow-wrap: anywhere; }
 .relay-notice { margin: 0 0 16px !important; padding: 2px 0 2px 12px; border-left: 2px solid var(--warning); font-size: 13px; line-height: 1.55; color: var(--text-primary); }
+/* That no account can be created for now: apart from the explanation, as wide as it reads. */
+.relay-closed-notice { margin: 14px 0 4px !important; max-width: 62ch; }
 
 /* Problems: the one box on the page, so it cannot be missed. */
 .relay-problems { margin: 0 0 28px; padding: 14px 16px; border: 1px solid color-mix(in srgb, var(--warning) 55%, var(--border)); border-left-width: 3px; border-radius: var(--radius-md); background: color-mix(in srgb, var(--warning) 8%, transparent); }
@@ -20434,6 +20512,9 @@ summary.decision-card-head {
 .cloud-pairing-revoked { margin: 12px 0 0; padding: 10px 14px; border-radius: 8px; font-size: 13px; color: var(--text-primary); border: 1px solid color-mix(in srgb, var(--warning) 45%, var(--border)); background: color-mix(in srgb, var(--warning) 8%, transparent); }
 .cloud-pairing-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 16px; }
 .cloud-pairing-request p.cloud-pairing-question { margin: 16px 0 0; font-size: 14px; font-weight: 600; color: var(--text-primary); }
+/* The change an app asks the owner to confirm on /portal/step-up, in the gateway's words. */
+.step-up-action { margin: 12px 0 0; font-size: 1.15rem; font-weight: 600; color: var(--text-primary); overflow-wrap: anywhere; }
+a.login-button { display: block; box-sizing: border-box; text-align: center; text-decoration: none; }
 /* A six-digit code reads as two groups of three. */
 .cloud-pairing-code > span + span { margin-left: 0.35em; }
 .cloud-pairing-email { display: block; margin: 2px 0; font-size: 15px; font-weight: 600; color: var(--text-primary); overflow-wrap: anywhere; }
@@ -20453,8 +20534,9 @@ summary.decision-card-head {
 /* The waiting strip above every page. It is part of the page flow, so it never covers content. */
 .cloud-pairing-notice { flex: none; }
 .cloud-pairing-notice .access-pending-client { color: var(--text-primary); font-size: 13px; }
-/* The landing page bleeds over the page padding; below the strip it starts under it instead. */
-.cloud-pairing-notice + .agent-page-hero { margin-top: 0; }
+/* The landing page bleeds over the page padding; below a strip or notice it starts under it
+   instead. An empty announcement region is hidden and does not count. */
+.app-main > :not(:empty) ~ .agent-page-hero { margin-top: 0; }
 .cloud-pairing-login { margin-top: 24px; padding-top: 20px; border-top: 1px solid var(--border); }
 .cloud-pairing-login h2 { font-size: 1.1rem; }
 .cloud-pairing-login .btn-secondary { margin-top: 10px; }
@@ -20632,14 +20714,35 @@ summary.decision-card-head {
 
 .source-history-label { color: var(--text-secondary); font-size: 12px; margin-top: 4px; }
 
-/* Devices → Browser capture: the settings every paired browser shares. */
-.browser-capture-card {
-  border: 1px solid var(--border-light);
-  border-radius: 10px;
-  padding: 14px 16px;
-  background: var(--bg-secondary);
+/* Audit → Watches: an activity row opens its firing or watch like an answer
+   row opens its exchange. A row about something that no longer exists is a
+   record, not a link: it keeps the chevron column empty so its time still
+   lines up with the rows around it, and takes no hover. */
+div.privacy-watch-audit-row:hover {
+  background: none;
 }
-.browser-capture-toggle {
+
+.privacy-watch-audit-heading {
+  margin: 28px 0 6px;
+  padding: 0 8px;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.privacy-watch-audit .privacy-feed-meta {
+  flex-wrap: wrap;
+  row-gap: 4px;
+}
+
+.privacy-watch-audit .privacy-feed-day-heading {
+  margin-top: 8px;
+}
+
+/* Sources → the Web Pages settings dialog: the capture switch above the editor. */
+.source-settings { display: flex; flex-direction: column; gap: 12px; }
+.source-setting { padding: var(--space-1) 0 var(--space-4); }
+.source-setting-toggle {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -20647,8 +20750,763 @@ summary.decision-card-head {
   color: var(--text-primary);
   cursor: pointer;
 }
-.browser-capture-hint {
+.source-setting-hint {
   margin: 8px 0 0;
   font-size: 13px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+.source-setting-banner {
+  margin: 10px 0 0;
+  border-radius: 8px;
+  padding: 10px 14px;
+  font-size: 13px;
+}
+.source-setting-banner.error {
+  background: rgba(248, 81, 73, 0.08);
+  border: 1px solid var(--danger);
+  color: var(--text-primary);
+}
+
+/* Watches → an agent's request that is not a watch yet. */
+.watch-request-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.watch-request-detail {
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+/* Watches → how a request was compiled. The banner stacks its heading, the
+   reasons and the note rather than laying them out in a row. */
+.watch-compile-refusals {
+  display: block;
+}
+
+.watch-compile-refusals ul {
+  margin: 6px 0;
+  padding-left: 18px;
+}
+
+.watch-compile-refusals span {
+  display: block;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+/* A held watch's banner: the reason, what re-stamping does, and the button. */
+.watch-held-banner {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.watch-held-review {
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+
+
+/* A watch's own hook, "Your own address" in Delivery settings. */
+.watch-hook {
+  display: grid;
+  gap: 10px;
+  font-size: 13px;
+}
+.watch-hook-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; min-width: 0; }
+.watch-hook-kind { color: var(--text-secondary); font-size: 12px; }
+.watch-hook-url { overflow-wrap: anywhere; min-width: 0; }
+.watch-hook-note,
+.watch-hook-facts { margin: 0; color: var(--text-secondary); font-size: 12.5px; }
+.watch-hook-form { display: grid; gap: 10px; max-width: 560px; }
+.watch-hook-formats { display: grid; gap: 6px; margin: 0; padding: 0; border: none; }
+.watch-hook-formats legend { padding: 0; margin-bottom: 4px; color: var(--text-secondary); font-size: 12px; }
+.watch-hook-formats label { display: inline-flex; align-items: center; gap: 6px; }
+.watch-hook-field { display: grid; gap: 4px; color: var(--text-secondary); font-size: 12px; }
+.watch-hook-field input,
+.watch-hook-field select {
+  min-width: 0;
+  padding: 6px 10px;
+  background: var(--bg-secondary);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 12.5px;
+}
+.watch-hook-field input:focus,
+.watch-hook-field select:focus { outline: none; border-color: var(--accent); }
+.watch-hook-field input:focus-visible,
+.watch-hook-field select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.watch-hook-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.watch-hook-warning { margin: 0; padding: 8px 10px; border-left: 3px solid var(--warning); border-radius: 4px; background: color-mix(in srgb, var(--warning) 9%, transparent); color: var(--text-primary); font-size: 12.5px; line-height: 1.5; }
+.watch-hook-secret { display: grid; gap: 8px; justify-items: start; padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg-secondary); }
+.watch-hook-secret p { margin: 0; }
+.watch-hook-secret .copy-block { justify-self: stretch; }
+/* What a connection's watch says to do when it fires, and a change that waits. */
+.watch-instructions {
+  display: grid;
+  gap: 8px;
+  margin: 0 0 14px;
+  padding: 0 0 12px;
+  border-bottom: 1px solid var(--border-light);
+  font-size: 13px;
+}
+.watch-instructions-version { display: grid; gap: 6px; }
+.watch-instructions-text {
+  margin: 0;
+  padding: 10px 12px;
+  background: var(--bg-secondary);
+  border-radius: var(--radius-md);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.watch-instructions-facts { margin: 0; color: var(--text-secondary); font-size: 12.5px; }
+.watch-instructions--approval {
+  max-width: 640px;
+  margin: 0 0 16px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-secondary);
+}
+.watch-instructions--approval h2 { margin: 0; font-size: 14px; }
+.watch-instructions--approval .watch-instructions-text { background: var(--bg-primary); }
+.watch-approval-destination {
+  display: grid;
+  gap: 8px;
+  max-width: 640px;
+  margin: 0 0 16px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-secondary);
+  font-size: 13px;
+}
+.watch-approval-destination h2 { margin: 0; font-size: 14px; }
+.watch-approval-destination p { margin: 0; }
+
+/* A watch review: the record's identifiers sit under the spine, clear of the
+   last card. */
+.watch-review-facts {
+  margin-top: 28px;
+}
+
+/* Owner-configured external approval service. */
+.approval-hook-view { max-width: 1040px; }
+.approval-hook-heading, .approval-hook-section-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--space-4); }
+.approval-hook-heading { margin-bottom: var(--space-5); }
+.approval-hook-heading h2 { margin: 0 0 var(--space-2); }
+.approval-hook-heading .approval-hook-hint { margin: 0; }
+.approval-hook-hint { color: var(--text-secondary); font-size: var(--text-sm); line-height: 1.6; margin: var(--space-2) 0 0; }
+.approval-hook-warning { max-width: 75ch; font-size: var(--text-md); line-height: 1.6; margin: 0 0 var(--space-6); }
+.approval-hook-layout { display: grid; grid-template-columns: minmax(0, 2fr) minmax(240px, 1fr); gap: var(--space-6); align-items: start; }
+.approval-hook-main { min-width: 0; }
+.approval-hook-view h3 { font-size: var(--text-lg); margin: 0 0 var(--space-3); }
+.approval-hook-context p, .approval-hook-secret p, .approval-hook-management p { font-size: var(--text-sm); line-height: 1.65; margin: 0 0 var(--space-3); }
+.approval-hook-context { color: var(--text-secondary); }
+.approval-hook-context h3 { color: var(--text-primary); }
+.approval-hook-form fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
+.approval-hook-form legend { font-size: var(--text-lg); font-weight: 600; margin-bottom: var(--space-2); padding: 0; }
+.approval-hook-preparation { color: var(--text-secondary); font-size: var(--text-sm); line-height: 1.6; margin: 0 0 var(--space-5); }
+.approval-hook-field + .approval-hook-field { margin-top: var(--space-5); }
+.approval-hook-form label:not(.approval-hook-consent), .approval-hook-secret label { display: block; font-size: var(--text-sm); font-weight: 500; margin: 0 0 var(--space-2); }
+.approval-hook-form input[type=url], .approval-hook-form select, .approval-hook-form textarea, .approval-hook-copy input { width: 100%; box-sizing: border-box; min-height: var(--control-height); border: 1px solid var(--border-control); border-radius: var(--radius-md); background: var(--surface-input); color: var(--text-primary); padding: var(--space-2) var(--space-3); font: inherit; font-size: var(--text-sm); }
+.approval-hook-form textarea, .approval-hook-copy input, .approval-hook-saved-values code, .approval-hook-key pre { font-family: var(--font-mono); font-size: var(--text-xs); }
+.approval-hook-form textarea { resize: vertical; line-height: 1.6; }
+.approval-hook-consent { display: flex; align-items: flex-start; gap: var(--space-3); font-size: var(--text-sm); line-height: 1.6; margin: var(--space-5) 0; }
+.approval-hook-consent input { flex-shrink: 0; margin-top: var(--space-1); }
+.approval-hook-form fieldset:disabled { opacity: .65; }
+.approval-hook-section-heading { align-items: center; margin-bottom: var(--space-5); }
+.approval-hook-section-heading h3 { margin: 0; }
+.approval-hook-saved-values { display: grid; gap: var(--space-5); margin: 0; }
+.approval-hook-saved-values dt { color: var(--text-secondary); font-size: var(--text-sm); margin-bottom: var(--space-2); }
+.approval-hook-saved-values dd { margin: 0; font-size: var(--text-md); overflow-wrap: anywhere; }
+.approval-hook-key { margin-top: var(--space-5); }
+.approval-hook-key pre { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.6; margin: var(--space-3) 0 0; }
+.approval-hook-management { border-top: 1px solid var(--border); padding-top: var(--space-5); margin-top: var(--space-6); }
+.approval-hook-actions, .approval-hook-copy { display: flex; gap: var(--space-3); align-items: center; flex-wrap: wrap; }
+.approval-hook-management .approval-hook-actions { margin-bottom: var(--space-3); }
+.approval-hook-actions .approval-hook-disable { color: var(--text-danger); }
+.approval-hook-copy { margin: var(--space-3) 0 var(--space-4); }
+.approval-hook-copy input { flex: 1; min-width: 200px; }
+.approval-hook-copy button { flex-shrink: 0; }
+.approval-hook-secret { padding: var(--space-5); border: 1px solid var(--border-control); border-radius: var(--radius-lg); background: var(--surface); }
+.approval-hook-notice { font-size: var(--text-sm); margin: 0 0 var(--space-5); }
+.approval-hook-error { color: var(--text-danger); font-size: var(--text-sm); line-height: 1.6; margin: var(--space-4) 0; }
+.approval-hook-integration { border-top: 1px solid var(--border); padding-top: var(--space-4); margin-top: var(--space-5); }
+.approval-hook-integration summary, .approval-hook-key summary { cursor: pointer; font-size: var(--text-sm); }
+.approval-hook-integration p { margin: var(--space-3) 0 0; }
+.approval-hook-integration code { overflow-wrap: anywhere; }
+@media (max-width: 1100px) {
+  .approval-hook-layout { grid-template-columns: minmax(0, 1fr); }
+  .approval-hook-context { border-top: 1px solid var(--border); padding-top: var(--space-5); max-width: 75ch; }
+}
+@media (max-width: 700px), (pointer: coarse) {
+  .approval-hook-view :is(button, input[type=url], select) { min-height: 44px; }
+  .approval-hook-consent { min-height: 44px; align-items: center; }
+  .approval-hook-consent input { margin-top: 0; }
+  .approval-hook-secret { padding: var(--space-4); }
+  .approval-hook-copy { align-items: stretch; flex-direction: column; }
+  .approval-hook-copy input { min-width: 0; width: 100%; }
+  .approval-hook-section-heading { flex-wrap: wrap; }
+}
+
+/* Hook configuration shares the Access header's ordinary action controls. */
+.access-actions .access-approval-hook-link { display: inline-flex; align-items: center; justify-content: center; text-decoration: none; }
+.access-actions .access-approval-hook-link:hover { text-decoration: none; }
+@media (max-width: 700px), (pointer: coarse) {
+  .access-header .access-actions :is(button, .access-approval-hook-link) { min-height: 44px; }
+}
+
+/* Watch configuration has its own view; replay evidence stays visible. */
+.watch-firing-estimate { display: block; margin: 24px 0; }
+.watch-firing-estimate .privacy-section-head { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; }
+.watch-firing-estimate p { margin: 8px 0; }
+.watch-replay-samples { margin-top: 16px; }
+.watch-replay-samples > p { color: var(--text-secondary); font-size: 13px; }
+.watch-replay-samples .doc-chip { font-size: 13px; }
+.watch-replay-samples ul { display: flex; flex-wrap: wrap; gap: 8px 16px; list-style: none; padding: 0; }
+.watch-request-dismiss { margin: 0 12px 12px; }
+
+/* ── A watch's page: header controls, decisions, Delivery settings ───────── */
+
+/* Status, Pause/Resume and the overflow menu sit together at the header's end;
+   on a phone they wrap under the title as one row. */
+.watch-detail-header { align-items: flex-start; }
+.watch-detail-controls {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: var(--space-3);
+}
+.watch-detail-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  white-space: nowrap;
+}
+.watch-detail-status.success .watch-setting-dot { background: var(--success); }
+.watch-detail-status.warning .watch-setting-dot { background: var(--warning); }
+.watch-pause-button { min-height: var(--control-height-compact); padding: 4px 14px; }
+@media (max-width: 720px) {
+  .watch-detail-header { flex-direction: column; gap: var(--space-3); }
+  .watch-detail-controls { width: 100%; }
+  .watch-detail-controls .row-action-menu { margin-left: auto; }
+}
+
+/* A decision the watch waits on: the one tinted block on the page, above the
+   tabs, so it is found without opening either of them. */
+.watch-decision {
+  display: grid;
+  gap: var(--space-4);
+  margin: var(--space-4) 0 var(--space-5);
+  padding: var(--space-5);
+  border: 1px solid color-mix(in srgb, var(--accent) 30%, var(--border-light));
+  border-radius: var(--radius-lg);
+  background: color-mix(in srgb, var(--accent) 6%, var(--surface, transparent));
+}
+.watch-decision-head { display: grid; gap: 6px; justify-items: start; }
+.watch-decision-head h2 { margin: 0; font-size: 16px; font-weight: 600; line-height: 1.4; text-wrap: balance; }
+.watch-decision-lede { margin: 0; max-width: 70ch; color: var(--text-secondary); font-size: 13px; line-height: 1.55; }
+.watch-decision-compare {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: var(--space-4);
+}
+.watch-decision-version { display: grid; align-content: start; gap: 6px; min-width: 0; }
+.watch-decision-version h3 {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+}
+.watch-decision-version.is-proposed h3 { color: var(--accent); }
+.watch-decision-version .watch-instructions-text {
+  background: var(--bg-primary);
+  box-shadow: inset 0 0 0 1px var(--border-light);
+}
+.watch-decision-version.is-proposed .watch-instructions-text {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 35%, transparent);
+}
+.watch-decision-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-3); }
+.watch-decision-actions .watch-link { margin-left: var(--space-2); font-size: 13px; }
+
+/* A watch its app named: the name is the title, the request the line under it. */
+.watch-detail-request { margin: 4px 0 0; max-width: 72ch; color: var(--text-secondary); font-size: 14px; line-height: 1.5; }
+.privacy-conversation-main .watch-row-request,
+.privacy-approval-main .watch-row-request { color: var(--text-secondary); }
+.privacy-approval-main .watch-row-name { color: var(--text-primary); font-weight: 500; }
+
+/* Delivery settings: groups of labelled rows, read down the label column. */
+.watch-settings { display: grid; gap: var(--space-6); margin-top: var(--space-5); }
+.watch-settings-group h2 {
+  margin: 0 0 var(--space-2);
+  font-size: 15px;
+  font-weight: 600;
+}
+.watch-setting-row {
+  display: grid;
+  grid-template-columns: minmax(120px, 180px) minmax(0, 1fr);
+  gap: var(--space-2) var(--space-5);
+  padding: 14px 0;
+  border-top: 1px solid var(--border-light);
+}
+.watch-setting-label {
+  padding-top: 1px;
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+.watch-setting-value {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  color: var(--text-primary);
+  font-size: 13.5px;
+  line-height: 1.55;
+}
+.watch-setting-value p { margin: 0; max-width: 72ch; }
+.watch-setting-detail { color: var(--text-secondary); font-size: 12.5px; }
+.watch-setting-detail.is-attention { color: var(--accent); }
+.watch-setting-state { display: inline-flex; align-items: center; gap: 7px; font-weight: 500; }
+.watch-setting-dot {
+  width: 7px;
+  height: 7px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  background: var(--text-muted);
+}
+.watch-setting-state.success .watch-setting-dot { background: var(--success); }
+.watch-setting-state.warning .watch-setting-dot { background: var(--warning); }
+.watch-setting-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-top: 4px; }
+.watch-setting-actions .privacy-item-status { white-space: normal; }
+.watch-estimate { display: grid; gap: 4px; }
+.watch-estimate .watch-replay-samples { margin-top: 8px; }
+@media (max-width: 720px) {
+  .watch-setting-row { grid-template-columns: minmax(0, 1fr); gap: 6px; }
+}
+
+/* Why one firing matched, under its evidence. */
+.watch-match-reason {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 10px;
+  margin: 6px 0 0;
+  color: var(--text-secondary);
+  font-size: 13px;
+  line-height: 1.55;
+}
+.watch-match-document { color: var(--text-primary); overflow-wrap: anywhere; }
+.watch-match-when { font-variant-numeric: tabular-nums; }
+.watch-match-condition { color: var(--text-muted); overflow-wrap: anywhere; }
+.watch-estimate-caveat { color: var(--text-secondary); font-size: 12.5px; }
+
+/* ── One home for watches: breadcrumbs, firing page, Activity rows ─────────── */
+
+/* Watches › a watch › a firing. Every level above the page is a link, so the
+   way back always goes up the same tree. */
+.watch-breadcrumbs { margin: 0 0 var(--space-4); font-size: 13px; }
+.watch-breadcrumbs ol { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px; margin: 0; padding: 0; list-style: none; }
+.watch-breadcrumbs li { display: inline-flex; align-items: baseline; gap: 4px; min-width: 0; color: var(--text-secondary); }
+.watch-breadcrumbs li + li::before { content: "›"; color: var(--text-muted); padding-right: 2px; }
+.watch-breadcrumbs a,
+.watch-breadcrumbs span { max-width: 42ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.watch-breadcrumbs a { color: var(--text-secondary); text-decoration: none; }
+.watch-breadcrumbs a:hover { color: var(--text-link); }
+.watch-breadcrumbs [aria-current="page"] { color: var(--text-primary); }
+@media (max-width: 720px) {
+  .watch-breadcrumbs a { display: inline-block; line-height: 44px; }
+  .watch-breadcrumbs a, .watch-breadcrumbs span { max-width: 26ch; }
+}
+
+/* Activity rows open the firing as a whole: the time is the real link and
+   stretches over the row; the documents inside it stay their own links. */
+.watch-match-row.is-link { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) 14px; align-items: center; gap: 16px; }
+.watch-match-row.is-link:hover { background: color-mix(in srgb, var(--text-primary) 3%, transparent); }
+.watch-match-open { color: inherit; text-decoration: none; }
+.watch-match-open::after { content: ""; position: absolute; inset: 0; }
+.watch-match-open:focus-visible { outline: none; }
+.watch-match-row.is-link:has(.watch-match-open:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: var(--radius-sm, 4px); }
+.watch-match-row.is-link :is(.doc-chip, button, .watch-match-reason a) { position: relative; z-index: 1; }
+@media (max-width: 720px) {
+  .watch-match-row.is-link { display: grid; }
+}
+
+/* One firing's page: three plain sections in reading order — what happened,
+   where it went, what the agent did — and the engineer's view folded away.
+   It spans the width the other watch pages use; prose keeps its own measure. */
+.watch-firing { display: grid; gap: var(--space-6); }
+.watch-firing-head h1 { margin: 0; font-size: 22px; line-height: 1.35; text-wrap: balance; }
+.watch-firing-head p { margin: 6px 0 0; color: var(--text-secondary); font-size: 13px; }
+.watch-firing-head time { font-variant-numeric: tabular-nums; }
+.watch-firing-byline { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; }
+.watch-firing-byline-app { display: inline-flex; align-items: center; gap: 6px; color: var(--text-primary); font-weight: 500; }
+.watch-firing-byline-app svg { width: 14px; height: 14px; }
+.watch-firing-part { display: grid; gap: 8px; }
+.watch-firing-part h2 { margin: 0; font-size: 15px; font-weight: 600; }
+.watch-firing-lede { margin: 0; max-width: 68ch; color: var(--text-primary); font-size: 14px; line-height: 1.6; }
+.watch-firing-note { margin: 0; max-width: 68ch; color: var(--text-secondary); font-size: 13px; line-height: 1.55; }
+.watch-firing-part .watch-firing-evidence { margin: 2px 0 0; padding-left: 0; border-left: none; gap: 6px; }
+.watch-firing-destination { display: flex; align-items: center; gap: 10px; margin: 0; font-size: 14px; }
+.watch-firing-destination strong { font-weight: 600; }
+.watch-firing-destination.is-success strong { color: var(--success); }
+.watch-firing-destination.is-warning strong { color: var(--warning); }
+.watch-firing-destination.is-error strong { color: var(--danger); }
+.watch-firing-app-mark { display: inline-flex; flex: 0 0 auto; align-items: center; justify-content: center; width: 28px; height: 28px; border-radius: 50%; background: var(--bg-secondary); }
+.watch-firing-error { margin: 0; color: var(--danger); font-size: 13px; overflow-wrap: anywhere; }
+.watch-firing-asks { display: grid; gap: 2px; margin: 0; padding: 0; list-style: none; }
+.watch-firing-technical { padding-top: var(--space-4); border-top: 1px solid var(--border-light); }
+.watch-firing-technical > summary { display: flex; align-items: center; gap: 8px; cursor: pointer; list-style: none; color: var(--text-secondary); }
+.watch-firing-technical > summary::-webkit-details-marker { display: none; }
+.watch-firing-technical > summary::before { content: "›"; display: inline-block; transition: transform 120ms ease; }
+.watch-firing-technical[open] > summary::before { transform: rotate(90deg); }
+.watch-firing-technical > summary h2 { margin: 0; font-size: 14px; font-weight: 600; color: inherit; }
+.watch-firing-technical > summary:hover { color: var(--text-primary); }
+.watch-firing-technical .watch-pane-rows { margin-top: var(--space-4); }
+.watch-firing-trace-title { margin: var(--space-5) 0 var(--space-2); font-size: 13px; font-weight: 600; }
+@media (prefers-reduced-motion: reduce) {
+  .watch-firing-technical > summary::before { transition: none; }
+}
+
+/* Instructions & approvals: who asked, who decided, oldest first. The heading
+   stands apart from the list, which reads as one tight block of rows between
+   two rules, with room before the Audit link under it. */
+.watch-decisions-group h2 { margin-bottom: var(--space-4); }
+.watch-decision-log { display: grid; gap: 0; margin: 0; padding: 6px 0; list-style: none; border-top: 1px solid var(--border-light); border-bottom: 1px solid var(--border-light); }
+.watch-decision-log li { display: flex; align-items: center; gap: 10px; padding: 6px 0; font-size: 13.5px; line-height: 1.5; }
+.watch-decision-log li p { flex: 1 1 auto; min-width: 0; margin: 0; max-width: 68ch; }
+.watch-decision-log-actor { display: inline-flex; flex: none; align-items: center; justify-content: center; width: 16px; height: 16px; color: var(--text-muted); }
+.watch-decision-log-actor .privacy-glyph { width: 14px; height: 14px; opacity: 0.9; }
+.watch-decision-log-time { flex: 0 0 auto; margin-left: auto; color: var(--text-secondary); font-size: 12.5px; font-variant-numeric: tabular-nums; cursor: default; }
+.watch-decisions-group .watch-decision-log-audit { margin: var(--space-4) 0 0; }
+@media (max-width: 720px) {
+  .watch-decision-log li { flex-wrap: wrap; }
+  .watch-decision-log-time { margin-left: 26px; flex-basis: 100%; }
+}
+
+/* The Technical tab names the watch it draws; the name opens the whole-watch pane. */
+.watch-technical-intro { margin: 0 0 var(--space-3); color: var(--text-secondary); font-size: 13px; }
+.watch-technical-intro .watch-technical-name {
+  display: inline;
+  width: auto;
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--text-link);
+}
+.watch-technical-intro .watch-technical-name:hover { text-decoration: underline; }
+.watch-technical-name code { font-size: 12.5px; color: inherit; }
+
+/* Debug › Watch: engine-wide state only. */
+.watch-engine { display: grid; gap: var(--space-2); }
+.watch-engine-warning { color: var(--warning); }
+.watch-engine-note { margin: 8px 0 0; max-width: 32ch; color: var(--text-secondary); font-size: 12px; line-height: 1.45; }
+
+/* Audit narrowed to one watch: the scope reads as a removable chip. */
+.audit-watch-filter { display: inline-flex; align-items: center; gap: 6px; min-height: 28px; padding: 2px 4px 2px 10px; border: 1px solid var(--border-light); border-radius: 999px; color: var(--text-secondary); font-size: 12.5px; }
+.audit-watch-filter-value { max-width: 32ch; overflow: hidden; color: var(--text-primary); text-overflow: ellipsis; white-space: nowrap; }
+.audit-watch-filter-clear { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; border-radius: 50%; color: var(--text-secondary); }
+.audit-watch-filter-clear:hover { background: var(--bg-secondary); color: var(--text-primary); }
+.privacy-row-chevron.is-placeholder { visibility: hidden; }
+
+/* A watch while it compiles: what was asked, then the compiler's transcript,
+   which follows new steps as they arrive while the reader is at the bottom. */
+.watch-compiling { display: grid; gap: var(--space-6); }
+.watch-compiling .watch-detail-status.is-compiling .watch-setting-dot { background: var(--accent); animation: watch-compile-pulse 1.4s ease-in-out infinite; }
+.watch-compiling-part { display: grid; gap: 8px; max-width: 760px; }
+.watch-compiling-part h2 { margin: 0; font-size: 15px; font-weight: 600; }
+.watch-compiling-part h3 { margin: 0 0 4px; font-size: 13px; font-weight: 600; color: var(--text-secondary); }
+.watch-compiling-request { margin: 0; max-width: 68ch; font-size: 15px; line-height: 1.6; }
+.watch-compiling-note { margin: 0; max-width: 68ch; color: var(--text-secondary); font-size: 13px; line-height: 1.55; }
+.watch-compiling-instructions { margin-top: 4px; }
+.watch-compile-transcript { max-height: min(60vh, 560px); overflow-y: auto; overscroll-behavior: contain; padding: 4px 14px 10px; border: 1px solid var(--border-light); border-radius: 12px; background: var(--bg-secondary); scroll-behavior: smooth; }
+.watch-compile-transcript ol { display: grid; gap: 0; margin: 0; padding: 0; list-style: none; }
+.watch-compile-entry { display: grid; gap: 2px; padding: 10px 0; }
+.watch-compile-entry + .watch-compile-entry { border-top: 1px solid color-mix(in srgb, var(--border-light) 60%, transparent); }
+.watch-compile-entry-head { display: flex; align-items: baseline; gap: 10px; color: var(--text-secondary); font-size: 12px; }
+.watch-compile-entry-kind { font-weight: 600; }
+.watch-compile-entry-head time { font-variant-numeric: tabular-nums; color: var(--text-muted); }
+.watch-compile-entry-text { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; line-height: 1.55; color: var(--text-primary); }
+.watch-compile-entry.is-thinking .watch-compile-entry-text { color: var(--text-secondary); font-style: italic; }
+.watch-compile-entry:is(.is-tool_call, .is-tool_result) .watch-compile-entry-text { font-family: var(--font-mono, ui-monospace, monospace); font-size: 12px; color: var(--text-secondary); }
+.watch-compile-entry.is-error .watch-compile-entry-text,
+.watch-compile-entry.is-error .watch-compile-entry-kind { color: var(--danger); }
+.watch-compile-truncated { margin: 8px 0 0; color: var(--text-muted); font-size: 12px; }
+.watch-compile-working { display: flex; align-items: center; gap: 8px; margin: 8px 0 0; color: var(--text-secondary); font-size: 13px; }
+.watch-compile-pulse { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); animation: watch-compile-pulse 1.4s ease-in-out infinite; }
+@keyframes watch-compile-pulse { 0%, 100% { opacity: 0.35; } 50% { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) {
+  .watch-compile-pulse, .watch-compiling .watch-detail-status.is-compiling .watch-setting-dot { animation: none; }
+  .watch-compile-transcript { scroll-behavior: auto; }
+}
+
+/* Sources → a source's settings, in its dialog and on the Add page: sections of
+   rows, each a label and help beside (compact) or above (wide) its control,
+   with a status line saying where the value comes from and what changing it
+   does. Sections separate by space and one hairline; rows by space alone. */
+.source-settings-editor { display: flex; flex-direction: column; }
+.settings-section { display: flex; flex-direction: column; gap: var(--space-5); padding: var(--space-5) 0; }
+.settings-section:first-child { padding-top: var(--space-1); }
+.settings-section + .settings-section { border-top: 1px solid var(--border-light); }
+.settings-section-head { display: flex; flex-direction: column; gap: 2px; }
+.settings-section-title {
+  margin: 0;
+  font-size: var(--text-md);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.settings-section-hint,
+.settings-note {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+.settings-note { padding: var(--space-3) 0; }
+
+.setting-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-areas: "text control" "status control";
+  column-gap: var(--space-5);
+  row-gap: 6px;
+  align-items: start;
+}
+.setting-row--wide {
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-areas: "text" "control" "status";
+  row-gap: var(--space-2);
+}
+.setting-row-text { grid-area: text; display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.setting-row-control { grid-area: control; min-width: 0; }
+.setting-row-status { grid-area: status; display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.setting-row-label {
+  font-size: var(--text-sm);
+  font-weight: 500;
+  line-height: 1.4;
+  color: var(--text-primary);
+}
+.setting-row.is-changed .setting-row-label::after {
+  content: "";
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-left: 7px;
+  vertical-align: 2px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+.setting-row-help {
+  margin: 0;
+  max-width: 60ch;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+.setting-row-control input:not([type="checkbox"]),
+.setting-row-control select,
+.setting-row-control textarea {
+  box-sizing: border-box;
+  height: var(--control-height-compact);
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-tertiary);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: var(--text-sm);
+  outline: none;
+}
+.setting-row-control input::placeholder,
+.setting-row-control textarea::placeholder { color: var(--text-muted); }
+.setting-row-control input:focus,
+.setting-row-control select:focus,
+.setting-row-control textarea:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+.setting-row-control input:disabled,
+.setting-row-control select:disabled,
+.setting-row-control textarea:disabled { opacity: 0.6; }
+.setting-row--compact .setting-row-control input:not([type="checkbox"]) { width: 128px; }
+.setting-row--compact .setting-row-control--number input { width: 128px; font-variant-numeric: tabular-nums; }
+.setting-row--compact .setting-row-control select { width: auto; min-width: 128px; max-width: 220px; padding-right: 28px; }
+.setting-row--wide .setting-row-control input,
+.setting-row--wide .setting-row-control select { width: 100%; }
+.setting-row-control textarea {
+  display: block;
+  width: 100%;
+  height: auto;
+  min-height: 72px;
+  padding: 7px 10px;
+  line-height: 1.5;
+  resize: vertical;
+}
+.setting-row-control input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  margin: 6px 0 0;
+  accent-color: var(--accent);
+}
+.setting-row-size {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.setting-row-readonly {
+  padding: 4px 0;
+  font-size: var(--text-sm);
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+.setting-row-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 0;
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-muted);
+}
+.setting-row-origin.is-own { color: var(--text-primary); font-weight: 500; }
+.setting-row-effect::before {
+  content: "·";
+  padding: 0 6px;
+  color: var(--text-muted);
+  font-weight: 400;
+}
+.setting-row-meta > :first-child::before { content: none; }
+.setting-row-action {
+  margin-left: var(--space-3);
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  font-weight: 500;
+  color: var(--text-link);
+  cursor: pointer;
+}
+.setting-row-action:hover:not(:disabled) { text-decoration: underline; text-underline-offset: 2px; }
+.setting-row-action:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 2px; }
+.setting-row-error { margin: 0; font-size: 12px; color: var(--danger); }
+.setting-row.has-error .setting-row-control :is(input, select, textarea) { border-color: var(--danger); }
+@media (max-width: 520px) {
+  .setting-row {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-areas: "text" "control" "status";
+  }
+}
+
+.settings-advanced-toggle {
+  align-self: flex-start;
+  margin: var(--space-1) 0 var(--space-3);
+  padding: 4px 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  font-size: var(--text-sm);
+  font-weight: 500;
+  color: var(--text-link);
+  cursor: pointer;
+}
+.settings-advanced-toggle::after {
+  content: "";
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-left: 8px;
+  vertical-align: 2px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(45deg);
+  transition: transform 150ms ease-out;
+}
+.settings-advanced-toggle[aria-expanded="true"]::after { transform: rotate(-135deg); vertical-align: -1px; }
+.settings-advanced-toggle:hover { text-decoration: underline; text-underline-offset: 2px; }
+
+/* The save bar stays in view at the dialog's foot while there is a change. */
+.settings-savebar {
+  position: sticky;
+  bottom: -20px;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin: var(--space-2) -20px -20px;
+  padding: var(--space-3) 20px var(--space-4);
+  border-top: 1px solid var(--border);
+  background: var(--bg-secondary);
+}
+.settings-savebar-hint { margin: 0; font-size: 12px; line-height: 1.5; color: var(--text-secondary); }
+.settings-savebar-buttons { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--space-2); }
+
+/* Sources → Add: the optional settings beyond the form, as a disclosure. */
+.add-source-settings {
+  margin: var(--space-2) 0 var(--space-4);
+  border-top: 1px solid var(--border-light);
+}
+.add-source-settings summary {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: var(--space-4) 0;
+  cursor: pointer;
+  list-style: none;
+}
+.add-source-settings summary::-webkit-details-marker { display: none; }
+.add-source-settings-title { font-size: var(--text-sm); font-weight: 600; color: var(--text-primary); }
+.add-source-settings-title::after {
+  content: "";
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-left: 10px;
+  vertical-align: 2px;
+  border-right: 1.5px solid var(--text-secondary);
+  border-bottom: 1.5px solid var(--text-secondary);
+  transform: rotate(45deg);
+  transition: transform 150ms ease-out;
+}
+.add-source-settings[open] .add-source-settings-title::after { transform: rotate(-135deg); vertical-align: -1px; }
+.add-source-settings summary:hover .add-source-settings-title { color: var(--text-link); }
+.add-source-settings summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: var(--radius-sm); }
+.add-source-settings-hint { font-size: 12.5px; line-height: 1.5; color: var(--text-secondary); }
+/* On the wide Add form a compact control follows its text column rather than
+   the form's far edge. */
+.add-source-settings .setting-row--compact {
+  grid-template-columns: minmax(0, 560px) auto;
+  justify-content: start;
+}
+.add-source-settings-rows { display: flex; flex-direction: column; gap: var(--space-5); padding: var(--space-1) 0 var(--space-2); }
+
+.waiting-approvals:empty { display: none; }
+.waiting-approvals { display: grid; gap: 6px; flex: none; margin-bottom: 16px; }
+.waiting-approvals .access-pending {
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  font-size: 13px;
+  line-height: 1.4;
+}
+.waiting-approvals .access-pending-review { min-height: 36px; }
+@media (max-width: 600px) {
+  .waiting-approvals .access-pending { padding: 8px 10px; }
+  .waiting-approvals .access-pending-review { min-height: 44px; max-width: 140px; white-space: normal; }
+}
+.watch-review-condition {
+  margin: 0 0 16px;
+  border-left: 3px solid var(--border);
+  padding: 4px 14px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
   line-height: 1.5;
 }

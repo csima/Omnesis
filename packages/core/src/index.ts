@@ -14,6 +14,12 @@
 // roots before anything it imports can open a socket.
 import "./tls-distrust.js";
 export {
+  ProcessOutput,
+  PROCESS_OUTPUT_CHUNK_BYTES,
+  type ProcessOutputConsumer,
+} from "@omnesis/platform";
+
+export {
   DISTRUSTED_ROOT_SHA256,
   distrustingNodeOptions,
   isDistrustedRoot,
@@ -187,6 +193,7 @@ export {
   atomicWriteFile,
   atomicWriteFileSync,
   fsyncDirSync,
+  fsyncDir,
   fsyncFileSync,
 } from "./atomic-write.js";
 export {
@@ -275,36 +282,19 @@ export {
 } from "./tofu.js";
 
 export {
-  ACCESS_CLIENT_ID_ENV,
-  ACCESS_CLIENT_ID_HEADER,
-  ACCESS_CLIENT_SECRET_ENV,
-  ACCESS_CLIENT_SECRET_FILE_ENV,
-  ACCESS_CLIENT_SECRET_HEADER,
-  ACCESS_GATEWAY_URL_ENV,
   assertNotCloudflareAccessRefusal,
   CloudflareAccessRefusedError,
-  CloudflareBlockedError,
-  CloudflareRefusalError,
   cloudflareAccessRefusal,
   enableGatewayAccess,
-  GATEWAY_ACCESS_CREDENTIALS_FILE,
   GatewayAccessConfigError,
-  gatewayAccessClientIdFor,
-  gatewayAccessCredentialsPath,
-  gatewayAccessOrigin,
   installGatewayAccess,
-  isCloudflareAccessRefusedError,
   isCloudflareRefusalError,
   parseGatewayAccessCredentials,
   readGatewayAccessCredentials,
-  redactGatewayUrl,
   removeGatewayAccessCredentials,
   resetGatewayAccessForTests,
-  withGatewayAccessDispatcher,
-  withGatewayAccessHeaders,
+  scrubGatewayAccessSecretFromEnv,
   writeGatewayAccessCredentials,
-  type GatewayAccessCredentials,
-  type LoadedGatewayAccessCredentials,
 } from "./gateway-access.js";
 
 export { retry, type RetryOptions } from "./retry.js";
@@ -353,6 +343,7 @@ export {
   type CompatManifest,
   type StoreCompat,
   type StorePolicy,
+  type KeyedMigrationsCompat,
   type HttpApiCompat,
   type ClientCompat,
 } from "./compat.js";
@@ -429,20 +420,25 @@ export {
 
 export {
   clearSecretFileKeyCacheForTests,
+  invalidateSecretFileKeyCache,
   primeSecretFileKeyCache,
   secretFileScope,
   secretFileEncryptionRequired,
   markSecretFileEncryptionRequired,
   markSecretFileEncryptionRequiredSync,
   isEncryptedSecretFile,
+  rewrapSecretFileValue,
+  rewrapSecretFileValueAsync,
   readSecretTextFile,
   decodeSecretTextFileValue,
+  decodeSecretTextFileValueSync,
   readSecretTextFileSync,
   readSecretJsonFile,
   readSecretJsonFileSync,
   SecretFileRootKeyUnavailableError,
   isSecretFileRootKeyUnavailableError,
   writeSecretTextFile,
+  serializeSecretFileValue,
   writeSecretTextFileSync,
   writeSecretJsonFile,
   writeSecretJsonFileSync,
@@ -453,9 +449,14 @@ export {
   type SecretFileMigrationResult,
 } from "./secret-file.js";
 
+export { SECRET_FILE_ENVELOPE_PREFIX } from "./secret-file-crypto.js";
+export { openSecretFileValueAsync, sealSecretFileValueAsync } from "./secret-file-values.js";
+
 export {
   ENCRYPTED_ARTIFACT_SUFFIX,
   encryptArtifactFileInPlace,
+  produceEncryptedArtifact,
+  type ProduceEncryptedArtifactOptions,
   decryptArtifactFileToFile,
   isEncryptedArtifactBuffer,
   isEncryptedArtifactFile,
@@ -465,6 +466,13 @@ export {
   type EncryptArtifactFileOptions,
   type EncryptArtifactFileResult,
 } from "./encrypted-artifact.js";
+export {
+  readEncryptedArtifactStream,
+  decryptEncryptedArtifactStream,
+  type ArtifactStreamReadOptions,
+  type EncryptedArtifactStream,
+  type AuthenticatedArtifactRead,
+} from "./artifact-stream-reader.js";
 
 export {
   STORAGE_KEY_NAMES,
@@ -477,6 +485,7 @@ export {
   readStorageKey,
   readStorageKeySync,
   rotateStorageKey,
+  rewrapStorageKeyValue,
   storageEncryptionRequired,
   storageKeyHex,
   storageKeyNamesForHost,
@@ -502,6 +511,7 @@ export {
   readMarkerKeyringState,
   renderSecureMarker,
   secureMarkerPath,
+  secureMarkerStateKeyName,
   setMarkerKeyringState,
   verifySecureMarker,
   writeSecureMarker,
@@ -510,9 +520,11 @@ export {
 export type { SecureMarkerKind, SecureMarkerOptions, SecureMarkerStatus } from "./secure-marker.js";
 export {
   createRecoveryEnvelope,
+  createRecoveryEnvelopeAsync,
   generateRecoveryCode,
   normalizeRecoveryCode,
   openRecoveryEnvelope,
+  openRecoveryEnvelopeAsync,
   parseRecoveryEnvelope,
   recoveryEnvelopePath,
   RecoveryCodeInvalidError,
@@ -677,7 +689,10 @@ export {
   SecretStoreUnavailableError,
   PassphraseMismatchError,
   createSecretStore,
+  confirmMacosKeychainEntriesAbsent,
   parseSecretStoreBackend,
+  defaultSecretCommandRunner,
+  resolveSecretStoreService,
   inspectInstallRootKey,
   ensureInstallRootKey,
   readInstallRootKey,
@@ -733,6 +748,7 @@ export {
 } from "./host-network.js";
 export {
   discoverNetworkIdentities,
+  tailscaleIdentitiesFromStatus,
   interfaceIdentities,
   realLanIpv4s,
   safeNetworkInterfaces,
@@ -890,6 +906,13 @@ export {
   countryNameToISO2,
 } from "./people-utils.js";
 export type { MailAddress } from "./people-utils.js";
+export {
+  canonicalFilterIdentifier,
+  readTypedFilterIdentifier,
+  filterIdentifierDomain,
+  storedSpellings,
+  FILTER_IDENTIFIER_ERRORS,
+} from "./filter-identifiers.js";
 
 export {
   resolveAttachmentConfig,
@@ -1053,9 +1076,11 @@ export {
   parseResponsePayload,
   parseEventPayload,
   deviceUpdateResultEvent,
+  deviceSelfUpdateStatusSchema,
 } from "./ws-messages.js";
 
 export type {
+  DeviceSelfUpdateStatus,
   WsCommandRegistry,
   WsCommandType,
   WsEventRegistry,
@@ -1210,6 +1235,10 @@ export {
   CATALOG,
   catalogForRole,
   defaultForRole,
+  AUTO_LOCAL_ROLES,
+  LOCAL_MODEL_DISK_RESERVE_BYTES,
+  localModelMemoryBudgetGb,
+  planLocalModel,
   getCatalogEntry,
   getCatalogEntryByFilename,
   loadManifest,
@@ -1228,6 +1257,7 @@ export {
   getPreset,
   getPresetByUrl,
   findPreset,
+  backendConfidential,
   fillDecisionPresetUrl,
   providerPresetView,
   splitPresetViews,
@@ -1251,6 +1281,15 @@ export {
   classifyInferenceIp,
   isLoopbackInferenceUrl,
   fetchWithInferenceUrlPolicy,
+  sealedRequestFetch,
+  ConfidentialInferenceError,
+  confidentialAttestation,
+  verifyConfidentialChannel,
+  sameConfidentialConfig,
+  confidentialSignature,
+  setConfidentialChannelFactoryForTests,
+  summarizeTinfoilVerification,
+  TINFOIL_ROUTER_REPO,
   fetchAllowingSlowResponse,
   BACKGROUND_RATE_LIMIT_PATIENCE,
   rateLimitRetryDelayMs,
@@ -1261,6 +1300,9 @@ export {
 
 export type {
   RateLimitPatience,
+  AutoLocalRole,
+  HostResources,
+  LocalModelPlan,
   ModelRole,
   CatalogEntry,
   GgufCatalogEntry,
@@ -1318,6 +1360,7 @@ export type {
   DecisionPresetUrlParam,
   DecisionProtocol,
   DecisionScoreField,
+  DecisionInputFormat,
   DecisionModelOption,
   ProviderPresetView,
   BackendStatus,
@@ -1347,6 +1390,13 @@ export type {
   RecentModelCandidate,
   InferenceAddressClass,
   InferenceFetchPolicy,
+  ConfidentialInferenceConfig,
+  ConfidentialProvider,
+  ConfidentialAttestation,
+  ConfidentialAttestationReport,
+  ConfidentialChannel,
+  ConfidentialChannelFactory,
+  ConfidentialVerificationStep,
   InferenceUrlPolicy,
   HttpRateLimitRetryOptions,
 } from "./models/index.js";
@@ -1401,6 +1451,9 @@ export {
   CODEX_POOL_WORKSPACE_DIR,
   CODEX_WORKSPACE_DIR,
   codexPaths,
+  codexKeyringAccount,
+  ownedCodexHomes,
+  CODEX_KEYRING_SERVICE,
   CODEX_RUNTIME_STORE_DIR,
 } from "./codex-paths.js";
 
@@ -1409,7 +1462,11 @@ export {
 // are deliberately not on the root barrel.
 
 // ── Structured sync remediation ─────────────────────────────────────────
-export { fullDiskAccessRemediation, syncRemediationSchema } from "./sync-remediation.js";
+export {
+  fullDiskAccessRemediation,
+  syncRemediationSchema,
+  permissionActionSchema,
+} from "./sync-remediation.js";
 export {
   boundSyncIssues,
   syncIssueIdentity,
@@ -1437,6 +1494,7 @@ export { homebrewCliPaths, mkcertCliCandidates } from "./host-cli.js";
 export {
   COLLECTOR_HOSTNAME_ENV,
   collectorHostname,
+  computerDisplayName,
   deviceNameHost,
   hostNameStem,
 } from "./collector-hostname.js";
@@ -1457,6 +1515,18 @@ export { SPEECH_TO_SPEECH_MODEL, speechToSpeechAssignment } from "./models/speec
 export { CLI_COMMAND_ENV, operatorCommand } from "./operator-command.js";
 export { nodeCommandInvocation, type NodeCommandInvocation } from "./node-command.js";
 export { resolveNpmInvocation, type ResolveNpmInvocationOptions } from "./node-command.js";
+export {
+  managedDesktopDataOperationInvocation,
+  managedDesktopDataConsumerInvocation,
+  managedDesktopCatalogDiscoveryInvocation,
+  managedDesktopSnapshotGcInvocation,
+  assertManagedDesktopSnapshotGcAuthority,
+  assertManagedDesktopDataAuthority,
+  managedRuntimeSubprocessStdio,
+  type ManagedDesktopDataScope,
+  type ManagedDesktopDataContext,
+  type ManagedDesktopDataPurpose,
+} from "./node-command.js";
 export { killWindowsProcessTree, terminateChildProcess } from "./child-termination.js";
 export { installParentShutdownHandler, requestChildShutdown } from "./parent-shutdown.js";
 export { spawnOwnedChildProcess, type OwnedChildProcess } from "./owned-child-process.js";
@@ -1486,12 +1556,15 @@ export {
   execWindowsJob,
 } from "./windows-job-exec.js";
 export { ownedProcessCleanupReceipt } from "./owned-process-cleanup.js";
+export { runOpenSslWithPrivateInput } from "./openssl-private-input.js";
 export {
   OwnedProcessShutdownFence,
   type OwnedProcessCleanup,
 } from "./owned-process-shutdown-fence.js";
 
 export {
+  windowsPrivateInputIdentitySync,
+  readWindowsPrivateInputStream,
   inspectWindowsPrivatePathSync,
   prepareWindowsPrivateStorageDirectorySync,
   inspectWindowsPrivatePaths,
@@ -1521,3 +1594,49 @@ export {
   type TailscaleJoinPolicy,
   type TailscaleJoinRequest,
 } from "./tailscale-embed-wire.js";
+
+export { restoreInstallRootKeyIfAbsent } from "./root-key-recovery.js";
+
+export * from "./source-permissions.js";
+
+export {
+  managedDesktopBackgroundRequired,
+  managedDesktopBackgroundStartInvocation,
+  assertManagedDesktopBackgroundOwner,
+  verifyManagedDesktopBackgroundOwner,
+  verifyManagedDesktopBackgroundRetirement,
+  type ManagedDesktopBackgroundOwner,
+  type ManagedDesktopBackgroundActivation,
+} from "./managed-background.js";
+
+export {
+  managedDesktopBackgroundBindingInvocation,
+  managedDesktopBackgroundRebindInvocation,
+  parseManagedDesktopBackgroundBinding,
+  type ManagedDesktopBackgroundBinding,
+  type ManagedDesktopBackgroundScope,
+} from "./managed-background-rebind.js";
+
+export { managedDesktopKeyRecoveryInvocation } from "./node-command.js";
+export type { ManagedDesktopKeyRecoveryContext } from "./node-command.js";
+
+export {
+  ManagedDesktopNearbyCleanupError,
+  managedDesktopNearbyInvocation,
+  managedDesktopNearbySnapshotSchema,
+  type ManagedDesktopNearbySnapshot,
+} from "./managed-background-nearby.js";
+export { sourceParamsFingerprint } from "./source-params-fingerprint.js";
+export {
+  MANAGED_INSTALLATION_FILE,
+  MANAGED_SETTING_CODE,
+  ManagedInstallationReader,
+  managedInstallationSchema,
+  managedRefusal,
+  readManagedInstallation,
+  runsInManagedRuntime,
+  type ManagedChange,
+  type ManagedInstallation,
+  type ManagedInstallationRead,
+  type ManagedRefusal,
+} from "./managed-installation.js";

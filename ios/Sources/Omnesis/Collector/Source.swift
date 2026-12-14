@@ -89,6 +89,8 @@ public struct PairingCapabilities: Codable, Equatable, Sendable {
     /// one that joined (`tailscale-joined`). Sent by every build; optional so a capability
     /// set from an older app still decodes.
     public var tailscaleJoinNotifications: Bool?
+    /// This app routes watch approvals through the shared private notification claim flow.
+    public var watchApprovalNotifications: Bool?
 
     /// Wire shape of ``tls``: `{"mode": "system" | "pinned-leaf" | "legacy"}`.
     public struct TLS: Codable, Equatable, Sendable {
@@ -127,7 +129,8 @@ public struct PairingCapabilities: Codable, Equatable, Sendable {
             syncLease: contracts.contains { $0.multiDeviceMode == .replicated },
             tls: tlsMode.map { TLS(mode: $0.rawValue) },
             pairingNotifications: true,
-            tailscaleJoinNotifications: true
+            tailscaleJoinNotifications: true,
+            watchApprovalNotifications: true
         )
     }
 
@@ -142,6 +145,7 @@ public struct PairingCapabilities: Codable, Equatable, Sendable {
         ]
         if let pairingNotifications { result["pairingNotifications"] = .bool(pairingNotifications) }
         if let tailscaleJoinNotifications { result["tailscaleJoinNotifications"] = .bool(tailscaleJoinNotifications) }
+        if let watchApprovalNotifications { result["watchApprovalNotifications"] = .bool(watchApprovalNotifications) }
         if let hostname { result["hostname"] = .string(hostname) }
         if let version { result["version"] = .string(version) }
         if let suggestedName { result["suggestedName"] = .string(suggestedName) }
@@ -263,6 +267,11 @@ public protocol OmnesisSource: Sendable {
     /// as soon as they have no more data for the current cycle.
     func sync(cursor: SyncCursor?) async throws -> SyncResult
 
+    /// Fetch one page, reporting how far the pass has gone through the list
+    /// it is working on (see `SourceProgress`). The collector calls this one;
+    /// a source that reports nothing need not implement it.
+    func sync(cursor: SyncCursor?, progress: SourceProgressReporter) async throws -> SyncResult
+
     /// Called only after a page's upload payload is durably buffered, before
     /// its cursor advances. Source-local delivery marks must not advance in
     /// `sync` itself: a buffer failure must leave that page replayable.
@@ -274,13 +283,28 @@ public protocol OmnesisSource: Sendable {
     /// pass — and so every short background wake — starts with what matters
     /// most rather than wherever an interrupted pass left off.
     func beginPass(cursor: SyncCursor?) -> SyncCursor?
+
+    /// What a pass that completed with `cursor` can say about the history
+    /// the gateway holds for this source, published beside the completed
+    /// status. A source whose first read of its history spans many passes
+    /// says how far it has got, so a source the gateway already calls up to
+    /// date is not read as holding everything. `nil` is the healthy answer.
+    func coverage(afterPass cursor: SyncCursor?) async -> CollectorCore.CoverageClaim?
 }
 
 extension OmnesisSource {
+    public func sync(cursor: SyncCursor?, progress _: SourceProgressReporter) async throws -> SyncResult {
+        try await sync(cursor: cursor)
+    }
+
     public func didBuffer(_: SyncResult) async throws {}
 
     public func beginPass(cursor: SyncCursor?) -> SyncCursor? {
         cursor
+    }
+
+    public func coverage(afterPass _: SyncCursor?) async -> CollectorCore.CoverageClaim? {
+        nil
     }
 
     public var multiDeviceMode: SourceMultiDeviceMode {
@@ -291,8 +315,9 @@ extension OmnesisSource {
 /// A single unit of work queued on the offline buffer and uploaded to
 /// the gateway in one POST. Produced from a `SyncResult`.
 public struct Batch: Codable, Equatable, Sendable {
-    /// Monotonic-by-creation id used for filenames and FIFO order.
-    /// Format: `YYYYMMDDHHMMSSmmm-<8-hex>`.
+    /// The batch's identity, carrying the time it was made (see `makeId`).
+    /// Format: `YYYYMMDDHHMMSSmmm-<8-hex>`. The offline buffer's order comes
+    /// from the sequence in its file names, not from this.
     public let id: String
 
     public let sourceId: String
@@ -350,8 +375,8 @@ public struct Batch: Codable, Equatable, Sendable {
         createdAt = try c.decode(Date.self, forKey: .createdAt)
     }
 
-    /// Derive an id like `20260418T145023123-a1b2c3d4` that sorts
-    /// lexicographically in the order batches were produced. With a
+    /// Derive an id like `20260418T145023123-a1b2c3d4` that starts with the
+    /// time the batch was made, which is how old it reads. With a
     /// `sourceId`, the id ends in that source's key
     /// (`20260418T145023123-a1b2c3d4-s0f1e2d3c`) so the offline buffer can
     /// account each source's share from file names alone.

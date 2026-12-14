@@ -19,7 +19,11 @@ import {
   resolveOAuthOverviewUrls,
   resolveOAuthResourceUrls,
 } from "../../access/oauth-urls.js";
-import { normalizeHostAudience } from "../../access/host-identity.js";
+import {
+  normalizeHostAudience,
+  probeHostKeys,
+  type HostKeysProbe,
+} from "../../access/host-identity.js";
 import { ClientMetadataDocumentResolver } from "../../access/client-metadata-document.js";
 import { normalizeInteractiveOAuthScope } from "../../access/oauth-scopes.js";
 import { MCP_ACCESS_SCOPE, type AuthorizationRequestPortal } from "../../access/types.js";
@@ -42,6 +46,7 @@ import {
   accessHostAgentDefaultQuery,
   accessHostAgentRevokeQuery,
   accessHostIdentityBody,
+  accessHostIdentityCheckBody,
   accessLevelCreateBody,
   accessLevelUpdateBody,
   accessLookupBody,
@@ -53,6 +58,7 @@ import {
 import { scope } from "../scope.js";
 import { validateJson } from "../validate.js";
 import { requireStepUp } from "../step-up.js";
+import { resolveRequestLocale } from "../../i18n/index.js";
 import { clientIp } from "./admin/internals.js";
 import {
   applyConsentHeaders,
@@ -127,6 +133,8 @@ export function mountOAuthAuthorizationRoutes(
     >;
     /** Where the plain-HTTP address for agents on this computer stands. */
     localMcp?: () => LocalMcpState;
+    /** Replaces the fetch of an agent host's published keys (tests). */
+    probeHostKeys?: (issuer: string) => Promise<HostKeysProbe>;
     /**
      * The origins whose publicly trusted certificate is still being issued,
      * so the portal can say to wait rather than to set up another one.
@@ -319,7 +327,13 @@ export function mountOAuthAuthorizationRoutes(
       // being gone is the ordinary end of a ten-minute window, and the page
       // owes them that sentence rather than the API's error envelope.
       applyConsentHeaders(c, nonce);
-      return c.html(renderConsentGonePage({ nonce }), 404);
+      return c.html(
+        renderConsentGonePage({
+          nonce,
+          locale: resolveRequestLocale(c.req.header("accept-language")),
+        }),
+        404,
+      );
     }
     const auth = c.get("auth");
     const canApprove =
@@ -345,6 +359,7 @@ export function mountOAuthAuthorizationRoutes(
         handle,
         request,
         nonce,
+        locale: resolveRequestLocale(c.req.header("accept-language")),
       }),
     );
   });
@@ -373,8 +388,14 @@ export function mountOAuthAuthorizationRoutes(
         applyConsentHeaders(c, nonce);
         return c.html(
           result.error === "already-decided"
-            ? renderConsentFinishedPage({ nonce })
-            : renderConsentGonePage({ nonce }),
+            ? renderConsentFinishedPage({
+                nonce,
+                locale: resolveRequestLocale(c.req.header("accept-language")),
+              })
+            : renderConsentGonePage({
+                nonce,
+                locale: resolveRequestLocale(c.req.header("accept-language")),
+              }),
           status,
         );
       }
@@ -459,7 +480,7 @@ export function mountOAuthAuthorizationRoutes(
         : new Set<string>(),
     ]);
     return {
-      ...access.overview(),
+      ...(await access.overviewForRequest()),
       oauth: urls
         ? {
             resource: urls.resource,
@@ -655,6 +676,7 @@ export function mountOAuthAuthorizationRoutes(
       const result = await access.decideAuthorizationRequest({
         approvalId: approvalId.data,
         decision: body.decision,
+        legacySourceReview: c.req.query("sourceFilterReview") !== "1",
         actorTokenId: c.get("auth").tokenId!,
         ...(body.decision === "approve" ? { selection: body.selection } : {}),
       });
@@ -701,14 +723,14 @@ export function mountOAuthAuthorizationRoutes(
   app.post(
     "/admin/access/levels",
     noStore,
-    scope.portalAdmin(),
+    scope.accessEditorAdmin((deviceId) => access.isNativeAccessEditorDevice(deviceId)),
     validateJson(accessLevelCreateBody),
     async (c) => {
       const result = await access.createLevel({
         ...c.req.valid("json"),
         actorTokenId: c.get("auth").tokenId!,
       });
-      if (!result.ok) return c.json({ error: result.error }, 409);
+      if (!result.ok) return c.json(accessRefusal(result), 409);
       log.info(`Access level ${result.value.id} created`);
       return c.json({ level: result.value }, 201);
     },
@@ -716,7 +738,7 @@ export function mountOAuthAuthorizationRoutes(
   app.patch(
     "/admin/access/levels/:id",
     noStore,
-    scope.portalAdmin(),
+    scope.accessEditorAdmin((deviceId) => access.isNativeAccessEditorDevice(deviceId)),
     validateJson(accessLevelUpdateBody),
     async (c) => {
       const levelId = oauthApprovalId.safeParse(c.req.param("id"));
@@ -727,7 +749,7 @@ export function mountOAuthAuthorizationRoutes(
         actorTokenId: c.get("auth").tokenId!,
       });
       if (!result.ok) {
-        return c.json({ error: result.error }, result.error === "not-found" ? 404 : 409);
+        return c.json(accessRefusal(result), result.error === "not-found" ? 404 : 409);
       }
       log.info(
         `Access level ${levelId.data} updated to revision ${result.value.revision} for ${result.value.connectionCount} connections`,
@@ -735,19 +757,24 @@ export function mountOAuthAuthorizationRoutes(
       return c.json({ level: result.value });
     },
   );
-  app.delete("/admin/access/levels/:id", noStore, scope.portalAdmin(), async (c) => {
-    const levelId = oauthApprovalId.safeParse(c.req.param("id"));
-    if (!levelId.success) return c.json({ error: "not-found" }, 404);
-    const result = await access.deleteLevel({
-      levelId: levelId.data,
-      actorTokenId: c.get("auth").tokenId!,
-    });
-    if (!result.ok) {
-      return c.json({ error: result.error }, result.error === "not-found" ? 404 : 409);
-    }
-    log.info(`Access level ${levelId.data} deleted`);
-    return c.json({ removed: true });
-  });
+  app.delete(
+    "/admin/access/levels/:id",
+    noStore,
+    scope.accessEditorAdmin((deviceId) => access.isNativeAccessEditorDevice(deviceId)),
+    async (c) => {
+      const levelId = oauthApprovalId.safeParse(c.req.param("id"));
+      if (!levelId.success) return c.json({ error: "not-found" }, 404);
+      const result = await access.deleteLevel({
+        levelId: levelId.data,
+        actorTokenId: c.get("auth").tokenId!,
+      });
+      if (!result.ok) {
+        return c.json({ error: result.error }, result.error === "not-found" ? 404 : 409);
+      }
+      log.info(`Access level ${levelId.data} deleted`);
+      return c.json({ removed: true });
+    },
+  );
   app.put(
     "/admin/access/connections/:id/level",
     noStore,
@@ -772,8 +799,45 @@ export function mountOAuthAuthorizationRoutes(
   // per tool call, who is calling. Binding the connection to the host and
   // giving each host agent its level are access decisions, so they are made
   // from a portal session like the rest; reading them back is ordinary admin.
+  //
+  // Whatever lets a host's agents read more takes the passkey step-up, like
+  // moving a device to another access level: unbinding, which gives every
+  // caller the connection's own level again, giving an agent or a person's
+  // other agents a level, and revoking an agent onto the default. Binding
+  // (a new host revokes every agent level given under the old one), denying
+  // an agent, clearing a default and revoking an agent onto nothing only
+  // narrow, and never ask.
+  /** The MCP URLs of this gateway an assertion may name as its audience. */
+  const hostAudiences = (requestUrl: string) =>
+    resolveOAuthOverviewUrls(
+      requestUrl,
+      options.publicAddress?.baseUrl(),
+      options.publicAddress?.mcpResourceUrls(),
+      options.loopbackBaseUrl,
+      options.additionalOAuthIssuerUrls,
+    )?.supportedResources.map(normalizeHostAudience) ?? [];
+  const stepUp = requireStepUp();
+  const deniesAgent = (body: unknown) => (body as { levelId?: unknown } | null)?.levelId === null;
   app.get("/admin/access/host-identity", noStore, scope.admin(), (c) =>
-    c.json(access.hostIdentity()),
+    c.json({
+      ...access.hostIdentity(),
+      audiences: [
+        ...new Set(hostAudiences(c.req.url).filter((value): value is string => value !== null)),
+      ],
+    }),
+  );
+  // Fetch the keys an issuer publishes, so the owner sees a binding's host
+  // answer before any call depends on it. Read-only, but it makes the gateway
+  // fetch an address the owner typed, so it is a portal action too.
+  app.post(
+    "/admin/access/host-identity/check",
+    noStore,
+    scope.portalAdmin(),
+    validateJson(accessHostIdentityCheckBody),
+    async (c) => {
+      const probe = options.probeHostKeys ?? probeHostKeys;
+      return c.json(await probe(c.req.valid("json").issuer));
+    },
   );
   app.put(
     "/admin/access/connections/:id/host-identity",
@@ -786,13 +850,7 @@ export function mountOAuthAuthorizationRoutes(
       const body = c.req.valid("json");
       // The host's assertions must name this gateway, or every call through
       // the binding would be refused; a mistyped audience is caught here.
-      const served = resolveOAuthOverviewUrls(
-        c.req.url,
-        options.publicAddress?.baseUrl(),
-        options.publicAddress?.mcpResourceUrls(),
-        options.loopbackBaseUrl,
-        options.additionalOAuthIssuerUrls,
-      )?.supportedResources.map(normalizeHostAudience);
+      const served = hostAudiences(c.req.url);
       const audience = normalizeHostAudience(body.audience);
       if (!audience || !served?.includes(audience)) {
         return c.json(
@@ -820,6 +878,7 @@ export function mountOAuthAuthorizationRoutes(
     "/admin/access/connections/:id/host-identity",
     noStore,
     scope.portalAdmin(),
+    stepUp,
     async (c) => {
       const connectionId = oauthApprovalId.safeParse(c.req.param("id"));
       if (!connectionId.success) return c.json({ error: "not-found" }, 404);
@@ -836,6 +895,7 @@ export function mountOAuthAuthorizationRoutes(
     "/admin/access/connections/:id/host-agents",
     noStore,
     scope.portalAdmin(),
+    requireStepUp(deniesAgent),
     validateJson(accessHostAgentBody),
     async (c) => {
       const connectionId = oauthApprovalId.safeParse(c.req.param("id"));
@@ -862,6 +922,7 @@ export function mountOAuthAuthorizationRoutes(
     "/admin/access/connections/:id/host-agents",
     noStore,
     scope.portalAdmin(),
+    requireStepUp(deniesAgent),
     validateJson(accessHostAgentBody),
     async (c) => {
       const connectionId = oauthApprovalId.safeParse(c.req.param("id"));
@@ -889,6 +950,7 @@ export function mountOAuthAuthorizationRoutes(
     "/admin/access/connections/:id/host-agent-default",
     noStore,
     scope.portalAdmin(),
+    stepUp,
     validateJson(accessHostAgentDefaultBody),
     async (c) => {
       const connectionId = oauthApprovalId.safeParse(c.req.param("id"));
@@ -937,34 +999,40 @@ export function mountOAuthAuthorizationRoutes(
   );
   // Revoking an agent's grant while its person has a default would hand the
   // agent that default, so it is refused unless `?fallback=default` says so.
-  app.delete("/admin/access/host-agents/:id", noStore, scope.portalAdmin(), async (c) => {
-    const grantId = oauthApprovalId.safeParse(c.req.param("id"));
-    const query = accessHostAgentRevokeQuery.safeParse(c.req.query());
-    if (!grantId.success) return c.json({ error: "not-found" }, 404);
-    if (!query.success) return c.json({ error: "invalid-selection" }, 400);
-    const result = await access.revokeHostAgent({
-      grantId: grantId.data,
-      actorTokenId: c.get("auth").tokenId!,
-      ...(query.data.fallback ? { fallback: query.data.fallback } : {}),
-    });
-    if (!result.ok) {
-      if (result.error === "default-would-apply") {
-        return c.json(
-          {
-            error: "default-would-apply",
-            message:
-              "This agent would get its person's default. Revoke with ?fallback=default for that, or deny the agent.",
-          },
-          409,
-        );
+  app.delete(
+    "/admin/access/host-agents/:id",
+    noStore,
+    scope.portalAdmin(),
+    (c, next) => (c.req.query("fallback") === "default" ? stepUp(c, next) : next()),
+    async (c) => {
+      const grantId = oauthApprovalId.safeParse(c.req.param("id"));
+      const query = accessHostAgentRevokeQuery.safeParse(c.req.query());
+      if (!grantId.success) return c.json({ error: "not-found" }, 404);
+      if (!query.success) return c.json({ error: "invalid-selection" }, 400);
+      const result = await access.revokeHostAgent({
+        grantId: grantId.data,
+        actorTokenId: c.get("auth").tokenId!,
+        ...(query.data.fallback ? { fallback: query.data.fallback } : {}),
+      });
+      if (!result.ok) {
+        if (result.error === "default-would-apply") {
+          return c.json(
+            {
+              error: "default-would-apply",
+              message:
+                "This agent would get its person's default. Revoke with ?fallback=default for that, or deny the agent.",
+            },
+            409,
+          );
+        }
+        return c.json({ error: result.error }, 404);
       }
-      return c.json({ error: result.error }, 404);
-    }
-    log.info(
-      `Host agent grant ${grantId.data} revoked${result.value.onDefault ? ", its agent now on the default" : ""}`,
-    );
-    return c.json({ revoked: true, onDefault: result.value.onDefault });
-  });
+      log.info(
+        `Host agent grant ${grantId.data} revoked${result.value.onDefault ? ", its agent now on the default" : ""}`,
+      );
+      return c.json({ revoked: true, onDefault: result.value.onDefault });
+    },
+  );
   // A device's access level decides what its `/answer` requests may read and
   // whether they are reviewed, so it is authored like every other access
   // decision: from a portal session, never with a bearer token.
@@ -1085,6 +1153,17 @@ export function mountOAuthAuthorizationRoutes(
       });
     },
   );
+}
+
+/** A refused access change: its code, and the owner's sentence when it carries one. */
+function accessRefusal(result: { error: string; message?: string }): {
+  error: string;
+  message?: string;
+} {
+  return {
+    error: result.error,
+    ...(result.message === undefined ? {} : { message: result.message }),
+  };
 }
 
 /** An API caller names JSON; a browser navigating from the consent page does not. */

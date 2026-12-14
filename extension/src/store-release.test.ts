@@ -49,10 +49,14 @@ describe("Chrome Web Store release contract", () => {
     expect(contract.sourceRepository).toBe("https://github.com/omnesis-dev/Omnesis");
   });
 
-  it("declares exactly the gateway routes browser capture, notes and Find use", () => {
+  it("declares exactly the gateway routes account sign-in, browser capture, notes and Find use", () => {
     expect(contract.gatewayRoutes).toEqual([
       { method: "GET", path: "/health", authenticated: false },
       { method: "POST", path: "/devices/pair", authenticated: false },
+      { method: "GET", path: "/devices/account/config", authenticated: false },
+      { method: "POST", path: "/devices/account/challenge", authenticated: false },
+      { method: "POST", path: "/devices/account/request", authenticated: false },
+      { method: "POST", path: "/devices/account/poll", authenticated: false },
       { method: "GET", path: "/web-capture-policy", authenticated: true },
       { method: "POST", path: "/web-capture-policy/excluded-domains", authenticated: true },
       {
@@ -96,6 +100,7 @@ describe("Chrome Web Store release contract", () => {
     expect(manifest).not.toHaveProperty("optional_permissions");
     expect(manifest.permissions).toEqual([
       "storage",
+      "identity",
       "unlimitedStorage",
       "alarms",
       "scripting",
@@ -159,6 +164,8 @@ describe("Chrome Web Store release contract", () => {
         "LICENSE",
         "SOURCE.txt",
         "THIRD_PARTY_NOTICES.txt",
+        "_locales/en/messages.json",
+        "_locales/it/messages.json",
         "background.js",
         "content.js",
         "find.html",

@@ -29,7 +29,13 @@ public struct SafariBridge: Sendable {
     /// The bridge the extension runs: the shared Keychain group and the
     /// pairing's own trust rule.
     public static var live: SafariBridge {
-        SafariBridge(store: SafariCaptureCredentials.sharedKeychain(), transport: liveTransport)
+        live(store: SafariCaptureCredentials.sharedKeychain())
+    }
+
+    /// The bridge over the pairing's own trust rule, reading the credential from `store`: the Mac's
+    /// background service keeps it in a store of its own rather than a group shared with Safari.
+    public static func live(store: PairingStore?) -> SafariBridge {
+        SafariBridge(store: store, transport: liveTransport)
     }
 
     public func respond(to message: Any?) async -> [String: Any] {
@@ -150,35 +156,42 @@ public struct SafariBridge: Sendable {
 
     private static let liveTransport: Transport = { request, credential in
         let session: URLSession
-        let mode = PairingTlsMode(rawValue: credential.tlsMode)
-        switch mode {
+        let pinned: PinnedSession?
+        switch PairingTlsMode(rawValue: credential.tlsMode) {
         case .system:
+            pinned = nil
             session = URLSession(configuration: .ephemeral)
-        case .pinnedKeyStrict:
-            guard let spkiFingerprint = credential.spkiFingerprint else {
-                throw URLError(.secureConnectionFailed)
-            }
-            session = PinnedSession(
-                spkiFingerprint: spkiFingerprint,
-                host: request.url?.host,
-                directRoute: credential.directRoute
-            ).session
         case .pinnedLeaf, .pinnedLeafStrict:
             guard let fingerprint = credential.fingerprint else {
                 throw URLError(.secureConnectionFailed)
             }
-            session = PinnedSession(
+            let strict = credential.tlsMode == PairingTlsMode.pinnedLeafStrict.rawValue
+            let leaf = PinnedSession(
                 fingerprintHex: fingerprint,
-                host: mode == .pinnedLeafStrict ? nil : request.url?.host,
-                requireCertificateValidity: mode == .pinnedLeafStrict,
+                host: strict ? nil : request.url?.host,
+                requireCertificateValidity: strict,
                 directRoute: credential.directRoute
-            ).session
+            )
+            pinned = leaf
+            session = leaf.session
+        case .pinnedKeyStrict:
+            guard let spkiFingerprint = credential.spkiFingerprint else {
+                throw URLError(.secureConnectionFailed)
+            }
+            let key = PinnedSession(
+                spkiFingerprint: spkiFingerprint,
+                host: request.url?.host,
+                directRoute: credential.directRoute
+            )
+            pinned = key
+            session = key.session
         case .legacy, .none:
             throw URLError(.secureConnectionFailed)
         }
-        // Ends the session and any route it opened once the answer is in.
-        let owner = GatewayOwnedSession(session)
-        defer { withExtendedLifetime(owner) {} }
+        defer {
+            pinned?.retireRouting()
+            session.finishTasksAndInvalidate()
+        }
         let (data, response) = try await session.data(for: request, delegate: RedirectRefusal())
         guard let http = response as? HTTPURLResponse else {
             throw URLError(.badServerResponse)

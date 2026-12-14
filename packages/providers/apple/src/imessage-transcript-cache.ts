@@ -41,7 +41,13 @@
  * and mtime and the text limit it was read with; a file that changed, or a
  * different limit, is read again. A read that failed is never kept, so it is
  * tried again on the next render. A resync keeps these: they describe the
- * file's bytes, which a resync does not change.
+ * file's bytes, which a resync does not change. Each entry names the day-chat
+ * whose message carried the file, so a day rendered again drops the entries
+ * of files it no longer holds, and a day that no longer exists drops them all:
+ * the text of a file deleted from Messages does not outlive it here. A sidecar
+ * from before an entry named its day keeps its entries without one: each is
+ * still served to the file it was read from, and the first render of the day
+ * holding that file gives it the day, from when it is dropped like any other.
  */
 
 import { chmodSync, mkdirSync } from "node:fs";
@@ -126,6 +132,9 @@ export class IMessageTranscriptCache {
   private forgetAllUnreadableStmt: Database.Statement;
   private getExtractionStmt: Database.Statement;
   private setExtractionStmt: Database.Statement;
+  private adoptExtractionDayStmt: Database.Statement;
+  private retainExtractionDayStmt: Database.Statement;
+  private forgetExtractionDayStmt: Database.Statement;
 
   constructor(configDir?: string) {
     this.db = this.openDb(configDir);
@@ -164,12 +173,23 @@ export class IMessageTranscriptCache {
       CREATE INDEX IF NOT EXISTS unreadable_clips_day ON unreadable_clips(day_key);
       CREATE TABLE IF NOT EXISTS extracted_texts (
         attachment_guid TEXT PRIMARY KEY,
+        day_key TEXT NOT NULL,
         size INTEGER NOT NULL,
         mtime_ms REAL NOT NULL,
         max_text_length INTEGER NOT NULL,
         result TEXT NOT NULL
       );
     `);
+      // A sidecar from before a file reading named its day-chat has the table
+      // without `day_key`. Its readings are kept with a NULL one, which no
+      // day's key equals, and the index is made only once the column is there.
+      const extractionColumns = this.db.prepare("PRAGMA table_info(extracted_texts)").all() as {
+        name: string;
+      }[];
+      if (!extractionColumns.some((c) => c.name === "day_key")) {
+        this.db.exec("ALTER TABLE extracted_texts ADD COLUMN day_key TEXT");
+      }
+      this.db.exec("CREATE INDEX IF NOT EXISTS extracted_texts_day ON extracted_texts(day_key)");
       // `unreadable_clips` holds every clip the gateway will not take; a
       // sidecar from before it held more than undecodable ones gains the reason.
       const rejectedColumns = this.db.prepare("PRAGMA table_info(unreadable_clips)").all() as {
@@ -251,13 +271,25 @@ export class IMessageTranscriptCache {
          FROM extracted_texts WHERE attachment_guid = ?`,
       );
       this.setExtractionStmt = this.db.prepare(
-        `INSERT INTO extracted_texts (attachment_guid, size, mtime_ms, max_text_length, result)
-         VALUES (?, ?, ?, ?, ?)
+        `INSERT INTO extracted_texts (attachment_guid, day_key, size, mtime_ms, max_text_length, result)
+         VALUES (?, ?, ?, ?, ?, ?)
          ON CONFLICT(attachment_guid) DO UPDATE SET
+           day_key = excluded.day_key,
            size = excluded.size,
            mtime_ms = excluded.mtime_ms,
            max_text_length = excluded.max_text_length,
            result = excluded.result`,
+      );
+      this.adoptExtractionDayStmt = this.db.prepare(
+        `UPDATE extracted_texts SET day_key = ?
+         WHERE day_key IS NULL AND attachment_guid IN (SELECT value FROM json_each(?))`,
+      );
+      this.retainExtractionDayStmt = this.db.prepare(
+        `DELETE FROM extracted_texts
+         WHERE day_key = ? AND attachment_guid NOT IN (SELECT value FROM json_each(?))`,
+      );
+      this.forgetExtractionDayStmt = this.db.prepare(
+        "DELETE FROM extracted_texts WHERE day_key = ?",
       );
     } catch (error) {
       this.close();
@@ -402,11 +434,15 @@ export class IMessageTranscriptCache {
     })();
   }
 
-  /** Drop every pending attempt and rejected clip of a day-chat that no longer exists. */
+  /**
+   * Drop every pending attempt, rejected clip and kept file reading of a
+   * day-chat that no longer exists.
+   */
   forgetDay(dayKey: string): void {
     this.db.transaction(() => {
       this.forgetDayStmt.run(dayKey);
       this.forgetUnreadableDayStmt.run(dayKey);
+      this.forgetExtractionDayStmt.run(dayKey);
     })();
   }
 
@@ -444,11 +480,13 @@ export class IMessageTranscriptCache {
   }
 
   /**
-   * Keep what a read of the attachment's file found. Only a settled answer
-   * belongs here — text, or a read that ran and found none — never a failure.
+   * Keep what a read of the attachment's file found, under the day-chat whose
+   * message carried it. Only a settled answer belongs here — text, or a read
+   * that ran and found none — never a failure.
    */
   setExtraction(
     attachmentGuid: string,
+    dayKey: string,
     size: number,
     mtimeMs: number,
     maxTextLength: number,
@@ -463,11 +501,25 @@ export class IMessageTranscriptCache {
     };
     this.setExtractionStmt.run(
       attachmentGuid,
+      dayKey,
       size,
       mtimeMs,
       maxTextLength,
       JSON.stringify(stored),
     );
+  }
+
+  /**
+   * Keep only the named files' readings for a day, so the reading of a file
+   * whose message left the chat is dropped when its day is rendered again.
+   * A named file's reading that names no day yet is given this one first.
+   */
+  retainExtractionsForDay(dayKey: string, attachmentGuids: readonly string[]): void {
+    const guids = JSON.stringify(attachmentGuids);
+    this.db.transaction(() => {
+      this.adoptExtractionDayStmt.run(dayKey, guids);
+      this.retainExtractionDayStmt.run(dayKey, guids);
+    })();
   }
 
   /** Close the underlying database. */

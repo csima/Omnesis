@@ -20,6 +20,7 @@
  */
 
 import { html } from "htm/preact";
+import { t } from "../lib/i18n.js";
 import { navigate } from "../lib/router.js";
 import {
   phraseForLinkType,
@@ -27,6 +28,7 @@ import {
 } from "../lib/graph-timeline.js";
 import { sourceIcon, sourceAccentColor, isOpenableExternalUrl } from "../lib/format.js";
 import { FileTypeIcon } from "../lib/file-type-icons.js";
+import { formatDate as formatLocaleDate, formatTime as formatLocaleTime } from "../lib/locale-format.js";
 
 // Doc types that warrant a file-type icon (mirrors the rule in
 // graph.js — files surfaced by a source or extracted attachments).
@@ -123,8 +125,8 @@ export function TimelineColumn({ events, annotations, hideRelations, visibleDocI
   if (!events || events.length === 0) {
     return html`
       <aside class="graph-debug-timeline">
-        <div class="graph-debug-timeline-head">Timeline</div>
-        <div class="graph-debug-timeline-empty">No timestamped events.</div>
+        <div class="graph-debug-timeline-head">${t("content.timeline.heading")}</div>
+        <div class="graph-debug-timeline-empty">${t("content.timeline.empty")}</div>
       </aside>
     `;
   }
@@ -142,7 +144,7 @@ export function TimelineColumn({ events, annotations, hideRelations, visibleDocI
   return html`
     <aside class="graph-debug-timeline">
       <div class="graph-debug-timeline-head">
-        Timeline · <span class="graph-debug-timeline-count">${events.length} events</span>
+        ${t("content.timeline.heading")} · <span class="graph-debug-timeline-count">${t("content.timeline.eventsCount", { count: events.length })}</span>
       </div>
       <ol class="graph-debug-timeline-list">
         ${(() => {
@@ -208,8 +210,8 @@ function formatDateHeader(iso) {
   if (!iso) return "—";
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return iso;
-  const weekday = d.toLocaleDateString("en-US", { weekday: "short" });
-  const day = d.toLocaleDateString("en-US", {
+  const weekday = formatLocaleDate(d, { weekday: "short" });
+  const day = formatLocaleDate(d, {
     month: "short",
     day: "numeric",
     year: "numeric",
@@ -318,8 +320,8 @@ function EventBody({ event, isAttachment, annotations, hideRelations, visibleDoc
         title=${doc.title || doc.documentId}
       >
         ${showFileIcon
-          ? truncateFilename(doc.title || "(untitled)", 38)
-          : truncate(doc.title || "(untitled)", 90)}
+          ? truncateFilename(doc.title || t("content.timeline.untitled"), 38)
+          : truncate(doc.title || t("content.timeline.untitled"), 90)}
       </a>
       ${isOpenableExternalUrl(doc.sourceUrl)
         ? html`<a
@@ -327,8 +329,8 @@ function EventBody({ event, isAttachment, annotations, hideRelations, visibleDoc
             href=${doc.sourceUrl}
             target="_blank"
             rel="noopener noreferrer"
-            title="Open in source"
-            aria-label=${`Open ${doc.title || "document"} in source`}
+            title=${t("content.timeline.openInSource")}
+            aria-label=${t("content.timeline.openDocInSource", { title: doc.title || t("content.timeline.documentFallback") })}
           ><svg aria-hidden="true" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
             <path d="M9 2h5v5" />
             <path d="M14 2L7 9" />
@@ -383,7 +385,7 @@ function EventBody({ event, isAttachment, annotations, hideRelations, visibleDoc
                     onClick=${navHref(`/portal/doc/${encodeURIComponent(r.documentId)}`)}
                     title=${r.title || r.documentId}
                   >
-                    ${truncateFilename(r.title || "(untitled)", 38)}
+                    ${truncateFilename(r.title || t("content.timeline.untitled"), 38)}
                   </a>
                 </li>
               `,
@@ -417,7 +419,7 @@ function EventBody({ event, isAttachment, annotations, hideRelations, visibleDoc
  */
 function RecordBody({ record, time }) {
   if (!record) return null;
-  const title = record.title || record.tableDisplayName || "(record)";
+  const title = record.title || record.tableDisplayName || t("content.timeline.recordFallback");
   const titleNode = record.boundDocumentId
     ? html`<a
         class="graph-debug-event-doc"
@@ -610,7 +612,7 @@ function PeopleList({ people }) {
   return html`
     ${shown.map((p) => html`<${PersonRef} key=${p.personId} person=${p} comma=${true} />`)}
     <span class="graph-debug-people-overflow" tabindex="0">
-      +${hidden.length} more
+      ${t("content.timeline.morePeople", { count: hidden.length })}
       <span class="graph-debug-people-overflow-popover" role="tooltip">
         ${hidden.map(
           (p) => html`
@@ -649,7 +651,7 @@ function formatTime(iso) {
   if (!iso) return "";
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return "";
-  return d.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
+  return formatLocaleTime(d, { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
 }
 
 function truncate(str, max) {

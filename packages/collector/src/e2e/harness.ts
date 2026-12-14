@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 Adrien Conrath
 
-import { ownedProcessCleanupReceipt } from "@omnesis/core";
-
 /**
  * E2E test harness: starts a real gateway subprocess + collector in-process
  * with injected mock providers. Tests communicate via direct harness method
@@ -17,8 +15,7 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync } from "nod
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { createServer, type AddressInfo } from "node:net";
-import type { ChildProcess } from "node:child_process";
-import { parseSourceKey, websocketAuthProtocol } from "@omnesis/core";
+import { ownedProcessCleanupReceipt, parseSourceKey, websocketAuthProtocol } from "@omnesis/core";
 import { SourceId } from "@omnesis/types";
 import { GatewayWsClient, HttpGatewayClient } from "@omnesis/gateway-client";
 import { SyncEngine } from "../sync-engine.js";
@@ -32,6 +29,12 @@ import {
   type GatewayEndpoint,
 } from "./gateway-request.js";
 import { killSubprocessGroup, registerSubprocessGroup } from "./subprocess-reaper.js";
+import {
+  gatewayProcessExit,
+  observeCollectorSocket,
+  waitForCollectorSocket,
+  type CollectorSocketObserver,
+} from "./collector-socket-wait.js";
 import { spawnE2ESubprocess, e2eApplicationStatus } from "./e2e-owned-process.js";
 import {
   MockSource,
@@ -39,6 +42,7 @@ import {
   createMockDescriptor,
   type MockSourceOptions,
 } from "./mock-source.js";
+import type { ChildProcess } from "node:child_process";
 import type { SourceDescriptor } from "@omnesis/source-sdk";
 import type { CollectorInternalConfig } from "../internal-config.js";
 
@@ -64,6 +68,10 @@ async function getFreePort(): Promise<number> {
 }
 
 export interface HarnessOptions {
+  /** Owned protected-store fixtures decrypt their bootstrap credential through their declared OS adapter. */
+  readGatewayToken?: (configDir: string) => Promise<string | null>;
+  /** Alternate bootstrap for fixtures that observe the real gateway process. */
+  gatewayEntry?: string;
   /** Explicit environment for an isolated gateway under test. Fixed state paths win. */
   extraGatewayEnv?: NodeJS.ProcessEnv;
   /** Route collector and assertion traffic through a test transport after gateway boot. */
@@ -124,6 +132,16 @@ export class E2EHarness {
     mkdirSync(this.configDir, { recursive: true });
     this.dbPath = join(this.tempDir, "omnesis-e2e.db");
     this.configPath = join(this.configDir, "collector.json");
+  }
+
+  /** Read-only location for verifying that another installation does not adopt this instance. */
+  getGatewayConfigDirectory(): string {
+    return this.configDir;
+  }
+
+  /** Main-store path for isolated stopped-gateway fixtures and read-only inspection. */
+  getDbPath(): string {
+    return this.dbPath;
   }
 
   /**
@@ -219,19 +237,21 @@ export class E2EHarness {
     // WebSocket before publishing descriptor-derived metadata. Readiness is
     // intentionally connected-only, so an HTTP-only pseudo collector must
     // not receive a test-only exemption.
+    const observer = observeCollectorSocket();
     this.collectorWs = new GatewayWsClient(this.gatewayUrl, collector.token, {
       capabilities: {
         hostname: "synthetic-collector.example.com",
         platform: "linux",
         hostableSourceTypes: this.descriptors.map((descriptor) => descriptor.id),
       },
+      ...observer.clientOptions,
     });
     const commandEngine = this.engine;
     this.collectorWs.onCommand((command) =>
       Promise.resolve(handleHarnessCommand(commandEngine, command)),
     );
     this.collectorWs.connect();
-    await this.waitForDeviceOnline(collector.deviceId);
+    await this.waitForCollectorOnline(collector.deviceId, this.collectorWs, observer);
 
     // 3. Start sync loop (with very high interval — tests trigger syncs manually).
     // Skip the boot-time staggered initial sync; tests fire `triggerSync`
@@ -419,11 +439,16 @@ export class E2EHarness {
     return gatewayFetch(this.endpoint(), path, init);
   }
 
+  /** The gateway subprocess's log file: its stdio is discarded, so this is its only record. */
+  get gatewayLogPath(): string {
+    return join(this.tempDir, "gateway.log");
+  }
+
   private endpoint(): GatewayEndpoint {
     return {
       gatewayUrl: this.gatewayUrl,
       apiKey: this.apiKey,
-      gatewayLogPath: join(this.tempDir, "gateway.log"),
+      gatewayLogPath: this.gatewayLogPath,
     };
   }
 
@@ -489,16 +514,35 @@ export class E2EHarness {
     return { deviceId: body.device.id, token: body.token };
   }
 
-  private async waitForDeviceOnline(deviceId: string): Promise<void> {
-    const deadline = Date.now() + 10_000;
-    while (Date.now() < deadline) {
-      const { items } = await this.gatewayJson<{ items: Array<{ id: string; online: boolean }> }>(
-        "/admin/devices",
-      );
-      if (items.some((device) => device.id === deviceId && device.online)) return;
-      await new Promise((resolve) => setTimeout(resolve, 50));
+  /**
+   * Wait for the collector's command socket to complete its handshake; see
+   * `collector-socket-wait.ts`. A socket that never gets there is closed, so
+   * its reconnect loop does not outlive the failed start.
+   */
+  private async waitForCollectorOnline(
+    deviceId: string,
+    ws: GatewayWsClient,
+    observer: CollectorSocketObserver,
+  ): Promise<void> {
+    try {
+      await waitForCollectorSocket({
+        label: deviceId,
+        authenticated: () => ws.isAuthenticated(),
+        online: async () => {
+          const { items } = await this.gatewayJson<{
+            items: Array<{ id: string; online: boolean }>;
+          }>("/admin/devices");
+          return items.some((device) => device.id === deviceId && device.online);
+        },
+        observer,
+        gatewayExit: () => gatewayProcessExit(this.gatewayProcess),
+        budgetMs: gatewayBootBudgetMs(),
+        diagnostics: () => gatewayLogTail(join(this.tempDir, "gateway.log")),
+      });
+    } catch (error) {
+      ws.disconnect();
+      throw error;
     }
-    throw new Error("Synthetic collector WebSocket did not become ready within 10000ms");
   }
 
   private async startGateway(): Promise<void> {
@@ -530,7 +574,9 @@ export class E2EHarness {
     // bootstrap token against the wrong DB (→ 401 storm).
     const startTime = Date.now();
     const timeout = gatewayBootBudgetMs();
-    const gatewayCommand = e2eTsxCommand("packages/gateway/src/index.ts");
+    const gatewayCommand = e2eTsxCommand(
+      this.options.gatewayEntry ?? "packages/gateway/src/index.ts",
+    );
     try {
       this.gatewayProcess = spawnE2ESubprocess(gatewayCommand.command, gatewayCommand.args, {
         env,
@@ -566,9 +612,11 @@ export class E2EHarness {
           await new Promise((r) => setTimeout(r, 100));
           continue;
         }
-        let token: string;
+        let token: string | null;
         try {
-          token = readFileSync(tokenPath, "utf-8").trim();
+          token = this.options.readGatewayToken
+            ? await this.options.readGatewayToken(this.configDir)
+            : readFileSync(tokenPath, "utf-8").trim();
         } catch {
           await new Promise((r) => setTimeout(r, 100));
           continue;

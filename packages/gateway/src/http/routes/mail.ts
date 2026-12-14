@@ -1,8 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 Adrien Conrath
 
+import { isStateEnvelope } from "@omnesis/source-sdk";
 import { trySourceId } from "@omnesis/types";
-import { documentsMetadataCodec } from "../../data/json-columns.js";
+import {
+  documentsMetadataCodec,
+  retainedSyncCursorCodec,
+  syncStateCursorCodec,
+} from "../../data/json-columns.js";
 import { getSyncState } from "../../data/repositories/SyncStateRepository.js";
 import { BadRequestError, NotFoundError } from "../errors.js";
 import { decodePageCursor, encodePageCursor } from "../pagination-cursor.js";
@@ -37,6 +42,11 @@ const MAX_MAX_SCAN = 25000;
 const DEFAULT_MAX_LAG_SEC = 900;
 const BATCH_SIZE = 250;
 const SNIPPET_MAX = 240;
+const LEGACY_DRAFT_PREFIX = "gmail-draft:";
+const LEGACY_DRAFT_END = "gmail-draft;";
+const MAX_DRAFT_ANCHORS = 1000;
+const DOC_COLUMNS =
+  "id, source_id, external_id, title, metadata, source_created_at, source_updated_at, updated_at, source_url";
 
 interface RawDocRow {
   rowid?: number;
@@ -251,11 +261,11 @@ function normalizeMailRow(
   const people = Array.isArray(meta.people) ? (meta.people as Array<Record<string, unknown>>) : [];
   const tags = asStringArray(meta.tags);
 
-  const isDraftByExternal = row.external_id.startsWith("gmail-draft:");
+  const isDraftByExternal = row.external_id.startsWith(LEGACY_DRAFT_PREFIX);
   const isDraft = extra.isDraft === true || isDraftByExternal;
   const draftId =
     asString(extra.draftId) ??
-    (isDraftByExternal ? row.external_id.slice("gmail-draft:".length) : null);
+    (isDraftByExternal ? row.external_id.slice(LEGACY_DRAFT_PREFIX.length) : null);
   const gmailId = isDraft
     ? (asString(extra.draftMessageId) ?? null)
     : row.external_id.includes(":")
@@ -317,7 +327,6 @@ function normalizeMailRow(
   const inReplyTo = asString(extra.inReplyTo);
   const references = asStringArray(extra.references);
   const replyTo = asString(extra.replyTo);
-  const xChiefOperationId = asString(extra.xChiefOperationId);
   const rawHeadersList: Array<{ name: string; value: string }> = [];
   const rawByLower = new Map<string, string>();
   if (Array.isArray(extra.rawHeaders)) {
@@ -343,6 +352,8 @@ function normalizeMailRow(
     }
   }
   const headersComplete = Array.isArray(extra.rawHeaders);
+  const xChiefOperationId =
+    rawByLower.get("x-chief-operation-id") ?? asString(extra.xChiefOperationId);
   const listUnsubscribe =
     asString(extra.listUnsubscribe) ?? rawByLower.get("list-unsubscribe") ?? null;
   const listId = asString(extra.listId) ?? rawByLower.get("list-id") ?? null;
@@ -540,6 +551,102 @@ function queryThreadRows(db: Db, sourceId: string, threadId: string): RawDocRow[
   return fallback;
 }
 
+function draftAnchorsIn(cursor: Record<string, unknown>): Array<[string, string]> | null {
+  const state = isStateEnvelope(cursor) ? cursor.state : cursor;
+  const identities = state.draftExternalIds;
+  if (!identities || typeof identities !== "object" || Array.isArray(identities)) return null;
+  const out: Array<[string, string]> = [];
+  for (const [draftId, anchor] of Object.entries(identities)) {
+    if (typeof anchor === "string" && anchor.length > 0) out.push([draftId, anchor]);
+  }
+  return out;
+}
+
+/**
+ * Draft id to document external id, for the drafts a collector stores under a
+ * Gmail message id. The source's sync state carries that map on every page;
+ * a cursor a resync has just emptied still has it on the retained copy.
+ * Drafts in the `gmail-draft:` namespace are found by their id alone.
+ */
+function readDraftAnchors(db: Db, sourceId: string): Map<string, string> {
+  const anchors = new Map<string, string>();
+  const rows = db
+    .prepare<[string], { device_id: string; cursor: string; reset_cursor: string | null }>(
+      "SELECT device_id, cursor, reset_cursor FROM sync_state WHERE source_id = ?",
+    )
+    .all(sourceId);
+  for (const row of rows) {
+    const rowId = `${sourceId}:${row.device_id}`;
+    const entries =
+      draftAnchorsIn(syncStateCursorCodec.parseWithFallback(row.cursor, { rowId })) ??
+      (row.reset_cursor === null
+        ? null
+        : draftAnchorsIn(retainedSyncCursorCodec.parseWithFallback(row.reset_cursor, { rowId })));
+    for (const [draftId, anchor] of entries ?? []) {
+      if (anchors.size >= MAX_DRAFT_ANCHORS) return anchors;
+      if (anchor.startsWith(LEGACY_DRAFT_PREFIX) || anchors.has(draftId)) continue;
+      anchors.set(draftId, anchor);
+    }
+  }
+  return anchors;
+}
+
+/** The anchored documents that are still the draft their anchor names, in external id order. */
+function queryAnchoredDraftRows(
+  db: Db,
+  sourceId: string,
+  anchors: ReadonlyMap<string, string>,
+): Array<{ row: RawDocRow; draftId: string }> {
+  const externalIds = [...new Set(anchors.values())];
+  const found: Array<{ row: RawDocRow; draftId: string }> = [];
+  for (let i = 0; i < externalIds.length; i += BATCH_SIZE) {
+    const chunk = externalIds.slice(i, i + BATCH_SIZE);
+    const rows = db
+      .prepare<string[], RawDocRow>(
+        `SELECT ${DOC_COLUMNS}
+         FROM documents
+         WHERE source_id = ? AND external_id IN (${chunk.map(() => "?").join(",")})`,
+      )
+      .all(sourceId, ...chunk);
+    for (const row of rows) {
+      const meta = documentsMetadataCodec.parseWithFallback(row.metadata, {
+        rowId: row.id,
+      }) as Record<string, unknown>;
+      const extra =
+        meta.extra && typeof meta.extra === "object" && !Array.isArray(meta.extra)
+          ? (meta.extra as Record<string, unknown>)
+          : {};
+      const draftId = asString(extra.draftId);
+      if (extra.isDraft === true && draftId !== null && anchors.get(draftId) === row.external_id) {
+        found.push({ row, draftId });
+      }
+    }
+  }
+  return found.sort((a, b) => compareExternalId(a.row, b.row));
+}
+
+function compareExternalId(a: RawDocRow, b: RawDocRow): number {
+  return a.external_id < b.external_id ? -1 : a.external_id > b.external_id ? 1 : 0;
+}
+
+function queryLegacyDraftRows(
+  db: Db,
+  sourceId: string,
+  after: string | undefined,
+  limit: number,
+): RawDocRow[] {
+  const continued = after !== undefined && after >= LEGACY_DRAFT_PREFIX;
+  return db
+    .prepare<[string, string, string, number], RawDocRow>(
+      `SELECT ${DOC_COLUMNS}
+       FROM documents
+       WHERE source_id = ? AND external_id ${continued ? ">" : ">="} ? AND external_id < ?
+       ORDER BY external_id ASC
+       LIMIT ?`,
+    )
+    .all(sourceId, continued ? after : LEGACY_DRAFT_PREFIX, LEGACY_DRAFT_END, limit);
+}
+
 export function mountMailRoutes(app: RouteApp, deps: MailRoutesDeps): void {
   const { db } = deps;
 
@@ -580,9 +687,9 @@ export function mountMailRoutes(app: RouteApp, deps: MailRoutesDeps): void {
     const sourceId = requireSourceParam(c.req.query("source"));
     const rawDraftId = c.req.param("draftId");
     if (!rawDraftId) throw new BadRequestError("Missing draft id");
-    const externalId = rawDraftId.startsWith("gmail-draft:")
-      ? rawDraftId
-      : `gmail-draft:${rawDraftId}`;
+    const draftId = rawDraftId.startsWith(LEGACY_DRAFT_PREFIX)
+      ? rawDraftId.slice(LEGACY_DRAFT_PREFIX.length)
+      : rawDraftId;
     const includeBody = parseBoolParam(c.req.query("includeBody"), true);
     const maxLagSec = parseIntParam(
       c.req.query("maxLagSec"),
@@ -592,14 +699,20 @@ export function mountMailRoutes(app: RouteApp, deps: MailRoutesDeps): void {
       "maxLagSec",
     );
 
-    const row = db
-      .prepare<[string, string], RawDocRow>(
-        `SELECT id, source_id, external_id, title, metadata, source_created_at, source_updated_at, updated_at, source_url
-         FROM documents
-         WHERE source_id = ? AND external_id = ?
-         LIMIT 1`,
-      )
-      .get(sourceId, externalId);
+    const anchor = readDraftAnchors(db, sourceId).get(draftId);
+    const anchored = anchor
+      ? queryAnchoredDraftRows(db, sourceId, new Map([[draftId, anchor]]))[0]?.row
+      : undefined;
+    const row =
+      anchored ??
+      db
+        .prepare<[string, string], RawDocRow>(
+          `SELECT ${DOC_COLUMNS}
+           FROM documents
+           WHERE source_id = ? AND external_id = ?
+           LIMIT 1`,
+        )
+        .get(sourceId, `${LEGACY_DRAFT_PREFIX}${draftId}`);
     if (!row) throw new NotFoundError(`Mail draft not found: ${rawDraftId}`);
 
     const contents = fetchContentsById(db, [row.id]);
@@ -758,26 +871,18 @@ export function mountMailRoutes(app: RouteApp, deps: MailRoutesDeps): void {
     }
 
     if (mode === "drafts") {
-      const fetchLimit = limit + 1;
-      const rows = cursor
-        ? db
-            .prepare<[string, string, number], RawDocRow>(
-              `SELECT id, source_id, external_id, title, metadata, source_created_at, source_updated_at, updated_at, source_url
-               FROM documents
-               WHERE source_id = ? AND external_id > ? AND external_id < 'gmail-draft;'
-               ORDER BY external_id ASC
-               LIMIT ?`,
-            )
-            .all(sourceId, cursor.sortAt, fetchLimit)
-        : db
-            .prepare<[string, number], RawDocRow>(
-              `SELECT id, source_id, external_id, title, metadata, source_created_at, source_updated_at, updated_at, source_url
-               FROM documents
-               WHERE source_id = ? AND external_id >= 'gmail-draft:' AND external_id < 'gmail-draft;'
-               ORDER BY external_id ASC
-               LIMIT ?`,
-            )
-            .all(sourceId, fetchLimit);
+      const after = cursor?.sortAt;
+      const anchored = queryAnchoredDraftRows(db, sourceId, readDraftAnchors(db, sourceId));
+      const anchoredDraftIds = new Set(anchored.map((entry) => entry.draftId));
+      const legacy = queryLegacyDraftRows(db, sourceId, after, limit + 1 + anchored.length);
+      const rows = [
+        ...anchored
+          .map((entry) => entry.row)
+          .filter((row) => after === undefined || row.external_id > after),
+        ...legacy.filter(
+          (row) => !anchoredDraftIds.has(row.external_id.slice(LEGACY_DRAFT_PREFIX.length)),
+        ),
+      ].sort(compareExternalId);
 
       const hasMore = rows.length > limit;
       const pageRows = hasMore ? rows.slice(0, limit) : rows;
@@ -801,7 +906,7 @@ export function mountMailRoutes(app: RouteApp, deps: MailRoutesDeps): void {
         paging: {
           limit,
           returned: items.length,
-          scanned: rows.length,
+          scanned: anchored.length + legacy.length,
           hasMore,
           truncated: false,
           complete: !hasMore,

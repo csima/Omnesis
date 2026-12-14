@@ -27,18 +27,24 @@ import { setLabFlag } from "./lab/store.js";
 
 import { computeSnapshotAbsencePlan, getSyncState, getWipeEpoch } from "./db.js";
 import { createFreshTestDatabase } from "./testing/fresh-database.js";
-import { LATEST_SCHEMA_VERSION } from "./data/migrations.js";
+import { KEYED_MIGRATIONS, LATEST_SCHEMA_VERSION, LEGACY_SCHEMA_HEAD } from "./data/migrations.js";
 import { fixedPublicAddress } from "./public-address.js";
 import { createServer as createGatewayServer } from "./server.js";
 import { StatusCache } from "./http/services/StatusCache.js";
 import { STATUS_CACHE_READS } from "./http/services/status-cache-reads.js";
 import { ANALYTICS_REPLICA_READS } from "./http/services/analytics-replica-reads.js";
 import { directReadPort } from "./scheduler/read-port.js";
-import { SchedulerQueueFullError } from "./scheduler/types.js";
+import {
+  SqlQueryBusyError,
+  SqlQueryRunnerClosedError,
+  SqlQueryTimeoutError,
+} from "./sql-query-runner.js";
 import {
   addSourceMember,
   createSource,
   getSource,
+  isSourceRemoved,
+  listPendingSourceRemovals,
   listSourceMembers,
   markSourceRemoved,
 } from "./data/repositories/SourceRepository.js";
@@ -50,6 +56,8 @@ import {
 } from "./data/repositories/DeviceRepository.js";
 import { initializeOrAssertSourceMemberConfigContract } from "./data/repositories/SourceMemberConfigContractRepository.js";
 import { createSession, createToken, lookupToken } from "./data/repositories/TokenRepository.js";
+import { upsertSourceDocumentProfiles } from "./data/repositories/SourceDocumentProfileRepository.js";
+import { startFilterIndexing } from "./access/filter-test-utils.js";
 import { directWriteGate, type WriteGate } from "./write-gate.js";
 import { DEFAULT_SEARCH_PARAMS, DEFAULT_SEARCH_BOOSTS } from "./search/search-config.js";
 import type { IComputeScheduler } from "./http/services/ports.js";
@@ -458,14 +466,59 @@ describe("health endpoint", () => {
     expect(body.version).toMatch(/^\d+\.\d+\.\d+/);
   });
 
+  test("tells only an authenticated caller whether the library is encrypted at rest", async () => {
+    const server = createServer(db, undefined, {
+      storageProtection: { version: 1, atRest: "unprotected" },
+    });
+    const health = (await (await server.request("/health")).json()) as Record<string, unknown>;
+    expect(health).not.toHaveProperty("storageProtection");
+    const whoami = await server.request("/whoami", {
+      headers: { Authorization: `Bearer ${TEST_TOKEN}` },
+    });
+    expect(await whoami.json()).toMatchObject({
+      storageProtection: { version: 1, atRest: "unprotected" },
+    });
+  });
+
+  test("/status carries content-protection progress only where encryption is required", async () => {
+    const running = {
+      state: "running" as const,
+      examined: 2,
+      total: 9,
+      encrypted: 1,
+      problems: [],
+      completedAt: null,
+    };
+    const read = async (
+      state: typeof running | (Omit<typeof running, "state"> & { state: "not-required" }),
+    ) => {
+      const server = createServer(db, undefined, { getContentProtection: () => state });
+      const res = await server.request("/status", {
+        headers: { Authorization: `Bearer ${TEST_TOKEN}` },
+      });
+      return (await res.json()) as Record<string, unknown>;
+    };
+    expect((await read(running)).contentProtection).toEqual(running);
+    expect(await read({ ...running, state: "not-required" })).not.toHaveProperty(
+      "contentProtection",
+    );
+  });
+
   test("exposes the public feature gate and compat subset", async () => {
     const res = await app.request("/health");
     const body = (await res.json()) as {
       experimental: boolean;
-      compat: { schema: number; ws: number; pairing: number; watchPrivacyPolicy: number };
+      compat: {
+        schema: number;
+        schemaHead: string | null;
+        ws: number;
+        pairing: number;
+        watchPrivacyPolicy: number;
+      };
     };
     expect(typeof body.experimental).toBe("boolean");
     expect(body.compat.schema).toBe(LATEST_SCHEMA_VERSION);
+    expect(body.compat.schemaHead).toBe(KEYED_MIGRATIONS.at(-1)!.key);
     expect(body.compat.ws).toBe(PROTOCOL_VERSION);
     expect(body.compat.pairing).toBe(PAIRING_PROTOCOL_VERSION);
     expect(body.compat.watchPrivacyPolicy).toBe(1);
@@ -486,6 +539,11 @@ describe("health endpoint", () => {
         sourceContract: SOURCE_CONTRACT_WIRE_RANGE,
         taskConversations: { min: 1, max: 1 },
         taskNoteCapture: { min: 1, max: 1 },
+        phoneWebCapture: { min: 1, max: 1 },
+        deviceKeyBinding: { min: 1, max: 1 },
+        appStepUp: { min: 1, max: 1 },
+        accessLevelEditing: { min: 1, max: 1 },
+        sourceSettings: { min: 1, max: 1 },
       });
 
       process.env.OMNESIS_SYNTHETIC = "1";
@@ -504,6 +562,18 @@ describe("health endpoint", () => {
         sourceContract: SOURCE_CONTRACT_WIRE_RANGE,
         taskConversations: { min: 1, max: 1 },
         taskNoteCapture: { min: 1, max: 1 },
+        phoneWebCapture: { min: 1, max: 1 },
+        deviceKeyBinding: { min: 1, max: 1 },
+        appStepUp: { min: 1, max: 1 },
+        // The owner's pause, the app step-up header on watch approvals and app
+        // decisions on instruction changes, once Watches is on.
+        watchOwnerPause: { min: 1, max: 1 },
+        watchApprovalStepUp: { min: 1, max: 1 },
+        accessLevelEditing: { min: 1, max: 1 },
+        watchInstructionsDecide: { min: 1, max: 1 },
+        watchCompileTranscript: { min: 1, max: 1 },
+        watchTaskConfirm: { min: 1, max: 1 },
+        sourceSettings: { min: 1, max: 1 },
         browserNotes: { min: 1, max: 1 },
         browserFind: { min: 1, max: 2 },
         browserFindSuggest: { min: 1, max: 1 },
@@ -627,14 +697,25 @@ describe("compat manifest endpoint", () => {
     expect(res.status).toBe(200);
     const body = (await res.json()) as {
       productVersion: string;
-      stores: { mainDb: { policy: string; version: number } };
+      stores: {
+        mainDb: {
+          policy: string;
+          version: number;
+          migrations: { numberedHead: number; head: string | null; count: number };
+        };
+      };
       protocols: { ws: number; pairing: number };
       httpApi: { versionedUrl: string | null };
     };
     expect(body.productVersion).toMatch(/^\d+\.\d+\.\d+/);
     expect(body.stores.mainDb).toEqual({
-      policy: "numbered-migrations",
+      policy: "keyed-migrations",
       version: LATEST_SCHEMA_VERSION,
+      migrations: {
+        numberedHead: LEGACY_SCHEMA_HEAD,
+        head: KEYED_MIGRATIONS.at(-1)!.key,
+        count: KEYED_MIGRATIONS.length,
+      },
     });
     expect(body.protocols.ws).toBe(PROTOCOL_VERSION);
     expect(body.protocols.pairing).toBe(PAIRING_PROTOCOL_VERSION);
@@ -974,7 +1055,11 @@ describe("auth middleware", () => {
     expect(cursorRes.status).toBe(403);
 
     const state = await (await req("/sync-state/google-calendar")).json();
-    expect(state).toEqual({ cursor: null, lastSyncedAt: null, wipeEpoch: 0 });
+    expect(state).toEqual({
+      cursor: null,
+      lastSyncedAt: null,
+      wipeEpoch: 0,
+    });
   });
 
   test("source-scoped write token cannot wipe another source or an entire provider", async () => {
@@ -1193,6 +1278,119 @@ describe("auth middleware", () => {
     }
   });
 
+  test("two accounts of a phone source share its analytics tables once the schema names the account column", async () => {
+    const type = SourceType("apple-health");
+    const synthetic = mintToken([writeScope(type)], "ios");
+    const phone = mintToken([writeScope(type)], "ios");
+    const syntheticSource = createSource(db, {
+      type,
+      accountId: AccountId("ios-synth-example"),
+      deviceId: synthetic.deviceId,
+    });
+    const phoneSource = createSource(db, {
+      type,
+      accountId: AccountId("local"),
+      deviceId: phone.deviceId,
+    });
+    const tableName = "health_shared_rows";
+    // The shape an older app sends: an account column, but none declared.
+    const legacySchema = {
+      tableName,
+      displayName: "Shared health rows",
+      description: "Invented samples written by two accounts of one source type",
+      columns: [
+        { name: "id", type: "VARCHAR", description: "Sample id" },
+        { name: "account_id", type: "VARCHAR", description: "Source account" },
+        { name: "value", type: "DOUBLE", description: "Reading" },
+      ],
+      primaryKey: ["id"],
+    };
+    const currentSchema = { ...legacySchema, sharedDiscriminatorColumn: "account_id" };
+
+    const { AnalyticsDb } = await import("./analytics-db.js");
+    const analyticsPath = join(testDir, `omnesis-shared-health-${randomUUID()}.db`);
+    const analyticsDb = new AnalyticsDb(analyticsPath);
+    await analyticsDb.open();
+    const withAnalytics = createServer(db, undefined, { analyticsDb });
+    const ingest = (writer: { token: string }, body: Record<string, unknown>) =>
+      withAnalytics.request("/analytics/ingest", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${writer.token}` },
+        body: JSON.stringify({ tableName, ...body }),
+      });
+    const rows = async () =>
+      (
+        await analyticsDb.executeQuery(
+          `SELECT id, account_id FROM ${tableName} ORDER BY account_id, id`,
+        )
+      ).rows;
+    try {
+      const first = await ingest(synthetic, {
+        sourceId: syntheticSource.id,
+        schema: legacySchema,
+        records: [
+          { id: "s-1", account_id: "ios-synth-example", value: 70 },
+          { id: "s-2", account_id: "ios-synth-example", value: 71 },
+        ],
+      });
+      expect(first.status).toBe(200);
+
+      // A second account deleting from the table without a declared account
+      // column is refused deliberately, and the refusal is that source's error.
+      const refused = await ingest(phone, {
+        sourceId: phoneSource.id,
+        schema: legacySchema,
+        records: [{ id: "p-1", account_id: "local", value: 60 }],
+        deletedIds: ["s-1"],
+      });
+      expect(refused.status).toBe(409);
+      const envelope = (await refused.json()) as { error: string; code: string };
+      expect(envelope.code).toBe("ANALYTICS_TABLE_NOT_SHAREABLE");
+      expect(envelope.error).toContain("another apple-health account");
+      expect(envelope.error).toContain("remove the other apple-health account");
+      expect(getSyncState(db, phoneSource.id, "")?.last_error).toBe(envelope.error);
+      expect(getSyncState(db, syntheticSource.id, "")?.last_error ?? null).toBeNull();
+      expect(await rows()).toEqual([
+        ["s-1", "ios-synth-example"],
+        ["s-2", "ios-synth-example"],
+      ]);
+
+      // The current app declares the column: both accounts' rows land, and
+      // a tombstone naming another account's row deletes nothing.
+      const shared = await ingest(phone, {
+        sourceId: phoneSource.id,
+        schema: currentSchema,
+        records: [{ id: "p-1", account_id: "local", value: 60 }],
+        deletedIds: ["s-1"],
+      });
+      expect(shared.status).toBe(200);
+      expect(await shared.json()).toMatchObject({ ingested: 1, deleted: 0 });
+      expect(await rows()).toEqual([
+        ["s-1", "ios-synth-example"],
+        ["s-2", "ios-synth-example"],
+        ["p-1", "local"],
+      ]);
+
+      // An older app that sends the schema without the column is scoped by
+      // the declaration the table already keeps.
+      const legacyDelete = await ingest(synthetic, {
+        sourceId: syntheticSource.id,
+        schema: legacySchema,
+        records: [],
+        deletedIds: ["s-2", "p-1"],
+      });
+      expect(legacyDelete.status).toBe(200);
+      expect(await legacyDelete.json()).toMatchObject({ deleted: 1 });
+      expect(await rows()).toEqual([
+        ["s-1", "ios-synth-example"],
+        ["p-1", "local"],
+      ]);
+    } finally {
+      await analyticsDb.close();
+      cleanupDb(analyticsPath);
+    }
+  });
+
   test("source registry and process-wide source metadata pushes reject narrow write tokens", async () => {
     const { token } = mintToken([writeScope(SourceType("gmail"))], "collector");
     const headers = { "Content-Type": "application/json", Authorization: `Bearer ${token}` };
@@ -1290,6 +1488,33 @@ describe("GET /admin/sources — pushBased derivation", () => {
       items: Array<{ type: string; pushBased?: boolean }>;
     };
     expect(body.items.find((s) => s.type === "browser")?.pushBased).toBe(true);
+  });
+
+  test("a gateway-hosted source first pushed by a desktop app's own device is push-based", async () => {
+    const desktop = createDevice(db, { name: "fictional-desktop", kind: "cli" });
+    const token = createToken(db, desktop.id, [writeScope(SourceType("web"))]);
+    const doc = {
+      ...makeDocPayload("web-page-desktop-1"),
+      providerId: "web",
+      sourceId: "web",
+      title: "Example page read in Safari",
+      metadata: { sourceUrl: "https://example.com/articles/desktop-capture" },
+    };
+    const ingest = await app.request("/documents", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token.token}` },
+      body: JSON.stringify({ documents: [doc] }),
+    });
+    expect(ingest.status).toBe(200);
+
+    const res = await req("/admin/sources");
+    const body = (await res.json()) as {
+      items: Array<{ type: string; deviceId: string; pushBased?: boolean; resyncModes?: string[] }>;
+    };
+    const web = body.items.find((s) => s.type === "web");
+    expect(web?.deviceId).toBe(desktop.id);
+    expect(web?.pushBased).toBe(true);
+    expect(web?.resyncModes).toEqual([]);
   });
 });
 
@@ -1907,7 +2132,7 @@ describe("device management endpoints", () => {
 
     expect(response.status).toBe(409);
     expect(await response.json()).toMatchObject({ code: "DEVICE_REVOCATION_IMPACT_CHANGED" });
-    expect(revokeDevice).toHaveBeenCalledWith(device.id, undefined, "a".repeat(64));
+    expect(revokeDevice).toHaveBeenCalledWith(device.id, undefined, "a".repeat(64), "device");
     expect(db.prepare("SELECT revoked_at FROM devices WHERE id = ?").get(device.id)).toEqual({
       revoked_at: null,
     });
@@ -3232,37 +3457,59 @@ describe("device management endpoints", () => {
       expect(sourceRow("browser")).toBeDefined();
     });
 
-    test("re-pairing clears the tombstone so pushes flow again", async () => {
-      const { token } = mintToken([writeScope(SourceType("browser"))], "browser");
-      await pushBrowser(token, "r-1");
-      await req("/admin/sources/browser", { method: "DELETE" });
-
-      // Sanity: still removed.
-      const rejected = await pushBrowser(token, "r-2");
-      expect((await rejected.json()) as { rejected?: unknown }).toHaveProperty("rejected");
-
-      // Re-pair a browser device (the extension keeps its old token, but a
-      // fresh pair is the user's explicit "resume"). The granted write:browser
-      // scope is what clears the `browser` tombstone.
+    async function pairBrowser(name: string, installId: string): Promise<string> {
       const pair = await req("/admin/devices/pair", {
         method: "POST",
-        body: JSON.stringify({ name: "chrome-2", kind: "browser", scopes: ["write:browser"] }),
+        body: JSON.stringify({ name, kind: "browser", scopes: ["write:browser"] }),
       });
       const { pairingCode } = (await pair.json()) as { pairingCode: string };
       const exchange = await app.request("/devices/pair", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ pairingCode, capabilities: { platform: "web" } }),
+        body: JSON.stringify({ pairingCode, capabilities: { platform: "web", installId } }),
       });
       expect(exchange.status).toBe(200);
-      const fresh = (await exchange.json()) as { token: string };
+      return ((await exchange.json()) as { token: string }).token;
+    }
+
+    test("re-pairing the browser that hosted it clears the tombstone so pushes flow again", async () => {
+      const token = await pairBrowser("chrome-resume", "fictional-install-resume");
+      await pushBrowser(token, "r-1");
+      await req("/admin/sources/browser", { method: "DELETE" });
+      await vi.waitFor(() => expect(listPendingSourceRemovals(db)).toEqual([]));
+
+      // Sanity: still removed.
+      const rejected = await pushBrowser(token, "r-2");
+      expect((await rejected.json()) as { rejected?: unknown }).toHaveProperty("rejected");
+
+      // Pairing the same browser again (it keeps its install, so it lands on
+      // its own device row) is the user's explicit "resume" of the source it
+      // hosted.
+      const fresh = await pairBrowser("chrome-resume", "fictional-install-resume");
 
       // The new token's push is accepted and re-registers the source.
-      const resumed = await pushBrowser(fresh.token, "r-3");
+      const resumed = await pushBrowser(fresh, "r-3");
       expect(resumed.status).toBe(200);
       expect((await resumed.json()) as { rejected?: unknown }).not.toHaveProperty("rejected");
       expect(sourceRow("browser")).toBeDefined();
       expect(docRow("r-3")).toBeDefined();
+    });
+
+    test("pairing a browser that never hosted the removed source leaves it removed", async () => {
+      const token = await pairBrowser("chrome-original", "fictional-install-original");
+      await pushBrowser(token, "o-1");
+      await req("/admin/sources/browser", { method: "DELETE" });
+      await vi.waitFor(() => expect(listPendingSourceRemovals(db)).toEqual([]));
+
+      const other = await pairBrowser("chrome-other", "fictional-install-other");
+
+      expect(isSourceRemoved(db, SourceId("browser"))).toBe(true);
+      const refused = await pushBrowser(other, "o-2");
+      expect(((await refused.json()) as { rejected?: unknown }).rejected).toEqual([
+        { sourceId: "browser", reason: "removed" },
+      ]);
+      expect(sourceRow("browser")).toBeUndefined();
+      expect(docRow("o-2")).toBeUndefined();
     });
 
     test("a write:* token (the collector) cannot bypass removal", async () => {
@@ -5072,7 +5319,11 @@ describe("sync state endpoints", () => {
     const res = await req("/sync-state/unknown");
     expect(res.status).toBe(200);
     // wipeEpoch is 0 for a source that has never been wiped.
-    expect(await res.json()).toEqual({ cursor: null, lastSyncedAt: null, wipeEpoch: 0 });
+    expect(await res.json()).toEqual({
+      cursor: null,
+      lastSyncedAt: null,
+      wipeEpoch: 0,
+    });
   });
 
   test("stores and retrieves sync state", async () => {
@@ -6751,6 +7002,11 @@ describe("POST /documents/by-url", () => {
       body: "{}",
     });
     expect(recompute.status).toBe(200);
+    expect(await recompute.json()).toEqual({
+      scanned: expect.any(Number),
+      touched: expect.any(Number),
+      duration_ms: expect.any(Number),
+    });
 
     // Look up by THREE browser-flavor URLs of the same message — all
     // three should resolve to the one row.
@@ -7893,7 +8149,11 @@ describe("POST /documents/delete-all/source/:sourceId", () => {
     // rather than resurrecting the old cursor.
     const afterRes = await req("/sync-state/gmail");
     const afterData = await afterRes.json();
-    expect(afterData).toEqual({ cursor: null, lastSyncedAt: null, wipeEpoch: 1 });
+    expect(afterData).toEqual({
+      cursor: null,
+      lastSyncedAt: null,
+      wipeEpoch: 1,
+    });
 
     // Other sources' cursors must be untouched.
     await req("/sync-state/google-calendar", {
@@ -9193,7 +9453,11 @@ describe("GET /documents/:id/attachments", () => {
       // A parent whose external id starts with a wildcard has no upper bound.
       expect((await attachmentsOf("9a1ead00-0000-4000-8000-0000000000a4")).status).toBe(200);
     });
-    expect(reads).toHaveLength(6);
+    // Each request reads the parent and its children; the readability fence
+    // adds a primary-key lookup per document it judges.
+    const fenceReads = reads.filter(({ sql }) => /WHERE id\s*=\s*\?$/.test(sql.trim()));
+    expect(reads.length - fenceReads.length).toBe(6);
+    expect(fenceReads).toHaveLength(5);
     expectEveryReadSeeks(reads);
   });
 });
@@ -9451,7 +9715,7 @@ describe("POST /sql", () => {
     expect(data.rowCap).toBeUndefined();
   });
 
-  test("runs on the read worker when the gateway has one, and answers its body as JSON", async () => {
+  test("runs on the SQL worker when the gateway has one, and answers its body as JSON", async () => {
     // The worker hands back the body already serialized; the route sends it
     // as it is, and a refusal as the 400 envelope.
     const body = JSON.stringify({
@@ -9461,12 +9725,10 @@ describe("POST /sql", () => {
       rowCount: 1,
       timing: 0,
     });
-    const sqliteQuery = vi.fn(async (request: { sql: string }) =>
+    const run = vi.fn(async (request: { sql: string }) =>
       request.sql === "SELECT 1 AS n" ? { json: body } : { error: "no such table: missing" },
     );
-    const gateApp = createServer(db, undefined, {
-      ioGate: { sqliteQuery } as unknown as IComputeScheduler,
-    });
+    const gateApp = createServer(db, undefined, { sqlQueryRunner: { run } });
     const prepare = vi.spyOn(db, "prepare");
     const post = (sql: string) =>
       gateApp.request("/sql", {
@@ -9485,8 +9747,8 @@ describe("POST /sql", () => {
         error: "no such table: missing",
         code: "BAD_REQUEST",
       });
-      expect(sqliteQuery).toHaveBeenCalledTimes(2);
-      expect(sqliteQuery).toHaveBeenNthCalledWith(1, { sql: "SELECT 1 AS n", limit: 5 });
+      expect(run).toHaveBeenCalledTimes(2);
+      expect(run).toHaveBeenNthCalledWith(1, { sql: "SELECT 1 AS n", limit: 5 });
       // The user's SQL never reached the main thread's handle.
       expect(prepare.mock.calls.map(([sql]) => sql)).not.toContain("SELECT 1 AS n");
       expect(prepare.mock.calls.some(([sql]) => String(sql).includes("__q LIMIT"))).toBe(false);
@@ -9495,14 +9757,14 @@ describe("POST /sql", () => {
     }
   });
 
-  test("answers a sanitized 500 when the read worker fails, not a 400", async () => {
-    // A worker that died or shut down is the gateway's failure, not the query's.
+  test("answers a sanitized 500 when the SQL worker fails, not a 400", async () => {
+    // A worker that died is the gateway's failure, not the query's.
     const gateApp = createServer(db, undefined, {
-      ioGate: {
-        sqliteQuery: vi.fn(async () => {
-          throw new Error("io worker exited code=1");
+      sqlQueryRunner: {
+        run: vi.fn(async () => {
+          throw new Error("SQL worker exited while running a query");
         }),
-      } as unknown as IComputeScheduler,
+      },
     });
     const res = await gateApp.request("/sql", {
       method: "POST",
@@ -9512,16 +9774,16 @@ describe("POST /sql", () => {
     expect(res.status).toBe(500);
     const data = await res.json();
     expect(data.code).toBe("INTERNAL_ERROR");
-    expect(JSON.stringify(data)).not.toContain("io worker exited");
+    expect(JSON.stringify(data)).not.toContain("worker exited");
   });
 
-  test("answers 503 with Retry-After when the read worker's queue is full", async () => {
+  test("answers 503 with Retry-After when too many SQL queries are waiting", async () => {
     const gateApp = createServer(db, undefined, {
-      ioGate: {
-        sqliteQuery: vi.fn(async () => {
-          throw new SchedulerQueueFullError("io.sqliteQuery", "io", "user", 500, 500);
+      sqlQueryRunner: {
+        run: vi.fn(async () => {
+          throw new SqlQueryBusyError("Too many SQL queries are waiting; retry shortly");
         }),
-      } as unknown as IComputeScheduler,
+      },
     });
     const res = await gateApp.request("/sql", {
       method: "POST",
@@ -9530,7 +9792,35 @@ describe("POST /sql", () => {
     });
     expect(res.status).toBe(503);
     expect(res.headers.get("retry-after")).toBe("1");
-    expect((await res.json()).code).toBe("QUEUE_FULL");
+    expect(await res.json()).toEqual({
+      error: "Too many SQL queries are waiting; retry shortly",
+      code: "QUEUE_FULL",
+    });
+  });
+
+  test("answers 504 naming the limit when a query runs out of time, and 503 while shutting down", async () => {
+    const errors = [new SqlQueryTimeoutError(15_000, false), new SqlQueryRunnerClosedError()];
+    const gateApp = createServer(db, undefined, {
+      sqlQueryRunner: {
+        run: vi.fn(async () => {
+          throw errors.shift();
+        }),
+      },
+    });
+    const post = () =>
+      gateApp.request("/sql", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${TEST_TOKEN}` },
+        body: JSON.stringify({ sql: "SELECT 1" }),
+      });
+    const timedOut = await post();
+    expect(timedOut.status).toBe(504);
+    const body = await timedOut.json();
+    expect(body).toMatchObject({ code: "GATEWAY_TIMEOUT", detail: { timeoutMs: 15_000 } });
+    expect(body.error).toMatch(/^SQL query stopped at the 15000 ms limit\. Narrow the query/);
+    const closing = await post();
+    expect(closing.status).toBe(503);
+    expect((await closing.json()).code).toBe("SERVICE_UNAVAILABLE");
   });
 });
 
@@ -9549,17 +9839,45 @@ describe("GET /status", () => {
     expect(await watch.json()).toEqual({ route: "ask" });
   });
 
+  test("advertises effective compiler readiness only while Lab Watches is on", async () => {
+    const { token } = mintToken([SCOPE_READ]);
+    const compilerApp = createServer(db, dbPath, {
+      getWatchCompilerStatus: () => ({ modelAssigned: true }),
+    });
+    const read = async () =>
+      (
+        await compilerApp.request("/status", { headers: { Authorization: `Bearer ${token}` } })
+      ).json();
+    expect((await read()).watchCompiler).toBeUndefined();
+    const original = process.env.OMNESIS_EXPERIMENTAL;
+    process.env.OMNESIS_EXPERIMENTAL = "1";
+    try {
+      setLabFlag(db, "watches", true);
+      expect((await read()).watchCompiler).toEqual({ modelAssigned: true });
+      setLabFlag(db, "watches", false);
+      expect((await read()).watchCompiler).toBeUndefined();
+    } finally {
+      if (original === undefined) delete process.env.OMNESIS_EXPERIMENTAL;
+      else process.env.OMNESIS_EXPERIMENTAL = original;
+    }
+  });
+
   test("advertises phone capture with manual actions when no decision model is assigned", async () => {
     const body = await (await req("/status")).json();
     expect(body.capture).toMatchObject({ supported: true, enabled: true, active: false });
     expect(body.watchCapture).toMatchObject({ supported: true, enabled: true, active: false });
   });
 
-  test("advertises task conversations and task capture context to authenticated clients", async () => {
+  test("advertises task conversations, task capture context and device-key binding to authenticated clients", async () => {
     const body = await (await req("/status")).json();
     expect(body.capabilities).toEqual({
       taskConversations: { min: 1, max: 1 },
       taskNoteCapture: { min: 1, max: 1 },
+      phoneWebCapture: { min: 1, max: 1 },
+      deviceKeyBinding: { min: 1, max: 1 },
+      appStepUp: { min: 1, max: 1 },
+      accessLevelEditing: { min: 1, max: 1 },
+      sourceSettings: { min: 1, max: 1 },
     });
   });
 
@@ -9645,6 +9963,17 @@ describe("GET /status", () => {
     });
     expect(res.status).toBe(200);
     expect((await res.json()).release).toEqual(release);
+  });
+
+  test("advertises the owner's interface language, auto when unset", async () => {
+    expect((await (await req("/status")).json()).locale).toBe("auto");
+
+    const { token } = mintToken([SCOPE_READ]);
+    const italianApp = createServer(db, dbPath, { config: { locale: "it" } });
+    const res = await italianApp.request("/status", {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect((await res.json()).locale).toBe("it");
   });
 
   test("carries the main database size beside a null diskUsage when no monitor is wired", async () => {
@@ -12581,21 +12910,290 @@ describe("POST /admin/sources/:id/resync", () => {
   });
 });
 
+describe("filter lists on a sync page", () => {
+  const SOURCE = "ledger:northstar";
+  const digest = (name: string) => name.padEnd(64, "0").replace(/[^0-9a-f]/g, "a");
+  const page = (filterLists: unknown) => ({
+    providerId: "ledger",
+    sourceId: SOURCE,
+    documents: [],
+    hasMore: false,
+    cursor: { page: 1 },
+    filterLists,
+  });
+  const labels = (name: string, items: unknown[], part = 0, final = true) => ({
+    field: "extra.labelIds",
+    digest: digest(name),
+    part,
+    final,
+    items,
+  });
+  const post = (body: unknown) =>
+    req("/documents/with-cursor", { method: "POST", body: JSON.stringify(body) });
+  const digests = async () =>
+    (
+      (await (await req(`/sync-state/${encodeURIComponent(SOURCE)}`)).json()) as {
+        filterListDigests: Record<string, string>;
+      }
+    ).filterListDigests;
+  const storedLabels = () =>
+    db
+      .prepare<[string], { item_id: string; label: string }>(
+        `SELECT i.item_id, i.label FROM source_filter_lists l
+           JOIN source_filter_items i
+             ON i.source_id = l.source_id AND i.field = l.field
+            AND i.device_id = l.device_id AND i.generation = l.generation
+          WHERE l.source_id = ? ORDER BY i.item_id`,
+      )
+      .all(SOURCE);
+
+  test("a gateway without filter indexing sends no digests, so collectors read no lists", async () => {
+    db.prepare("UPDATE source_filter_indexing SET active = 0").run();
+    expect(await digests()).toBeUndefined();
+  });
+
+  beforeEach(() => {
+    startFilterIndexing(db);
+    upsertSourceDocumentProfiles(
+      db,
+      [
+        {
+          sourceType: "ledger",
+          outputRevision: 1,
+          profile: {
+            documentTypes: ["entry"],
+            personRoles: [],
+            metadataFields: [
+              {
+                path: "extra.labelIds",
+                type: "string-array",
+                description: "Label ids.",
+                filter: {
+                  capability: "membership",
+                  minVersion: 0,
+                  scope: "global",
+                  noun: { one: "label", many: "labels" },
+                  picker: "search",
+                },
+              },
+            ],
+          },
+        },
+      ],
+      1000,
+    );
+  });
+
+  test("a page's lists are stored, answered for, and reported back as digests", async () => {
+    expect(await digests()).toEqual({});
+    const res = await post(page([labels("v1", [{ id: "l-finance", label: "Finance" }])]));
+    expect(res.status).toBe(200);
+    expect(((await res.json()) as { filterLists: unknown }).filterLists).toEqual([
+      { field: "extra.labelIds", digest: digest("v1"), part: 0, outcome: "published" },
+    ]);
+    expect(storedLabels()).toEqual([{ item_id: "l-finance", label: "Finance" }]);
+    expect(await digests()).toEqual({ "extra.labelIds": digest("v1") });
+
+    const again = await post(page([labels("v1", [{ id: "l-finance", label: "Finance" }])]));
+    expect(
+      ((await again.json()) as { filterLists: Array<{ outcome: string }> }).filterLists,
+    ).toEqual([expect.objectContaining({ outcome: "current" })]);
+  });
+
+  test("a device's own list is filed under the stream its page's documents are written to, at the page's version", async () => {
+    const { createSource } = await import("./data/repositories/SourceRepository.js");
+    const type = SourceType("visits-synth");
+    upsertSourceDocumentProfiles(
+      db,
+      [
+        {
+          sourceType: type,
+          outputRevision: 2,
+          profile: {
+            documentTypes: ["visit"],
+            personRoles: [],
+            metadataFields: [
+              {
+                path: "extra.directory",
+                type: "string",
+                description: "Directory id.",
+                filter: {
+                  capability: "membership",
+                  minVersion: 2,
+                  scope: "device",
+                  noun: { one: "directory", many: "directories" },
+                  picker: "search",
+                },
+              },
+            ],
+          },
+        },
+      ],
+      1000,
+    );
+    const host = (name: string) =>
+      createDevice(db, {
+        name: `${name}-${randomUUID()}`,
+        kind: "collector",
+        capabilities: {
+          hostableSourceTypes: [type],
+          multiDeviceModes: { [type]: "partitioned" as const },
+          memberScopedParams: { [type]: [] },
+          syncLease: true,
+        },
+      });
+    const laptop = host("laptop");
+    const desktop = host("desktop");
+    const source = createSource(db, {
+      type,
+      accountId: AccountId("local"),
+      deviceId: laptop.id,
+      multiDeviceMode: "partitioned",
+    });
+    addSourceMember(db, source.id, desktop.id);
+
+    for (const device of [laptop, desktop]) {
+      const res = await app.request("/documents/with-cursor", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${createToken(db, device.id, [SCOPE_WRITE_ALL, SCOPE_READ]).token}`,
+        },
+        body: JSON.stringify({
+          providerId: "visits-synth",
+          sourceId: source.id,
+          documents: [makeDocPayload("day-1", "visits-synth", source.id)],
+          hasMore: false,
+          cursor: { page: 1 },
+          sourceVersion: 2,
+          filterLists: [
+            {
+              field: "extra.directory",
+              digest: digest(device.name),
+              part: 0,
+              final: true,
+              items: [{ id: "dir-1", label: "Atlas" }],
+            },
+          ],
+        }),
+      });
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({
+        ingested: 1,
+        filterLists: [{ field: "extra.directory", outcome: "published" }],
+      });
+    }
+
+    const streams = [laptop.id, desktop.id].sort();
+    expect(
+      db
+        .prepare<[string], { stream_id: string; source_version: number }>(
+          "SELECT stream_id, source_version FROM documents WHERE source_id = ? ORDER BY stream_id",
+        )
+        .all(source.id),
+    ).toEqual(streams.map((stream_id) => ({ stream_id, source_version: 2 })));
+    expect(
+      db
+        .prepare<[string], { device_id: string }>(
+          "SELECT device_id FROM source_filter_lists WHERE source_id = ? AND field = 'extra.directory' ORDER BY device_id",
+        )
+        .all(source.id),
+    ).toEqual(streams.map((device_id) => ({ device_id })));
+  });
+
+  test("a page without lists answers without the key", async () => {
+    const res = await post({ ...page(undefined) });
+    expect(res.status).toBe(200);
+    expect(await res.json()).not.toHaveProperty("filterLists");
+  });
+
+  test("a list for a field the profile does not declare is answered as undeclared and not stored", async () => {
+    const res = await post(page([{ ...labels("v1", []), field: "extra.unknown" }]));
+    expect(((await res.json()) as { filterLists: Array<{ outcome: string }> }).filterLists).toEqual(
+      [expect.objectContaining({ field: "extra.unknown", outcome: "undeclared" })],
+    );
+    expect(await digests()).toEqual({});
+  });
+
+  test.each([
+    ["a digest that is not a sha256", [{ ...labels("v1", []), digest: "abc" }]],
+    ["an item without an id", [labels("v1", [{ id: "", label: "Nameless" }])]],
+    [
+      "a member of an unknown kind",
+      [labels("v1", [{ id: "l-1", label: "L", members: [{ type: "handle", value: "maya" }] }])],
+    ],
+    ["a negative page number", [labels("v1", [], -1)]],
+    [
+      "more members than a list page may hold",
+      [
+        labels(
+          "v1",
+          Array.from({ length: 6 }, (_, i) => ({
+            id: `l-${i}`,
+            label: "L",
+            members: Array.from({ length: 10_000 }, (_, m) => ({
+              type: "email",
+              value: `m${i}-${m}@example.com`,
+            })),
+          })),
+        ),
+      ],
+    ],
+    ["more lists than a page may carry", Array.from({ length: 9 }, () => labels("v1", []))],
+    [
+      "more items than a list page may hold",
+      [
+        labels(
+          "v1",
+          Array.from({ length: 2001 }, (_, i) => ({ id: `l-${i}`, label: "L" })),
+        ),
+      ],
+    ],
+  ])("refuses %s before writing anything", async (_name, filterLists) => {
+    const res = await post(page(filterLists));
+    expect(res.status).toBe(400);
+    expect(db.prepare("SELECT COUNT(*) AS n FROM source_filter_lists").get()).toEqual({ n: 0 });
+  });
+
+  test("starting the source over keeps its lists, which describe the account and not its records", async () => {
+    await post(page([labels("v1", [{ id: "l-finance", label: "Finance" }])]));
+    const wipe = await req(`/documents/delete-all/source/${encodeURIComponent(SOURCE)}`, {
+      method: "POST",
+    });
+    expect(wipe.status).toBe(200);
+    expect(storedLabels()).toEqual([{ item_id: "l-finance", label: "Finance" }]);
+    expect(await digests()).toEqual({ "extra.labelIds": digest("v1") });
+  });
+});
+
 describe("authenticated rate limits", () => {
   test("each credential has its own budget, even from one address", async () => {
-    // Two of the owner's devices reach the gateway from the same address; a
-    // runaway loop on one exhausts only its own search budget.
-    const runaway = mintToken([SCOPE_READ]).token;
-    const neighbour = mintToken([SCOPE_READ]).token;
-    const search = (token: string) =>
-      app.request("/search", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-        body: JSON.stringify({ text: "quarterly budget" }),
-      });
-    // This fixture has no search pipeline, so an admitted search answers 503.
-    for (let i = 0; i < 120; i++) expect((await search(runaway)).status).toBe(503);
-    expect((await search(runaway)).status).toBe(429);
-    expect((await search(neighbour)).status).toBe(503);
+    const now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    try {
+      // Two of the owner's devices reach the gateway from the same address; a
+      // runaway loop on one exhausts only its own search budget.
+      const runaway = mintToken([SCOPE_READ]).token;
+      const neighbour = mintToken([SCOPE_READ]).token;
+      const search = (token: string) =>
+        app.request("/search", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+          body: JSON.stringify({ text: "quarterly budget" }),
+        });
+      // Real request time must not refill the bucket on a slower runner.
+      // This fixture has no search pipeline, so an admitted search answers 503.
+      for (let i = 0; i < 120; i++) expect((await search(runaway)).status).toBe(503);
+      expect((await search(runaway)).status).toBe(429);
+      expect((await search(neighbour)).status).toBe(503);
+
+      // The 120/minute bucket restores one request after 500 ms.
+      clock.mockReturnValue(now + 500);
+      expect((await search(runaway)).status).toBe(503);
+      expect((await search(runaway)).status).toBe(429);
+      expect((await search(neighbour)).status).toBe(503);
+    } finally {
+      clock.mockRestore();
+    }
   });
 });

@@ -24,8 +24,13 @@ import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import { createDatabase } from "../db.js";
+import { FILTER_VALUE_TABLES } from "../access/filter-values.js";
 import { createLegacyBriefClaimsTables, createLegacyBriefTables } from "./legacy-brief-tables.js";
-import { CURSOR_COMPAT_SCHEMA_VERSION, LATEST_SCHEMA_VERSION } from "./migrations.js";
+import {
+  CURSOR_COMPAT_SCHEMA_VERSION,
+  LATEST_SCHEMA_VERSION,
+  LEGACY_SCHEMA_HEAD,
+} from "./migrations.js";
 import { retractAliasAssertions } from "./repositories/PersonAliasRepository.js";
 import type Database from "better-sqlite3";
 import type { Db } from "./types.js";
@@ -40,7 +45,7 @@ const BEFORE_TAIL = 171;
  * rather than as a property to check.
  */
 const TAIL_VERSIONS = Array.from(
-  { length: LATEST_SCHEMA_VERSION - BEFORE_TAIL },
+  { length: LEGACY_SCHEMA_HEAD - BEFORE_TAIL },
   (_, index) => BEFORE_TAIL + 1 + index,
 );
 
@@ -99,11 +104,25 @@ const WOUND_BACK = [
   222,
   // 223 creates the host agent grant tables, which undoHostAgentGrants drops.
   223,
-  // 224 re-redacts stored web pages; it repairs data, not shape.
+  // 224 marks stored web pages due a redaction pass; it repairs data, not shape.
   224,
   // 225 rebuilds the host agent grants that undoHostAgentGrants drops, so 223
   // recreates them in the shape 225 relaxes.
   225,
+];
+
+/**
+ * The keyed migrations that add source versions and filters. `windBack`
+ * undoes them with the numbered tail, so the upgrade replays them over an
+ * install that never had them.
+ */
+const SOURCE_FILTER_KEYS = [
+  "2026-12-06-source-version-declarations",
+  "2026-12-06-source-filter-lists",
+  "2026-12-06-source-version",
+  "2026-12-06-inventory-full-read",
+  "2026-12-06-source-filters",
+  "2026-12-06-document-filter-values",
 ];
 
 let dir: string;
@@ -117,6 +136,41 @@ beforeEach(() => {
 afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
 });
+
+interface ScopeTailObject {
+  type: "table" | "index" | "trigger";
+  name: string;
+}
+
+/** These namespaces are introduced by the source-scope migration tail. */
+function sourceFilterObjects(db: Db): ScopeTailObject[] {
+  const tables = (column: string) =>
+    ["scope_policy_*", "access_scope_*", "answer_task_scope*"]
+      .map((pattern) => `${column} GLOB '${pattern}'`)
+      .join(" OR ");
+  return db
+    .prepare<[], ScopeTailObject>(
+      `SELECT type,name FROM sqlite_master
+    WHERE (type IN ('table','index') AND (${tables("tbl_name")}))
+      OR (type='trigger' AND (name GLOB 'scope_*' OR name GLOB 'access_scope_*'))
+    ORDER BY type,name`,
+    )
+    .all();
+}
+
+/** Undo the source filters migration: its tables, and the triggers it put on the access tables. */
+function undoSourceFilters(db: Db): void {
+  const objects = sourceFilterObjects(db);
+  const foreignKeys = db.pragma("foreign_keys", { simple: true });
+  db.pragma("foreign_keys = OFF");
+  try {
+    for (const type of ["trigger", "table"] as const)
+      for (const object of objects.filter((item) => item.type === type))
+        db.exec(`DROP ${type.toUpperCase()} "${object.name.replaceAll('"', '""')}"`);
+  } finally {
+    if (foreignKeys) db.pragma("foreign_keys = ON");
+  }
+}
 
 /** Remove additive evidence shape so migration 192 must install it again. */
 function undoVocabularyEvidence(db: Db): void {
@@ -169,7 +223,67 @@ function undoVocabulary(db: Db): void {
     db.exec("ALTER TABLE voice_note_transcriptions DROP COLUMN allow_vocabulary");
 }
 
-/** Undo migration 223: no agent host bindings and no host agent grants. */
+/** Undo migration 206: no agent host bindings and no host agent grants. */
+/**
+ * Undo the keyed MCP watch events migration: subscriptions owned by devices
+ * only, no MCP Events tables, no watches option on Answer rules, and the key
+ * unrecorded so the upgrade applies it again.
+ */
+function undoMcpWatchEvents(db: Db): void {
+  db.exec(`
+    DROP TABLE IF EXISTS mcp_event_deliveries;
+    DROP TABLE IF EXISTS mcp_event_subscriptions;
+    DROP TABLE IF EXISTS mcp_events;
+    DROP INDEX IF EXISTS idx_access_audit_events_watches;
+    DROP INDEX IF EXISTS idx_subscriptions_access_grant;
+  `);
+  for (const table of ["access_grant_capabilities", "access_level_capabilities"]) {
+    db.exec(`ALTER TABLE ${table} DROP COLUMN watches`);
+  }
+  const fkWasOn =
+    (db.prepare<[], { foreign_keys: number }>("PRAGMA foreign_keys").get()?.foreign_keys ?? 0) ===
+    1;
+  db.exec("PRAGMA foreign_keys = OFF");
+  db.exec("PRAGMA legacy_alter_table = ON");
+  for (const table of ["subscriptions", "subscription_grants"]) {
+    const { sql } = db
+      .prepare<[string], { sql: string }>(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?",
+      )
+      .get(table)!;
+    const dependents = db
+      .prepare<[string], { sql: string }>(
+        "SELECT sql FROM sqlite_master WHERE tbl_name = ? AND type IN ('index', 'trigger') AND sql IS NOT NULL",
+      )
+      .all(table)
+      .map((row) => row.sql);
+    const deviceOnly = sql
+      .split("\n")
+      .filter((line) => !line.includes("access_grant_id"))
+      .join("\n")
+      .replace(
+        "integration_device_id TEXT REFERENCES",
+        "integration_device_id TEXT NOT NULL REFERENCES",
+      )
+      .replace(`CREATE TABLE ${table} (`, `CREATE TABLE ${table}_wound (`)
+      .replace(`CREATE TABLE "${table}" (`, `CREATE TABLE ${table}_wound (`);
+    const columns = db
+      .prepare<[], { name: string }>(`SELECT name FROM pragma_table_info('${table}')`)
+      .all()
+      .map((row) => row.name)
+      .filter((name) => name !== "access_grant_id")
+      .join(", ");
+    db.exec(deviceOnly);
+    db.exec(`INSERT INTO ${table}_wound (${columns}) SELECT ${columns} FROM ${table}`);
+    db.exec(`DROP TABLE ${table}`);
+    db.exec(`ALTER TABLE ${table}_wound RENAME TO ${table}`);
+    for (const dependent of dependents) db.exec(dependent);
+  }
+  db.exec("PRAGMA legacy_alter_table = OFF");
+  if (fkWasOn) db.exec("PRAGMA foreign_keys = ON");
+  db.exec("DELETE FROM applied_migrations WHERE key = '2026-12-02-mcp-watch-events'");
+}
+
 function undoHostAgentGrants(db: Db): void {
   db.exec("DROP TABLE IF EXISTS access_host_agent_grants");
   db.exec("DROP TABLE IF EXISTS access_host_identity_bindings");
@@ -319,7 +433,51 @@ function undoStickyRevocation(db: Db): void {
   db.exec("ALTER TABLE device_pairings DROP COLUMN enrollment_sign_in_id");
 }
 
+/** Undo the source version and full-read migrations: the source version columns, their running counts, the queue and the full-read time. */
+function undoSourceVersion(db: Db): void {
+  db.exec("DROP TABLE IF EXISTS document_filter_index_queue");
+  for (const trigger of ["insert", "delete", "move"])
+    db.exec(`DROP TRIGGER IF EXISTS source_version_counts_${trigger}`);
+  db.exec("DROP TABLE IF EXISTS source_version_counts");
+  for (const [table, column] of [
+    ["documents", "source_version"],
+    ["sync_state", "source_version"],
+    ["source_inventories", "min_source_version"],
+    ["source_inventories", "full_read_at"],
+  ] as const) {
+    const present = db
+      .prepare<[], { name: string }>(`SELECT name FROM pragma_table_info('${table}')`)
+      .all()
+      .some((row) => row.name === column);
+    if (present) db.exec(`ALTER TABLE ${table} DROP COLUMN ${column}`);
+  }
+}
+
+/** Undo the document filter values migration: the filter rows of every record, their counts, queue and triggers. */
+function undoFilterValues(db: Db): void {
+  for (const { name } of db
+    .prepare<[], { name: string }>(
+      `SELECT name FROM sqlite_master WHERE type = 'trigger'
+          AND (name LIKE 'document_filter_value%' OR name LIKE 'document_filter_record%')`,
+    )
+    .all()) {
+    db.exec(`DROP TRIGGER "${name}"`);
+  }
+  for (const table of FILTER_VALUE_TABLES) db.exec(`DROP TABLE IF EXISTS ${table}`);
+}
+
 function windBack(db: Db): void {
+  undoFilterValues(db);
+  undoSourceFilters(db);
+  undoSourceVersion(db);
+  db.exec("DROP TABLE source_filter_item_members");
+  db.exec("DROP TABLE source_filter_items");
+  db.exec("DROP TABLE source_filter_lists");
+  db.exec("ALTER TABLE source_document_profiles DROP COLUMN output_revision");
+  db.exec(
+    `DELETE FROM applied_migrations WHERE key IN (${SOURCE_FILTER_KEYS.map((key) => `'${key}'`).join(", ")})`,
+  );
+  undoMcpWatchEvents(db);
   undoHostAgentGrants(db);
   db.exec("DROP TABLE source_device_archives");
   db.exec("DROP TABLE forgotten_devices");
@@ -693,8 +851,41 @@ describe("an install several versions behind, upgrading", () => {
     expect(WOUND_BACK).toEqual(TAIL_VERSIONS);
   });
 
+  test("the source filter migration recreates its entire schema instead of replaying over it", () => {
+    const head = createDatabase(dbPath) as unknown as Db;
+    const expected = sourceFilterObjects(head);
+    try {
+      expect(expected).toEqual(
+        expect.arrayContaining([
+          { type: "table", name: "access_scope_capabilities" },
+          { type: "table", name: "access_scope_policy_sources" },
+          { type: "table", name: "access_scope_legacy_denials" },
+          { type: "table", name: "scope_policy_mutation_context" },
+          { type: "table", name: "answer_task_scope" },
+          { type: "table", name: "answer_task_scope_documents" },
+        ]),
+      );
+      // The triggers on the access tables come with the first saved filter.
+      expect(expected).not.toContainEqual({ type: "trigger", name: "scope_legacy_level_insert" });
+      windBack(head);
+      expect(sourceFilterObjects(head)).toEqual([]);
+    } finally {
+      (head as unknown as Database.Database).close();
+    }
+    const upgraded = upgrade();
+    try {
+      expect(sourceFilterObjects(upgraded)).toEqual(expected);
+      expect(
+        upgraded.prepare("SELECT name FROM pragma_table_info('answer_task_scope')").all(),
+      ).toEqual([{ name: "task_id" }, { name: "authorization" }, { name: "complete" }]);
+    } finally {
+      (upgraded as unknown as Database.Database).close();
+    }
+  });
+
   test("the tail runs in order and lands on the head version", () => {
     seedOlderInstall((old) => {
+      expect(sourceFilterObjects(old)).toEqual([]);
       expect(old.prepare("SELECT name FROM pragma_table_info('sync_state')").all()).not.toEqual(
         expect.arrayContaining([{ name: "last_error_device_id" }]),
       );
@@ -1059,6 +1250,48 @@ describe("an install several versions behind, upgrading", () => {
     }
   });
 
+  test("stored documents, cursors and inventories count as written before versions were stored", () => {
+    seedOlderInstall((db) => {
+      db.prepare(
+        `INSERT INTO documents (id, provider_id, source_id, external_id, title, content, content_hash, metadata, source_created_at, source_updated_at, ingested_at, updated_at)
+         VALUES ('d-1', 'fixture-notes', 'fixture-notes:studio', 'note-1', 'A note', 'body', 'hash-1', '{}', '2026-01-01', '2026-01-01', '2026-01-01', '2026-01-01')`,
+      ).run();
+      db.prepare(
+        "INSERT INTO sync_state (source_id, device_id, cursor) VALUES ('fixture-notes:studio', '', '{}')",
+      ).run();
+      db.prepare(
+        `INSERT INTO source_inventories (id, source_id, cursor_row, started_at, first_received_at, observed_at)
+         VALUES ('inventory-1', 'fixture-notes:studio', '', '2026-01-01T00:00:00.000Z', 1, 1)`,
+      ).run();
+    });
+
+    const db = upgrade();
+    try {
+      expect(db.prepare("SELECT source_version FROM documents").all()).toEqual([
+        { source_version: 0 },
+      ]);
+      expect(db.prepare("SELECT source_version FROM sync_state").all()).toEqual([
+        { source_version: 0 },
+      ]);
+      expect(db.prepare("SELECT min_source_version FROM source_inventories").all()).toEqual([
+        { min_source_version: 0 },
+      ]);
+      expect(db.prepare("SELECT * FROM source_version_counts").all()).toEqual([
+        {
+          source_id: "fixture-notes:studio",
+          stream_id: "",
+          source_version: 0,
+          document_count: 1,
+        },
+      ]);
+      expect(db.prepare("SELECT COUNT(*) AS n FROM document_filter_index_queue").get()).toEqual({
+        n: 0,
+      });
+    } finally {
+      (db as unknown as Database.Database).close();
+    }
+  });
+
   test("no family identity is invented for a type whose accounts disagree", () => {
     seedOlderInstall((db) => {
       for (const [id, label] of [
@@ -1077,6 +1310,35 @@ describe("an install several versions behind, upgrading", () => {
       expect(
         db.prepare<[], { n: number }>("SELECT COUNT(*) AS n FROM source_family_meta").get()!.n,
       ).toBe(0);
+    } finally {
+      (db as unknown as Database.Database).close();
+    }
+  });
+
+  test("a stored profile counts as published without a source version, so any collector replaces it", () => {
+    seedOlderInstall((old) => {
+      old
+        .prepare(
+          "INSERT INTO source_document_profiles (source_type, profile_json, published_at) VALUES (?, ?, ?)",
+        )
+        .run("example-source", JSON.stringify({ documentTypes: ["note"] }), 1000);
+    });
+    const db = upgrade();
+    try {
+      expect(db.prepare("SELECT * FROM source_document_profiles").all()).toEqual([
+        {
+          source_type: "example-source",
+          profile_json: JSON.stringify({ documentTypes: ["note"] }),
+          output_revision: 0,
+          published_at: 1000,
+        },
+      ]);
+      expect(
+        db
+          .prepare<[], { name: string }>("SELECT name FROM pragma_table_info('source_family_meta')")
+          .all()
+          .map((row) => row.name),
+      ).toContain("resync_cost");
     } finally {
       (db as unknown as Database.Database).close();
     }
@@ -1220,6 +1482,137 @@ describe("an install several versions behind, upgrading", () => {
           )
           .get()!.n,
       ).toBe(TAIL_VERSIONS.length);
+    } finally {
+      (db as unknown as Database.Database).close();
+    }
+  });
+});
+
+/**
+ * A paired agent's watch as an install before migration 223 holds it: the
+ * record, its revision, approval and grant, a firing and its delivery, plus an
+ * access level whose rules predate the watches capability.
+ */
+function plantDeviceOwnedWatch(db: Db): void {
+  device(db, "device-agent", "Fictional agent");
+  db.exec(`
+    INSERT INTO answer_workflows (id, owner_id, name, created_at, expires_at)
+      VALUES ('wf-device', 'device:device-agent', 'Fictional watch', 1, 9999999999999);
+    INSERT INTO subscriptions (
+      id, integration_device_id, owner_id, workflow_id, client_request_id,
+      request_fingerprint, current_revision, status, created_at, updated_at
+    ) VALUES ('sub-device', 'device-agent', 'device:device-agent', 'wf-device', 'request-device',
+              'fingerprint-device', 1, 'active', 1, 1);
+    INSERT INTO subscription_revisions (
+      subscription_id, revision, workflow_id, condition_json, reaction_json, interpretation_json,
+      compiled_plan_json, compiler_version, policy_revision, created_at
+    ) VALUES ('sub-device', 1, 'wf-device', '{}', '{"kind":"agent-workflow","instruction":"Tidy up."}',
+              '{"summary":"A fictional readout lands.","pushDetail":"existence"}', '{}',
+              'test-compiler', 'policy-a', 1);
+    INSERT INTO subscription_approvals (id, subscription_id, revision, status, created_at, expires_at)
+      VALUES ('sapp-device', 'sub-device', 1, 'approved', 1, 9999999999999);
+    INSERT INTO subscription_grants (
+      id, subscription_id, revision, integration_device_id, workflow_id, approval_id,
+      policy_revision, created_at, expires_at
+    ) VALUES ('sgrant-device', 'sub-device', 1, 'device-agent', 'wf-device', 'sapp-device',
+              'policy-a', 1, 9999999999999);
+    INSERT INTO subscription_firings (
+      id, subscription_id, revision, workflow_id, index_event_key, status, fired_at
+    ) VALUES ('sf-device', 'sub-device', 1, 'wf-device', 'event-device', 'pending', 2);
+    INSERT INTO subscription_deliveries (
+      id, firing_id, subscription_id, revision, integration_device_id, workflow_id, status,
+      created_at, updated_at
+    ) VALUES ('sdel-device', 'sf-device', 'sub-device', 1, 'device-agent', 'wf-device', 'pending',
+              2, 2);
+    INSERT INTO access_levels (id, name, created_at, updated_at)
+      VALUES ('level-notes', 'Fictional notes level', 1, 1);
+    INSERT INTO access_level_capabilities (level_id, capability, source_mode, source_ids)
+      VALUES ('level-notes', 'notes', 'all', '[]');
+  `);
+}
+
+describe("connections owning watches, upgrading an install with a paired agent's watch", () => {
+  test("keeps every device-owned row, owned by no grant, and gives Answer rules a watches option", () => {
+    seedOlderInstall((old) => {
+      // The fixture really is from before the migration.
+      expect(old.prepare("SELECT name FROM pragma_table_info('subscriptions')").all()).not.toEqual(
+        expect.arrayContaining([{ name: "access_grant_id" }]),
+      );
+      expect(
+        old.prepare("SELECT name FROM pragma_table_info('access_level_capabilities')").all(),
+      ).not.toEqual(expect.arrayContaining([{ name: "watches" }]));
+      plantDeviceOwnedWatch(old);
+    });
+    const db = upgrade();
+    try {
+      expect(db.prepare("PRAGMA user_version").get()).toEqual({
+        user_version: LATEST_SCHEMA_VERSION,
+      });
+      expect(
+        db
+          .prepare("SELECT id, integration_device_id, access_grant_id, status FROM subscriptions")
+          .all(),
+      ).toEqual([
+        {
+          id: "sub-device",
+          integration_device_id: "device-agent",
+          access_grant_id: null,
+          status: "active",
+        },
+      ]);
+      expect(
+        db
+          .prepare(
+            "SELECT id, integration_device_id, access_grant_id, approval_id FROM subscription_grants",
+          )
+          .all(),
+      ).toEqual([
+        {
+          id: "sgrant-device",
+          integration_device_id: "device-agent",
+          access_grant_id: null,
+          approval_id: "sapp-device",
+        },
+      ]);
+      expect(
+        db.prepare("SELECT subscription_id, revision FROM subscription_revisions").all(),
+      ).toEqual([{ subscription_id: "sub-device", revision: 1 }]);
+      expect(db.prepare("SELECT id, status FROM subscription_approvals").all()).toEqual([
+        { id: "sapp-device", status: "approved" },
+      ]);
+      expect(db.prepare("SELECT id, subscription_id FROM subscription_firings").all()).toEqual([
+        { id: "sf-device", subscription_id: "sub-device" },
+      ]);
+      expect(db.prepare("SELECT id, firing_id FROM subscription_deliveries").all()).toEqual([
+        { id: "sdel-device", firing_id: "sf-device" },
+      ]);
+      // Existing rules keep watches off, and only Answer may turn them on.
+      expect(
+        db.prepare("SELECT level_id, capability, watches FROM access_level_capabilities").all(),
+      ).toEqual([{ level_id: "level-notes", capability: "notes", watches: "off" }]);
+      expect(() =>
+        db
+          .prepare(
+            "UPDATE access_level_capabilities SET watches = 'ask' WHERE level_id = 'level-notes'",
+          )
+          .run(),
+      ).toThrow(/CHECK constraint/);
+      db.prepare(
+        `INSERT INTO access_level_capabilities
+           (level_id, capability, source_mode, source_ids, release_mode, watches)
+         VALUES ('level-notes', 'answer', 'all', '[]', 'unreviewed', 'ask')`,
+      ).run();
+      for (const table of ["mcp_events", "mcp_event_subscriptions", "mcp_event_deliveries"]) {
+        expect(
+          db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(table),
+        ).toEqual({ name: table });
+      }
+      expect(
+        db
+          .prepare("SELECT name FROM sqlite_master WHERE name = 'idx_access_audit_events_watches'")
+          .get(),
+      ).toEqual({ name: "idx_access_audit_events_watches" });
+      expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
     } finally {
       (db as unknown as Database.Database).close();
     }

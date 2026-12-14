@@ -22,10 +22,15 @@ import {
   TEMPORAL_MODALITIES,
   TEMPORAL_STATUSES,
 } from "@omnesis/core";
-import { DOCUMENT_PROJECTION_FIELDS, type DocumentProjectionField } from "@omnesis/source-sdk";
+import {
+  DOCUMENT_PROJECTION_FIELDS,
+  RESYNC_COST_MAX_LENGTH,
+  type DocumentProjectionField,
+} from "@omnesis/source-sdk";
+import { FILTER_IDENTIFIER_TYPES, FILTER_LIST_LIMITS } from "@omnesis/types";
 import { z } from "zod";
 import { SOURCE_ICON_MAX_INPUT_CHARS } from "../../icon-limits.js";
-import { nonEmptyString, urlPatternSpecSchema } from "./common.js";
+import { nonEmptyString, sourceVersionShape, urlPatternSpecSchema } from "./common.js";
 import { accountDescriptorSchema } from "./account-descriptor.js";
 
 const documentInputShape = z
@@ -187,6 +192,7 @@ export type DeleteDocumentsBody = z.infer<typeof deleteDocumentsBody>;
  * on its documents, or the claim names nothing.
  */
 const snapshotClaimShape = z.object({
+  membershipCoverage: z.literal("all-history").optional(),
   partition: z.string().min(1).max(256),
   ids: z.array(z.string()),
 });
@@ -206,15 +212,65 @@ const snapshotClaimShape = z.object({
 const MAX_SNAPSHOT_CLAIMS = 8192;
 
 /**
- * Refuse a page that sends both spellings of its snapshot. Every endpoint
+ * Refuse contradictory snapshots and orphaned or partial coverage certifications. Every endpoint
  * that accepts one applies this, so a source's mistake is the same 400
  * wherever it lands rather than a 400 on one route and a narrowed sweep on
  * another.
  */
-function refuseBothSpellings(
-  body: { presentExternalIds?: unknown; presentClaims?: unknown },
+export function refineSnapshotClaims(
+  body: {
+    presentExternalIds?: unknown;
+    presentClaims?: readonly { membershipCoverage?: unknown }[];
+    membershipCoverage?: unknown;
+    hasMore?: boolean;
+    observationId?: string;
+    inventoryPage?: { seal?: true };
+  },
   ctx: z.RefinementCtx,
+  requireObservationId = true,
 ): void {
+  if (
+    body.inventoryPage &&
+    (body.presentExternalIds !== undefined ||
+      body.presentClaims !== undefined ||
+      body.membershipCoverage !== undefined ||
+      (body.inventoryPage.seal && body.hasMore))
+  ) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ["inventoryPage"],
+      message: "Staged membership cannot mix snapshot forms, and seal requires a terminal page",
+    });
+  }
+  const certified =
+    body.membershipCoverage !== undefined ||
+    body.presentClaims?.some((claim) => claim.membershipCoverage !== undefined);
+  if (certified && requireObservationId && body.observationId === undefined) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ["observationId"],
+      message: "Membership coverage requires a stable observationId",
+    });
+  }
+  if (body.membershipCoverage !== undefined && body.presentExternalIds === undefined) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ["membershipCoverage"],
+      message:
+        "Membership coverage requires presentExternalIds; partition claims certify their own coverage",
+    });
+  }
+  if (
+    body.hasMore &&
+    (body.membershipCoverage !== undefined ||
+      body.presentClaims?.some((claim) => claim.membershipCoverage !== undefined))
+  ) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ["membershipCoverage"],
+      message: "Membership coverage requires a terminal sync page",
+    });
+  }
   if (body.presentExternalIds === undefined || body.presentClaims === undefined) return;
   ctx.addIssue({
     code: z.ZodIssueCode.custom,
@@ -228,8 +284,15 @@ export const reconcileDocumentsBody = z
   .object({
     providerId: nonEmptyString,
     sourceId: nonEmptyString,
+    // Inspect an explicitly partial assertion instead of stripping its incompleteness.
+    hasMore: z.boolean().optional(),
     /** Everything the source enumerated, when it read the whole source. */
     presentExternalIds: z.array(z.string()).optional(),
+    membershipCoverage: z.literal("all-history").optional(),
+    snapshotParamsFingerprint: z
+      .string()
+      .regex(/^[a-f0-9]{64}$/)
+      .optional(),
     /**
      * The same assertion partition by partition, for a source that read some
      * of its stores and not others. Mutually exclusive with the field above,
@@ -240,7 +303,7 @@ export const reconcileDocumentsBody = z
     observationId: z.string().min(1).max(256).optional(),
   })
   .superRefine((body, ctx) => {
-    refuseBothSpellings(body, ctx);
+    refineSnapshotClaims(body, ctx);
     if (body.presentExternalIds !== undefined || body.presentClaims !== undefined) return;
     // A reconcile with no snapshot has nothing to reconcile against; read as
     // an empty enumeration it would say the source holds nothing.
@@ -253,11 +316,47 @@ export const reconcileDocumentsBody = z
 export type ReconcileDocumentsBody = z.infer<typeof reconcileDocumentsBody>;
 
 // POST /documents/exists
-export const documentsExistsBody = z.object({
-  providerId: nonEmptyString,
-  sourceId: nonEmptyString,
-  externalIds: z.array(z.string()),
-});
+export const documentsExistsBody = z
+  .object({
+    providerId: nonEmptyString,
+    sourceId: nonEmptyString,
+    externalIds: z.array(z.string()),
+    expectedContentHashes: z
+      .array(
+        z.object({
+          externalId: z.string(),
+          contentHash: nonEmptyString,
+        }),
+      )
+      .max(500)
+      .optional(),
+  })
+  .superRefine((body, ctx) => {
+    if (body.expectedContentHashes === undefined) return;
+    if (body.externalIds.length > 500) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["externalIds"],
+        message: "Version matching is limited to 500 IDs",
+      });
+      return;
+    }
+    if (body.expectedContentHashes.length > 500) return;
+    const ids = new Set(body.externalIds);
+    const hashes = new Map<string, string>();
+    for (const item of body.expectedContentHashes) {
+      if (
+        !ids.has(item.externalId) ||
+        (hashes.has(item.externalId) && hashes.get(item.externalId) !== item.contentHash)
+      )
+        ctx.addIssue({
+          code: "custom",
+          path: ["expectedContentHashes"],
+          message: "Expected versions must name requested IDs without conflicting hashes",
+        });
+      hashes.set(item.externalId, item.contentHash);
+    }
+  });
 export type DocumentsExistsBody = z.infer<typeof documentsExistsBody>;
 
 // POST /documents/stats — batch variant of /documents/stats/:sourceId.
@@ -308,6 +407,7 @@ const sourceFamilyMetaSchema = z.object({
   label: z.string().optional(),
   bgColor: z.string().optional(),
   accentColor: z.string().optional(),
+  resyncCost: z.string().max(RESYNC_COST_MAX_LENGTH).optional(),
 });
 
 // POST /sync-state/:sourceId
@@ -366,13 +466,67 @@ const edgeDeclarationShape = z.object({
   metadata: z.record(z.string(), z.unknown()).optional(),
 });
 
+// One page of the list a collector publishes for a filterable field. The
+// bounds are the ones the collector splits a list by, so a list cut by a
+// current collector always fits.
+const filterListId = z.string().min(1).max(FILTER_LIST_LIMITS.idLength);
+const filterListItemSchema = z.object({
+  id: filterListId,
+  label: z.string().max(FILTER_LIST_LIMITS.labelLength),
+  parentId: filterListId.optional(),
+  equivalentTo: filterListId.optional(),
+  members: z
+    .array(
+      z.object({
+        type: z.enum(FILTER_IDENTIFIER_TYPES),
+        value: z.string().min(1).max(FILTER_LIST_LIMITS.identifierLength),
+      }),
+    )
+    .max(FILTER_LIST_LIMITS.membersPerItem)
+    .optional(),
+  membersIncomplete: z.boolean().optional(),
+});
+const filterListPublicationSchema = z
+  .object({
+    field: filterListId,
+    digest: z.string().regex(/^[0-9a-f]{64}$/),
+    part: z
+      .number()
+      .int()
+      .min(0)
+      .max(FILTER_LIST_LIMITS.parts - 1),
+    final: z.boolean(),
+    items: z.array(filterListItemSchema).max(FILTER_LIST_LIMITS.itemsPerPart),
+  })
+  .refine(
+    (publication) =>
+      publication.items.reduce((total, item) => total + (item.members?.length ?? 0), 0) <=
+      FILTER_LIST_LIMITS.membersPerPart,
+    { message: "A page of a list carries too many members" },
+  );
+
 // POST /documents/with-cursor — atomic per-page sync write.
 // Bundles every SQLite-side write the collector needs to commit at the
 // end of a sync page so they either all land or none do, closing the
 // at-least-once gap where the cursor could lag the documents on a
 // partial failure.
+export const membershipInventoryPageShape = z.object({
+  checkpoint: z
+    .string()
+    .regex(/^[a-f0-9]{64}$/)
+    .optional(),
+  paramsFingerprint: z.string().regex(/^[a-f0-9]{64}$/),
+  id: z.string().uuid(),
+  generation: z.string().min(1).max(256),
+  sequence: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+  additions: z.array(z.string().min(1).max(4096)).max(500),
+  removals: z.array(z.string().min(1).max(4096)).max(500),
+  seal: z.literal(true).optional(),
+});
+
 export const upsertWithCursorBody = z
   .object({
+    inventoryPage: membershipInventoryPageShape.optional(),
     initialInventory: z
       .object({ id: z.string().uuid(), startedAt: z.string().datetime() })
       .optional(),
@@ -389,6 +543,11 @@ export const upsertWithCursorBody = z
      * `upsertWithCursor` doc-comment in `DocumentRepository.ts`.
      */
     presentExternalIds: z.array(z.string()).optional(),
+    membershipCoverage: z.literal("all-history").optional(),
+    snapshotParamsFingerprint: z
+      .string()
+      .regex(/^[a-f0-9]{64}$/)
+      .optional(),
     /**
      * The same assertion made partition by partition, for a source that read
      * some of its stores and not others. Mutually exclusive with the field
@@ -420,9 +579,35 @@ export const upsertWithCursorBody = z
       })
       .optional(),
     meta: sourceSyncMetaBody.omit({ contentRetention: true }).optional(),
+    /**
+     * Pages of the lists the source publishes for its filterable fields. They
+     * are stored after the page commits, and say nothing about its documents.
+     */
+    filterLists: z
+      .array(filterListPublicationSchema)
+      .max(FILTER_LIST_LIMITS.publicationsPerPage)
+      .optional(),
+    /**
+     * The version of the source's output, as its host declares it; applies to
+     * every document on the page. A host that predates versions sends none,
+     * which is stored as 0.
+     */
+    sourceVersion: sourceVersionShape.optional(),
+    /**
+     * Whether the source has now read everything it holds for the account,
+     * as it said on the last page of a cycle. Absent leaves the gateway's
+     * default: the last page of a cycle begun with no cursor is a full read.
+     */
+    fullReadComplete: z.boolean().optional(),
   })
   .superRefine((body, ctx) => {
-    refuseBothSpellings(body, ctx);
+    refineSnapshotClaims(body, ctx);
+    if (body.inventoryPage && (body.wipeEpoch === undefined || body.pendingPageId === undefined))
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["inventoryPage"],
+        message: "Staged membership requires a current write epoch and durable page",
+      });
     if (body.hasMore && body.watermark !== undefined) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,

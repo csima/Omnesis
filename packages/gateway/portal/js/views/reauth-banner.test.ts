@@ -40,8 +40,8 @@ describe("ReauthBanner", () => {
     host = parsed.document.querySelector("#root") as unknown as HTMLDivElement;
   });
 
-  afterEach(() => {
-    act(() => render(null, host));
+  afterEach(async () => {
+    await act(() => render(null, host));
     if (originalDocument === undefined) delete (globalThis as { document?: unknown }).document;
     else globalThis.document = originalDocument;
     if (originalWindow === undefined) delete (globalThis as { window?: unknown }).window;
@@ -65,5 +65,44 @@ describe("ReauthBanner", () => {
     await act(async () => { land({ items: [{ id: "notes-synth", name: "Notes" }] }); });
     expect(document.body.textContent).toContain("The collector hosting this source is offline");
     expect(document.body.textContent).not.toContain("Loading…");
+  });
+
+  it("reauthentication owns keyboard focus and returns to its banner", async () => {
+    union.getSourceDescriptorsUnion.mockReturnValue(new Promise(() => {}));
+    let active: Element | null = null;
+    const focus = vi.spyOn(window.HTMLElement.prototype, "focus").mockImplementation(function (this: Element) { active = this; });
+    Object.defineProperty(document, "activeElement", { configurable: true, get: () => active });
+    try {
+      await act(async () => { render(h(ReauthBanner, { sources: lapsed, onReauthed: vi.fn() }), host); });
+      const trigger = host.querySelector<HTMLElement>(".reauth-banner-btn")!;
+      trigger.focus();
+      await act(async () => { trigger.dispatchEvent(new window.Event("click")); });
+      const dialog = host.querySelector('[role="dialog"]')!;
+      expect(dialog).not.toBeNull();
+      expect(document.getElementById(dialog.getAttribute("aria-labelledby")!)?.textContent).toContain("Re-authenticate");
+      expect(dialog.contains(active)).toBe(true);
+      const escape = new window.Event("keydown", { bubbles: true, cancelable: true });
+      Object.assign(escape, { key: "Escape" });
+      await act(async () => { window.dispatchEvent(escape); });
+      expect(host.querySelector('[role="dialog"]')).toBeNull();
+      expect(active).toBe(trigger);
+    } finally { focus.mockRestore(); }
+  });
+
+});
+
+describe("renewsAccount", () => {
+  it("accepts a sign-in that renewed the account among several", async () => {
+    // @ts-expect-error — portal modules are intentionally plain JavaScript.
+    const { renewsAccount } = await import("./reauth-banner.js");
+    expect(renewsAccount("team-north", ["team-north", "team-south"], "team-south")).toBe(true);
+    expect(renewsAccount("team-north", undefined, "team-north")).toBe(true);
+  });
+
+  it("refuses a sign-in that renewed only other accounts", async () => {
+    // @ts-expect-error — portal modules are intentionally plain JavaScript.
+    const { renewsAccount } = await import("./reauth-banner.js");
+    expect(renewsAccount("team-north", ["team-north", "team-east"], "team-south")).toBe(false);
+    expect(renewsAccount("team-north", undefined, "team-south")).toBe(false);
   });
 });

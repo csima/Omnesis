@@ -140,7 +140,7 @@
               </ul>
             </li>
             <li><a href="connect">Agents &amp; MCP</a></li>
-            <li><a href="apps">Mobile apps</a></li>
+            <li><a href="apps">Apps</a></li>
             <li><a href="notifications">Notifications</a></li>
             <li><a href="operating">Operating</a></li>
             <li><a href="security">Security</a></li>
@@ -163,6 +163,16 @@
           read your data, see <a href="connect">Agents &amp; MCP</a>.
         </p>
 
+        <p>
+          When a source supplies folder names and membership, the agent can browse its folders and
+          list their indexed documents, including folders inside them. Folders need not appear as
+          documents in search. Results respect the connection's access and filters; a paginated or
+          incomplete listing is identified as such. An offline collector leaves its last published
+          folder list available; membership reflects the documents already indexed. Older records,
+          missing details or unusually large record details can leave membership incomplete.
+          Completeness warnings describe known gaps in readable records; withheld or unproven
+          records do not disclose their presence through those warnings.
+        </p>
         <h2 id="what-it-does">What it does</h2>
         <p>
           The agent is part of the gateway process, so there is no extra service to run. Given a
@@ -579,8 +589,12 @@
           was loaded, or if Claude Code runs a hook, a background task or any tool Omnesis did not
           call. A call to an Omnesis tool by its bare name, without the <code>mcp__omnesis__</code>
           prefix the session offers it under, cannot run: Claude Code answers it with an error and
-          the model can retry with the offered name, and after three such calls the turn fails. Each
-          turn replays the conversation from Omnesis' own transcript store.
+          the model can retry with the offered name, and after three such calls the turn fails.
+          Omnesis hands Claude Code at most 45,000 characters of each tool result, so the CLI never
+          sets a result aside in a file the session cannot read: a batch over that keeps its leading
+          entries and marks the rest as not returned, naming the entries to call again, and any
+          other oversized result is cut with a note saying how to narrow the call. Each turn replays
+          the conversation from Omnesis' own transcript store.
         </p>
         <p>
           Managed policy settings that an administrator installs for Claude Code on the gateway host
@@ -599,9 +613,14 @@
           keep.
         </p>
         <p>
-          Edit it in the portal under <strong>Settings → OMNESIS.md</strong>, or open the file in
-          any editor. The file on disk is the only copy, so whichever wrote last is what the agent
-          reads. There is no version history; <a href="updating#backup">backups</a> include it.
+          Edit it in the portal under <strong>Settings → OMNESIS.md</strong>. Where the keyring
+          requires secret files to be encrypted (after <code>omnesis keyring init</code> or
+          <code>omnesis secure</code>), the gateway stores the file as an encrypted envelope, so the
+          portal is the place to edit it; elsewhere it is plain Markdown that any editor can change.
+          A symbolic link in its place is still read but is not encrypted, and
+          <code>omnesis doctor</code> names it. The file on disk is the only copy, so whichever
+          wrote last is what the agent reads. There is no version history;
+          <a href="updating#backup">backups</a> include it.
         </p>
         <div class="term">
           <div class="term-bar">

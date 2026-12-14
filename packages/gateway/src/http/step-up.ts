@@ -38,6 +38,7 @@ import { z } from "zod";
 import { arrivedThroughRelay } from "./client-ip.js";
 import { HttpError } from "./errors.js";
 import { scope } from "./scope.js";
+import { mountStepUpPage } from "./step-up-page.js";
 import { validateJson } from "./validate.js";
 import type { Context, MiddlewareHandler } from "hono";
 import type { AppEnv, AuthContext, RouteApp } from "./routes/types.js";
@@ -54,6 +55,8 @@ export interface StepUpSource {
   enrollment(): GatewayEnrollment | undefined;
   /** How a device joined: `automatic`, `approved`, or undefined for every other device. */
   enrollmentMethod(deviceId: string): string | undefined;
+  /** A device's name, which the app step-up page shows the owner. */
+  deviceName?(deviceId: string): string | undefined;
   now?(): number;
 }
 
@@ -93,6 +96,30 @@ export const ownPushClaimToken = (body: unknown, c: Context<AppEnv>): boolean =>
     value.scopes[0] === SCOPE_PUSH_CLAIM
   );
 };
+
+/**
+ * The header an app sends on a watch approval it can confirm with a passkey: `1`.
+ *
+ * Approving a watch an agent asked for is guarded for the portal's session
+ * always, and for an app only when it says it can run the ceremony, because
+ * apps released before this guard approve watches with the same request and
+ * have no way to answer a 428; they would lose watch approvals on every
+ * relayed or automatically joined phone. The exemption covers that request
+ * in full, so approving a watch request with `confirmTask` confirms the
+ * agent's task under it too. Approving a change of a watch's instructions and
+ * confirming a task on its own (`POST /admin/watch/watches/:id/hook/confirm`)
+ * have no exemption: apps decide those only through the step-up ceremony.
+ * The header is the client's own word, so for app requests the guard binds
+ * honest apps, not a hostile device — the same standing as Answer approvals,
+ * which no app steps up for. Once those releases are out of use the exemption
+ * goes and every app request is guarded.
+ */
+export const APP_STEP_UP_HEADER = "X-Omnesis-App-Step-Up";
+
+/** An app's request that did not say it can confirm with a passkey ({@link APP_STEP_UP_HEADER}). */
+export function appWithoutStepUp(c: Context<AppEnv>): boolean {
+  return c.get("auth")?.authMethod === "bearer" && c.req.header(APP_STEP_UP_HEADER) !== "1";
+}
 
 const sha256Hex = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 
@@ -218,8 +245,9 @@ const stepUpAssertion = z
   .strict();
 
 /**
- * Installs step-up on `app`: the id store every guarded route reads, and the two routes that
- * hand out an id. Mount it before any guarded route. Until the owner confirms a passkey on a
+ * Installs step-up on `app`: the id store every guarded route reads, the two routes that hand
+ * out an id, and the app ceremony on the gateway's page (`step-up-page.ts`). Mount it before any
+ * guarded route. Until the owner confirms a passkey on a
  * linked account no request requires one, and every guarded route behaves as without it.
  */
 export function mountStepUp(app: RouteApp, source: StepUpSource): void {
@@ -248,5 +276,18 @@ export function mountStepUp(app: RouteApp, source: StepUpSource): void {
         "That passkey can't approve changes here. Use the passkey you set up for this gateway.",
       );
     return c.json(stepUps.issue(value));
+  });
+  mountStepUpPage(app, {
+    now: source.now ?? Date.now,
+    origin: () => source.enrollment()?.gatewayPasskey?.()?.origin,
+    binding,
+    requester: (c) => requester(c.get("auth")),
+    deviceId: (c) => requestingDevice(c.get("auth")),
+    deviceName: (deviceId) => source.deviceName?.(deviceId),
+    unavailable: () => unavailable(source),
+    ceremony: (value) => source.enrollment()?.stepUpCeremony?.(value),
+    verify: async (proof, value) =>
+      (await source.enrollment()?.verifyStepUp?.(proof, value)) ?? false,
+    issue: (value) => stepUps.issue(value),
   });
 }

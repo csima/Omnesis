@@ -21,6 +21,12 @@ import {
   type MultiDeviceMode,
   type SyncRemediation,
 } from "@omnesis/types";
+import { markWatchApprovalNotificationReady } from "../push/watch-approval-delivery.js";
+import {
+  membershipInventoryContext,
+  pruneMembershipInventories,
+  type InventoryScope,
+} from "../data/repositories/MembershipInventoryRepository.js";
 import {
   reconcileStorageRetentionBindings,
   bindStorageRetentionPolicy,
@@ -36,6 +42,7 @@ import {
   type FailStorageTrimJob,
 } from "../storage/trim-job-store.js";
 import { initializeLabFlags, setLabFlag, type LabFeatureId, type LabFlags } from "../lab/store.js";
+import { reconcileSourceFilterIndexing } from "../access/filter-indexing.js";
 
 import {
   reserveNoteHandoff,
@@ -89,6 +96,11 @@ const PEOPLE_BACKFILL_SLICE_MS = 50;
 // STAT4, so ANALYZE counts an index's entries exactly whatever the analysis
 // limit. The slice leaves room for one more unit inside the same bound.
 const PLANNER_STATISTICS_SLICE_MS = 50;
+
+// A page of a published filter list is written by the collector's own sync
+// request, at ingestion priority. A short slice keeps one large list from
+// holding back the pages of every other source.
+const FILTER_LIST_STAGE_SLICE_MS = 50;
 
 function sliceDeadline(token: PreemptToken, sliceMs: number): () => boolean {
   const deadline = performance.now() + sliceMs;
@@ -207,7 +219,46 @@ import {
   finalizeSubscriptionFiringAnswerEgress,
   expireSubscriptions,
   reconcileSubscriptionsPolicy,
+  retireConnectionSubscriptions,
+  finalizeConnectionFiringAnswerEgress,
 } from "../subscriptions/store-mutations.js";
+import {
+  claimFiringFollowUps,
+  recordFiringOwnerTold,
+  type FiringFollowUpReason,
+} from "../subscriptions/store-firing-delivery.js";
+import { removeConnectionHook, setConnectionHook } from "../mcp/events/connection-hook.js";
+import {
+  confirmWatchHook,
+  proposeWatchHook,
+  removeWatchHook,
+  setWatchHook,
+} from "../mcp/events/watch-hook.js";
+import {
+  decideWatchInstructionsChange,
+  removeWatchInstructions,
+  requestWatchInstructionsChange,
+  saveWatchInstructions,
+} from "../subscriptions/watch-instructions.js";
+import { removeWatchCompileEstimate, recordWatchLifecycle } from "../mcp/events/lifecycle.js";
+import {
+  claimWebhookDeliveries,
+  pruneMcpEvents,
+  settleWebhookDelivery,
+  subscribeWebhook,
+  unsubscribeWebhook,
+  type ClaimedWebhookDelivery,
+  type WebhookSubscribeInput,
+  type WebhookSubscribeResult,
+} from "../mcp/events/store.js";
+import {
+  closeAllEventStreams,
+  closeEventStream,
+  issueEventTicket,
+  openEventStream,
+  recordStreamDeliveries,
+  revokeEventTickets,
+} from "../mcp/events/stream-store.js";
 import {
   pruneActivityRetentionBatch,
   reclaimActivityRetentionPages,
@@ -310,7 +361,7 @@ import { physicalDedupSharedAliases, type PhysicalDedupResumeState } from "../ph
 import { pruneNoreplyAliases } from "../bootstrap/prune-noreply-aliases.js";
 import { upgradePlaceholderCanonicalNames } from "../bootstrap/upgrade-placeholder-canonical-names.js";
 import { demoteSharedAddresses } from "../domain/SharedAddressDemotion.js";
-import { reconcileSelfFromConfig } from "../domain/SelfIdentity.js";
+import { electSelf, reconcileSelfFromConfig } from "../domain/SelfIdentity.js";
 import {
   runMergePass,
   collapseTransitiveChains,
@@ -456,11 +507,13 @@ import {
   consumePairing,
   redeemDevicePairing,
   rotateDeviceToken,
+  bindDeviceKey,
   revokePairing,
   redeemAgentIntegrationPairing,
   cleanupExpiredPairings,
   renameDevice,
   type RelayPushConsentOutcome,
+  type DeviceRevocationInitiator,
   type CreatePairingOptions,
 } from "../data/repositories/DeviceRepository.js";
 import {
@@ -508,7 +561,7 @@ import {
   markSourceRemoved,
   markSourceCleanupDone,
   clearSourceRemoved,
-  clearSourceRemovedIfCleanupDone,
+  clearRemovedSourcesHostedBy,
 } from "../data/repositories/SourceRepository.js";
 import {
   completeSourceStreamCleanup,
@@ -523,10 +576,18 @@ import {
   recordSourceModeTransitionFailure,
   recordSourceModeTransitionPublicationFailure,
 } from "../data/repositories/SourceModeTransitionRepository.js";
+import { completeFilterIndexQueue, type FilterCopyQueueEntry } from "../indexer/filter-copy.js";
 import {
   upsertSourceDocumentProfiles,
   type SourceDocumentProfileEntry,
 } from "../data/repositories/SourceDocumentProfileRepository.js";
+import {
+  deleteFilterLists,
+  stageFilterListPart,
+  sweepFilterListRows,
+  type FilterListKey,
+  type StageFilterListPartArgs,
+} from "../data/repositories/SourceFilterListRepository.js";
 import {
   upsertConversationCitations,
   type ConversationCitationInput,
@@ -567,8 +628,13 @@ import {
   setRecordingSpeaker,
   setRecordingVoiceProfile,
   deleteRecordingVoiceProfile,
+  setRecordingKnownVoice,
+  deleteRecordingKnownVoices,
+  type RecordingKnownVoice,
   type RecordingSpeakerMapping,
+  type RecordingVoiceMatch,
   type RecordingVoiceProfile,
+  type RecordingVoiceProfileScope,
   addRecordingParticipant,
   removeRecordingParticipant,
   type NewRecordingParticipant,
@@ -696,7 +762,14 @@ import {
   type PairingGenerationFence,
 } from "../data/pairing-generation-fence.js";
 import { applyTranscriptionVocabularyBatch } from "../transcribe/vocabulary/storage.js";
+import {
+  advanceFilterValuePasses,
+  applyFilterValueWork,
+  mergeFilterPostings,
+  type FilterValueWork,
+} from "../access/filter-values.js";
 import { advanceTranscriptionVocabularyRebuild } from "../transcribe/vocabulary/rebuild.js";
+import type { ElectedSelf, SelfChoice } from "../domain/SelfIdentity.js";
 import type { DeviceForgetOptions } from "../data/repositories/DeviceRetirementRepository.js";
 import type { VoiceWindow } from "../recordings/voices/voices.js";
 import type { WorthAnswer } from "../worth/answers.js";
@@ -746,6 +819,9 @@ import type {
   ResolveSubscriptionApprovalMutation,
   RevokeSubscriptionMutation,
   ReviseSubscriptionMutation,
+  RetireConnectionSubscriptionsMutation,
+  FinalizeConnectionFiringAnswerEgressMutation,
+  SetSubscriptionStatusMutation,
   SettleSubscriptionEvaluationMutation,
   SettleSubscriptionDeliveryMutation,
   UseSubscriptionFiringAnswerAuthorityMutation,
@@ -886,6 +962,9 @@ export const writerHandlers = {
     sourceId: string,
     externalId: string,
   ) => completeDocumentRetention(db, providerId, sourceId, externalId),
+  "db.membershipInventoryContext": (db: Db, args: InventoryScope) =>
+    db.transaction(() => membershipInventoryContext(db, args))(),
+  "db.pruneMembershipInventories": (db: Db) => pruneMembershipInventories(db),
   "db.applySnapshotAbsencePlan": (
     db: Db,
     plan: SnapshotAbsencePlan,
@@ -946,8 +1025,13 @@ export const writerHandlers = {
     abandonPendingSourcePage(db, args),
   "db.revokeSyncAttempt": (db: Db, sourceId: string, expectedEpoch: number, cursorRow?: string) =>
     revokeSyncAttempt(db, sourceId, expectedEpoch, cursorRow ?? ""),
-  "db.resetMemberCursor": (db: Db, sourceId: string, deviceId: string): void => {
-    resetMemberCursor(db, sourceId, deviceId);
+  "db.resetMemberCursor": (
+    db: Db,
+    sourceId: string,
+    deviceId: string,
+    retainCursor = true,
+  ): void => {
+    resetMemberCursor(db, sourceId, deviceId, retainCursor);
   },
   "db.resetSourceCursors": (db: Db, sourceId: string, memberRows: boolean): void => {
     resetSourceCursors(db, sourceId, memberRows);
@@ -1083,6 +1167,7 @@ export const writerHandlers = {
     configSelf:
       { name?: string; emails?: readonly string[]; phones?: readonly string[] } | undefined,
   ): string | null => reconcileSelfFromConfig(db, configSelf),
+  "people.electSelf": (db: Db, choice: SelfChoice): ElectedSelf => electSelf(db, choice),
   "people.mergePeople": (db: Db, winnerId: string, loserId: string): void => {
     mergePeople(db, winnerId, loserId);
   },
@@ -1269,6 +1354,7 @@ export const writerHandlers = {
     id: string,
     pairingFence?: PairingGenerationFence,
     expectedImpactFingerprint?: string,
+    revokedBy?: DeviceRevocationInitiator,
   ) =>
     withPairingGenerationFence(db, pairingFence, () =>
       revokeDeviceWithPermissionInvalidation(
@@ -1276,6 +1362,7 @@ export const writerHandlers = {
         DeviceId(id),
         Date.now(),
         expectedImpactFingerprint,
+        revokedBy,
       ),
     ),
   "devices.renameDevice": (db: Db, id: string, name: string) =>
@@ -1390,6 +1477,8 @@ export const writerHandlers = {
   "devices.revokePairing": (db: Db, pairingCode: string) => revokePairing(db, pairingCode),
   "devices.rotateDeviceToken": (db: Db, input: Parameters<typeof rotateDeviceToken>[1]) =>
     rotateDeviceToken(db, input),
+  "devices.bindDeviceKey": (db: Db, id: string, devicePublicKey: string) =>
+    bindDeviceKey(db, DeviceId(id), devicePublicKey),
   "devices.redeemAgentIntegrationPairing": (
     db: Db,
     input: Parameters<typeof redeemAgentIntegrationPairing>[1],
@@ -1496,6 +1585,8 @@ export const writerHandlers = {
     id: string,
     patch: {
       config?: Record<string, unknown>;
+      memberConfigOverride?: Record<string, unknown>;
+      expectedRevision?: string;
       enabled?: boolean;
       deviceId?: DeviceId;
       expectDeviceId?: DeviceId;
@@ -1554,6 +1645,7 @@ export const writerHandlers = {
     configOverride: Record<string, unknown>,
     memberScopedParams: readonly string[],
     pairingFence?: PairingGenerationFence,
+    expectedRevision?: string,
   ) =>
     withPairingGenerationFence(db, pairingFence, () =>
       updateExistingSourceMemberConfigOverride(
@@ -1562,6 +1654,7 @@ export const writerHandlers = {
         DeviceId(deviceId),
         configOverride,
         memberScopedParams,
+        expectedRevision,
       ),
     ),
   "sources.removeMember": (
@@ -1609,21 +1702,33 @@ export const writerHandlers = {
     recordSourceStreamCleanupFailure(db, job, message),
   "sources.completeStreamCleanup": (db: Db, job: SourceStreamCleanupJob) =>
     completeSourceStreamCleanup(db, job),
-  "sources.removeSource": (db: Db, id: string, pairingFence?: PairingGenerationFence) =>
+  "sources.removeSource": (
+    db: Db,
+    id: string,
+    pairingFence?: PairingGenerationFence,
+    expectedRevision?: string,
+  ) =>
     withPairingGenerationFence(db, pairingFence, () =>
-      removeSourceWithPermissionInvalidation(db, SourceId(id)),
+      removeSourceWithPermissionInvalidation(db, SourceId(id), Date.now(), expectedRevision),
     ),
   "sources.markSourceRemoved": (db: Db, id: string, opts?: { cleanupPending?: boolean }) =>
     markSourceRemoved(db, SourceId(id), opts),
   "sources.markSourceCleanupDone": (db: Db, id: string) => markSourceCleanupDone(db, SourceId(id)),
   "sources.clearSourceRemoved": (db: Db, id: string) => clearSourceRemoved(db, SourceId(id)),
-  "sources.clearSourceRemovedIfCleanupDone": (db: Db, id: string) =>
-    clearSourceRemovedIfCleanupDone(db, SourceId(id)),
+  "sources.clearRemovedSourcesHostedBy": (db: Db, deviceId: string, sourceTypes: string[]) =>
+    clearRemovedSourcesHostedBy(db, DeviceId(deviceId), sourceTypes),
+  "documents.completeFilterIndexQueue": (db: Db, entries: FilterCopyQueueEntry[]) =>
+    completeFilterIndexQueue(db, entries),
   "sources.upsertDocumentProfiles": (
     db: Db,
     entries: readonly SourceDocumentProfileEntry[],
     publishedAt: number,
   ) => upsertSourceDocumentProfiles(db, entries, publishedAt),
+  "filterLists.delete": (db: Db, sourceId: string, deviceId?: string) =>
+    deleteFilterLists(db, sourceId, deviceId),
+  "filterLists.sweep": (db: Db, cursor: FilterListKey | null, limit: number) =>
+    sweepFilterListRows(db, cursor, limit),
+  "filterValues.advancePasses": (db: Db, limit: number) => advanceFilterValuePasses(db, limit),
 
   // ── briefs (the Brain run queue) ─────────────────────────────
   "cognition.enqueue": (db: Db, input: EnqueueCognitionRunInput, now: number) =>
@@ -1824,8 +1929,14 @@ export const writerHandlers = {
   ): { openedEpisode: boolean } => recordAgentMessage(db, conversationId, now),
   "conversationReadState.forget": (db: Db, conversationIds: readonly string[]): void =>
     forgetConversationReadState(db, conversationIds),
-  "lab.initialize": (db: Db, flags: Partial<LabFlags>) => initializeLabFlags(db, flags),
-  "lab.set": (db: Db, id: LabFeatureId, enabled: boolean) => setLabFlag(db, id, enabled),
+  // The startup writer also activates the local filter index on upgraded stores.
+  "lab.initialize": (db: Db, flags: Partial<LabFlags>) => {
+    initializeLabFlags(db, flags);
+    reconcileSourceFilterIndexing(db);
+  },
+  "lab.set": (db: Db, id: LabFeatureId, enabled: boolean) => {
+    setLabFlag(db, id, enabled);
+  },
   "devAnnotations.create": (db: Db, input: CreateDevAnnotationInput, now: number) =>
     createDevAnnotation(db, input, now),
   "devAnnotations.resolve": (db: Db, id: string, now: number, resolvedNote?: string | null) =>
@@ -1842,7 +1953,8 @@ export const writerHandlers = {
     failure?: AnswerFailureSummary,
   ): boolean => failAnswerTask(db, taskId, ownerId, now, failure),
   "privacy.approvalResolve": (db: Db, input: ResolveApprovalInput) =>
-    resolvePrivacyApproval(db, input),
+    // A decision may wait in the writer queue past the presented deadline.
+    resolvePrivacyApproval(db, { ...input, now: Date.now() }),
   "privacy.approvalsExpire": (db: Db, now: number): number => expirePrivacyApprovals(db, now),
   "privacy.answersRecover": (db: Db, now: number): number => recoverInterruptedAnswerTasks(db, now),
   "privacy.auditAppend": (db: Db, inputs: ReadonlyArray<AppendAnswerAuditEventInput>): void =>
@@ -1876,19 +1988,10 @@ export const writerHandlers = {
     settleAnswerCompletionDelivery(db, input),
   "subscriptions.create": (db: Db, input: CreateSubscriptionMutation) =>
     createSubscription(db, input),
-  "subscriptions.setStatus": (
-    db: Db,
-    input: {
-      subscriptionId: string;
-      integrationDeviceId: string;
-      expectedRevision: number;
-      status: "active" | "paused";
-      policyRevision: string;
-      updatedAt: number;
-    },
-  ) => setSubscriptionStatus(db, input),
+  "subscriptions.setStatus": (db: Db, input: SetSubscriptionStatusMutation) =>
+    setSubscriptionStatus(db, input),
   "subscriptions.resolveApproval": (db: Db, input: ResolveSubscriptionApprovalMutation) =>
-    resolveSubscriptionApproval(db, input),
+    resolveSubscriptionApproval(db, { ...input, resolvedAt: Date.now() }),
   "subscriptions.privacyReviewRecord": (db: Db, input: RecordSubscriptionPrivacyReviewMutation) =>
     recordSubscriptionPrivacyReview(db, input),
   "subscriptions.revoke": (db: Db, input: RevokeSubscriptionMutation) =>
@@ -1926,6 +2029,74 @@ export const writerHandlers = {
     input: FinalizeSubscriptionFiringAnswerEgressMutation,
   ) => finalizeSubscriptionFiringAnswerEgress(db, input),
   "subscriptions.expire": (db: Db, now: number): number => expireSubscriptions(db, now),
+  "subscriptions.retireConnections": (db: Db, input: RetireConnectionSubscriptionsMutation) =>
+    retireConnectionSubscriptions(db, input),
+  "subscriptions.connectionAnswerEgressFinalize": (
+    db: Db,
+    input: FinalizeConnectionFiringAnswerEgressMutation,
+  ) => finalizeConnectionFiringAnswerEgress(db, input),
+  "mcpEvents.subscribe": (db: Db, input: WebhookSubscribeInput): WebhookSubscribeResult =>
+    subscribeWebhook(db, input),
+  "mcpEvents.unsubscribe": (db: Db, input: { id: string; grantId: string; now: number }) =>
+    unsubscribeWebhook(db, input),
+  "mcpEvents.setConnectionHook": (db: Db, input: Parameters<typeof setConnectionHook>[1]) =>
+    setConnectionHook(db, input),
+  "mcpEvents.removeConnectionHook": (db: Db, input: Parameters<typeof removeConnectionHook>[1]) =>
+    removeConnectionHook(db, input),
+  "mcpEvents.setWatchHook": (db: Db, input: Parameters<typeof setWatchHook>[1]) =>
+    setWatchHook(db, input),
+  "mcpEvents.proposeWatchHook": (db: Db, input: Parameters<typeof proposeWatchHook>[1]) =>
+    proposeWatchHook(db, input),
+  "mcpEvents.confirmWatchHook": (db: Db, input: Parameters<typeof confirmWatchHook>[1]) =>
+    confirmWatchHook(db, input),
+  "mcpEvents.removeWatchHook": (db: Db, input: Parameters<typeof removeWatchHook>[1]) =>
+    removeWatchHook(db, input),
+  "watchInstructions.save": (db: Db, input: Parameters<typeof saveWatchInstructions>[1]) =>
+    saveWatchInstructions(db, input),
+  "watchInstructions.requestChange": (
+    db: Db,
+    input: Parameters<typeof requestWatchInstructionsChange>[1],
+  ) => requestWatchInstructionsChange(db, input),
+  "watchInstructions.decide": (
+    db: Db,
+    input: Parameters<typeof decideWatchInstructionsChange>[1],
+  ) => decideWatchInstructionsChange(db, { ...input, now: Date.now() }),
+  "watchInstructions.remove": (db: Db, input: Parameters<typeof removeWatchInstructions>[1]) =>
+    removeWatchInstructions(db, input),
+  "mcpEvents.claim": (db: Db, input: { now: number; limit: number }): ClaimedWebhookDelivery[] =>
+    claimWebhookDeliveries(db, input),
+  "mcpEvents.settle": (db: Db, input: Parameters<typeof settleWebhookDelivery>[1]) =>
+    settleWebhookDelivery(db, input),
+  "mcpEvents.prune": (db: Db, input: { now: number; limit: number }) => pruneMcpEvents(db, input),
+  "subscriptions.markApprovalNotificationReady": (
+    db: Db,
+    input: Parameters<typeof markWatchApprovalNotificationReady>[1],
+  ) => markWatchApprovalNotificationReady(db, input),
+  "mcpEvents.removeCompileEstimate": (db: Db, input: { watchId: string }) =>
+    removeWatchCompileEstimate(db, input),
+  "mcpEvents.watchLifecycle": (db: Db, input: Parameters<typeof recordWatchLifecycle>[1]) =>
+    recordWatchLifecycle(db, input),
+  "mcpEvents.issueTicket": (db: Db, input: Parameters<typeof issueEventTicket>[1]) =>
+    issueEventTicket(db, input),
+  "mcpEvents.revokeTickets": (db: Db, input: Parameters<typeof revokeEventTickets>[1]) =>
+    revokeEventTickets(db, input),
+  "mcpEvents.openStream": (db: Db, input: Parameters<typeof openEventStream>[1]) =>
+    openEventStream(db, input),
+  "mcpEvents.closeStream": (db: Db, input: Parameters<typeof closeEventStream>[1]) =>
+    closeEventStream(db, input),
+  "mcpEvents.closeAllStreams": (db: Db, now: number) => closeAllEventStreams(db, now),
+  "mcpEvents.recordStreamDeliveries": (
+    db: Db,
+    input: Parameters<typeof recordStreamDeliveries>[1],
+  ) => recordStreamDeliveries(db, input),
+  "subscriptions.claimFiringFollowUps": (
+    db: Db,
+    input: { now: number; limit: number; streamClosedMs?: number },
+  ) => claimFiringFollowUps(db, input),
+  "subscriptions.recordFiringOwnerTold": (
+    db: Db,
+    input: { firingId: string; reason: FiringFollowUpReason; now: number },
+  ) => recordFiringOwnerTold(db, input),
   "subscriptions.reconcilePolicy": (db: Db, policyRevision: string, reconciledAt: number): number =>
     reconcileSubscriptionsPolicy(db, policyRevision, reconciledAt),
   "cognition.bootstrapMarkProcessed": (db: Db, docIds: readonly string[], nowIso: string): number =>
@@ -2169,11 +2340,16 @@ export const writerHandlers = {
     db: Db,
     sessionId: string,
     chunks: Array<{ seq: number; windows: VoiceWindow[] }>,
-    selfSpeakers: number[] = [],
-  ) => assignRecordingVoices(db, sessionId, chunks, selfSpeakers),
+    matches: RecordingVoiceMatch[] = [],
+  ) => assignRecordingVoices(db, sessionId, chunks, matches),
   "recordings.setVoiceProfile": (db: Db, profile: RecordingVoiceProfile) =>
     setRecordingVoiceProfile(db, profile),
-  "recordings.deleteVoiceProfile": (db: Db): boolean => deleteRecordingVoiceProfile(db),
+  "recordings.deleteVoiceProfile": (db: Db, scope: RecordingVoiceProfileScope): boolean =>
+    deleteRecordingVoiceProfile(db, scope),
+  "recordings.setKnownVoice": (db: Db, voice: RecordingKnownVoice) =>
+    setRecordingKnownVoice(db, voice),
+  "recordings.deleteKnownVoices": (db: Db, id?: string): number =>
+    deleteRecordingKnownVoices(db, id),
   "recordings.closeConversations": (
     db: Db,
     sessionId: string,
@@ -2226,11 +2402,6 @@ export const writerHandlers = {
   // already-active version is a no-op. Single transaction inside the
   // helper, so this op doesn't need to yield.
   "nearDup.bumpAlgo": (db: Db, config: ResolvedNearDupConfig) => bumpNearDupAlgo(db, config),
-  // One-shot pass through the four near-dup tables, deleting up to
-  // `chunkSize` rows tagged with non-active algos. Returns
-  // `{cleared, done}` — the periodic task calls this in a loop until
-  // `done: true`. Not yieldable; one pass fits in <100ms.
-  "nearDup.algoSweepStep": (db: Db, config: ResolvedNearDupConfig) => algoSweepStep(db, config),
   "nearDup.generationSweepStep": (db: Db, config: ResolvedNearDupConfig) =>
     generationSweepStep(db, config),
   // OCC dirty-mark for the DF refresh job. Direct callers (admin
@@ -2265,6 +2436,25 @@ import type {
 
 export const writerYieldableHandlers = {
   /**
+   * One page of a published filter list, written in sub-batches. Gives the
+   * writer back once the slice is spent or a higher-priority write waits; the
+   * resumed call carries on from the row it stopped at.
+   */
+  "filterLists.stagePart": (
+    db: Db,
+    token: PreemptToken,
+    args: Omit<StageFilterListPartArgs, "resume">,
+    resume?: StageFilterListPartArgs["resume"],
+  ) => {
+    const result = stageFilterListPart(
+      db,
+      { ...args, resume },
+      { shouldYield: sliceDeadline(token, FILTER_LIST_STAGE_SLICE_MS) },
+    );
+    if (result.kind === "yield") return { kind: "yield" as const, resume: [args, result.resume] };
+    return result.outcome;
+  },
+  /**
    * Bounded by its step limit, by the preempt token and by a time slice
    * between steps; the frontier is durable per step, so stopping early only
    * leaves it pending for the caller's next call.
@@ -2275,6 +2465,16 @@ export const writerYieldableHandlers = {
     }),
   "vocabulary.advanceRebuild": (db: Db, token: PreemptToken, settings: VocabularySettings) =>
     advanceTranscriptionVocabularyRebuild(db, settings, token),
+  "filterValues.apply": (db: Db, token: PreemptToken, work: FilterValueWork[]) => {
+    const result = applyFilterValueWork(db, work, sliceDeadline(token, BACKGROUND_BATCH_SLICE_MS));
+    if (result.remaining.length) return { kind: "yield" as const, resume: [result.remaining] };
+    return { applied: result.applied };
+  },
+  "filterValues.mergePostings": (db: Db, token: PreemptToken, level: number) => {
+    const result = mergeFilterPostings(db, level, sliceDeadline(token, BACKGROUND_BATCH_SLICE_MS));
+    if (!result.done) return { kind: "yield" as const, resume: [level] };
+    return { moved: result.moved };
+  },
   "vocabulary.applyBatch": (db: Db, token: PreemptToken, docs: ExtractedVocabularyDocument[]) => {
     const result = applyTranscriptionVocabularyBatch(db, docs, token);
     if (result.remaining.length) return { kind: "yield" as const, resume: [result.remaining] };
@@ -2599,6 +2799,16 @@ export const writerYieldableHandlers = {
       retargeted: result.retargeted,
     };
   },
+
+  /**
+   * One pass through the four near-dup tables, deleting up to
+   * `algoSweepChunkSize` rows per table tagged with non-active algos. The
+   * token is checked after each delete; a preempted pass returns what it
+   * cleared with `done: false`, and the periodic task's next tick runs a
+   * fresh pass, so there is no resume state to carry.
+   */
+  "nearDup.algoSweepStep": (db: Db, token: PreemptToken, config: ResolvedNearDupConfig) =>
+    algoSweepStep(db, config, { token }),
 
   /**
    * Yieldable apply of a NearDupApplyBatch. Bounded chunk transactions

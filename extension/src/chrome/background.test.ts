@@ -116,7 +116,7 @@ async function startBackground(
   fetchImpl: typeof fetch,
   initialStorage: Record<string, unknown> = {},
   extraChrome: Record<string, unknown> = {},
-  grants: { screenshots?: boolean } = {},
+  grants: { screenshots?: boolean; permissionReadFailure?: boolean } = {},
 ): Promise<BackgroundHarness> {
   vi.resetModules();
   const storage: Record<string, unknown> = {
@@ -141,7 +141,7 @@ async function startBackground(
   let permissionRemovedListener: ((permissions: { origins?: string[] }) => void) | undefined;
   let hostPermissionGranted = true;
   let permissionRemovalBlocked = false;
-  let permissionReadFails = false;
+  let permissionReadFails = grants.permissionReadFailure ?? false;
   let captureScriptRegistered = false;
   const setBadgeText = vi.fn(async () => undefined);
   const createAlarm = vi.fn();
@@ -248,6 +248,7 @@ async function startBackground(
       },
     },
     scripting: {
+      executeScript: vi.fn(async () => []),
       getRegisteredContentScripts: vi.fn(() =>
         Promise.resolve(
           captureScriptRegistered
@@ -312,6 +313,31 @@ afterEach(async () => {
   await new Promise((resolve) => setTimeout(resolve, 50));
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+});
+
+describe("MV3 update recovery wiring", () => {
+  it("uses the update event to reattach an existing paired document", async () => {
+    const { storage } = await startBackground(
+      vi.fn(async () => jsonResponse(200, {})) as unknown as typeof fetch,
+      {},
+      { tabs: { query: vi.fn(async () => []) } },
+    );
+    const query = chrome.tabs.query as Mock;
+    query.mockResolvedValue([{ id: 72, url: "https://article.example.org/open" }]);
+    const listeners = (chrome.runtime.onInstalled.addListener as Mock).mock.calls.map(
+      ([callback]) => callback as (details: { reason: string }) => void,
+    );
+    const before = { ...storage };
+    for (const callback of listeners) callback({ reason: "update" });
+    await vi.waitFor(() =>
+      expect(chrome.scripting.executeScript).toHaveBeenCalledWith({
+        target: { tabId: 72, frameIds: [0] },
+        files: ["content.js"],
+      }),
+    );
+    expect(storage[PAIRING_KEY]).toEqual(before[PAIRING_KEY]);
+    expect(storage["omnesis.token.v1"]).toEqual(before["omnesis.token.v1"]);
+  });
 });
 
 describe("MV3 background handoff", () => {
@@ -1365,6 +1391,55 @@ describe("MV3 background handoff", () => {
     ).toEqual({ eligible: true, skipPasswordForms: true });
   });
 
+  it("keeps an exclusion when a policy read sent before it answers after it", async () => {
+    let releaseRead: (() => void) | undefined;
+    let policy = policyBody();
+    let reads = 0;
+    const fetchImpl = vi.fn(
+      async (input: string, init: { method?: string; body?: string } = {}) => {
+        if (!input.includes("/web-capture-policy"))
+          return jsonResponse(200, { ingested: 0, deleted: 0 });
+        if (init.method === "GET") {
+          reads += 1;
+          // The read sees the settings as they were when it reached the gateway,
+          // and its answer is held until after the edit below has landed.
+          const seen = policy;
+          await new Promise<void>((resolve) => {
+            releaseRead = resolve;
+          });
+          return jsonResponse(200, seen);
+        }
+        const { domain } = JSON.parse(init.body ?? "{}") as { domain: string };
+        policy = policyBody({ excludedDomains: [domain], updatedAt: "2026-01-01T00:00:01.000Z" });
+        return jsonResponse(200, { policy, purged: 2 });
+      },
+    ) as unknown as typeof fetch;
+    const { listener, storage } = await startBackground(fetchImpl, {
+      [CAPTURE_POLICY_KEY]: cachedPolicy(policyBody(), Date.now() - CAPTURE_POLICY_TTL_MS - 1),
+    });
+
+    // A stale copy answers at once and starts a refresh in the background.
+    await sendMessage(listener, { type: "read-policy" }, optionsSender);
+    await vi.waitFor(() => expect(releaseRead).toBeDefined());
+    expect(
+      await sendMessage(
+        listener,
+        { type: "add-excluded-domain", input: "example.com", purge: true },
+        optionsSender,
+      ),
+    ).toEqual({ ok: true, purged: 2 });
+    releaseRead!();
+    await vi.waitFor(() => expect(fetchImpl).toHaveBeenCalledTimes(2));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    const cached = JSON.parse(String(storage[CAPTURE_POLICY_KEY])) as { policy: WebCapturePolicy };
+    expect(cached.policy.excludedDomains).toEqual(["example.com"]);
+    expect(await sendMessage(listener, { type: "read-policy" }, optionsSender)).toMatchObject({
+      policy: { excludedDomains: ["example.com"] },
+    });
+    expect(reads).toBe(1);
+  });
+
   it("answers from a stale copy at once while the gateway is unreachable", async () => {
     let policyReads = 0;
     const { listener } = await startBackground(
@@ -1976,44 +2051,52 @@ describe("MV3 background restart", () => {
     };
   }
 
-  it("delivers a capture queued before eviction from the next generation's startup drain", async () => {
-    let now = 10_000;
-    vi.spyOn(Date, "now").mockImplementation(() => now);
-    const outage = vi.fn(async () =>
-      jsonResponse(503, { error: "temporarily unavailable" }),
-    ) as unknown as typeof fetch;
-    const first = await startBackground(outage);
-    const emission = restartEmission("survives-eviction");
-    expect(
-      await sendMessage(first.listener, await boundCapture(emission), {
-        id: "extension-test",
-        tab: { id: 7, url: emission.normalizedUrl },
-      }),
-    ).toEqual({ ok: true, accepted: true });
-    // The gateway refused the delivery, so the item stays queued with a backoff
-    // deadline the first generation asked an alarm to honour.
-    await vi.waitFor(() =>
-      expect(first.createAlarm).toHaveBeenCalledWith(RETRY_DRAIN_ALARM, { when: 11_000 }),
-    );
-    const queued = JSON.parse(String(first.storage[QUEUE_STORAGE_KEY])) as Array<{
-      notBefore: number;
-    }>;
-    expect(queued).toHaveLength(1);
-    expect(queued[0]!.notBefore).toBe(11_000);
+  it.each([false, true])(
+    "delivers a queued capture despite startup permission failure: %s",
+    async (permissionReadFailure) => {
+      let now = 10_000;
+      vi.spyOn(Date, "now").mockImplementation(() => now);
+      const outage = vi.fn(async () =>
+        jsonResponse(503, { error: "temporarily unavailable" }),
+      ) as unknown as typeof fetch;
+      const first = await startBackground(outage);
+      const emission = restartEmission("survives-eviction");
+      expect(
+        await sendMessage(first.listener, await boundCapture(emission), {
+          id: "extension-test",
+          tab: { id: 7, url: emission.normalizedUrl },
+        }),
+      ).toEqual({ ok: true, accepted: true });
+      // The gateway refused the delivery, so the item stays queued with a backoff
+      // deadline the first generation asked an alarm to honour.
+      await vi.waitFor(() =>
+        expect(first.createAlarm).toHaveBeenCalledWith(RETRY_DRAIN_ALARM, { when: 11_000 }),
+      );
+      const queued = JSON.parse(String(first.storage[QUEUE_STORAGE_KEY])) as Array<{
+        notBefore: number;
+      }>;
+      expect(queued).toHaveLength(1);
+      expect(queued[0]!.notBefore).toBe(11_000);
 
-    // The worker is evicted; by the time it is re-spawned the backoff has lapsed.
-    now = 11_000;
-    const healthy = vi.fn(async () =>
-      jsonResponse(200, { ingested: 1, deleted: 0 }),
-    ) as unknown as typeof fetch;
-    const second = await restartBackground(first, healthy);
-    await vi.waitFor(() =>
-      expect(JSON.parse(String(second.storage[QUEUE_STORAGE_KEY])) as unknown[]).toHaveLength(0),
-    );
-    const delivered = documentBodies(healthy as unknown as Mock);
-    expect(delivered.some((body) => body.includes("Restart survives-eviction"))).toBe(true);
-    expect(outage).toHaveBeenCalled();
-  });
+      // The worker is evicted; by the time it is re-spawned the backoff has lapsed.
+      now = 11_000;
+      const healthy = vi.fn(async () =>
+        jsonResponse(200, { ingested: 1, deleted: 0 }),
+      ) as unknown as typeof fetch;
+      const second = await startBackground(healthy, first.storage, {}, { permissionReadFailure });
+      for (const [callback] of (chrome.runtime.onInstalled.addListener as Mock).mock.calls) {
+        callback({ reason: "install" });
+        callback({ reason: "chrome_update" });
+      }
+      expect(chrome.scripting.executeScript).not.toHaveBeenCalled();
+      await vi.waitFor(() =>
+        expect(JSON.parse(String(second.storage[QUEUE_STORAGE_KEY])) as unknown[]).toHaveLength(0),
+      );
+      const delivered = documentBodies(healthy as unknown as Mock);
+      expect(delivered.some((body) => body.includes("Restart survives-eviction"))).toBe(true);
+      expect(outage).toHaveBeenCalled();
+    },
+  );
 
   it("keeps a pause set before eviction in force without asking the gateway again", async () => {
     let policy = policyBody();
@@ -2457,6 +2540,170 @@ describe("MV3 background page screenshots", () => {
       sender,
     );
     await vi.waitFor(() => expect(screen.captureVisibleTab).toHaveBeenCalledTimes(2));
+  });
+
+  /** A window and tab that can be switched away from and back, with the tab events Chrome fires. */
+  function switchableScreen(url = PAGE) {
+    const state = { active: false, focused: true, url, incognito: false };
+    const listeners: {
+      activated?: (info: { tabId: number; windowId: number }) => void;
+      focus?: (windowId: number) => void;
+      updated?: (tabId: number, change: { url?: string }) => void;
+      removed?: (tabId: number) => void;
+    } = {};
+    const captureVisibleTab = vi.fn(async () => "data:image/jpeg;base64,AAAA");
+    return {
+      state,
+      captureVisibleTab,
+      activate: () => {
+        state.active = true;
+        listeners.activated?.({ tabId: 7, windowId: 2 });
+      },
+      focusWindow: () => {
+        state.focused = true;
+        listeners.focus?.(2);
+      },
+      navigate: (next: string) => {
+        state.url = next;
+        listeners.updated?.(7, { url: next });
+      },
+      close: () => listeners.removed?.(7),
+      extra: {
+        tabs: {
+          get: vi.fn(async () => ({
+            id: 7,
+            windowId: 2,
+            active: state.active,
+            url: state.url,
+            incognito: state.incognito,
+          })),
+          query: vi.fn(async () => (state.active ? [{ id: 7, windowId: 2 }] : [])),
+          captureVisibleTab,
+          sendMessage: vi.fn(async () => ({ ok: true })),
+          onActivated: {
+            addListener: (fn: typeof listeners.activated) => (listeners.activated = fn),
+          },
+          onUpdated: { addListener: (fn: typeof listeners.updated) => (listeners.updated = fn) },
+          onRemoved: { addListener: (fn: typeof listeners.removed) => (listeners.removed = fn) },
+        },
+        windows: {
+          WINDOW_ID_NONE: -1,
+          get: vi.fn(async () => ({ id: 2, focused: state.focused, state: "normal" })),
+          onFocusChanged: { addListener: (fn: typeof listeners.focus) => (listeners.focus = fn) },
+        },
+      },
+    };
+  }
+
+  async function startSwitchable(requests: string[], screen: ReturnType<typeof switchableScreen>) {
+    stubCanvas();
+    return startBackground(
+      recordingFetch(true, requests),
+      { [CAPTURE_POLICY_KEY]: cachedPolicy(policyBody({ screenshots: { enabled: true } })) },
+      screen.extra,
+      { screenshots: true },
+    );
+  }
+
+  it("takes a screenshot missed in the background once its tab is active again", async () => {
+    const requests: string[] = [];
+    const screen = switchableScreen();
+    const { listener, storage } = await startSwitchable(requests, screen);
+    await sendMessage(listener, await boundCapture(emissionFor()), {
+      id: "extension-test",
+      tab: { id: 7, url: PAGE },
+    });
+    await vi.waitFor(() => expect(requests).toContain("POST /documents"));
+    await vi.waitFor(() => expect(String(storage["omnesis.screenshots.pending.v1"])).not.toBe(""));
+    expect(screen.captureVisibleTab).not.toHaveBeenCalled();
+    screen.activate();
+    await vi.waitFor(() => expect(requests).toContain("PUT /documents/preview"), {
+      timeout: 3_000,
+    });
+    expect(requests.indexOf("POST /documents")).toBeLessThan(
+      requests.indexOf("PUT /documents/preview"),
+    );
+    expect(storage["omnesis.screenshots.pending.v1"]).toEqual([]);
+  });
+
+  it("takes a missed screenshot when its window regains focus", async () => {
+    const requests: string[] = [];
+    const screen = switchableScreen();
+    screen.state.active = true;
+    screen.state.focused = false;
+    const { listener } = await startSwitchable(requests, screen);
+    await sendMessage(listener, await boundCapture(emissionFor()), {
+      id: "extension-test",
+      tab: { id: 7, url: PAGE },
+    });
+    await vi.waitFor(() => expect(requests).toContain("POST /documents"));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(screen.captureVisibleTab).not.toHaveBeenCalled();
+    screen.focusWindow();
+    await vi.waitFor(() => expect(requests).toContain("PUT /documents/preview"), {
+      timeout: 3_000,
+    });
+  });
+
+  it("retries when the page reports it is visible again", async () => {
+    const requests: string[] = [];
+    const screen = switchableScreen();
+    const { listener } = await startSwitchable(requests, screen);
+    const sender = { id: "extension-test", tab: { id: 7, url: PAGE } };
+    await sendMessage(listener, await boundCapture(emissionFor()), sender);
+    await vi.waitFor(() => expect(requests).toContain("POST /documents"));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    screen.state.active = true;
+    expect(listener({ type: "screenshot-in-view" }, sender, () => undefined)).toBe(false);
+    await vi.waitFor(() => expect(requests).toContain("PUT /documents/preview"), {
+      timeout: 3_000,
+    });
+  });
+
+  it.each([
+    [
+      "navigated away",
+      (screen: ReturnType<typeof switchableScreen>) => screen.navigate(`${PAGE}/next-chapter`),
+    ],
+    ["closed", (screen: ReturnType<typeof switchableScreen>) => screen.close()],
+  ])("drops a missed screenshot whose tab %s", async (_label, change) => {
+    const requests: string[] = [];
+    const screen = switchableScreen();
+    const { listener, storage } = await startSwitchable(requests, screen);
+    await sendMessage(listener, await boundCapture(emissionFor()), {
+      id: "extension-test",
+      tab: { id: 7, url: PAGE },
+    });
+    await vi.waitFor(() => expect(requests).toContain("POST /documents"));
+    await vi.waitFor(() =>
+      expect(storage["omnesis.screenshots.pending.v1"]).toEqual([
+        expect.objectContaining({ tabId: 7 }),
+      ]),
+    );
+    change(screen);
+    await vi.waitFor(() => expect(storage["omnesis.screenshots.pending.v1"]).toEqual([]));
+    screen.state.url = PAGE;
+    screen.activate();
+    await new Promise((resolve) => setTimeout(resolve, 800));
+    expect(screen.captureVisibleTab).not.toHaveBeenCalled();
+  });
+
+  it("never shoots an incognito tab, even when it comes back into view", async () => {
+    const requests: string[] = [];
+    const screen = switchableScreen();
+    screen.state.incognito = true;
+    const { listener } = await startSwitchable(requests, screen);
+    await sendMessage(listener, await boundCapture(emissionFor()), {
+      id: "extension-test",
+      tab: { id: 7, url: PAGE },
+    });
+    await vi.waitFor(() => expect(requests).toContain("POST /documents"));
+    screen.activate();
+    await new Promise((resolve) => setTimeout(resolve, 800));
+    screen.activate();
+    await new Promise((resolve) => setTimeout(resolve, 800));
+    expect(screen.captureVisibleTab).not.toHaveBeenCalled();
+    expect(requests).not.toContain("PUT /documents/preview");
   });
 
   it("can switch the shared setting from the popup and adopts the gateway's answer", async () => {

@@ -40,6 +40,11 @@ import { execE2EBufferedCommand } from "./e2e-buffered-command.js";
 import { e2eGatewayEnv, e2eTsxCommand, gatewayBootBudgetMs } from "./gateway-env.js";
 import { killSubprocessGroup, registerSubprocessGroup } from "./subprocess-reaper.js";
 import {
+  gatewayProcessExit,
+  observeCollectorSocket,
+  waitForCollectorSocket,
+} from "./collector-socket-wait.js";
+import {
   spawnE2ESubprocess,
   e2eApplicationStatus,
   e2eApplicationPid,
@@ -85,6 +90,12 @@ export interface PairedCollector {
   discoveredAccountsByType: Record<string, string[]>;
   /** WS commands the gateway sent this collector — used for routing assertions. */
   receivedCommands: Array<{ type: string; payload: unknown }>;
+  /**
+   * Source ids this collector added through `source.add` and has not been
+   * told to remove: what it reports as configured on `sources.snapshot.request`,
+   * the way a real collector reports its source manager's list.
+   */
+  configuredSources: Set<string>;
   /** Configurable acknowledgement for source.sync route coverage. */
   sourceSyncResponse: WsResponsePayload<"source.sync">;
   /** Scripted local doctor output; no real host inspection runs in E2E. */
@@ -190,8 +201,12 @@ export class MultiCollectorHarness {
    * gateway persists: in-memory state such as the sync lease does not.
    * `signal` picks how the old gateway goes: SIGTERM lets it drain and release
    * its stores; SIGKILL leaves them for the replacement to reclaim.
+   * `whileStopped` runs once the old gateway is gone and before the new one
+   * boots, for what a client does while no gateway answers.
    */
-  async restartGateway(opts: { signal?: NodeJS.Signals } = {}): Promise<void> {
+  async restartGateway(
+    opts: { signal?: NodeJS.Signals; whileStopped?: () => Promise<void> } = {},
+  ): Promise<void> {
     this.assertAdmitting();
     for (const c of this.collectors) {
       try {
@@ -201,6 +216,7 @@ export class MultiCollectorHarness {
       }
     }
     await this.killGateway(opts.signal);
+    await opts.whileStopped?.();
     await this.startGateway();
     for (const c of this.collectors) await this.reconnectCollector(c);
   }
@@ -347,6 +363,7 @@ export class MultiCollectorHarness {
       descriptorsAnswer: opts.descriptorsAnswer ?? 0,
       discoveredAccountsByType: opts.discoveredAccountsByType ?? {},
       receivedCommands: [],
+      configuredSources: new Set(),
       sourceSyncResponse: { ok: true, triggered: 1 },
       doctorResult: opts.doctorError
         ? { error: opts.doctorError }
@@ -370,15 +387,7 @@ export class MultiCollectorHarness {
       handedOver: false,
       selfUpdate: opts.selfUpdate !== false,
     };
-    const ws = new GatewayWsClient(this.gatewayUrl, body.token, { capabilities: wsCaps });
-    collector.ws = ws;
-    attachCommandHandler(collector, ws);
-    ws.connect();
-    await waitForCondition(
-      async () => ws.isAuthenticated() && (await isCollectorOnline(this, collector.deviceId)),
-      10_000,
-      `WS hello for ${opts.name}`,
-    );
+    await this.openCollectorSocket(collector);
 
     this.collectors.push(collector);
     return collector;
@@ -425,17 +434,40 @@ export class MultiCollectorHarness {
     // A real collector that handed over to its supervisor comes back as a new
     // process, holding none of what the old one recorded about itself.
     collector.handedOver = false;
+    await this.openCollectorSocket(collector);
+  }
+
+  /**
+   * Open a pseudo-collector's command socket and wait for its handshake; see
+   * `collector-socket-wait.ts`. A socket that never gets there is closed, so
+   * its reconnect loop does not outlive the failed step.
+   */
+  private async openCollectorSocket(collector: PairedCollector): Promise<void> {
+    const observer = observeCollectorSocket();
     const ws = new GatewayWsClient(collector.gatewayBase, collector.token, {
       capabilities: collector.capabilities,
+      ...observer.clientOptions,
     });
     collector.ws = ws;
     attachCommandHandler(collector, ws);
     ws.connect();
-    await waitForCondition(
-      async () => ws.isAuthenticated() && (await isCollectorOnline(this, collector.deviceId)),
-      10_000,
-      `WS reconnect for ${collector.name}`,
-    );
+    try {
+      await waitForCollectorSocket({
+        label: `"${collector.name}" (${collector.deviceId})`,
+        authenticated: () => ws.isAuthenticated(),
+        online: () => isCollectorOnline(this, collector.deviceId),
+        observer,
+        gatewayExit: () => gatewayProcessExit(this.gatewayProcess),
+        budgetMs: gatewayBootBudgetMs(),
+        diagnostics: () => {
+          const output = this.gatewayOutput.trim();
+          return output ? `\nGateway output:\n${output}` : "";
+        },
+      });
+    } catch (error) {
+      ws.disconnect();
+      throw error;
+    }
   }
 
   /** Admin-scoped JSON request using the bootstrap token. */
@@ -840,14 +872,20 @@ async function handlePseudoCommand<K extends WsCommandType>(
         hostname: `${c.name}.example.com`,
       } as unknown as WsResponsePayload<K>;
     }
+    case "source.removed": {
+      c.configuredSources.delete((payload as WsRequestPayload<"source.removed">).sourceId);
+      return { ok: true, applied: true } as unknown as WsResponsePayload<K>;
+    }
     case "sources.snapshot":
     case "source.added":
-    case "source.removed":
     case "source.updated": {
       return { ok: true, applied: true } as unknown as WsResponsePayload<K>;
     }
     case "sources.snapshot.request": {
-      return { configured: {} } as unknown as WsResponsePayload<K>;
+      const configured = Object.fromEntries(
+        [...c.configuredSources].map((id) => [id, { enabled: true }]),
+      );
+      return { configured } as unknown as WsResponsePayload<K>;
     }
     case "source.discover": {
       const descriptorId = (payload as WsRequestPayload<"source.discover">).descriptorId;
@@ -898,6 +936,7 @@ async function handlePseudoCommand<K extends WsCommandType>(
       if (result.errors.length > 0) {
         throw new Error(result.errors.map((e) => e.error).join("; "));
       }
+      for (const source of result.sources) c.configuredSources.add(source.id);
       return {
         sourceIds: result.sources.map((s) => s.id),
       } as unknown as WsResponsePayload<K>;

@@ -236,6 +236,9 @@ export function createGatewayWatchPort(opts: CreateGatewayWatchPortOpts): WatchP
     if (delivery?.kind === "agent-wake") {
       return `${watch.name} wakes ${delivery.integration} when it fires; rewriting it here would repoint a delivery that integration asked for`;
     }
+    if (delivery?.kind === "mcp-event") {
+      return `${watch.name} tells a connected app when it fires; rewriting it here would repoint a delivery that app asked for`;
+    }
     return `${watch.name} records its firings without notifying anyone; rewriting it here would attach a notification nobody asked for`;
   }
 
@@ -315,7 +318,10 @@ export function createGatewayWatchPort(opts: CreateGatewayWatchPortOpts): WatchP
           code: result.codes[0] ?? "unsupported_condition",
           message: result.reasons.join("; "),
         });
+      // Nothing withdraws an agent's compile, so `withdrawn` reads as what it
+      // would mean: nothing was decided.
       case "timed-out":
+      case "withdrawn":
         throw new WatchPortError({
           reason: "timed_out",
           message: "the compiler ran out of time; the same request may work on another attempt",

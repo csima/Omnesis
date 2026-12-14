@@ -16,12 +16,14 @@ import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import Database from "better-sqlite3";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { getGrantCapabilities } from "../access/store-rules.js";
 import { createDatabase } from "../db.js";
-import { LATEST_SCHEMA_VERSION } from "./migrations.js";
+import { KEYED_MIGRATIONS, LATEST_SCHEMA_VERSION, LEGACY_SCHEMA_HEAD } from "./migrations.js";
 import {
   buildSeedDatabase,
   SEEDED_SCHEMA_VERSION,
   SEED_DONE_LOOP_ID,
+  SEED_GRANT_ID,
   SEED_OPEN_LOOP_ID,
 } from "./migration-idempotency-seed.js";
 import type { Db } from "./types.js";
@@ -64,8 +66,8 @@ function indexNames(db: Db): Set<string> {
 
 describe("migration-idempotency standing fixture", () => {
   test("the seed remains several versions behind head", () => {
-    expect(SEEDED_SCHEMA_VERSION).toBeLessThan(LATEST_SCHEMA_VERSION);
-    expect(LATEST_SCHEMA_VERSION - SEEDED_SCHEMA_VERSION).toBeGreaterThanOrEqual(3);
+    expect(SEEDED_SCHEMA_VERSION).toBeLessThan(LEGACY_SCHEMA_HEAD);
+    expect(LEGACY_SCHEMA_HEAD - SEEDED_SCHEMA_VERSION).toBeGreaterThanOrEqual(3);
   });
 
   test("first boot upgrades seeded data and installs the current migration tail", () => {
@@ -74,6 +76,14 @@ describe("migration-idempotency standing fixture", () => {
     const db = createDatabase(dbPath) as unknown as Db;
     try {
       expect(userVersion(db)).toBe(LATEST_SCHEMA_VERSION);
+      expect(getGrantCapabilities(db, SEED_GRANT_ID)).toMatchObject([
+        { capability: "direct", sourceMode: "all", sourceIds: [] },
+      ]);
+      expect(getGrantCapabilities(db, SEED_GRANT_ID)[0]?.scopePolicies ?? []).toEqual([]);
+      expect(db.prepare("SELECT 1 FROM access_levels").get()).toBeDefined();
+      expect(
+        db.prepare("SELECT name FROM sqlite_master WHERE name='access_scope_capabilities'").get(),
+      ).toBeDefined();
 
       const recorded = new Set(
         db
@@ -85,8 +95,15 @@ describe("migration-idempotency standing fixture", () => {
       // else — derived rather than listed, so the assertion is about the tail
       // being complete rather than about which version happens to be head.
       const tail = new Set<number>();
-      for (let v = SEEDED_SCHEMA_VERSION; v <= LATEST_SCHEMA_VERSION; v += 1) tail.add(v);
+      for (let v = SEEDED_SCHEMA_VERSION; v <= LEGACY_SCHEMA_HEAD; v += 1) tail.add(v);
       expect(recorded).toEqual(tail);
+      // Then every keyed migration, each recorded once by key.
+      expect(
+        db
+          .prepare<[], { key: string }>("SELECT key FROM applied_migrations ORDER BY key")
+          .all()
+          .map((row) => row.key),
+      ).toEqual(KEYED_MIGRATIONS.map((m) => m.key).sort());
 
       expect(
         db
@@ -239,7 +256,10 @@ describe("migration-idempotency standing fixture", () => {
     const first = createDatabase(dbPath) as unknown as Db;
     let firstLoops: Array<Record<string, unknown>>;
     let firstMigrationCount: number;
+    let firstApplied: unknown[];
+    let firstCapabilities: ReturnType<typeof getGrantCapabilities>;
     try {
+      firstCapabilities = getGrantCapabilities(first, SEED_GRANT_ID);
       firstLoops = first
         .prepare<[], Record<string, unknown>>(
           "SELECT id, state, origin, accepted, created_at, last_update FROM open_loops ORDER BY id",
@@ -248,6 +268,7 @@ describe("migration-idempotency standing fixture", () => {
       firstMigrationCount = first
         .prepare<[], { count: number }>("SELECT COUNT(*) AS count FROM schema_migrations")
         .get()!.count;
+      firstApplied = first.prepare("SELECT * FROM applied_migrations ORDER BY key").all();
     } finally {
       first.close();
     }
@@ -255,11 +276,15 @@ describe("migration-idempotency standing fixture", () => {
     const second = createDatabase(dbPath) as unknown as Db;
     try {
       expect(userVersion(second)).toBe(LATEST_SCHEMA_VERSION);
+      expect(getGrantCapabilities(second, SEED_GRANT_ID)).toEqual(firstCapabilities);
       expect(
         second
           .prepare<[], { count: number }>("SELECT COUNT(*) AS count FROM schema_migrations")
           .get()!.count,
       ).toBe(firstMigrationCount);
+      expect(second.prepare("SELECT * FROM applied_migrations ORDER BY key").all()).toEqual(
+        firstApplied,
+      );
       expect(
         second
           .prepare<[], Record<string, unknown>>(
@@ -279,6 +304,23 @@ describe("migration-idempotency standing fixture", () => {
     const raw = new Database(dbPath, { readonly: true }) as unknown as Db;
     try {
       expect(userVersion(raw)).toBe(SEEDED_SCHEMA_VERSION);
+      expect(
+        raw
+          .prepare("SELECT source_mode,source_ids FROM access_grant_capabilities WHERE grant_id=?")
+          .get(SEED_GRANT_ID),
+      ).toEqual({ source_mode: "all", source_ids: "[]" });
+      expect(
+        raw
+          .prepare(
+            "SELECT name FROM sqlite_master WHERE name IN ('access_levels','access_scope_capabilities','answer_task_scope')",
+          )
+          .all(),
+      ).toEqual([]);
+      expect(
+        raw.prepare("SELECT name FROM pragma_table_info('oauth_refresh_tokens')").all(),
+      ).toEqual(
+        expect.arrayContaining([{ name: "replacement_ciphertext" }, { name: "retry_until" }]),
+      );
       const columns = raw
         .prepare<[], { name: string }>("SELECT name FROM pragma_table_info('open_loops')")
         .all()

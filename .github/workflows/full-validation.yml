@@ -3,9 +3,11 @@ name: full-validation
 run-name: "full-validation (${{ github.event_name }}${{ github.event_name == 'workflow_dispatch' && format(', lanes: {0}', inputs.lanes) || '' }})"
 
 # Main pushes run every Linux lane. Scheduled runs sweep every lane twice daily;
-# manual runs default to the same full sweep. Pull requests run the affected
-# lanes, including macOS whenever the scope planner selects it. Every main push
-# keeps its own run; the README badge combines completed Linux and full verdicts.
+# manual runs default to the same full sweep, on any branch: a patch release
+# cut on a release branch is validated by dispatching one there. Pull requests
+# into main or a release branch run the affected lanes, including macOS
+# whenever the scope planner selects it. Every main push keeps its own run; the
+# README badge combines completed Linux and full verdicts.
 #
 # Pull requests — fork pull requests included, once a maintainer approves the
 # run — execute with the plain `pull_request` trigger: a read-only token and no
@@ -15,7 +17,7 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
+    branches: [main, "release/**"]
   schedule:
     - cron: "17 1,13 * * *"
   workflow_dispatch:
@@ -66,6 +68,7 @@ jobs:
       portal: ${{ steps.scope.outputs.portal }}
       embedder: ${{ steps.scope.outputs.embedder }}
       node_macos: ${{ steps.scope.outputs.node_macos }}
+      desktop: ${{ steps.scope.outputs.desktop }}
       knip: ${{ steps.scope.outputs.knip }}
       apple: ${{ steps.scope.outputs.apple }}
       swift_lint: ${{ steps.scope.outputs.swift_lint }}
@@ -90,7 +93,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Node
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
           cache: ${{ github.event_name == 'pull_request' && 'npm' || '' }}
@@ -138,6 +141,13 @@ jobs:
     needs: scope
     if: ${{ needs.scope.outputs.apple == 'true' }}
     uses: ./.github/workflows/ios.yml
+    with:
+      target_sha: ${{ github.sha }}
+
+  desktop:
+    needs: scope
+    if: ${{ needs.scope.outputs.desktop == 'true' }}
+    uses: ./.github/workflows/macos-desktop.yml
     with:
       target_sha: ${{ github.sha }}
 
@@ -225,6 +235,7 @@ jobs:
       - knip
       - swift
       - ios
+      - desktop
       - android
       - docker-smoke
       - install-smoke
@@ -248,6 +259,7 @@ jobs:
               knip: "knip",
               swift: "swift_lint",
               ios: "apple",
+              desktop: "desktop",
               android: "android",
               "docker-smoke": "docker_smoke",
               "install-smoke": "install_smoke",

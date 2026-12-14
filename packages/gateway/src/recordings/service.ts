@@ -30,11 +30,24 @@
  *
  * With `inference.recordings.selfVoice` set to `match`, the owner can enrol
  * their own voice from a short read-aloud clip: its audio is separated like a
- * chunk's, summarised into one mean vector and dropped. Each grouping then
- * compares its new speakers with that vector before the vectors are deleted,
+ * chunk's, summarised into one mean vector and dropped. A microphone colours a
+ * voice, so one is kept per device that recorded the clip (and one for a clip
+ * with no device, from the portal). Each grouping then compares its new
+ * speakers with the voice enrolled on the session's device — or, with none
+ * there, with every other enrolled voice — before the vectors are deleted,
  * and maps the closest one above `SELF_VOICE_SIMILARITY` as the owner, marked
  * as recognised so the owner can undo it. Undone once, nothing in that session
- * is recognised again. Turning the setting off deletes the enrolled voice.
+ * is recognised again. Turning the setting off deletes every enrolled voice.
+ *
+ * With `inference.recordings.knownVoices` set to `match`, the owner can also
+ * enrol other people — family members, say — each from a clip that person
+ * reads aloud, linked to a person in Omnesis or to a name. The owner's voice
+ * and theirs are matched against a grouping's new speakers together
+ * (`matchVoices`), so a voice names one speaker at most and a speaker gets one
+ * voice at most. A recognised speaker is mapped to that person or name and
+ * marked as recognised; mapping it to anyone else undoes it, and that voice
+ * names nobody in that session again. Turning the setting off deletes every
+ * such voice.
  *
  * An all-day (`ambient`) session is split into conversations at long
  * silences (`conversationGapMs`, see `conversations.ts`). Each conversation
@@ -44,9 +57,10 @@
  * document, as it always was.
  */
 
-import { assertNever, createLogger } from "@omnesis/core";
+import { assertNever, createLogger, type DeviceId } from "@omnesis/core";
 import { findDocumentIdBySourceExternalId } from "../data/repositories/DocumentRepository.js";
 import { getPersonNames } from "../data/repositories/PersonRepository.js";
+import { getDevice } from "../data/repositories/DeviceRepository.js";
 import {
   OMNESIS_RECORDINGS_SOURCE_ID,
   conversationExternalId,
@@ -69,6 +83,7 @@ import {
   listUngroupedRecordingVoices,
   getRecordingChunk,
   getRecordingSession,
+  listRecordingVoiceProfiles,
   listAbandonedRecordingSessions,
   listDueRecordingChunks,
   listRecordingChunks,
@@ -78,7 +93,6 @@ import {
   readRecordingChunkAudio,
   sumRecordingChunkDurations,
   listDismissedRecordingSuggestions,
-  getRecordingVoiceProfile,
   hasRejectedSelfMatch,
   type FinishRecordingOutcome,
   type InsertRecordingChunkOutcome,
@@ -89,20 +103,34 @@ import {
   type RecordingSession,
   type RecordingSpeakerMapping,
   type NewRecordingParticipant,
+  type RecordingVoiceMatch,
   type RecordingVoiceProfile,
+  type RecordingVoiceProfileScope,
 } from "./storage.js";
 import {
   buildSuggestions,
   type CalendarEventCandidate,
   type RecordingSuggestion,
 } from "./suggestions.js";
-import { matchSelf, meanVoice } from "./voices/voices.js";
+import { matchVoices } from "./voices/voices.js";
+import { MIN_ENROLMENT_SPEECH_MS, readEnrolmentClip, type VoiceSetting } from "./enrolment.js";
+import {
+  KnownVoices,
+  type EnrollKnownVoiceOutcome,
+  type KnownVoiceIdentity,
+  type KnownVoicesStatus,
+} from "./known-voices.js";
 import type {
   ConversationPart,
   ParticipantIdentity,
   SpeakerIdentity,
 } from "../sources/omnesis-recordings/index.js";
-import type { SeparatedVoices, VoiceSeparator, VoiceWindow } from "./voices/voices.js";
+import type {
+  SeparatedVoices,
+  VoiceSeparator,
+  VoiceWindow,
+  EnrolledVoice,
+} from "./voices/voices.js";
 import type {
   TranscriberReadiness,
   TranscribeOptions,
@@ -154,6 +182,8 @@ export interface RecordingServiceDeps {
     | "setRecordingSpeaker"
     | "setRecordingVoiceProfile"
     | "deleteRecordingVoiceProfile"
+    | "setRecordingKnownVoice"
+    | "deleteRecordingKnownVoices"
     | "closeRecordingConversations"
     | "setRecordingConversationTitle"
     | "markRecordingConversationProjected"
@@ -186,17 +216,26 @@ export interface RecordingServiceDeps {
   ) => DocumentInput | null;
   /** The voice separator, or null while speakers are not told apart. */
   voices?: () => VoiceSeparator | null;
+  voicesReady?: () => Promise<import("./voices/loader.js").VoiceSeparatorReadiness>;
+  voicesRevision?: () => number;
   /**
    * Days a chunk's audio is kept once it is settled; 0 (the default) drops
    * it at once. Read on every pass, so a changed setting applies without a
    * restart, and lowering it drops what is now past it.
    */
   keepAudioDays?: () => number;
+  /** Installed restore gate: unreadable/indeterminate state refuses background work. */
+  reviewRequired?: () => boolean;
   /**
    * Whether the owner's enrolled voice is recognised among a session's
    * speakers; `off` (the default) also deletes it. Read on every pass.
    */
   selfVoice?: () => SelfVoiceSetting;
+  /**
+   * Whether other people's enrolled voices are recognised among a session's
+   * speakers; `off` (the default) also deletes them. Read on every pass.
+   */
+  knownVoices?: () => SelfVoiceSetting;
   /**
    * Silence after which an all-day session's conversation is closed and
    * written while the session goes on; 0 (the default) never splits. Read on
@@ -225,28 +264,48 @@ export interface RecordingSpeakerView extends SpeakerIdentity {
   samples: string[];
   /** The gateway mapped this speaker as the owner by their enrolled voice. */
   selfMatched: boolean;
+  /** The gateway mapped this speaker by someone else's enrolled voice. */
+  voiceMatched: boolean;
 }
 
-export type SelfVoiceSetting = "off" | "match";
+export type SelfVoiceSetting = VoiceSetting;
 
-/** The least speech an enrolment clip must hold. */
-export const MIN_ENROLMENT_SPEECH_MS = 20_000;
-/** The share of a clip's speech its main voice must hold to be enrolled. */
-const ENROLMENT_MAIN_VOICE_SHARE = 0.8;
+export { MIN_ENROLMENT_SPEECH_MS };
+export type {
+  EnrollKnownVoiceOutcome,
+  KnownVoiceIdentity,
+  KnownVoicesStatus,
+} from "./known-voices.js";
 
-/** What the owner sees of their enrolled voice. */
+/** The counters' key for a device's enrolled voice; '' for the one with no device. */
+const voiceKey = (deviceId: string | null): string => deviceId ?? "";
+
+/** One enrolled voice, as the owner sees it. */
+export interface SelfVoiceProfileView {
+  enrolledAt: string;
+  speechMs: number;
+  /** False when it came from another voice model than the one in use: enrol again. */
+  current: boolean;
+}
+
+/** What the owner sees of their enrolled voices. */
 export interface SelfVoiceStatus {
   setting: SelfVoiceSetting;
   /** Whether voices can be separated now: speakers are told apart and the models are ready. */
   ready: boolean;
   /** The least speech an enrolment clip must hold, ms. */
   minSpeechMs: number;
-  profile: {
-    enrolledAt: string;
-    speechMs: number;
-    /** False when it came from another voice model than the one in use: enrol again. */
-    current: boolean;
-  } | null;
+  /** The voice enrolled from the asking device (or, asked with none, enrolled with none). */
+  profile: SelfVoiceProfileView | null;
+  /** Every enrolled voice, by the device whose microphone recorded it. */
+  profiles: Array<
+    SelfVoiceProfileView & {
+      /** Null for the voice enrolled with no device. */
+      deviceId: string | null;
+      /** The device's name; null with no device, or once the device is gone. */
+      deviceName: string | null;
+    }
+  >;
 }
 
 export type EnrollSelfVoiceOutcome =
@@ -282,6 +341,7 @@ export interface RecordingSummary {
   title: string;
   startedAt: string;
   state: RecordingState;
+  reviewRequired?: true;
   /** The chunk count the device declared; null while it records. */
   chunkCount: number | null;
   chunks: RecordingStatus["chunks"];
@@ -366,6 +426,7 @@ export interface RecordingStatus {
   id: string;
   title: string | null;
   state: RecordingState;
+  reviewRequired?: true;
   chunkCount: number | null;
   chunks: {
     received: number;
@@ -385,18 +446,30 @@ export class RecordingTranscriptionService {
   private draining: Promise<void> | null = null;
   private rerun = false;
   private disposed = false;
-  /** Deletions of the owner's voice, and the setting switched off, so far. */
+  /** Deletions of every enrolled voice, and the setting switched off, so far. */
   private selfVoiceRevocations = 0;
+  /** Deletions of one device's enrolled voice so far, by device key. */
+  private readonly deviceVoiceRevocations = new Map<string, number>();
   /** Enrolments started so far; each is numbered in the order it started. */
   private selfVoiceEnrolments = 0;
-  /** The number of the enrolment whose voice was stored last. */
-  private selfVoiceStored = 0;
+  /** The number of the enrolment whose voice was stored last, by device key. */
+  private readonly selfVoiceStored = new Map<string, number>();
   /** The tail of the self-voice writes, which run one at a time. */
   private selfVoiceQueue: Promise<unknown> = Promise.resolve();
+  /** The voices of others the owner enrolled. */
+  private readonly knownVoices: KnownVoices;
 
   constructor(deps: RecordingServiceDeps) {
     this.deps = deps;
     this.now = deps.now ?? (() => new Date());
+    this.knownVoices = new KnownVoices({
+      writeGate: deps.writeGate,
+      readDb: deps.readDb,
+      voices: () => deps.voices?.() ?? null,
+      setting: () => deps.knownVoices?.() ?? "off",
+      writable: () => !this.disposed && !this.reviewRequired(),
+      now: this.now,
+    });
   }
 
   /** Open a session. Idempotent per id: a retried start changes nothing. */
@@ -478,6 +551,7 @@ export class RecordingTranscriptionService {
       id,
       title: session.title,
       state,
+      ...(this.reviewRequired() ? { reviewRequired: true as const } : {}),
       chunkCount: session.chunkCount,
       chunks: { received, ...counts },
       projected,
@@ -511,6 +585,7 @@ export class RecordingTranscriptionService {
           : recordingTitle(session),
       startedAt: session.startedAt,
       state: status?.state ?? "recording",
+      ...(this.reviewRequired() ? { reviewRequired: true as const } : {}),
       chunkCount: session.chunkCount,
       chunks: status?.chunks ?? { received: 0, pending: 0, transcribed: 0, failed: 0, silent: 0 },
       durationMs: sumRecordingChunkDurations(this.deps.readDb, session.id),
@@ -568,10 +643,12 @@ export class RecordingTranscriptionService {
   speakers(id: string): RecordingSpeakerView[] | null {
     if (!getRecordingSession(this.deps.readDb, id)) return null;
     const identities = this.speakerIdentities(id);
+    const rows = listRecordingSpeakers(this.deps.readDb, id);
     const matched = new Set(
-      listRecordingSpeakers(this.deps.readDb, id)
-        .filter((s) => s.isSelf && s.selfMatch === "matched")
-        .map((s) => s.speaker),
+      rows.filter((s) => s.isSelf && s.selfMatch === "matched").map((s) => s.speaker),
+    );
+    const recognised = new Set(
+      rows.filter((s) => s.voiceMatch === "matched").map((s) => s.speaker),
     );
     const conversations = listRecordingConversations(this.deps.readDb, id);
     const talk = new Map<number, number>();
@@ -604,88 +681,108 @@ export class RecordingTranscriptionService {
       talkMs: talk.get(s.speaker) ?? 0,
       samples: samples.get(s.speaker) ?? [],
       selfMatched: matched.has(s.speaker),
+      voiceMatched: recognised.has(s.speaker),
     }));
   }
 
-  /** The owner's enrolled voice and whether it can be used. */
-  selfVoiceStatus(): SelfVoiceStatus {
-    const profile = getRecordingVoiceProfile(this.deps.readDb);
+  /**
+   * The owner's enrolled voices and whether they can be used; `profile` is
+   * the one enrolled from `deviceId` (null: the asker has no device).
+   */
+  selfVoiceStatus(deviceId: string | null): SelfVoiceStatus {
     const separator = this.deps.voices?.() ?? null;
+    const view = (profile: RecordingVoiceProfile): SelfVoiceProfileView => ({
+      enrolledAt: profile.enrolledAt,
+      speechMs: profile.speechMs,
+      // Without a separator nothing is compared, so nothing says it is stale.
+      current: separator === null || separator.model === profile.model,
+    });
+    const profiles = listRecordingVoiceProfiles(this.deps.readDb);
+    const own = profiles.find((p) => p.deviceId === deviceId);
     return {
       setting: this.selfVoiceSetting(),
       ready: separator !== null,
       minSpeechMs: MIN_ENROLMENT_SPEECH_MS,
-      profile: profile
-        ? {
-            enrolledAt: profile.enrolledAt,
-            speechMs: profile.speechMs,
-            // Without a separator nothing is compared, so nothing says it is stale.
-            current: separator === null || separator.model === profile.model,
-          }
-        : null,
+      profile: own ? view(own) : null,
+      profiles: profiles.map((p) => ({
+        ...view(p),
+        deviceId: p.deviceId,
+        deviceName:
+          p.deviceId === null
+            ? null
+            : (getDevice(this.deps.readDb, p.deviceId as DeviceId)?.name ?? null),
+      })),
     };
   }
 
   /**
-   * Enrol the owner's voice from a clip of them reading aloud, replacing any
-   * enrolled before. The clip's audio and its window vectors are dropped
-   * here; only their mean is kept.
+   * Enrol the owner's voice from a clip of them reading aloud on `deviceId`
+   * (null: with no device), replacing the one enrolled there before. The
+   * clip's audio and its window vectors are dropped here; only their mean is
+   * kept.
    */
-  async enrollSelfVoice(audio: Uint8Array, mimeType: string): Promise<EnrollSelfVoiceOutcome> {
+  async enrollSelfVoice(
+    audio: Uint8Array,
+    mimeType: string,
+    deviceId: string | null,
+  ): Promise<EnrollSelfVoiceOutcome> {
     if (this.selfVoiceSetting() !== "match") return { kind: "off" };
+    if (this.disposed || this.reviewRequired()) return { kind: "unavailable" };
+    const revision = this.deps.voicesRevision?.();
     const separator = this.deps.voices?.() ?? null;
-    if (!separator) return { kind: "unavailable" };
+    const current = () =>
+      !this.disposed && !this.reviewRequired() && this.deps.voicesRevision?.() === revision;
+    if (!separator || !current()) return { kind: "unavailable" };
     // Reading the clip takes a while; what happens meanwhile decides whether
     // its voice may still be stored (see storeSelfVoice).
     const admitted = {
+      deviceId,
       revocations: this.selfVoiceRevocations,
+      deviceRevocations: this.deviceVoiceRevocations.get(voiceKey(deviceId)) ?? 0,
       enrolment: ++this.selfVoiceEnrolments,
+      revision,
     };
-    let separated: SeparatedVoices;
-    try {
-      separated = await separator.separate(audio, mimeType);
-    } catch (err) {
-      log.warn(`Voice enrolment not read: ${err instanceof Error ? err.message : String(err)}`);
-      return { kind: "unreadable" };
-    }
-    const durations = separated.windows.map((w) => w.endMs - w.startMs);
-    const total = durations.reduce((sum, d) => sum + d, 0);
-    if (total < MIN_ENROLMENT_SPEECH_MS) return { kind: "too-short", speechMs: total };
-    let labels: number[];
-    try {
-      labels = await separator.group(separated.vectors, durations);
-    } catch (err) {
-      log.warn(`Voice enrolment not grouped: ${err instanceof Error ? err.message : String(err)}`);
-      return { kind: "unavailable" };
-    }
-    // The clip's main voice; a stray window of someone else, or of noise, is left out.
-    const talk = new Map<number, number>();
-    labels.forEach((l, i) => talk.set(l, (talk.get(l) ?? 0) + durations[i]!));
-    const [main, mainMs] = [...talk].reduce((a, b) => (b[1] > a[1] ? b : a));
-    if (mainMs < total * ENROLMENT_MAIN_VOICE_SHARE) return { kind: "several-voices" };
-    if (mainMs < MIN_ENROLMENT_SPEECH_MS) return { kind: "too-short", speechMs: mainMs };
+    const clip = await readEnrolmentClip(separator, audio, mimeType, current);
+    if (!current()) return { kind: "unavailable" };
+    if (clip.kind !== "voice") return clip;
     return this.storeSelfVoice(admitted, {
+      deviceId,
       model: separator.model,
-      vector: meanVoice(separated.vectors.filter((_, i) => labels[i] === main)),
-      speechMs: mainMs,
+      vector: clip.vector,
+      speechMs: clip.speechMs,
     });
   }
 
   /**
    * Store an enrolment's voice, admitted again at the write: one the owner
-   * deleted, switched off or enrolled over since it started is refused, so an
-   * older clip can never bring back a voice the owner removed. Runs in the
+   * deleted, switched off or enrolled over on the same device since it
+   * started is refused, so an older clip can never bring back a voice the
+   * owner removed. Runs in the
    * self-voice queue, so no deletion lands between the check and the write.
    */
   private storeSelfVoice(
-    admitted: { revocations: number; enrolment: number },
+    admitted: {
+      deviceId: string | null;
+      revocations: number;
+      deviceRevocations: number;
+      enrolment: number;
+      revision: number | undefined;
+    },
     voice: Omit<RecordingVoiceProfile, "enrolledAt">,
   ): Promise<EnrollSelfVoiceOutcome> {
     return this.inSelfVoiceQueue(async (): Promise<EnrollSelfVoiceOutcome> => {
       if (this.selfVoiceSetting() !== "match") return { kind: "off" };
+      const key = voiceKey(admitted.deviceId);
+      if (
+        this.disposed ||
+        this.reviewRequired() ||
+        this.deps.voicesRevision?.() !== admitted.revision
+      )
+        return { kind: "unavailable" };
       if (
         this.selfVoiceRevocations !== admitted.revocations ||
-        this.selfVoiceStored > admitted.enrolment
+        (this.deviceVoiceRevocations.get(key) ?? 0) !== admitted.deviceRevocations ||
+        (this.selfVoiceStored.get(key) ?? 0) > admitted.enrolment
       ) {
         log.info("Voice enrolment not stored: the voice was deleted or enrolled again meanwhile");
         return { kind: "superseded" };
@@ -694,25 +791,46 @@ export class RecordingTranscriptionService {
         ...voice,
         enrolledAt: this.now().toISOString(),
       });
-      this.selfVoiceStored = admitted.enrolment;
+      this.selfVoiceStored.set(key, admitted.enrolment);
       log.info(
-        `Enrolled the owner's voice: ${Math.round(voice.speechMs / 1000)}s of speech (${voice.model})`,
+        `Enrolled the owner's voice on ${admitted.deviceId ?? "no device"}: ${Math.round(voice.speechMs / 1000)}s of speech (${voice.model})`,
       );
-      return { kind: "enrolled", status: this.selfVoiceStatus() };
+      return { kind: "enrolled", status: this.selfVoiceStatus(admitted.deviceId) };
     });
   }
 
   /**
-   * Delete the owner's enrolled voice, and refuse every enrolment already
-   * under way. False when none was enrolled.
+   * Delete the owner's enrolled voices in `scope` (every one by default), and
+   * refuse every enrolment in that scope already under way. False when none
+   * was enrolled there.
    */
-  deleteSelfVoice(): Promise<boolean> {
+  deleteSelfVoice(scope: RecordingVoiceProfileScope = "all"): Promise<boolean> {
     // Counted at once, so an enrolment not yet at its write sees it.
-    this.selfVoiceRevocations++;
+    if (scope === "all") this.selfVoiceRevocations++;
+    else {
+      const key = voiceKey(scope.deviceId);
+      this.deviceVoiceRevocations.set(key, (this.deviceVoiceRevocations.get(key) ?? 0) + 1);
+    }
     return this.inSelfVoiceQueue(async () => {
-      const deleted = await this.deps.writeGate.deleteRecordingVoiceProfile();
-      if (deleted) log.info("Deleted the owner's enrolled voice");
+      const deleted = await this.deps.writeGate.deleteRecordingVoiceProfile(scope);
+      if (deleted) {
+        log.info(
+          scope === "all"
+            ? "Deleted the owner's enrolled voices"
+            : `Deleted the owner's voice enrolled on ${scope.deviceId ?? "no device"}`,
+        );
+      }
       return deleted;
+    });
+  }
+
+  /** An automatic off-choice sweep cannot cross a pending restore review. */
+  private deleteDisabledSelfVoice(): Promise<void> {
+    return this.inSelfVoiceQueue(async () => {
+      if (this.reviewRequired() || this.selfVoiceSetting() !== "off") return;
+      this.selfVoiceRevocations++;
+      const deleted = await this.deps.writeGate.deleteRecordingVoiceProfile("all");
+      if (deleted) log.info("Deleted the owner's enrolled voices");
     });
   }
 
@@ -741,16 +859,48 @@ export class RecordingTranscriptionService {
     return this.deps.selfVoice?.() === "match" ? "match" : "off";
   }
 
+  /** The voices of others the owner enrolled, and whether they can be used. */
+  knownVoicesStatus(): KnownVoicesStatus {
+    return this.knownVoices.status();
+  }
+
+  /**
+   * Enrol someone else's voice from a clip of them reading aloud, as `who`: a
+   * new voice, or the voice `voiceId` enrolled again.
+   */
+  enrollKnownVoice(
+    audio: Uint8Array,
+    mimeType: string,
+    who: KnownVoiceIdentity,
+    voiceId?: string,
+  ): Promise<EnrollKnownVoiceOutcome> {
+    return this.knownVoices.enroll(audio, mimeType, who, voiceId);
+  }
+
+  /** Delete one enrolled voice of someone else; false when there was no such voice. */
+  deleteKnownVoice(id: string): Promise<boolean> {
+    return this.knownVoices.delete(id);
+  }
+
+  /**
+   * The operator changed `inference.recordings.knownVoices` to `setting`; see
+   * `selfVoiceSettingChanged` for why each change is reported as it takes effect.
+   */
+  knownVoicesSettingChanged(setting: SelfVoiceSetting): Promise<void> {
+    return this.knownVoices.settingChanged(setting);
+  }
+
+  private personExists(personId: string): boolean {
+    return getPersonNames(this.deps.readDb, [personId]).has(personId);
+  }
+
   /** Say who one speaker of a session is; its document is written again. */
   async setSpeaker(
     id: string,
     speaker: number,
     mapping: RecordingSpeakerMapping,
   ): Promise<SetSpeakerOutcome> {
-    if (
-      mapping.kind === "person" &&
-      !getPersonNames(this.deps.readDb, [mapping.personId]).has(mapping.personId)
-    ) {
+    if (mapping.kind === "person" && !this.personExists(mapping.personId)) {
       return "no-such-person";
     }
     const set = await this.deps.writeGate.setRecordingSpeaker(id, speaker, mapping);
@@ -950,14 +1100,28 @@ export class RecordingTranscriptionService {
     this.timer = null;
   }
 
-  private async pass(): Promise<void> {
-    if (this.selfVoiceSetting() === "off" && getRecordingVoiceProfile(this.deps.readDb)) {
-      await this.deleteSelfVoice();
+  private reviewRequired(): boolean {
+    if (!this.deps.reviewRequired) return false;
+    try {
+      return this.deps.reviewRequired() !== false;
+    } catch {
+      return true;
     }
+  }
+
+  private async pass(): Promise<void> {
+    if (this.reviewRequired()) return;
+    if (this.selfVoiceSetting() === "off" && listRecordingVoiceProfiles(this.deps.readDb).length) {
+      await this.deleteDisabledSelfVoice();
+    }
+    if (this.reviewRequired()) return;
+    await this.knownVoices.sweep();
+    if (this.reviewRequired()) return;
     await this.finishAbandoned();
+    if (this.reviewRequired()) return;
     await this.purgeExpiredAudio();
     for (;;) {
-      if (this.disposed) return;
+      if (this.disposed || this.reviewRequired()) return;
       const [next] = listDueRecordingChunks(this.deps.readDb, this.now().toISOString(), 1);
       if (!next) break;
       try {
@@ -968,7 +1132,7 @@ export class RecordingTranscriptionService {
         log.warn(
           `Recording ${next.sessionId} chunk ${next.seq} failed: ${err instanceof Error ? err.message : String(err)}`,
         );
-        await this.retryLater(next);
+        if (!this.reviewRequired()) await this.retryLater(next);
       }
       // Write a session out as soon as its last chunk settles, not after the
       // whole backlog of every other session.
@@ -990,6 +1154,7 @@ export class RecordingTranscriptionService {
   }
 
   private async purgeExpiredAudio(): Promise<void> {
+    if (this.reviewRequired()) return;
     const purged = await this.deps.writeGate.purgeRecordingAudio(
       this.later(-this.keepAudioDays() * DAY_MS),
     );
@@ -1003,6 +1168,7 @@ export class RecordingTranscriptionService {
       idleBefore,
       SWEEP_BATCH,
     )) {
+      if (this.reviewRequired()) return;
       const finished = await this.deps.writeGate.abandonRecordingSession(
         session.id,
         this.now().toISOString(),
@@ -1016,13 +1182,15 @@ export class RecordingTranscriptionService {
   }
 
   private async projectReady(): Promise<void> {
+    if (this.disposed || this.reviewRequired()) return;
     await this.closeOpenConversations();
+    if (this.disposed || this.reviewRequired()) return;
     const missingCutoff = this.later(-MISSING_GRACE_MS);
     // Each session at most once per call: one changed again meanwhile comes
     // round on the next pass rather than holding this one.
     const done = new Set<string>();
     for (;;) {
-      if (this.disposed) return;
+      if (this.disposed || this.reviewRequired()) return;
       const ready = [
         ...listUnprojectedRecordingSessions(this.deps.readDb, missingCutoff, SWEEP_BATCH),
         ...listUnprojectedOpenRecordingSessions(this.deps.readDb, SWEEP_BATCH),
@@ -1054,10 +1222,11 @@ export class RecordingTranscriptionService {
    * silence has ended, so they are written while the session goes on.
    */
   private async closeOpenConversations(): Promise<void> {
+    if (this.disposed || this.reviewRequired()) return;
     const gapMs = this.conversationGapMs();
     if (gapMs === 0) return;
     for (const session of listOpenAmbientRecordingSessions(this.deps.readDb, SWEEP_BATCH)) {
-      if (this.disposed) return;
+      if (this.disposed || this.reviewRequired()) return;
       const closed = listRecordingConversations(this.deps.readDb, session.id);
       const from = (closed.at(-1)?.lastSeq ?? -1) + 1;
       const spans = closeConversations(
@@ -1071,6 +1240,7 @@ export class RecordingTranscriptionService {
         spans,
         this.now().toISOString(),
       );
+      if (this.disposed || this.reviewRequired()) return;
       for (const span of spans) {
         log.info(
           `Recording ${session.id}: conversation ${span.n} closed (chunks ${span.firstSeq}-${span.lastSeq})`,
@@ -1085,6 +1255,7 @@ export class RecordingTranscriptionService {
    * one document as it always was.
    */
   private async closeFinalConversations(session: RecordingSession): Promise<void> {
+    if (this.disposed || this.reviewRequired()) return;
     const gapMs = this.conversationGapMs();
     if (gapMs === 0 || session.origin !== "ambient" || session.finishedAt === null) return;
     const closed = listRecordingConversations(this.deps.readDb, session.id);
@@ -1102,20 +1273,29 @@ export class RecordingTranscriptionService {
   }
 
   private async project(sessionId: string): Promise<void> {
+    if (this.disposed || this.reviewRequired()) return;
+    const voiceRevision = this.deps.voicesRevision?.();
     const before = getRecordingSession(this.deps.readDb, sessionId);
     if (!before) return;
     await this.closeFinalConversations(before);
+    if (this.disposed || this.reviewRequired() || this.deps.voicesRevision?.() !== voiceRevision)
+      return;
     // The revision is read with the session, before the chunks: a change
     // landing after this read bumps it past the one recorded below, and the
     // session comes round again.
     const session = getRecordingSession(this.deps.readDb, sessionId);
     if (!session) return;
+    // A concurrent finish must close its final span on the next pass.
+    if (session.finishedAt !== before.finishedAt || session.chunkCount !== before.chunkCount)
+      return;
     const conversations = listRecordingConversations(this.deps.readDb, sessionId);
     if (conversations.length > 0) {
       await this.projectConversations(session, conversations);
       return;
     }
-    await this.groupVoices(sessionId);
+    if (!(await this.groupVoices(sessionId))) return;
+    if (this.disposed || this.reviewRequired() || this.deps.voicesRevision?.() !== voiceRevision)
+      return;
     const chunks = listRecordingChunks(this.deps.readDb, sessionId);
     const marks = listRecordingMarks(this.deps.readDb, sessionId);
     const doc = this.deps.buildDocument(
@@ -1133,6 +1313,8 @@ export class RecordingTranscriptionService {
       await this.deps.deleteDocument(sessionId);
       return;
     }
+    if (this.disposed || this.reviewRequired() || this.deps.voicesRevision?.() !== voiceRevision)
+      return;
     await this.deps.writeGate.markRecordingSessionProjected(sessionId, session.revision);
     log.info(
       doc
@@ -1151,9 +1333,13 @@ export class RecordingTranscriptionService {
     session: RecordingSession,
     conversations: readonly RecordingConversation[],
   ): Promise<void> {
+    if (this.disposed || this.reviewRequired()) return;
+    const voiceRevision = this.deps.voicesRevision?.();
+    const changed = () => this.deps.voicesRevision?.() !== voiceRevision;
     const sessionId = session.id;
     for (const c of conversations) {
-      await this.groupVoices(sessionId, { fromSeq: c.firstSeq, toSeq: c.lastSeq });
+      if (!(await this.groupVoices(sessionId, { fromSeq: c.firstSeq, toSeq: c.lastSeq }))) return;
+      if (this.disposed || this.reviewRequired() || changed()) return;
     }
     const chunks = listRecordingChunks(this.deps.readDb, sessionId);
     const speakers = this.speakerIdentities(sessionId);
@@ -1167,6 +1353,7 @@ export class RecordingTranscriptionService {
     const lastN = session.finishedAt !== null ? conversations.at(-1)?.n : undefined;
     let written = 0;
     for (const c of conversations) {
+      if (this.disposed || this.reviewRequired() || changed()) return;
       const doc = this.deps.buildDocument(
         session,
         chunks,
@@ -1186,13 +1373,21 @@ export class RecordingTranscriptionService {
       if (hash === c.contentHash) continue;
       if (doc) await this.deps.ingest([doc]);
       else await this.deps.deleteDocument(conversationExternalId(sessionId, c.n));
+      // Honor owner deletion even when review/policy changed during this admitted ingest.
+      if (!getRecordingSession(this.deps.readDb, sessionId)) {
+        await this.deleteDocuments(sessionId, conversations);
+        return;
+      }
+      if (this.disposed || this.reviewRequired() || changed()) return;
       await this.deps.writeGate.markRecordingConversationProjected(sessionId, c.n, hash);
+      if (this.disposed || this.reviewRequired() || changed()) return;
       written += 1;
     }
     if (!getRecordingSession(this.deps.readDb, sessionId)) {
       await this.deleteDocuments(sessionId, conversations);
       return;
     }
+    if (this.disposed || this.reviewRequired() || changed()) return;
     await this.deps.writeGate.markRecordingSessionProjected(sessionId, session.revision);
     if (written > 0) {
       log.info(`Wrote recording ${sessionId}: ${written} of ${conversations.length} conversations`);
@@ -1216,14 +1411,25 @@ export class RecordingTranscriptionService {
    * earlier grouping are numbered after the existing ones: their vectors
    * cannot be compared with deleted ones. Without a separator, or when
    * grouping fails, the vectors are deleted all the same and those windows
-   * stay without a speaker — vectors never wait for a later attempt.
+   * stay without a speaker. A selected local separator still preparing or unavailable
+   * leaves restored vectors pending instead; explicit off remains an owner choice.
    */
   private async groupVoices(
     sessionId: string,
     range?: { fromSeq: number; toSeq: number },
-  ): Promise<void> {
+  ): Promise<boolean> {
+    if (this.reviewRequired()) return false;
     const ungrouped = listUngroupedRecordingVoices(this.deps.readDb, sessionId, range);
-    if (ungrouped.length === 0) return;
+    if (ungrouped.length === 0) return true;
+    const revision = this.deps.voicesRevision?.();
+    const readiness = await this.deps.voicesReady?.();
+    if (
+      this.reviewRequired() ||
+      this.deps.voicesRevision?.() !== revision ||
+      readiness === "superseded" ||
+      readiness === "unavailable"
+    )
+      return false;
     const separator = this.deps.voices?.() ?? null;
     let labels: number[] | null = null;
     const vectors = ungrouped.flatMap((c) => c.vectors);
@@ -1253,33 +1459,62 @@ export class RecordingTranscriptionService {
           : { ...w, speaker: base + label + 1 };
       }),
     }));
-    const self =
-      labels && separator ? this.recogniseSelf(sessionId, separator, vectors, labels) : null;
+    if (this.reviewRequired() || this.deps.voicesRevision?.() !== revision) return false;
+    const matches =
+      labels && separator ? this.recogniseVoices(sessionId, separator, vectors, labels) : [];
     await this.deps.writeGate.assignRecordingVoices(
       sessionId,
       chunks,
-      self === null ? [] : [base + self + 1],
+      matches.map((m) => ({ ...m, speaker: base + m.speaker + 1 })),
     );
+    // The admitted assignment may complete; changed policy stops later automatic work.
+    return !this.reviewRequired() && this.deps.voicesRevision?.() === revision;
   }
 
-  /** The label of this grouping that is the owner by their enrolled voice, if any. */
-  private recogniseSelf(
+  /**
+   * The labels of this grouping recognised by an enrolled voice: the owner's
+   * (the voice enrolled on the session's own device, or, with none usable
+   * there, every other one — at most one speaker is named as the owner), and
+   * the voices of others, matched together so each names one label at most.
+   * `speaker` here is the grouping's 0-based label. A voice of another model,
+   * one the owner undid in this session, or one linked to a person no longer
+   * in Omnesis is left out.
+   */
+  private recogniseVoices(
     sessionId: string,
     separator: VoiceSeparator,
     vectors: readonly Float32Array[],
     labels: readonly number[],
-  ): number | null {
-    if (this.selfVoiceSetting() !== "match") return null;
-    const profile = getRecordingVoiceProfile(this.deps.readDb);
-    if (!profile || profile.model !== separator.model) return null;
-    if (hasRejectedSelfMatch(this.deps.readDb, sessionId)) return null;
-    const match = matchSelf(vectors, labels, profile.vector);
-    if (match) {
-      log.info(
-        `Recording ${sessionId}: recognised the owner's voice (similarity ${match.similarity.toFixed(2)})`,
+  ): RecordingVoiceMatch[] {
+    type Key = { self: true; from: string | null } | { voiceId: string };
+    const profiles: EnrolledVoice<Key>[] = [];
+    if (this.selfVoiceSetting() === "match" && !hasRejectedSelfMatch(this.deps.readDb, sessionId)) {
+      const usable = listRecordingVoiceProfiles(this.deps.readDb).filter(
+        (p) => p.model === separator.model,
       );
+      if (usable.length > 0) {
+        const deviceId = getRecordingSession(this.deps.readDb, sessionId)?.deviceId ?? null;
+        const own = usable.find((p) => p.deviceId === deviceId);
+        for (const profile of own ? [own] : usable) {
+          profiles.push({
+            key: { self: true, from: profile.deviceId },
+            identity: "self",
+            vector: profile.vector,
+          });
+        }
+      }
     }
-    return match?.label ?? null;
+    profiles.push(...this.knownVoices.profiles(sessionId, separator));
+    return matchVoices(vectors, labels, profiles).map(({ key, label, similarity }) => {
+      log.info(
+        "self" in key
+          ? `Recording ${sessionId}: recognised the owner's voice enrolled on ${key.from ?? "no device"} (similarity ${similarity.toFixed(2)})`
+          : `Recording ${sessionId}: recognised a known voice (similarity ${similarity.toFixed(2)})`,
+      );
+      return "self" in key
+        ? { speaker: label, self: true }
+        : { speaker: label, voiceId: key.voiceId };
+    });
   }
 
   /** The session's speakers, with the names of the people they are mapped to. */
@@ -1316,6 +1551,7 @@ export class RecordingTranscriptionService {
     chunk: RecordingChunk,
     audio: Uint8Array,
   ): Promise<SeparatedVoices | null> {
+    if (this.reviewRequired()) return null;
     const separator = this.deps.voices?.() ?? null;
     if (!separator) return null;
     try {
@@ -1329,8 +1565,14 @@ export class RecordingTranscriptionService {
   }
 
   private async process(chunk: RecordingChunk): Promise<void> {
+    const revision = this.deps.voicesRevision?.();
+    const changed = () => this.deps.voicesRevision?.() !== revision;
+    if ((await this.deps.voicesReady?.()) === "superseded" || this.reviewRequired() || changed())
+      return;
     const age = this.now().getTime() - Date.parse(chunk.receivedAt);
+    if (this.reviewRequired()) return;
     const readiness = await this.deps.readiness();
+    if (this.reviewRequired() || changed()) return;
     if (!readiness.runnable) {
       if (age >= MAX_AGE_MS) return this.giveUp(chunk, "no transcriber could run");
       return this.deps.writeGate.rescheduleRecordingChunk(
@@ -1345,6 +1587,7 @@ export class RecordingTranscriptionService {
     const session = getRecordingSession(this.deps.readDb, chunk.sessionId);
     if (!audio || !session) return this.giveUp(chunk, "its audio is gone");
     const voices = await this.separateVoices(chunk, audio);
+    if (this.reviewRequired() || changed()) return;
     const outcome = await this.deps.transcribe(
       audio,
       chunk.mimeType ?? "application/octet-stream",
@@ -1361,6 +1604,7 @@ export class RecordingTranscriptionService {
         },
       },
     );
+    if (this.reviewRequired() || changed()) return;
     // The session may have been deleted while this chunk was transcribed.
     if (!getRecordingChunk(this.deps.readDb, chunk.sessionId, chunk.seq)) return;
 
@@ -1400,6 +1644,7 @@ export class RecordingTranscriptionService {
 
   /** Count a failed attempt: back off, or give up once out of attempts or time. */
   private async retryLater(chunk: RecordingChunk): Promise<void> {
+    if (this.reviewRequired()) return;
     const attempts = chunk.attempts + 1;
     const age = this.now().getTime() - Date.parse(chunk.receivedAt);
     if (attempts >= MAX_ATTEMPTS || age >= MAX_AGE_MS) {
@@ -1415,6 +1660,7 @@ export class RecordingTranscriptionService {
   }
 
   private async giveUp(chunk: RecordingChunk, why: string): Promise<void> {
+    if (this.reviewRequired()) return;
     await this.deps.writeGate.settleRecordingChunk(
       chunk.sessionId,
       chunk.seq,

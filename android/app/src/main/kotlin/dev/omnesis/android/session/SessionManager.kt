@@ -21,16 +21,19 @@ import dev.omnesis.android.feature.photos.PhotosSyncCoordinator
 import dev.omnesis.android.notifications.FcmPushManager
 import dev.omnesis.android.notifications.RelayEnroller
 import dev.omnesis.android.notifications.drainClaimedNotifications
+import dev.omnesis.android.pairing.DeviceKeyBinder
 import dev.omnesis.android.pairing.DeviceTokenRotator
 import dev.omnesis.android.pairing.KeystoreDeviceKeys
 import dev.omnesis.android.pairing.Pairing
 import dev.omnesis.android.pairing.PairingService
+import dev.omnesis.android.pairing.PairingStage
+import dev.omnesis.android.pairing.pairingOperation
 import dev.omnesis.android.pairing.PairingTlsMode
 import dev.omnesis.android.pairing.PairedGatewayRoutes
 import dev.omnesis.android.pairing.GatewayDirectCandidateDiscovery
 import dev.omnesis.android.setup.PhoneSetupStep
+import dev.omnesis.android.setup.flow.LocalSourceState
 import dev.omnesis.android.setup.flow.PhoneSetupRecord
-import dev.omnesis.android.setup.flow.pairingStartsClean
 import dev.omnesis.android.sources.SourceCatalog
 import dev.omnesis.android.transport.DeliveryReporter
 import dev.omnesis.android.transport.DeviceCapabilities
@@ -251,6 +254,8 @@ class SessionManager @Inject constructor(
         val gateway: GatewayClient,
         val search: SearchClient,
         val admin: AdminClient,
+        val privacySignals: dev.omnesis.android.transport.client.PrivacySignalEventSource,
+        val watchCompileEvents: dev.omnesis.android.transport.client.WatchCompileEventSource,
         val agent: AgentClient,
         val notes: NotesClient,
         val recordings: RecordingsClient,
@@ -266,6 +271,8 @@ class SessionManager @Inject constructor(
         val photos: PhotosSyncCoordinator,
         initialNotifications: NotificationsClient?,
         private val agentEventSourceFactory: () -> AgentEventSource,
+        /** This session's own device-token HTTP, for the device's requests about itself. */
+        internal val deviceHttp: GatewayHttp,
     ) {
         @Volatile var notifications: NotificationsClient? = initialNotifications
             internal set
@@ -287,6 +294,7 @@ class SessionManager @Inject constructor(
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val localSourceState = LocalSourceState(phoneSetupRecord) { hostedSourceOptIns }
 
     /** Per-session work (command routing and initial source sync) — cancelled on rebuild. */
     @Volatile
@@ -309,6 +317,9 @@ class SessionManager @Inject constructor(
 
     private val _state = MutableStateFlow<AppState>(AppState.Unpaired)
     val state: StateFlow<AppState> = _state.asStateFlow()
+    /** A route change reopens foreground approval signals rather than waiting on a dead socket. */
+    private val _privacyRouteRevision = MutableStateFlow(0L)
+    val privacyRouteRevision: StateFlow<Long> = _privacyRouteRevision.asStateFlow()
 
     /**
      * Whether the connected gateway runs in experimental mode
@@ -361,6 +372,36 @@ class SessionManager @Inject constructor(
      */
     private val _tailscaleEmbed = MutableStateFlow(false)
     val tailscaleEmbed: StateFlow<Boolean> = _tailscaleEmbed.asStateFlow()
+
+    /**
+     * Whether approving a watch request should say this app runs the passkey step-up: the gateway
+     * guards watch approvals and lets this app confirm on its own page.
+     */
+    private val _watchApprovalStepUp = MutableStateFlow(false)
+    val watchApprovalStepUp: StateFlow<Boolean> = _watchApprovalStepUp.asStateFlow()
+
+    /**
+     * Whether the gateway's status says it takes this app's decision on a change an agent asked for
+     * to a watch's instructions; null until a status has been read. A gateway without it takes
+     * that decision only in its portal, so the app shows the change read-only.
+     */
+    private val _watchInstructionsDecide = MutableStateFlow<Boolean?>(null)
+    val watchInstructionsDecide: StateFlow<Boolean?> = _watchInstructionsDecide.asStateFlow()
+
+    /**
+     * Whether the gateway's status says it takes this app's confirmation or removal of a Claude
+     * task an agent supplied, once its watch request is settled. False until a status says so: a
+     * gateway without it confirms such a task only in its portal, and the app shows it read-only.
+     */
+    private val _watchTaskConfirm = MutableStateFlow(false)
+    val watchTaskConfirm: StateFlow<Boolean> = _watchTaskConfirm.asStateFlow()
+
+    /**
+     * Whether the gateway's status says it follows a compiling watch request live; null until a
+     * status has been read. Without it, a compiling request's page re-reads it until it settles.
+     */
+    private val _watchCompileTranscript = MutableStateFlow<Boolean?>(null)
+    val watchCompileTranscript: StateFlow<Boolean?> = _watchCompileTranscript.asStateFlow()
     @Volatile private var tailscaleJoinNotified = false
 
     /** A `tailscale-join` notification was opened: only a gateway with its own Tailscale device sends one. */
@@ -385,8 +426,18 @@ class SessionManager @Inject constructor(
     private val _taskNoteCaptureAvailable = MutableStateFlow(false)
     val taskNoteCaptureAvailable: StateFlow<Boolean> = _taskNoteCaptureAvailable.asStateFlow()
 
+    private val _accessLevelEditingAvailable = MutableStateFlow(false)
+    val accessLevelEditingAvailable: StateFlow<Boolean> = _accessLevelEditingAvailable.asStateFlow()
+
     private val _taskConversationsAvailable = MutableStateFlow(false)
     val taskConversationsAvailable: StateFlow<Boolean> = _taskConversationsAvailable.asStateFlow()
+
+    /**
+     * Whether the gateway serves a source's settings (`sourceSettings` on `/status`), from the
+     * same probe. Cleared on every rebuild so an older gateway is never offered the editor.
+     */
+    private val _sourceSettingsAvailable = MutableStateFlow(false)
+    val sourceSettingsAvailable: StateFlow<Boolean> = _sourceSettingsAvailable.asStateFlow()
 
     /** Independent note-processing verdict; null until known and reset on re-pair. */
     private val _noteAgent = MutableStateFlow<NoteAgentStatusDto?>(null)
@@ -415,6 +466,14 @@ class SessionManager @Inject constructor(
     val pushPlan: StateFlow<PushPlanState> = _pushPlan.asStateFlow()
     private val _pushRegistrationFailed = MutableStateFlow(false)
     val pushRegistrationFailed: StateFlow<Boolean> = _pushRegistrationFailed.asStateFlow()
+
+    /** Set when a re-pair lands on a new session, until the shell shows it or setup confirms instead. */
+    private val _reconnectedNotice = MutableStateFlow<ReconnectedNotice?>(null)
+    val reconnectedNotice: StateFlow<ReconnectedNotice?> = _reconnectedNotice.asStateFlow()
+
+    fun dismissReconnectedNotice() {
+        _reconnectedNotice.value = null
+    }
     private val relayConsentDeferral = RelayConsentDeferral()
     private val pushRegistrationMutex = Mutex()
     private val notificationDrainMutex = Mutex()
@@ -423,6 +482,7 @@ class SessionManager @Inject constructor(
     private val transport = SessionTransport()
     private val deviceTokenRotator by lazy { DeviceTokenRotator(KeystoreDeviceKeys()) }
     private val tokenRotationAttempts = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val deviceKeyBinder by lazy { DeviceKeyBinder(KeystoreDeviceKeys()) }
 
     /** Whether a status read has completed, in success or failure, for the current session. */
     private val statusProbed = MutableStateFlow(false)
@@ -449,14 +509,20 @@ class SessionManager @Inject constructor(
      * if the process dies in between — settles the phone's local state for it.
      */
     private suspend fun pairAndBuild(exchange: suspend () -> Pairing): Pairing {
-        phoneSetupRecord.beginPairing()
+        // Read before the session is built: settling the new pairing clears the repair mark.
+        val repairing = phoneSetupRecord.repairing
+        pairingOperation(PairingStage.PREPARE_DEVICE) { phoneSetupRecord.beginPairing() }
         val pairing = try {
             exchange()
         } catch (error: Throwable) {
-            if (pairingService.current() == null) phoneSetupRecord.clearPairingPending()
+            // Cleanup must never replace the failure (including cancellation) we are reporting.
+            runCatching {
+                if (pairingService.current() == null) phoneSetupRecord.clearPairingPending()
+            }
             throw error
         }
-        rebuild()
+        pairingOperation(PairingStage.ACTIVATE_SESSION) { rebuild() }
+        _reconnectedNotice.value = reconnectedNoticeAfterPairing(repairing, pairing)
         return pairing
     }
 
@@ -473,13 +539,14 @@ class SessionManager @Inject constructor(
     }
 
     fun unpair() {
+        _reconnectedNotice.value = null
         pairingService.stageUnpair()
         // The session goes first, so nothing it started — a first sync phone setup launched — outlives the pairing.
         rebuild()
         resetPhoneSetupSteps()
-        // A later pairing starts from every source's defaults and is offered phone setup again.
-        hostedSourceOptIns.forEach { optIn -> runCatching { optIn.forget() } }
-        phoneSetupRecord.clear()
+        // Nothing collects while unpaired. What the user turned on stays for this device, so
+        // pairing it again resumes it and pairing another device starts clean (settleLocalState).
+        localSourceState.unpaired()
         scope.launch { drainPendingDeviceRevocation() }
     }
 
@@ -528,34 +595,18 @@ class SessionManager @Inject constructor(
     fun beginRepair() {
         // The pairing that follows is this phone's own again: it keeps what the user turned on.
         phoneSetupRecord.beginRepair()
+        _reconnectedNotice.value = null
         pairingService.unpair()
         rebuild()
         resetPhoneSetupSteps()
     }
 
     /**
-     * Settles the phone's local source state for [pairing], after the previous
-     * session was torn down and before the new one is built, in the same order
-     * as unpairing. A new pairing to another device — a different gateway, or
-     * an install whose state no pairing recorded — starts from every source's
-     * defaults and is offered phone setup; a repair keeps its state whatever
-     * device id it names. An install already paired before its state had an
-     * owner keeps it.
+     * Settles the phone's local source state for [pairing] (see [LocalSourceState.settle]).
+     * At launch no step has run anything yet, and the steps are not built until this manager is.
      */
     private fun settleLocalState(pairing: Pairing, atLaunch: Boolean) {
-        val record = phoneSetupRecord
-        if (!record.pairingPending) {
-            if (record.localStateDeviceId == null) record.claimLocalState(pairing.deviceId)
-            return
-        }
-        if (pairingStartsClean(true, record.repairing, record.localStateDeviceId, pairing.deviceId)) {
-            // At launch no step has run anything yet, and the steps are not built until this manager is.
-            if (!atLaunch) resetPhoneSetupSteps()
-            hostedSourceOptIns.forEach { optIn -> runCatching { optIn.forget() } }
-            record.clear()
-        }
-        record.claimLocalState(pairing.deviceId)
-        record.finishPairing()
+        localSourceState.settle(pairing.deviceId) { if (!atLaunch) resetPhoneSetupSteps() }
     }
 
     /** No enable phone setup started, and nothing the user chose on its pages, outlives the pairing it was made for. */
@@ -597,9 +648,15 @@ class SessionManager @Inject constructor(
         _developerEnabled.value = false
         tailscaleJoinNotified = false
         _tailscaleEmbed.value = false
+        _watchApprovalStepUp.value = false
+        _watchInstructionsDecide.value = null
+        _watchTaskConfirm.value = false
+        _watchCompileTranscript.value = null
         _tasksAvailable.value = false
         _taskNoteCaptureAvailable.value = false
         _taskConversationsAvailable.value = false
+        _accessLevelEditingAvailable.value = false
+        _sourceSettingsAvailable.value = false
         _dictation.value = null
         _watchRelayStatus.value = null
         _noteAgent.value = null
@@ -624,7 +681,7 @@ class SessionManager @Inject constructor(
         // answer: a conversation can be recorded while the gateway is out of reach, and
         // the outbox holds it until the gateway is back. The status probe corrects it.
         // Set once per branch, so the tile and the shortcut never see a passing UNAVAILABLE.
-        _recordingAvailability.value = recordingAvailabilityMemory.lastKnown(pairing.recordingKey())
+        _recordingAvailability.value = recordingAvailabilityForBuild(recordingAvailabilityMemory.lastKnown(pairing.recordingKey()))
         settleLocalState(pairing, atLaunch)
         val upgrade = { onSystemTrustVerified(pairing) }
         val routes = PairedGatewayRoutes(pairing, pairingService, { paired, route -> GatewayDirectCandidateDiscovery.fetch(paired, route) }, ::acceptDirectCandidates)
@@ -647,6 +704,7 @@ class SessionManager @Inject constructor(
             capabilities = deviceCapabilities.withTlsMode(pairing.tlsMode.persistedValue),
             pathObserver = SystemNetworkPathObserver(applicationContext),
             onRouteEvent = { event ->
+                _privacyRouteRevision.value += 1
                 // What was learned on the old network no longer holds: the next connection tries
                 // the home network first again.
                 if (event != DeviceSocket.RouteEvent.PATH_CHANGED) routes.hintsMayBeReachable()
@@ -687,6 +745,8 @@ class SessionManager @Inject constructor(
             gateway = GatewayClient(http),
             search = SearchClient(http),
             admin = admin,
+            privacySignals = dev.omnesis.android.transport.client.PrivacySignalEventSource(streaming, pairing.url, pairing.token),
+            watchCompileEvents = dev.omnesis.android.transport.client.WatchCompileEventSource(streaming, pairing.url, pairing.token),
             agent = agent,
             notes = NotesClient(http),
             recordings = RecordingsClient(http),
@@ -714,6 +774,7 @@ class SessionManager @Inject constructor(
             agentEventSourceFactory = {
                 AgentEventSource(streaming, pairing.url, pairing.token)
             },
+            deviceHttp = http,
         )
         session = built
         // Everything the session starts is a child of its job, so a rebuild cancels the
@@ -933,7 +994,7 @@ class SessionManager @Inject constructor(
      * Refresh feature-gate state after a settings mutation that can change readiness, or
      * when a surface that depends on it opens. False when no status could be read.
      */
-    suspend fun refreshStatus(): Boolean = session?.let { probeStatus(it) } ?: false
+    suspend fun refreshStatus(): Boolean = session?.let { probeStatus(it) } != null
 
     /**
      * Suspends until the current pairing's gateway status has been read once — or the
@@ -946,13 +1007,18 @@ class SessionManager @Inject constructor(
         statusProbed.first { it }
     }
 
-    private suspend fun probeStatus(current: GatewaySession): Boolean =
+    /**
+     * The status this session read, or null when the read failed or a newer session replaced it.
+     * Every successful read can start the device-key binding, so a gateway upgraded under a
+     * running app is bound at its next status refresh.
+     */
+    private suspend fun probeStatus(current: GatewaySession): StatusSnapshot? =
         statusProbeSerializer.run {
             readStatus(current).also { if (session === current) statusProbed.value = true }
-        }
+        }?.also { status -> bindDeviceKeyIfAdvertised(current, status) }
 
-    private suspend fun readStatus(current: GatewaySession): Boolean {
-        if (session !== current) return false
+    private suspend fun readStatus(current: GatewaySession): StatusSnapshot? {
+        if (session !== current) return null
         // Re-reading status may reveal an updated gateway, so search re-asks its capabilities.
         val vocabularyOwner = speechVocabulary.cache.ownerToken()
         current.search.invalidateSearchCapabilities()
@@ -960,9 +1026,9 @@ class SessionManager @Inject constructor(
             if (session === current && (it is GatewayException.Unauthorized || it is GatewayException.Forbidden)) {
                 speechVocabulary.cache.reset(expectedOwner = vocabularyOwner)
             }
-            return false
+            return null
         }
-        if (session !== current) return false
+        if (session !== current) return null
         _modelHealth.value = status.modelHealth
         _experimentalEnabled.value = status.experimental
         _labAvailable.value = status.labAvailable
@@ -972,12 +1038,18 @@ class SessionManager @Inject constructor(
         }
         _developerEnabled.value = status.developer
         _tailscaleEmbed.value = status.tailscaleEmbed || tailscaleJoinNotified
+        _watchApprovalStepUp.value = status.watchApprovalStepUp
+        _watchInstructionsDecide.value = status.watchInstructionsDecide
+        _watchTaskConfirm.value = status.watchTaskConfirm
+        _watchCompileTranscript.value = status.watchCompileTranscript
         val tasksWereAvailable = _tasksAvailable.value
         _tasksAvailable.value = status.tasksAvailable
         if (!_tasksAvailable.value) TaskWidgetUpdates.tasksDisabled(applicationContext)
         else if (!tasksWereAvailable) TaskWidgetUpdates.refresh(applicationContext)
         _taskNoteCaptureAvailable.value = status.taskNoteCapture
         _taskConversationsAvailable.value = status.taskConversations
+        _accessLevelEditingAvailable.value = status.accessLevelEditing
+        _sourceSettingsAvailable.value = status.sourceSettings
         _dictation.value = status.dictation
         _watchRelayStatus.value =
             WatchRelayStatus(status.dictation, status.watchCapture ?: WatchCaptureStatusDto())
@@ -985,7 +1057,7 @@ class SessionManager @Inject constructor(
         this.current()?.let { childScope ->
             speechVocabulary.cache.warm(status.transcriptionVocabulary, Locale.getDefault().toLanguageTag(), childScope, ownerToken = vocabularyOwner, fetch = current.vocabulary::fetch)
         }
-        return true
+        return status
     }
 
     private companion object {
@@ -1218,6 +1290,19 @@ class SessionManager @Inject constructor(
             scope.launch(Dispatchers.Main) { if (session === current) rebuild() }
         }
     }
+
+    /**
+     * Starts the binding in the session's own scope, so it never delays the status read's caller
+     * and ends with the session. The binder sends nothing unless [status] advertises binding,
+     * keeps one attempt per pairing in flight, and its stored record spaces out retries.
+     */
+    private fun bindDeviceKeyIfAdvertised(current: GatewaySession, status: StatusSnapshot) {
+        if (!status.supportsDeviceKeyBinding || session !== current) return
+        val sessionScope = this.current() ?: return
+        sessionScope.launch {
+            if (session === current) deviceKeyBinder.bind(current.pairing, status, current.deviceHttp, pairingService)
+        }
+    }
 }
 
 /**
@@ -1228,8 +1313,19 @@ class SessionManager @Inject constructor(
 internal fun Pairing.recordingKey(): String = pairingGeneration ?: "$url\u001f${deviceId.orEmpty()}"
 
 /** Recordings need experimental mode and the `recordings` capability, and transcription left on. */
-internal fun recordingAvailability(status: StatusSnapshot): RecordingAvailability.Availability = when {
+internal fun recordingAvailability(
+    status: StatusSnapshot,
+    enabled: Boolean = BuildConfig.CONVERSATION_RECORDING_ENABLED,
+): RecordingAvailability.Availability = when {
+    !enabled -> RecordingAvailability.Availability.UNAVAILABLE
     !status.experimental || !status.recordings -> RecordingAvailability.Availability.UNAVAILABLE
     status.dictation?.enabled == false -> RecordingAvailability.Availability.TRANSCRIPTION_OFF
     else -> RecordingAvailability.Availability.AVAILABLE
 }
+
+/** A cached gateway answer cannot enable a feature omitted from this app edition. */
+internal fun recordingAvailabilityForBuild(
+    remembered: RecordingAvailability.Availability,
+    enabled: Boolean = BuildConfig.CONVERSATION_RECORDING_ENABLED,
+): RecordingAvailability.Availability =
+    if (enabled) remembered else RecordingAvailability.Availability.UNAVAILABLE

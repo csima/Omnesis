@@ -4,6 +4,7 @@
 import { z } from "zod";
 import { sourceTypeOf, trySourceId } from "@omnesis/types";
 import { storageRetentionPolicySchema } from "./storage-retention-config.js";
+import { LOCALE_SETTINGS } from "./locale.js";
 
 /**
  * Generation number of the persisted config shape (`omnesis.json`).
@@ -250,6 +251,22 @@ const searchTemporal = z
 
 const searchVector = z
   .object({
+    filteredMinSimilarity: z
+      .number()
+      .min(-1)
+      .max(1)
+      .describe(
+        "Minimum cosine similarity for source-filtered vector candidates. Default 0.4; -1 disables the floor. Keyword matches remain eligible. Ordinary searches are unaffected.",
+      )
+      .optional(),
+    filteredAnnMaxCandidates: z
+      .number()
+      .int()
+      .positive()
+      .describe(
+        "Maximum ANN head for source-filtered searches before a cancellable exact fallback. Default 25000. This bounds each native ANN call without limiting readable results.",
+      )
+      .optional(),
     /** Over-fetch multiplier for HNSW post-filter. Default 10. */
     hnswOverFetch: z
       .number()
@@ -478,6 +495,29 @@ const searchBm25 = z
   })
   .strict();
 
+const searchLexicalIndex = z
+  .object({
+    /**
+     * Each in-memory keyword ranker — one on the main thread and one on every
+     * search worker, two on a worker while a fresh build catches up — keeps
+     * the chunks changed since its build in a delta. Past this many postings
+     * (about 111 per changed chunk) it stops following the changes and BM25
+     * ranks from disk until the next build; past half of it, a rebuild starts.
+     * Measured at about 20 MB of heap per million postings per ranker, up to
+     * twice that before superseded postings are compacted. Read at startup.
+     */
+    deltaMaxPostings: z
+      .number()
+      .int()
+      .min(100_000)
+      .max(50_000_000)
+      .describe(
+        "Changed-chunk postings each in-memory keyword ranker holds before it ranks from disk until the next build; a rebuild starts at half. Each ranker (main thread and every search worker) uses about 20 MB per million, up to twice that before compaction. 100000 to 50000000. Takes effect when the gateway restarts. Default 2000000.",
+      )
+      .optional(),
+  })
+  .strict();
+
 /** Defaults shared by search validation, config metadata and agent search resolution. */
 export const DEFAULT_SEARCH_V2_SETTINGS = Object.freeze({
   enabled: true,
@@ -564,6 +604,9 @@ const search = z
     vector: searchVector.describe("Vector-stage tunables.").optional(),
     temporal: searchTemporal.describe("Temporal-lane tunables.").optional(),
     bm25: searchBm25.describe("BM25-stage tunables.").optional(),
+    lexicalIndex: searchLexicalIndex
+      .describe("In-memory keyword index tunables, beside bm25.memoryIndex.")
+      .optional(),
     snapshot: searchSnapshot.describe("Search-snapshot maintenance.").optional(),
     readHandle: searchReadHandle.describe("Read-only index.db connection tunables.").optional(),
     sourcePriors: searchSourcePriors.describe("Per-source ranking priors.").optional(),
@@ -1256,6 +1299,55 @@ const backfillAutoDetect = z
   })
   .strict();
 
+/**
+ * The merge judge's cut points. The same-person answer is on the judge's 0–4
+ * scale, the both-individuals answer a probability (0–1). A merge needs both
+ * of its cuts; either dismissal cut dismisses. Each dismissal cut must sit
+ * below its merge cut, or one answer could both merge and dismiss.
+ */
+const mergeJudgeThresholds = z
+  .object({
+    samePersonMergeAt: z
+      .number()
+      .min(0)
+      .max(4)
+      .describe(
+        "Same-person score (0–4) at or above which two individuals are merged, as an undoable rule. Default 3.",
+      )
+      .optional(),
+    samePersonDismissAt: z
+      .number()
+      .min(0)
+      .max(4)
+      .describe(
+        "Same-person score (0–4) at or below which the suggestion is dismissed for good. Default 0.5.",
+      )
+      .optional(),
+    individualsMergeAt: z
+      .number()
+      .min(0)
+      .max(1)
+      .describe(
+        "Probability (0–1) that both sides are individual people, at or above which a merge is allowed. Default 0.8.",
+      )
+      .optional(),
+    individualsDismissAt: z
+      .number()
+      .min(0)
+      .max(1)
+      .describe(
+        "Probability (0–1) that both sides are individual people, at or below which the suggestion is dismissed as not two people (a meeting room, a list, a newsletter sender). Default 0.1.",
+      )
+      .optional(),
+  })
+  .strict()
+  .refine(
+    (t) =>
+      (t.samePersonMergeAt ?? 3) > (t.samePersonDismissAt ?? 0.5) &&
+      (t.individualsMergeAt ?? 0.8) > (t.individualsDismissAt ?? 0.1),
+    { message: "Each dismissal threshold must be below its merge threshold." },
+  );
+
 const backfillMergeCandidates = z
   .object({
     /** Active cadence for the fuzzy merge-candidate detector. Default `"5m"`. */
@@ -1270,6 +1362,11 @@ const backfillMergeCandidates = z
       .enum(["off", "shadow", "enforce"])
       .describe(
         "Ask the decision model whether each suggested merge is the same person. 'shadow' logs its verdict without acting on it; 'enforce' merges the ones it judges the same person (reversibly), dismisses the ones it judges different people, and leaves the rest for you. While enforced, name matching alone no longer merges anyone. Needs the decision model assigned. Default off.",
+      )
+      .optional(),
+    judgeThresholds: mergeJudgeThresholds
+      .describe(
+        "Where the merge judge's two answers turn into a merge or a dismissal. Everything between is left for you.",
       )
       .optional(),
   })
@@ -1567,6 +1664,14 @@ const gatewayWatch = z
       .positive()
       .describe(
         "Trace records kept per watch. The trace is how a firing is reviewed, so a shadow period on a chatty watch may want more than the default. Default 2000.",
+      )
+      .optional(),
+    maxAutoApprovedFiringsPerDay: z
+      .number()
+      .finite()
+      .nonnegative()
+      .describe(
+        "Maximum estimated daily firing rate an agent watch may start without owner confirmation. Based on compile replay; higher-rate watches require approval even when the connection privacy policy allows them. Default 10.",
       )
       .optional(),
     compileTimeoutMs: z
@@ -1903,6 +2008,22 @@ const gateway = z
         "Read-worker slots kept free of background compute so an interactive read never waits behind an in-flight background scan. Clamped to ioConcurrency-1. Default 1; 0 disables.",
       )
       .optional(),
+    /**
+     * The operator's own SQL over the document database: `POST /sql`
+     * (`omnesis sql --db sqlite`). Resolution lives in
+     * `packages/gateway/src/sql-query-runner.ts` (`resolveSqlTimeoutMs`).
+     */
+    sql: z
+      .object({
+        timeout: positiveDuration
+          .describe(
+            "How long a document-database SQL query (omnesis sql --db sqlite, POST /sql) may run before the gateway stops it and answers 504. Analytics queries have no limit. Between 1s and 60s; a value outside is clamped. Default 15s. The OMNESIS_SQL_TIMEOUT_MS environment variable, in milliseconds, takes precedence.",
+          )
+          .optional(),
+      })
+      .strict()
+      .describe("Limits on the operator's own SQL queries.")
+      .optional(),
     readHandle: z
       .object({
         cacheSizeBytes: z
@@ -1934,6 +2055,14 @@ const gateway = z
      */
     searchWorker: z
       .object({
+        filteredTimeoutMs: z
+          .number()
+          .int()
+          .positive()
+          .describe(
+            "Deadline in milliseconds for source-filtered search candidate generation, including queue time. Default 30000. Unfiltered searches are unaffected.",
+          )
+          .optional(),
         concurrency: z
           .number()
           .int()
@@ -2303,6 +2432,12 @@ const sourceSettings = z
       .int()
       .positive()
       .describe("Truncate extracted attachment text to this many characters.")
+      .optional(),
+    documentPreviews: z
+      .boolean()
+      .describe(
+        "Save a preview image (a thumbnail) of each document that has one, for a source that makes them. Turning it off keeps the previews already saved.",
+      )
       .optional(),
     /**
      * Per-source override of `dataRetention.maxAge`. Documents older than this
@@ -3563,6 +3698,9 @@ const backendDecisionConfig = z
     // Fastino puts the most likely level in `score` and the weighted one in
     // `expected_level`.
     scoreField: z.enum(["score", "expected_level"]).optional(),
+    // How the OpenAI Decisions format carries a structured item: an
+    // `input_json` part (`json`, the default) or JSON text in `input` (`text`).
+    inputFormat: z.enum(["json", "text"]).optional(),
     // Whether the provider refuses requests without a key, so a missing key
     // shows as unavailable instead of as failed requests.
     keyRequired: z.boolean().optional(),
@@ -3571,13 +3709,37 @@ const backendDecisionConfig = z
   })
   .strict();
 
+// A backend that runs its models in attested enclaves. A backend on Tinfoil's
+// API is confidential without this; it names a specific enclave and the
+// repository whose signed releases its code must match.
+const backendConfidentialConfig = z
+  .object({
+    provider: z.literal("tinfoil"),
+    enclaveUrl: z
+      .string()
+      .url()
+      .refine((url) => url.startsWith("https://"), "enclaveUrl must use https://")
+      .optional(),
+    configRepo: z
+      .string()
+      .regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/, "configRepo must be a GitHub owner/name")
+      .optional(),
+  })
+  .strict()
+  .refine((c) => (c.enclaveUrl === undefined) === (c.configRepo === undefined), {
+    message: "enclaveUrl and configRepo are set together",
+    path: ["configRepo"],
+  });
+
 // A provider account: an OpenAI-compatible API (`url`), a decision API
 // (`decision`), or both, reached with one API key.
 const httpBackendConfig = z
   .object({
     type: z.literal("http"),
     // The preset the backend was made from (e.g. "fireworks", "ollaya"): its
-    // brand and model suggestions. Never changes how requests are sent.
+    // brand and model suggestions. It changes how requests are sent only for a
+    // confidential provider (Tinfoil), whose backends are always verified and
+    // sealed.
     preset: z.string().min(1).max(64).optional(),
     // OpenAI-compatible base URL; absent on a backend that serves only
     // decision models.
@@ -3599,6 +3761,10 @@ const httpBackendConfig = z
     // against the Responses API on a "not a chat model" 404 (so Responses-only
     // models like o1-pro work without config). Set explicitly to pin one.
     protocol: z.enum(["chat-completions", "responses"]).optional(),
+    // Request non-thinking completions (`reasoning_effort: "none"`, no thinking
+    // block) on OpenAI-compatible servers that support it (e.g. RL rollouts).
+    // Fails open if the server rejects `reasoning_effort`.
+    disableThinking: z.boolean().optional(),
     // Optional operator-declared token ceilings keyed by exact served model id.
     // `/models` does not standardize these fields, so they are never inferred
     // from a model name.
@@ -3629,8 +3795,25 @@ const httpBackendConfig = z
       .strict()
       .optional(),
     decision: backendDecisionConfig.optional(),
+    confidential: backendConfidentialConfig
+      .describe(
+        "Run every request through a verified enclave: the gateway checks the provider's hardware attestation and the signed release of its code before sending anything, and encrypts each request to that enclave. Backends on Tinfoil's API are confidential without this; set it to name a specific enclave.",
+      )
+      .optional(),
   })
   .strict()
+  .refine(
+    (backend) =>
+      backend.confidential === undefined ||
+      backend.decision === undefined ||
+      (backend.url !== undefined &&
+        new URL(backend.decision.url).origin === new URL(backend.url).origin),
+    {
+      message:
+        "A confidential backend's decision API must be on the backend's own address, so decisions are sealed too",
+      path: ["decision"],
+    },
+  )
   .refine((backend) => backend.url !== undefined || backend.decision !== undefined, {
     message: "A backend needs a url, a decision endpoint, or both",
     path: ["url"],
@@ -3673,6 +3856,7 @@ const inferenceModelSettingsObject = z
     transcriber: modelSettingsEntry.optional(),
     ocr: modelSettingsEntry.optional(),
     "background-agent": modelSettingsEntry.optional(),
+    "watch-compiler": modelSettingsEntry.optional(),
     "watch-judge": modelSettingsEntry.optional(),
     "entailment-verifier": modelSettingsEntry.optional(),
     decision: modelSettingsEntry.optional(),
@@ -3703,6 +3887,9 @@ const inferenceAssignmentsObject = z
     // treat every role generically. Never assigned by default: unset means
     // no proactive intelligence.
     "background-agent": assignmentValue.optional(),
+    // Natural-language Watch compilation. Unset uses the interactive Agent model,
+    // independently of the Brain assignment and Lab opt-in.
+    "watch-compiler": assignmentValue.optional(),
     // Semantic Watch precision pass (experimental). Independent from Brain's
     // background agent so Watch evaluation cannot silently inherit its model
     // or cost attribution. Must serve a single-shot completion: local GGUF,
@@ -3807,17 +3994,25 @@ const dictationSettings = z
 
 // Recorded conversations (experimental). `speakers` tells the voices of one
 // recording apart so the owner can say who each speaker is: `local` runs
-// sherpa-onnx on the gateway (its two models, about 46 MB, are downloaded
+// sherpa-onnx on the gateway (its voice models are downloaded
 // into the models directory on first use), `replay` is the test double.
 // `keepAudioDays` keeps each chunk's audio that long after it is transcribed,
 // for the portal to play; 0, the default, deletes it at once.
 // `selfVoice: "match"` recognises the owner's enrolled voice among each
 // recording's speakers and maps that speaker as the owner; `off`, the
-// default, also deletes the enrolled voice.
+// default, also deletes the enrolled voice. `knownVoices: "match"` does the
+// same for other people the owner enrols, each from a clip they read aloud
+// and linked to a person or a name; `off`, the default, deletes them all.
 // `conversationGapSeconds` splits an all-day session into conversations at
 // silences that long, each written as soon as it ends; 0 never splits.
 const recordingsSettings = z
   .object({
+    restoreReviewRequired: z
+      .boolean()
+      .optional()
+      .describe(
+        "Restored recording history remains inert until the owner reviews transcription, speaker models and audio deletion. Explicit false acknowledges those choices.",
+      ),
     speakers: z
       .enum(["off", "local", "replay"])
       .describe(
@@ -3827,7 +4022,13 @@ const recordingsSettings = z
     selfVoice: z
       .enum(["off", "match"])
       .describe(
-        "Recognise your own voice in recorded conversations (experimental). With `match` and speakers told apart, you record a short clip of yourself reading aloud in the portal; the gateway keeps one voice summary of it and names the speaker who sounds like you as you in each recording. Nobody else's voice is kept. Default `off`, which also deletes the kept summary.",
+        "Recognise your own voice in recorded conversations (experimental). With `match` and speakers told apart, you record a short clip of yourself reading aloud in the portal or in an app that records; the gateway keeps one voice summary per device and names the speaker who sounds like you as you in each recording, compared with the summary from the recording's device or, without one, the closest other. Default `off`, which also deletes every kept summary.",
+      )
+      .optional(),
+    knownVoices: z
+      .enum(["off", "match"])
+      .describe(
+        "Recognise the voices of other people you enrol, such as your family, in recorded conversations (experimental). With `match` and speakers told apart, each person reads a short passage aloud in the portal and is linked to a person in Omnesis or a name; the gateway keeps one voice summary per person and names the speaker who sounds like them in each recording. No other voice is kept. Default `off`, which also deletes every kept summary.",
       )
       .optional(),
     keepAudioDays: z
@@ -4263,6 +4464,12 @@ export const omnesisConfigSchema = z
         "Privacy-preserving installation census; identifiers rotate every UTC calendar month.",
       )
       .optional(),
+    locale: z
+      .enum(LOCALE_SETTINGS)
+      .describe(
+        "Interface language for text the gateway writes itself (system notifications, its own pages) and the default for apps that have no language of their own. Default auto: each app follows its device's language.",
+      )
+      .optional(),
     releaseCheck: z
       .boolean()
       .describe(
@@ -4569,6 +4776,7 @@ export const SOURCE_SETTINGS_KEYS = [
   "attachmentMaxSizeBytes",
   "attachmentTypes",
   "attachmentMaxTextLength",
+  "documentPreviews",
   "maxAge",
 ] as const;
 

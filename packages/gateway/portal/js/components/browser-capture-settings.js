@@ -1,19 +1,29 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 Adrien Conrath
 
-// The capture settings every paired browser extension shares, on the Devices
-// page beside the browsers themselves. The portal edits one of them here, the
-// page-screenshot switch; exclusions and the pause are edited from the
-// extension. Shown once a browser is paired: before that there is nothing to
-// apply them to, and the gateway refuses the edit until a browser has paired.
+// The capture settings every browser that captures pages shares — the desktop
+// extensions and Safari on a paired iPhone or iPad. They belong to the source
+// those browsers write to: the one whose descriptor says it is set up through
+// the browser extension. The portal shows them in that source's settings and
+// edits one of them, the page-screenshot switch; exclusions and the pause are
+// edited from the extension.
 
 import { html } from "htm/preact";
 import { useEffect, useState } from "preact/hooks";
 import { getWebCapturePolicy, setWebCaptureScreenshots } from "../api.js";
+import { t } from "../lib/i18n.js";
 
-/** Whether `devices` includes a paired, unrevoked browser extension. */
-export function hasPairedBrowser(devices) {
-  return Array.isArray(devices) && devices.some((d) => d?.kind === "browser" && !d?.revokedAt);
+/** Whether a source descriptor is the one capturing browsers write to. */
+export function isBrowserCaptureDescriptor(descriptor) {
+  return descriptor?.setupGuide === "browser-extension";
+}
+
+/**
+ * Whether `source`, a Sources row, is the one the browser capture settings
+ * apply to: its row carries `browserCapture`, read from its descriptor.
+ */
+export function isWebCaptureSource(source) {
+  return source?.browserCapture === true;
 }
 
 export function BrowserCaptureSettings() {
@@ -48,31 +58,24 @@ export function BrowserCaptureSettings() {
   }
 
   return html`
-    <section class="devices-group browser-capture-settings">
-      <h2 class="devices-group-title">Browser capture</h2>
-      <div class="browser-capture-card">
-        <label class="browser-capture-toggle">
-          <input
-            type="checkbox"
-            checked=${enabled}
-            disabled=${policy === null || saving || unavailable}
-            onChange=${toggle}
-          />
-          <span>Save a screenshot of each page</span>
-        </label>
-        <p class="devices-muted browser-capture-hint">
-          Every paired browser also saves a screenshot of the visible part of each page it
-          captures, shown as the page's preview. Screenshots are not redacted the way captured
-          text is: whatever the page shows on screen is in the image. Each is deleted with its
-          page. Off unless you turn it on; turning it off keeps the screenshots already saved.
-        </p>
-        ${unavailable &&
-        html`<p class="devices-banner error" role="status">
-          The preview store could not be opened, so this gateway keeps no screenshots and browsers
-          take none. See the gateway log.
-        </p>`}
-        ${error && html`<p class="devices-banner error" role="alert">${error}</p>`}
-      </div>
+    <section class="source-setting browser-capture-settings">
+      <label class="source-setting-toggle">
+        <input
+          type="checkbox"
+          checked=${enabled}
+          disabled=${policy === null || saving || unavailable}
+          onChange=${toggle}
+        />
+        <span>${t("sources.browserCapture.saveScreenshots")}</span>
+      </label>
+      <p class="source-setting-hint">
+        ${t("sources.browserCapture.hint")}
+      </p>
+      ${unavailable &&
+      html`<p class="source-setting-banner error" role="status">
+        ${t("sources.browserCapture.unavailable")}
+      </p>`}
+      ${error && html`<p class="source-setting-banner error" role="alert">${error}</p>`}
     </section>
   `;
 }

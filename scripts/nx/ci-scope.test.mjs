@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 Adrien Conrath
 
-import { describe, expect, test } from "vitest";
+import { afterAll, describe, expect, test } from "vitest";
 import { bundleTestArgs } from "./bundles.mjs";
-import { buildPlan, workspaceProjects } from "./checks.mjs";
+import { buildPlan, releasePlanning, workspaceProjects } from "./checks.mjs";
 import {
   E2E_SHARDS,
   EMBEDDER_E2E,
@@ -18,10 +18,12 @@ import {
 } from "./ci-scope.mjs";
 
 const projectCount = workspaceProjects().length;
+// Plans of one tree share one Nx project graph; stop its child once the file is done.
+afterAll(releasePlanning);
 
 /** The scope of a pull request changing `files`, planned against this checkout. */
-function scopeOf(files) {
-  const plan = buildPlan({ base: "HEAD", files });
+async function scopeOf(files) {
+  const plan = await buildPlan({ base: "HEAD", files });
   return pullRequestScope(files, plan, (name) => bundleTestArgs(name), projectCount);
 }
 
@@ -57,8 +59,8 @@ describe("CI lane scope", { timeout: 30_000 }, () => {
     for (const lane of MACOS_LANES) expect(scope[lane]).toBe("false");
   });
 
-  test("a docs-only pull request runs the floor: no E2E, no native, install or Docker lane", () => {
-    const scope = scopeOf(["docs/conventions.md", "website/docs/search.html"]);
+  test("a docs-only pull request runs the floor: no E2E, no native, install or Docker lane", async () => {
+    const scope = await scopeOf(["docs/conventions.md", "website/docs/search.html"]);
     expect(scope.scope).toBe("affected");
     // The workspace owns the root docs, so its script suites are the only unit work.
     expect(scope.projects).toBe("omnesis-workspace");
@@ -70,16 +72,16 @@ describe("CI lane scope", { timeout: 30_000 }, () => {
     ]);
   });
 
-  test("a portal-only pull request runs the portal unit, E2E and Playwright lanes", () => {
-    const scope = scopeOf(["packages/gateway/portal/js/app.js"]);
+  test("a portal-only pull request runs the portal unit, E2E and Playwright lanes", async () => {
+    const scope = await scopeOf(["packages/gateway/portal/js/app.js"]);
     expect(scope.scope).toBe("affected");
     expect(scope.projects).toBe("omnesis-portal");
     expect(lanesOf(scope)).toEqual(["knip", "portal", "security_static", "unit"]);
     expect(shardFiles(scope)).toEqual(["packages/collector/src/e2e/portal.e2e.test.ts"]);
   });
 
-  test("a gateway change runs its dependents and the bundles its paths declare", () => {
-    const scope = scopeOf(["packages/gateway/src/search/hybrid.ts"]);
+  test("a gateway change runs its dependents and the bundles its paths declare", async () => {
+    const scope = await scopeOf(["packages/gateway/src/search/hybrid.ts"]);
     expect(scope.projects.split(",")).toEqual(
       expect.arrayContaining(["@omnesis/gateway", "@omnesis/collector"]),
     );
@@ -93,11 +95,22 @@ describe("CI lane scope", { timeout: 30_000 }, () => {
     expect(JSON.parse(scope.e2e_matrix).length).toBeLessThan(E2E_SHARDS);
   });
 
-  test("a gateway wire change runs the native lanes its iOS and Android bundles select", () => {
+  test("a shared HTTP change runs wire fixtures, portal, and all three native clients", async () => {
     const file = "packages/gateway/src/http/routes/agent.ts";
-    const plan = buildPlan({ base: "HEAD", files: [file] });
+    const plan = await buildPlan({ base: "HEAD", files: [file] });
     expect(plan.bundles).toEqual(expect.arrayContaining(["ios-logic", "ios-e2e", "android-e2e"]));
-    const scope = scopeOf([file]);
+    expect(plan.tasks).toEqual(
+      expect.arrayContaining([
+        "@omnesis/core:nx-unit",
+        "@omnesis/gateway:nx-unit",
+        "omnesis-workspace:nx-bundle-macos-test",
+      ]),
+    );
+    const scope = pullRequestScope([file], plan, (name) => bundleTestArgs(name), projectCount);
+    expect(scope.scope).toBe("affected");
+    expect(scope.desktop).toBe("true");
+    expect(scope.portal).toBe("true");
+    expect(shardFiles(scope)).toContain("packages/collector/src/e2e/portal.e2e.test.ts");
     expect(scope.apple).toBe("true");
     expect(scope.android).toBe("true");
     // With no app source changed, the linters and screenshot goldens give main's verdict.
@@ -109,23 +122,31 @@ describe("CI lane scope", { timeout: 30_000 }, () => {
     "packages/gateway/src/search/hybrid.ts",
     "packages/gateway/portal/js/views/agent.js",
     "packages/gateway/src/http/routes/agent.test.ts",
-  ])("%s selects no native bundle and leaves the native lanes off", (file) => {
-    const plan = buildPlan({ base: "HEAD", files: [file] });
+  ])("%s selects no native bundle and leaves the native lanes off", async (file) => {
+    const plan = await buildPlan({ base: "HEAD", files: [file] });
     expect(plan.bundles.filter((name) => /^(?:ios|android)-/.test(name))).toEqual([]);
-    const scope = scopeOf([file]);
+    const scope = await scopeOf([file]);
     expect(scope.apple).toBe("false");
     expect(scope.swift_lint).toBe("false");
     expect(scope.android).toBe("false");
   });
 
-  test("the device WebSocket selects both native lanes", () => {
-    const scope = scopeOf(["packages/gateway/src/ws.ts"]);
+  test("changing one native fixture copy still runs the TypeScript parity check", async () => {
+    const plan = await buildPlan({
+      base: "HEAD",
+      files: ["ios/Tests/OmnesisTests/wire-fixtures/coverage-complete.json"],
+    });
+    expect(plan.tasks).toContain("@omnesis/core:nx-unit");
+  });
+
+  test("the device WebSocket selects both native lanes", async () => {
+    const scope = await scopeOf(["packages/gateway/src/ws.ts"]);
     expect(scope.apple).toBe("true");
     expect(scope.android).toBe("true");
   });
 
-  test("a change most projects depend on widens unit and typecheck to the whole repository", () => {
-    const scope = scopeOf(["packages/types/src/privacy.ts"]);
+  test("a change most projects depend on widens unit and typecheck to the whole repository", async () => {
+    const scope = await scopeOf(["packages/types/src/privacy.ts"]);
     expect(scope.scope).toBe("affected");
     expect(scope.projects).toBe("all");
     expect(scope.unit).toBe("true");
@@ -141,8 +162,8 @@ describe("CI lane scope", { timeout: 30_000 }, () => {
     ["the planner", "scripts/nx/bundles.mjs"],
     ["the check runner", "scripts/run-e2e.mjs"],
     ["an unsupported path", "unknown-root-file.txt"],
-  ])("%s runs every Linux lane and no macOS lane", (_label, file) => {
-    const scope = scopeOf(["docs/conventions.md", file]);
+  ])("%s runs every Linux lane and no macOS lane", async (_label, file) => {
+    const scope = await scopeOf(["docs/conventions.md", file]);
     expect(scope.scope).toBe("full");
     expect(lanesOf(scope)).toEqual(linuxLanes);
     expect(scope.projects).toBe("");
@@ -150,12 +171,12 @@ describe("CI lane scope", { timeout: 30_000 }, () => {
   });
 
   test.each([
-    ["ios/Sources/Omnesis/App.swift", ["apple", "swift_lint"]],
+    ["ios/Sources/Omnesis/App.swift", ["apple", "desktop", "swift_lint"]],
     ["android/app/src/main/java/dev/omnesis/Ui.kt", ["android_render"]],
     ["scripts/install.sh", ["installer_coverage", "node_macos"]],
     ["packages/providers/apple-notes/src/index.ts", ["node_macos"]],
-  ])("a core change beside %s still runs the macOS lanes that cover it", (file, lanes) => {
-    const scope = scopeOf(["packages/core/src/index.ts", file]);
+  ])("a core change beside %s still runs the macOS lanes that cover it", async (file, lanes) => {
+    const scope = await scopeOf(["packages/core/src/index.ts", file]);
     expect(scope.scope).toBe("full");
     expect(lanesOf(scope)).toEqual([...linuxLanes, ...lanes].sort());
   });
@@ -167,34 +188,49 @@ describe("CI lane scope", { timeout: 30_000 }, () => {
     expect(failed.scope).toBe("full");
     expect(lanesOf(failed)).toEqual(linuxLanes);
     const ios = pullRequestFullScope("boom", ["ios/Sources/Omnesis/App.swift"]);
-    expect(lanesOf(ios)).toEqual([...linuxLanes, "apple", "swift_lint"].sort());
+    expect(lanesOf(ios)).toEqual([...linuxLanes, "apple", "desktop", "swift_lint"].sort());
     // Without a file list nothing says a macOS lane is unneeded, so they run.
     expect(lanesOf(pullRequestFullScope("boom", null))).toEqual([...LANES].sort());
     expect(lanesOf(fullScope("boom"))).toEqual([...LANES].sort());
   });
 
-  test("a core wire change runs the iOS lane its plan selects, beside every Linux lane", () => {
-    const scope = scopeOf(["packages/core/src/pairing-protocol.ts"]);
+  test("a core wire change runs the iOS lane its plan selects, beside every Linux lane", async () => {
+    const scope = await scopeOf(["packages/core/src/pairing-protocol.ts"]);
     expect(scope.scope).toBe("full");
     expect(lanesOf(scope)).toEqual([...linuxLanes, "apple"].sort());
   });
 
-  test("a plan that falls back selects every bundle, so iOS stays path-ruled", () => {
-    const scope = scopeOf([".github/workflows/ci.yml", "packages/gateway/src/ws.ts"]);
-    expect(scope.scope).toBe("full");
-    expect(lanesOf(scope)).toEqual(linuxLanes);
+  test("a global input keeps the native lanes selected by a concurrent wire edit", async () => {
+    const shared = ".github/workflows/ci.yml";
+    const ws = await scopeOf([shared, "packages/gateway/src/ws.ts"]);
+    expect(ws.scope).toBe("full");
+    expect(lanesOf(ws)).toEqual([...linuxLanes, "apple"].sort());
+    const files = [shared, "packages/gateway/src/http/routes/agent.ts"];
+    for (const scope of [await scopeOf(files), pullRequestFullScope("planner failure", files)]) {
+      expect(scope.scope).toBe("full");
+      expect(lanesOf(scope)).toEqual([...linuxLanes, "apple", "desktop"].sort());
+    }
   });
 
   test("the macOS lanes are exactly the lanes that take a macOS runner", () => {
     expect([...MACOS_LANES].sort()).toEqual(
-      ["android_render", "apple", "installer_coverage", "node_macos", "swift_lint"].sort(),
+      [
+        "android_render",
+        "apple",
+        "desktop",
+        "installer_coverage",
+        "node_macos",
+        "swift_lint",
+      ].sort(),
     );
     for (const lane of MACOS_LANES) expect(LANES).toContain(lane);
   });
 
   test.each([
-    ["ios/Sources/Omnesis/App.swift", ["apple", "swift_lint"]],
+    ["ios/Sources/Omnesis/App.swift", ["apple", "desktop", "swift_lint"]],
     ["scripts/ios-logic.sh", ["apple", "swift_lint"]],
+    ["macos-experimental/Sources/OmnesisDesktop/OmnesisApp.swift", ["desktop"]],
+    ["scripts/macos-logic.sh", ["desktop"]],
     ["android/app/src/main/java/dev/omnesis/Ui.kt", ["android", "android_render"]],
     [
       "scripts/install.sh",
@@ -245,10 +281,13 @@ describe("CI lane scope", { timeout: 30_000 }, () => {
     ["packages/cli/src/commands/devices.ts", ["installer_release_skew"]],
     ["packages/cli/src/subcommands.ts", ["installer_release_skew"]],
     ["scripts/install-e2e/release-skew.sh", ["installer_release_skew"]],
-  ])("%s selects the lanes that cover it", (file, lanes) => {
-    const scope = scopeOf([file]);
+    ["packages/collector/src/e2e/subprocess-reaper.ts", ["node_macos"]],
+    ["packages/collector/src/e2e/process-group-members.ts", ["node_macos"]],
+  ])("%s selects the lanes that cover it", async (file, lanes) => {
+    const scope = await scopeOf([file]);
     expect(scope.scope).toBe("affected");
     const native = [
+      "desktop",
       "apple",
       "swift_lint",
       "android",
@@ -282,13 +321,13 @@ describe("CI lane scope", { timeout: 30_000 }, () => {
     "scripts/install-e2e/update-interruption.sh",
     "packages/cli/src/update/host.ts",
     "packages/cli/src/commands/update.ts",
-  ])("%s requires the real installer coverage lane", (file) => {
-    expect(scopeOf([file]).installer_coverage).toBe("true");
+  ])("%s requires the real installer coverage lane", async (file) => {
+    expect((await scopeOf([file])).installer_coverage).toBe("true");
   });
 
-  test("unrelated source and docs changes do not reserve an installer Mac", () => {
+  test("unrelated source and docs changes do not reserve an installer Mac", async () => {
     for (const file of ["website/docs/search.html", "packages/gateway/src/search/hybrid.ts"]) {
-      expect(scopeOf([file]).installer_coverage).toBe("false");
+      expect((await scopeOf([file])).installer_coverage).toBe("false");
     }
   });
 

@@ -121,11 +121,13 @@ for ARG in "$@"; do
 done
 
 if [ "$SEEN" = 1 ]; then
-  # pair --help answers before anything is logged, as the real CLI's does.
-  if [ "\${CLI_ARGS# }" = "pair --help" ]; then
-    echo "  --code-file  Read the code from a file"
-    exit 0
-  fi
+  # pair --help answers before anything is logged, as the real CLI's does; a
+  # test can drop --code-file to stand in for an image from before it.
+  case "$CLI_ARGS" in
+    " pair --help")
+      [ -n "\${OMNESIS_TEST_PAIR_NO_CODE_FILE:-}" ] || echo "  --code-file  Read the code from a file"
+      exit 0 ;;
+  esac
   printf '%s\\n' "\${CLI_ARGS# }" >> "$OMNESIS_TEST_CALLS"
   # shellcheck disable=SC2086
   set -- $CLI_ARGS
@@ -412,6 +414,20 @@ const CHECKOUT_VERSION = JSON.parse(
 ).version;
 
 describe("install.sh --docker: what it puts on this host", () => {
+  test.each([
+    ["Darwin", true],
+    ["Linux", false],
+  ])("host sleep guidance follows the %s Docker host", (platform, expected) => {
+    writeExecutable(
+      fixturePath("fake-bin", "uname"),
+      `#!/bin/sh\ncase "$1" in -m) echo ${platform === "Darwin" ? "arm64" : "x86_64"} ;; *) echo ${platform} ;; esac\n`,
+    );
+    const run = runInstaller(`sleep-guide-${platform}`, QUIET);
+    expect(run.status, run.output).toBe(0);
+    expect(run.output.includes("Keep this Mac available for your other devices")).toBe(expected);
+    if (expected) expect(run.output).toContain("https://omnesis.dev/docs/install#mac-server");
+  });
+
   test.each(["--combined", "--gateway-only"])(
     "%s removes only the prior separate collector",
     (flag) => {
@@ -509,6 +525,35 @@ describe("install.sh --docker: what it puts on this host", () => {
     });
     expect(again.status).toBe(0);
     expect(parseYaml(composeAt(again)).services.gateway.user).toBe("10001:10001");
+  });
+
+  test.each(
+    [
+      [],
+      ["--combined"],
+      ["--gateway-only"],
+      [
+        "--collector",
+        "--gateway-url",
+        GATEWAY_URL,
+        "--trust-fingerprint",
+        GATEWAY_FP,
+        "--code",
+        PAIRING_CODE,
+      ],
+    ].map((args) => [args]),
+  )("Docker daemons have a private home writable by their runtime uid (%j)", (args) => {
+    writeExecutable(
+      fixturePath("fake-bin", "id"),
+      '#!/bin/sh\ncase "$1" in -u) echo 23456 ;; -g) echo 23457 ;; *) echo fixture ;; esac\n',
+    );
+    const run = runInstaller("writable-home", [...QUIET, ...args]);
+    expect(run.status, run.stderr).toBe(0);
+    const { gateway, collector } = parseYaml(composeAt(run)).services;
+    for (const service of [gateway, collector].filter(Boolean)) {
+      expect(service.user).toBe("23456:23457");
+      expect(service.tmpfs).toContain("/home/omnesis:uid=23456,gid=23457,mode=0700,size=16m");
+    }
   });
 
   test("combined topology runs both daemons in the gateway service", () => {
@@ -2244,6 +2289,27 @@ describe("install.sh --docker --collector", () => {
     expect(readFileSync(run.wrapper, "utf8")).toContain("SERVICE='collector'");
     expect(run.docker.some((call) => call.includes("up -d collector"))).toBe(true);
     expect(run.docker.some((call) => call.includes("up -d gateway"))).toBe(false);
+  });
+
+  test("hands the container's CLI the code through an owner-only file it removes afterwards", () => {
+    const run = runInstaller("pair-code-file", CODED);
+    expect(run.status, run.output).toBe(0);
+    expect(run.pairCodeFiles).toEqual([{ mode: "-rw-------", code: PAIRING_CODE }]);
+    const pair = callStartingWith(run.rawCalls, "pair ");
+    expect(pair).not.toContain(PAIRING_CODE);
+    const copy = /--code-file (\S+)/.exec(pair)?.[1] ?? "";
+    expect(copy.startsWith(join(run.configDir, "collector", ".pairing-code."))).toBe(true);
+    expect(existsSync(copy)).toBe(false);
+  });
+
+  test("with an image from before `pair --code-file`, hands it the code as before", () => {
+    const run = runInstaller("pair-older-image", CODED, { OMNESIS_TEST_PAIR_NO_CODE_FILE: "1" });
+    expect(run.status, run.output).toBe(0);
+    expect(callStartingWith(run.calls, "pair ")).toBe(
+      `pair ${PAIRING_CODE} --gateway-url ${GATEWAY_URL} ` +
+        `--save ${join(run.configDir, "collector", "collector-token")}`,
+    );
+    expect(run.pairCodeFiles).toEqual([]);
   });
 
   test("a failed pairing starts nothing, and a first install leaves nothing it wrote", () => {

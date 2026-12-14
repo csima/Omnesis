@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 Adrien Conrath
 
-import { defineProvider, readConnectionState } from "@omnesis/source-sdk";
+import {
+  defineProvider,
+  readConnectionState,
+  withFilterLists,
+  type SourceParam,
+} from "@omnesis/source-sdk";
 import { SourceId } from "@omnesis/types";
 import {
   BrokeredCredentials,
@@ -25,10 +30,12 @@ import {
   verifyGithubIdentity,
 } from "./provider.js";
 import { githubCredentialsSpec } from "./credentials-spec.js";
+import { parseAuthors } from "./commit-selection.js";
 import { githubCommitsDocumentProfile, githubThreadsDocumentProfile } from "./document-profiles.js";
 import { githubCommitsIcon, githubThreadsIcon } from "./icons.js";
 import { GithubThreadsSource } from "./threads.js";
 import { GithubCommitsSource } from "./commits.js";
+import { REPOSITORY_FIELD } from "./repositories.js";
 import { githubCommitsStateSpec, githubThreadsStateSpec } from "./state.js";
 import { validateGithubCommitsCursor, validateGithubThreadsCursor } from "./types.js";
 import type { GithubContext } from "./types.js";
@@ -47,7 +54,8 @@ export {
   THREADS_RENDER_VERSION,
   COMMITS_RENDER_VERSION,
 } from "./normalizer.js";
-export { parseRepoFilter, resolveRepoList } from "./repo-selection.js";
+export { parseRepoFilter, resolveRepos } from "./repo-selection.js";
+export { REPOSITORY_FIELD, inRepository, repositoryList } from "./repositories.js";
 export type { GithubContext, GithubThreadsCursor, GithubCommitsCursor } from "./types.js";
 
 /**
@@ -57,9 +65,10 @@ export type { GithubContext, GithubThreadsCursor, GithubCommitsCursor } from "./
  * read every public repository on GitHub, so the repositories a token names
  * govern only its private access, not what ends up indexed.
  */
-const REPO_PARAMS = [
+const REPO_PARAMS: SourceParam[] = [
   {
     name: "accountLabel",
+    change: "fixed",
     label:
       "Connection name — only for a second token for the same GitHub user, such as one " +
       "scoped to an organization. Name it after that scope. It is read when the connection " +
@@ -74,6 +83,7 @@ const REPO_PARAMS = [
   },
   {
     name: "repos",
+    change: "resync",
     label:
       "Repositories to index (comma-separated owner/repo). Leave empty to index every " +
       "repository this token lists: the ones you own, the ones you were added to as a " +
@@ -86,12 +96,69 @@ const REPO_PARAMS = [
   },
   {
     name: "excludeRepos",
+    change: "resync",
     label:
       "Repositories to skip (comma-separated owner/repo) — removes individual " +
       "repositories, whether the list above is set or left empty.",
     type: "string" as const,
     required: false,
     placeholder: "acme/scratch",
+  },
+  {
+    name: "forks",
+    change: "resync",
+    label: "Forks",
+    type: "select" as const,
+    required: false,
+    help:
+      "Whether repositories you forked are indexed when the repository list is empty. " +
+      "A fork named in the list is always indexed.",
+    options: [
+      { value: "include", label: "Index forks" },
+      { value: "exclude", label: "Skip forks" },
+    ],
+  },
+];
+
+/**
+ * Settings only the commits source reads: whose commits, and on which
+ * branches. A fork carries its upstream project's whole history, so an author
+ * filter is what keeps the index to the operator's own work there.
+ */
+const COMMIT_PARAMS: SourceParam[] = [
+  {
+    name: "authors",
+    change: "resync",
+    label: "Only commits by",
+    type: "string" as const,
+    required: false,
+    placeholder: "me, maya@example.org",
+    help:
+      "Comma-separated GitHub logins or commit emails; me is this account, matching the " +
+      "emails linked to it. Leave empty to " +
+      "index every author's commits. A commit that only names you as a co-author is not matched.",
+    validate: (value: string) => {
+      try {
+        parseAuthors(value, "me");
+        return null;
+      } catch (err) {
+        return err instanceof Error ? err.message : String(err);
+      }
+    },
+  },
+  {
+    name: "branches",
+    change: "resync",
+    label: "Branches",
+    type: "select" as const,
+    required: false,
+    help:
+      "Which branches to read commits from. Every branch is best combined with an author " +
+      "filter: unfiltered, it reads each branch's whole history.",
+    options: [
+      { value: "default", label: "Default branch" },
+      { value: "all", label: "Every branch" },
+    ],
   },
 ];
 
@@ -156,6 +223,7 @@ const GITHUB_URL_CANONICALIZER = {
 
 export default defineProvider<GithubContext>({
   provider: { id: "github", name: "GitHub" },
+  permissionRequirements: [],
   authType: "api-key",
   credentials: githubCredentialsSpec,
 
@@ -279,6 +347,8 @@ export default defineProvider<GithubContext>({
       unitName: "threads",
       icon: githubThreadsIcon,
       contract: {
+        // 2: every document carries the id of its repository (`extra.repositoryIds`).
+        outputRevision: 2,
         // The host resolves the stored cursor against this before `sync`
         // runs, so a value from a build that could not read it never
         // reaches `sync`.
@@ -295,6 +365,8 @@ export default defineProvider<GithubContext>({
       urlCanonicalizer: GITHUB_URL_CANONICALIZER,
       selfIdentity: { aliasPrefix: "github", accountPattern: "^([^@]+)" },
       documentEventProfile: githubThreadsDocumentProfile,
+      resyncCost:
+        "This reads every issue, pull request and discussion again from GitHub. When GitHub's hourly limit is reached, the sync waits for the next hour and carries on.",
       defaultSyncInterval: "15m",
       params: REPO_PARAMS,
       async create({ sourceId, providerId, accountId, dataCutoff, sourceConfig }, ctx) {
@@ -308,20 +380,25 @@ export default defineProvider<GithubContext>({
           dataCutoff,
           sourceConfig,
         });
-        return {
-          icon: githubThreadsIcon,
-          sync: (cursor) => source.sync(validateGithubThreadsCursor(cursor)),
-        };
+        return withFilterLists(
+          {
+            icon: githubThreadsIcon,
+            sync: (cursor) => source.sync(validateGithubThreadsCursor(cursor)),
+          },
+          { [REPOSITORY_FIELD]: source.repositories.filterList },
+        );
       },
     },
     {
       id: "github-commits",
       name: "GitHub Commits",
       description:
-        "Commits on your repositories' default branches — message, author, stats, and changed-file paths (never the code itself)",
+        "Commits on your repositories' default branches, or every branch, optionally only yours — message, author, stats, and changed-file paths (never the code itself)",
       unitName: "commits",
       icon: githubCommitsIcon,
       contract: {
+        // 2: every document carries the id of its repository (`extra.repositoryIds`).
+        outputRevision: 2,
         // The host resolves the stored cursor against this before `sync`
         // runs, so a value from a build that could not read it never
         // reaches `sync`.
@@ -338,8 +415,10 @@ export default defineProvider<GithubContext>({
       urlCanonicalizer: GITHUB_URL_CANONICALIZER,
       selfIdentity: { aliasPrefix: "github", accountPattern: "^([^@]+)" },
       documentEventProfile: githubCommitsDocumentProfile,
+      resyncCost:
+        "This reads every commit again, one request to GitHub each. GitHub normally allows 5,000 requests an hour, and the sync waits for the next hour whenever that runs out.",
       defaultSyncInterval: "15m",
-      params: REPO_PARAMS,
+      params: [...REPO_PARAMS, ...COMMIT_PARAMS],
       async create({ sourceId, providerId, accountId, dataCutoff, sourceConfig }, ctx) {
         const source = new GithubCommitsSource({
           client: ctx.client,
@@ -349,10 +428,13 @@ export default defineProvider<GithubContext>({
           dataCutoff,
           sourceConfig,
         });
-        return {
-          icon: githubCommitsIcon,
-          sync: (cursor) => source.sync(validateGithubCommitsCursor(cursor)),
-        };
+        return withFilterLists(
+          {
+            icon: githubCommitsIcon,
+            sync: (cursor) => source.sync(validateGithubCommitsCursor(cursor)),
+          },
+          { [REPOSITORY_FIELD]: source.repositories.filterList },
+        );
       },
     },
   ],

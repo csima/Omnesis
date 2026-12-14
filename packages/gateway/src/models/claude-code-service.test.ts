@@ -1,17 +1,22 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 Adrien Conrath
 
-import { mkdtempSync, rmSync } from "node:fs";
+import { once } from "node:events";
+import { existsSync, mkdtempSync, writeFileSync, type FSWatcher } from "node:fs";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 
+import { ClaudeCodeRuntime } from "@omnesis/agent";
 import { ConfigStore } from "../config-store.js";
+import { managedRuntimeEnv } from "../testing/managed-runtime.js";
 import { AgentSetupConflictError, AgentSetupUnavailableError } from "./agent-assignment-setup.js";
 import { ClaudeCodeService } from "./claude-code-service.js";
+import { BACKGROUND_TOOL_TIMEOUT_MS } from "./lane-tool-timeout.js";
 import type { AgentEvent } from "@omnesis/core";
 import type { ChatBackend, ToolHandle, TurnInput } from "@omnesis/agent";
 
@@ -19,10 +24,32 @@ const fakeClaude = fileURLToPath(
   new URL("../../../agent/src/test-fixtures/fake-claude-code.mjs", import.meta.url),
 );
 
-const dirs: string[] = [];
-afterEach(() => {
-  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+const { watchers } = vi.hoisted(() => ({ watchers: new Set<FSWatcher>() }));
+
+// Keep the real directory watcher so fixture cleanup can join its native close.
+vi.mock("node:fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs")>();
+  return {
+    ...actual,
+    watch(...args: unknown[]): FSWatcher {
+      const watcher = Reflect.apply(actual.watch, actual, args) as FSWatcher;
+      watchers.add(watcher);
+      watcher.once("close", () => watchers.delete(watcher));
+      return watcher;
+    },
+  };
 });
+
+const dirs: string[] = [];
+const stores = new Set<ConfigStore>();
+async function cleanupFixtures(): Promise<void> {
+  const closed = [...watchers].map((watcher) => once(watcher, "close"));
+  for (const store of stores) store.stop();
+  stores.clear();
+  await Promise.all(closed);
+  for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true });
+}
+afterEach(cleanupFixtures);
 
 function service(
   env: Record<string, string> = {},
@@ -132,10 +159,41 @@ describe("ClaudeCodeService status", () => {
 describe("ClaudeCodeService agent setup", () => {
   async function store(configDir: string, agent?: string) {
     const configStore = new ConfigStore({ filePath: join(configDir, "omnesis.json") });
+    stores.add(configStore);
     await configStore.load();
     if (agent) await configStore.patch({ inference: { assignments: { agent } } });
     return configStore;
   }
+
+  it("keeps fixture state until its configuration watcher has physically closed", async () => {
+    const { configDir } = service();
+    await store(configDir);
+    const watcher = [...watchers].at(-1)!;
+    const physicallyClosed = once(watcher, "close");
+    const realClose = watcher.close.bind(watcher);
+    let markClosing!: () => void;
+    const closing = new Promise<void>((resolve) => {
+      markClosing = resolve;
+    });
+    const heldClose = vi.spyOn(watcher, "close").mockImplementation(() => {
+      markClosing();
+    });
+    const cleanup = cleanupFixtures();
+    try {
+      const first = await Promise.race([
+        closing.then(() => "closing"),
+        cleanup.then(() => "removed"),
+      ]);
+      expect(first).toBe("closing");
+      expect(existsSync(configDir)).toBe(true);
+    } finally {
+      heldClose.mockRestore();
+      realClose();
+      await physicallyClosed;
+      await cleanup;
+    }
+    expect(existsSync(configDir)).toBe(false);
+  });
 
   it("enables remote inference and assigns an unassigned agent", async () => {
     const { service: svc, configDir } = service();
@@ -321,6 +379,30 @@ describe("ClaudeCodeService lanes", () => {
     expect(depths.some((d) => /exceeds the limit 2/.test(d))).toBe(true);
   });
 
+  it("gives a background turn's tools the background deadline and leaves the other lanes on the backend default", async () => {
+    const deadlines = new Map<string, number>();
+    const turn = vi
+      .spyOn(ClaudeCodeRuntime.prototype, "runTurn")
+      .mockImplementation(async function* (opts) {
+        deadlines.set(opts.input.messageId, opts.toolTimeoutMs);
+        yield* [];
+      });
+    const { service: svc } = service();
+    try {
+      for (const lane of ["background", "interactive", "inference"] as const)
+        await collect(
+          svc.createBackend({ model: "sonnet", lane }).runTurn(input({ messageId: lane })),
+        );
+      expect(Object.fromEntries(deadlines)).toEqual({
+        background: BACKGROUND_TOOL_TIMEOUT_MS,
+        interactive: 60_000,
+        inference: 60_000,
+      });
+    } finally {
+      turn.mockRestore();
+    }
+  });
+
   it("runs inference turns as final-answer-only", async () => {
     const { service: svc } = service();
     const events = await collect(
@@ -333,5 +415,57 @@ describe("ClaudeCodeService lanes", () => {
       .map((e) => (e.payload as { delta: string }).delta)
       .join("");
     expect(text).toBe("Echo: Hi");
+  });
+});
+
+describe("managed desktop subscription isolation", () => {
+  it("advertises unavailable and never executes or probes a global Claude login", async () => {
+    const root = mkdtempSync(join(tmpdir(), "omnesis-desktop-claude-boundary-"));
+    dirs.push(root);
+    const sentinel = join(root, "must-not-execute"),
+      command = join(root, "host-claude");
+    writeFileSync(command, `#!/bin/sh\nprintf invoked > '${sentinel}'\n`, { mode: 0o700 });
+    const instance = new ClaudeCodeService({
+      configDir: root,
+      command,
+      env: {
+        PATH: process.env.PATH,
+        HOME: root,
+        ...managedRuntimeEnv(),
+        CLAUDE_CODE_OAUTH_TOKEN: "fixture-global-token",
+      },
+    });
+    expect(instance.snapshot()).toMatchObject({
+      installed: false,
+      loggedIn: false,
+      models: [],
+      reason: expect.stringContaining("Anthropic API key"),
+    });
+    expect(await instance.refresh()).toMatchObject({
+      status: "unreachable",
+      loggedIn: false,
+      models: [],
+    });
+    expect(() => instance.createBackend({ model: "sonnet" })).toThrow(
+      "independent filesystem and Keychain",
+    );
+    expect(existsSync(sentinel)).toBe(false);
+    expect(existsSync(join(root, "claude-code-workspace"))).toBe(false);
+  });
+  it("ignores the managed launch variable on an installation without a managed-runtime declaration", () => {
+    const root = mkdtempSync(join(tmpdir(), "omnesis-headless-claude-"));
+    dirs.push(root);
+    const instance = new ClaudeCodeService({
+      configDir: root,
+      command: join(root, "claude"),
+      env: {
+        PATH: process.env.PATH,
+        HOME: root,
+        OMNESIS_DESKTOP_MANAGED: "1",
+        OMNESIS_CONFIG_DIR: root,
+      },
+    });
+    expect(instance.snapshot().reason).not.toContain("Anthropic API key");
+    expect(() => instance.createBackend({ model: "sonnet" })).not.toThrow();
   });
 });

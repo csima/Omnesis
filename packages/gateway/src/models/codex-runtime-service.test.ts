@@ -8,7 +8,13 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 import { CODEX_RUNTIME_COMPAT, CodexAppServerRuntime } from "@omnesis/agent";
 import { z } from "zod";
-import { CODEX_SUPPORTED_ROLES, ownedProcessCleanupReceipt, type AgentEvent } from "@omnesis/core";
+import {
+  CODEX_SUPPORTED_ROLES,
+  MANAGED_INSTALLATION_FILE,
+  codexPaths,
+  ownedProcessCleanupReceipt,
+  type AgentEvent,
+} from "@omnesis/core";
 import { ConfigStore } from "../config-store.js";
 import { AgentSetupUnavailableError } from "./agent-assignment-setup.js";
 import {
@@ -16,6 +22,7 @@ import {
   CodexRuntimeLifecycleConflictError,
 } from "./codex-runtime-lifecycle.js";
 import { CodexRuntimeUpdater } from "./codex-runtime-updater.js";
+import { BACKGROUND_TOOL_TIMEOUT_MS } from "./lane-tool-timeout.js";
 import { CodexGenerationSupervisor } from "./codex-generation-supervisor.js";
 import {
   CodexRuntimeService,
@@ -28,6 +35,53 @@ import type { CodexRuntimeInstaller } from "./codex-runtime-installer.js";
 const fakeCodexPath = fileURLToPath(
   new URL("../../../agent/src/test-fixtures/fake-codex-app-server.mjs", import.meta.url),
 );
+
+describe("Codex service in a managed runtime", () => {
+  it("ignores the managed launch variable on an installation without a managed-runtime declaration", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "omnesis-codex-headless-"));
+    try {
+      const service = new CodexRuntimeService({
+        configDir: dir,
+        command: process.execPath,
+        env: {
+          PATH: process.env.PATH,
+          HOME: dir,
+          OMNESIS_DESKTOP_MANAGED: "1",
+          OMNESIS_CONFIG_DIR: dir,
+        },
+      });
+      expect((service as unknown as { codexHome: string }).codexHome).toBe(codexPaths(dir).home);
+      await service.dispose();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("requires the installation identity once the declaration says a manager owns the runtime", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "omnesis-codex-managed-"));
+    try {
+      await writeFile(
+        join(dir, MANAGED_INSTALLATION_FILE),
+        JSON.stringify({ version: 1, by: "the example app", owns: [{ kind: "runtime" }] }),
+      );
+      expect(
+        () =>
+          new CodexRuntimeService({
+            configDir: dir,
+            command: process.execPath,
+            env: {
+              PATH: process.env.PATH,
+              HOME: dir,
+              OMNESIS_DESKTOP_MANAGED: "1",
+              OMNESIS_CONFIG_DIR: dir,
+            },
+          }),
+      ).toThrow("The managed Codex installation identity is missing");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
 
 describe("Codex service disposal failures", () => {
   it.each(["version", "auth", "models"] as const)(
@@ -774,6 +828,41 @@ describe("CodexRuntimeService parsers", () => {
     },
     10000,
   );
+
+  it("gives a background turn's tools the background deadline and leaves the other lanes on the backend default", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "omnesis-codex-tool-deadline-"));
+    const deadlines = new Map<string, number>();
+    const turn = vi
+      .spyOn(CodexAppServerRuntime.prototype, "runTurn")
+      .mockImplementation(async function* (opts) {
+        deadlines.set(opts.input.messageId, opts.toolTimeoutMs);
+        yield* [];
+      });
+    const service = new CodexRuntimeService({ configDir: dir });
+    try {
+      for (const lane of ["background", "interactive", "inference"] as const)
+        for await (const event of service
+          .createBackend({ model: "gpt-example-frontier", lane })
+          .runTurn({
+            sessionId: "synthetic-session",
+            messageId: lane,
+            userMessage: "synthetic",
+            systemPrompt: "",
+            history: [],
+            tools: [],
+          }))
+          void event;
+      expect(Object.fromEntries(deadlines)).toEqual({
+        background: BACKGROUND_TOOL_TIMEOUT_MS,
+        interactive: 60_000,
+        inference: 60_000,
+      });
+    } finally {
+      turn.mockRestore();
+      await service.dispose();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 
   it("defaults to four background turns with independent interactive capacity and immediate refill", async () => {
     const dir = await mkdtemp(join(tmpdir(), "omnesis-codex-capacity-"));

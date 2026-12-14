@@ -93,6 +93,8 @@ export interface GraphMessage {
 export interface GraphMailFolder {
   id: string;
   displayName: string;
+  /** The folder this one sits in; a top-level folder names the mailbox's hidden root. */
+  parentFolderId?: string;
   wellKnownName?: string;
   totalItemCount: number;
   childFolderCount: number;
@@ -156,6 +158,11 @@ export interface OutlookEmailCursor extends SyncCursor {
   currentPageLink?: string;
   /** Bootstrap: total message count for progress */
   totalMessages?: number;
+  /**
+   * Bootstrap: messages listed so far in this bootstrap, in the same unit as
+   * `totalMessages`. A missing or non-numeric value counts as zero.
+   */
+  bootstrapListed?: number;
   /** body-backfill: queue of message IDs whose bodies we still need to fetch */
   backfillIds?: string[];
   /** body-backfill: index into backfillIds for resuming after a cursor save */

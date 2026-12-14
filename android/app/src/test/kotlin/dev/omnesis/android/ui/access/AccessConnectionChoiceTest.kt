@@ -3,6 +3,7 @@
 
 package dev.omnesis.android.ui.access
 
+import dev.omnesis.android.R
 import dev.omnesis.android.transport.dto.AccessAnswerRelease
 import dev.omnesis.android.transport.dto.AccessAuthorizationRequest
 import dev.omnesis.android.transport.dto.AccessAuthorizationSelection
@@ -22,6 +23,13 @@ import dev.omnesis.android.transport.dto.AccessReconnectProposal
 import dev.omnesis.android.transport.dto.AccessSourceBoundary
 import dev.omnesis.android.transport.dto.AccessSourceInstance
 import dev.omnesis.android.transport.dto.AccessSourceMode
+import dev.omnesis.android.transport.dto.AccessWatchApproval
+import dev.omnesis.android.transport.dto.FilterAudience
+import dev.omnesis.android.transport.dto.FilterRef
+import dev.omnesis.android.transport.dto.FilterRule
+import dev.omnesis.android.transport.dto.OmnesisJson
+import dev.omnesis.android.transport.dto.SourceFilter
+import dev.omnesis.android.transport.dto.StatusSnapshot
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -41,13 +49,12 @@ class AccessConnectionChoiceTest {
         val choice = requireNotNull(form.connection)
         assertEquals(AccessConnectionPath.NEW_LEVEL, choice.path)
         assertEquals("Fictional assistant 2", choice.name)
-        assertEquals("Fictional reading", choice.levelName)
+        assertEquals("Fictional reading", form.level.name)
         assertFalse(choice.replacing)
         assertNull(choice.suggestedConnection(overview(), NOW))
-        // The permissions a new level starts with are the defaults.
-        assertTrue(form.answerEnabled)
-        assertFalse(form.directEnabled)
-        assertEquals("policy_example", form.policyFamilyId)
+        // The permissions a new level starts with are the level editor's for a new level.
+        assertEquals(AccessLevelDraft.opening(null, overview()).rules, form.level.rules)
+        assertEquals(AccessAnswerRelease.reviewed("policy_example"), form.level.rule(AccessCapability.ANSWER)?.release)
         assertEquals(
             listOf(
                 AccessAuthorizationStep.CONNECTION,
@@ -55,21 +62,20 @@ class AccessConnectionChoiceTest {
                 AccessAuthorizationStep.DATA,
                 AccessAuthorizationStep.REVIEW,
             ),
-            authorizationSteps(form, requiresAnswer = false),
+            authorizationSteps(form),
         )
     }
 
     @Test fun a_level_name_the_gateway_left_blank_starts_from_the_client_name_within_the_limit() {
         val long = "n".repeat(140)
-        val choice = AccessConnectionChoice.initial(
+        val form = AccessAuthorizationForm.initial(
             request().copy(clientName = "  $long "),
             overview(),
             proposal().copy(defaultName = long, defaultLevelName = " "),
-            NOW,
+            nowMillis = NOW,
         )
-        assertEquals(120, choice.name.length)
-        assertEquals(120, choice.levelName.length)
-        assertEquals("n".repeat(120), choice.levelName)
+        assertEquals(120, form.connection?.name?.length)
+        assertEquals("n".repeat(120), form.level.name)
     }
 
     @Test fun an_existing_level_recommendation_preselects_the_matched_level_and_offers_it_first() {
@@ -89,7 +95,7 @@ class AccessConnectionChoiceTest {
         )
         assertEquals(
             listOf(AccessAuthorizationStep.CONNECTION, AccessAuthorizationStep.REVIEW),
-            authorizationSteps(form, requiresAnswer = false),
+            authorizationSteps(form),
         )
         assertEquals(
             AccessAuthorizationSelection.NewConnection(
@@ -126,8 +132,8 @@ class AccessConnectionChoiceTest {
 
         // Chosen anyway, it cannot be approved.
         val chosen = choice.copy(levelId = "level_archive")
-        assertFalse(chosen.canContinue(bound, overview()))
         val form = AccessAuthorizationForm.initial(bound, overview(), proposal()).copy(connection = chosen)
+        assertFalse(chosen.canContinue(bound, overview(), form.level))
         assertNull(form.selection(bound, overview()))
     }
 
@@ -143,7 +149,7 @@ class AccessConnectionChoiceTest {
         assertEquals("principal_laptop", choice.suggestedConnection(overview(), NOW)?.id)
         assertEquals(
             listOf(AccessAuthorizationStep.CONNECTION, AccessAuthorizationStep.REVIEW),
-            authorizationSteps(form, requiresAnswer = false),
+            authorizationSteps(form),
         )
         assertEquals(
             AccessAuthorizationSelection.ReplaceConnection("principal_laptop", 5),
@@ -197,7 +203,7 @@ class AccessConnectionChoiceTest {
         // The list still marks it, beside the reason it cannot be picked.
         assertEquals("principal_aurora", choice.suggestedConnection(overview(), NOW)?.id)
         // Picked by hand in replace mode, it still cannot serve the request.
-        assertFalse(choice.copy(replacing = true, connectionId = "principal_aurora").canContinue(bound, overview()))
+        assertFalse(choice.copy(replacing = true, connectionId = "principal_aurora").canContinue(bound, overview(), form.level))
     }
 
     @Test fun a_new_level_recommendation_with_a_matched_level_still_suggests_that_level() {
@@ -245,9 +251,7 @@ class AccessConnectionChoiceTest {
             proposal(match = match(levelId = null, rules = rules)),
         )
         assertEquals(AccessConnectionPath.NEW_LEVEL, form.connection?.path)
-        assertFalse(form.answerEnabled)
-        assertTrue(form.directEnabled)
-        assertTrue(form.notesEnabled)
+        assertEquals(listOf(AccessCapability.NOTES, AccessCapability.DIRECT), form.level.rules.map { it.capability })
         val selection = form.selection(request(), overview()) as AccessAuthorizationSelection.NewConnection
         assertEquals("Fictional assistant 2", selection.name)
         assertEquals(AccessConnectionLevel.New("Fictional reading", rules), selection.level)
@@ -256,61 +260,67 @@ class AccessConnectionChoiceTest {
     /* ── Names ── */
 
     @Test fun a_connection_needs_a_name_and_a_new_level_needs_one_too() {
-        val base = AccessAuthorizationForm.initial(request(), overview(), proposal()).copy(
-            answerSources = AccessSourceSelectionState(allowedSourceIds = setOf("notes:fictional")),
-        )
+        val base = AccessAuthorizationForm.initial(request(), overview(), proposal()).editing { it.reading(AccessCapability.ANSWER, "notes:fictional") }
         val choice = requireNotNull(base.connection)
-        assertTrue(choice.canContinue(request(), overview()))
+        val level = base.level
+        assertTrue(choice.canContinue(request(), overview(), level))
 
         val unnamed = choice.copy(name = "   ")
         assertEquals("Enter a name for this connection.", unnamed.nameError)
-        assertFalse(unnamed.canContinue(request(), overview()))
+        assertFalse(unnamed.canContinue(request(), overview(), level))
         assertNull(base.copy(connection = unnamed).selection(request(), overview()))
 
-        val unnamedLevel = choice.copy(levelName = "")
-        assertEquals("Enter a name for this access level.", unnamedLevel.levelNameError(overview()))
-        assertFalse(unnamedLevel.canContinue(request(), overview()))
+        val unnamedLevel = level.copy(name = "")
+        assertEquals("Enter a name for this access level.", unnamedLevel.nameError(overview()))
+        assertFalse(choice.canContinue(request(), overview(), unnamedLevel))
+
+        // A name longer than the gateway accepts is refused in the same words for both, and never sent.
+        val long = "n".repeat(121)
+        assertEquals("Use at most 120 characters.", choice.copy(name = long).nameError)
+        assertEquals("Use at most 120 characters.", level.copy(name = long).nameError(overview()))
+        assertNull(base.copy(connection = choice.copy(name = long)).selection(request(), overview()))
+        assertNull(base.copy(level = level.copy(name = long)).selection(request(), overview()))
+        assertNull(choice.copy(name = " " + "n".repeat(120) + " ").nameError)
 
         // An existing level asks no level name, and a replacement asks no name at all.
-        assertTrue(unnamedLevel.copy(levelId = "level_research").canContinue(request(), overview()))
-        assertTrue(unnamed.copy(replacing = true, connectionId = "principal_laptop").canContinue(request(), overview()))
+        assertTrue(choice.copy(levelId = "level_research").canContinue(request(), overview(), unnamedLevel))
+        assertTrue(unnamed.copy(replacing = true, connectionId = "principal_laptop").canContinue(request(), overview(), level))
 
         // Names are sent trimmed.
-        val padded = base.copy(connection = choice.copy(name = "  Desk agent ", levelName = " Desk reading  "))
+        val padded = base.copy(level = level.copy(name = " Desk reading  "), connection = choice.copy(name = "  Desk agent "))
         val selection = padded.selection(request(), overview()) as AccessAuthorizationSelection.NewConnection
         assertEquals("Desk agent", selection.name)
         assertEquals("Desk reading", (selection.level as AccessConnectionLevel.New).name)
     }
 
     @Test fun a_new_level_named_like_a_live_level_is_refused_before_the_gateway_is_asked() {
-        val base = AccessAuthorizationForm.initial(request(), overview(), proposal()).copy(
-            answerSources = AccessSourceSelectionState(allowedSourceIds = setOf("notes:fictional")),
-        )
+        val base = AccessAuthorizationForm.initial(request(), overview(), proposal()).editing { it.reading(AccessCapability.ANSWER, "notes:fictional") }
         val choice = requireNotNull(base.connection)
-        assertNull(choice.levelNameError(overview()))
+        assertNull(base.level.nameError(overview()))
 
-        // Trimmed and regardless of case, as the gateway compares live level names.
+        // Trimmed and regardless of case, as the gateway compares live level names; the level editor refuses the name in the same words.
         listOf("Research", "  RESEARCH ", "Archive").forEach { taken ->
-            val clash = choice.copy(levelName = taken)
-            assertEquals("An access level with that name already exists.", clash.levelNameError(overview()))
-            assertFalse(clash.canContinue(request(), overview()))
-            assertNull(base.copy(connection = clash).selection(request(), overview()))
+            val clash = base.level.copy(name = taken)
+            assertEquals("An access level already uses this name. Choose another.", clash.nameError(overview()))
+            assertFalse(choice.canContinue(request(), overview(), clash))
+            assertNull(base.copy(level = clash).selection(request(), overview()))
         }
 
         // A name that only contains a live level's name is free, and so is one no live level has.
-        assertNull(choice.copy(levelName = "Research 2").levelNameError(overview()))
-        assertNull(choice.copy(levelName = "Research").levelNameError(overview().copy(levels = emptyList())))
+        assertNull(base.level.copy(name = "Research 2").nameError(overview()))
+        assertNull(base.level.copy(name = "Research").nameError(overview().copy(levels = emptyList())))
 
         // Only a new level is named: an existing level or a replacement ignores the leftover name.
-        val clash = choice.copy(levelName = "research")
-        assertTrue(clash.copy(levelId = "level_capture").canContinue(request(), overview()))
-        assertTrue(clash.copy(replacing = true, connectionId = "principal_laptop").canContinue(request(), overview()))
+        val clash = base.level.copy(name = "research")
+        assertTrue(choice.copy(levelId = "level_capture").canContinue(request(), overview(), clash))
+        assertTrue(choice.copy(replacing = true, connectionId = "principal_laptop").canContinue(request(), overview(), clash))
     }
 
     @Test fun an_unpicked_replacement_or_a_level_that_went_away_cannot_continue() {
-        val choice = AccessConnectionChoice.initial(request(), overview(), proposal(), NOW)
-        assertFalse(choice.copy(replacing = true).canContinue(request(), overview()))
-        assertFalse(choice.copy(levelId = "level_removed").canContinue(request(), overview()))
+        val form = AccessAuthorizationForm.initial(request(), overview(), proposal(), nowMillis = NOW)
+        val choice = requireNotNull(form.connection)
+        assertFalse(choice.copy(replacing = true).canContinue(request(), overview(), form.level))
+        assertFalse(choice.copy(levelId = "level_removed").canContinue(request(), overview(), form.level))
     }
 
     /* ── Lists ── */
@@ -364,11 +374,7 @@ class AccessConnectionChoiceTest {
         assertNull(choice.suggestedConnection(overview, NOW))
     }
 
-    @Test fun counts_and_last_use_are_worded_for_the_list() {
-        assertEquals("No connections", connectionCountLabel(0))
-        assertEquals("1 connection", connectionCountLabel(1))
-        assertEquals("4 connections", connectionCountLabel(4))
-        assertEquals("Access level: Agent tools", connectionLevelLabel("Agent tools"))
+    @Test fun last_use_is_worded_for_the_list() {
         assertEquals("Never used", lastUsedLabel(null, 10_000_000))
         assertEquals("Last used 2h ago", lastUsedLabel(10_000_000 - 2 * 3_600_000, 10_000_000))
     }
@@ -379,10 +385,11 @@ class AccessConnectionChoiceTest {
         val form = AccessAuthorizationForm.initial(request(), overview(), proposal())
         val review = reviewSummary(request(), overview(), form)
         assertEquals("Fictional assistant 2", review.connectionName)
-        assertEquals("Fictional reading (new)", review.accessLevel)
+        assertEquals("Fictional reading", review.accessLevel)
+        assertTrue(review.newLevel)
         assertNull(review.replaces)
-        assertEquals(form, review.permissions)
-        assertNull(sharedLevelFootnote(review.otherConnections))
+        assertEquals(form.level.serializedRules, review.rules)
+        assertEquals(0, review.otherConnections)
     }
 
     @Test fun an_existing_level_is_reviewed_with_its_own_rules_and_the_connections_it_shares() {
@@ -393,20 +400,17 @@ class AccessConnectionChoiceTest {
         assertEquals("Fictional assistant 2", review.connectionName)
         assertEquals("Research", review.accessLevel)
         assertNull(review.replaces)
-        assertTrue(review.permissions.answerEnabled)
-        assertTrue(review.permissions.directEnabled)
+        // The level is reviewed as it is saved, whatever this approval's own draft holds.
+        assertEquals(overview().levels.single { it.id == "level_research" }.rules, review.rules)
         // A policy the level names but that is no longer published is stated, not replaced.
-        assertEquals("Privacy policy", review.permissions.answerPrivacySummary(overview()))
+        assertEquals(
+            "Privacy review · Saved policy unavailable",
+            releaseSummary(review.rules.single { it.capability == AccessCapability.ANSWER }, overview()),
+        )
         assertEquals(2, review.otherConnections)
-        assertEquals(
-            "Also used by 2 other connections. Changing this access level later changes all of them.",
-            sharedLevelFootnote(review.otherConnections),
-        )
+        assertFalse(review.newLevel)
         val single = form.copy(connection = form.connection?.copy(levelId = "level_capture"))
-        assertEquals(
-            "Also used by 1 other connection. Changing this access level later changes all of them.",
-            sharedLevelFootnote(reviewSummary(request(), overview(), single).otherConnections),
-        )
+        assertEquals(1, reviewSummary(request(), overview(), single).otherConnections)
     }
 
     @Test fun a_replacement_is_reviewed_as_the_connection_it_takes_over() {
@@ -418,17 +422,161 @@ class AccessConnectionChoiceTest {
         val review = reviewSummary(request(), overview(), form)
         assertEquals("Northstar laptop", review.connectionName)
         assertEquals("Research", review.accessLevel)
-        assertEquals("The current sign-in of Northstar laptop", review.replaces)
+        assertEquals("Northstar laptop", review.replaces)
         assertEquals(
             listOf(AccessCapability.ANSWER, AccessCapability.DIRECT),
-            listOfNotNull(
-                AccessCapability.ANSWER.takeIf { review.permissions.answerEnabled },
-                AccessCapability.DIRECT.takeIf { review.permissions.directEnabled },
-                AccessCapability.NOTES.takeIf { review.permissions.notesEnabled },
-            ),
+            ACCESS_CAPABILITIES.filter { capability -> review.rules.any { it.capability == capability } },
         )
         // The replaced connection is one of the level's two; one other shares it.
         assertEquals(1, review.otherConnections)
+    }
+
+    /* ── Watches: an option on Answer ── */
+
+    private fun newLevelRules(form: AccessAuthorizationForm): List<AccessGrantRule> {
+        val selection = form.selection(request(), overview()) as AccessAuthorizationSelection.NewConnection
+        return (selection.level as AccessConnectionLevel.New).rules
+    }
+
+    private fun answerWire(rules: List<AccessGrantRule>): String =
+        OmnesisJson.encodeToString(AccessGrantRule.serializer(), rules.single { it.capability == AccessCapability.ANSWER })
+
+    private fun everySource(form: AccessAuthorizationForm) = form.copy(
+        level = form.level.setBoundary(AccessSourceBoundary(AccessSourceMode.ALL, emptyList()), AccessCapability.ANSWER, authoringEnabled = true),
+    )
+
+    @Test fun a_policy_value_survives_an_edit_that_does_not_touch_watches() {
+        val form = AccessAuthorizationForm.initial(request(), overview(), proposal(match = match(levelId = null, rules = watchesRules)))
+        assertEquals(AccessWatchApproval.POLICY, form.level.watches)
+        val answer = form.level.rule(AccessCapability.ANSWER)!!
+        val edited = form.copy(
+            level = form.level.enabled(AccessCapability.NOTES, true, overview()).setRule(answer.copy(release = AccessAnswerRelease.unreviewed())),
+        )
+        val wire = answerWire(newLevelRules(edited))
+        assertTrue(wire, wire.contains("\"watches\":\"policy\""))
+    }
+
+    @Test fun choosing_policy_writes_it_and_off_removes_the_field() {
+        val form = everySource(AccessAuthorizationForm.initial(request(), overview(), proposal(), offerWatches = true))
+        val checked = form.copy(level = form.level.withWatches(AccessWatchApproval.POLICY))
+        val onWire = answerWire(newLevelRules(checked))
+        assertTrue(onWire, onWire.contains("\"watches\":\"policy\""))
+        val off = answerWire(newLevelRules(checked.copy(level = checked.level.withWatches(AccessWatchApproval.OFF))))
+        assertFalse(off, off.contains("watches"))
+    }
+
+    @Test fun the_choice_offers_off_policy_then_ask_and_sends_what_is_chosen() {
+        assertEquals(listOf(AccessWatchApproval.OFF, AccessWatchApproval.POLICY, AccessWatchApproval.ASK), WATCH_APPROVAL_OPTIONS.map { it.value })
+        assertEquals(listOf(R.string.access_flow_watch_approval_off, R.string.access_flow_watch_approval_policy, R.string.access_flow_watch_approval_ask), WATCH_APPROVAL_OPTIONS.map { it.titleRes })
+        assertEquals(
+            listOf(R.string.access_flow_watch_approval_off_detail, R.string.access_flow_watch_approval_policy_detail, R.string.access_flow_watch_approval_ask_detail),
+            WATCH_APPROVAL_OPTIONS.map { it.detailRes },
+        )
+        val form = everySource(AccessAuthorizationForm.initial(request(), overview(), proposal(), offerWatches = true))
+        val ask = form.copy(level = form.level.withWatches(AccessWatchApproval.ASK))
+        val wire = answerWire(newLevelRules(ask))
+        assertTrue(wire, wire.contains("\"watches\":\"ask\""))
+    }
+
+    @Test fun the_review_line_says_who_approves_each_watch() {
+        assertEquals("No watches", watchesReviewSummary(AccessWatchApproval.OFF))
+        assertEquals("Keeps watches your privacy policy allows.", watchesReviewSummary(AccessWatchApproval.POLICY))
+        assertEquals("Keeps watches you approve.", watchesReviewSummary(AccessWatchApproval.ASK))
+        assertEquals("Privacy review · Everyday", releaseSummary(watchesRules.single(), overview()))
+    }
+
+    @Test fun watches_follow_release_in_settings_and_sign_in_and_are_reviewed_separately() {
+        val gateway = overview()
+        fun settings(json: String): AccessLevelDraft {
+            val status = OmnesisJson.decodeFromString(StatusSnapshot.serializer(), json)
+            return AccessLevelDraft.forSettings(null, gateway, status.effectiveLabFlags, status.accessLevelEditing)
+        }
+        // Pre-Lab experimental gateways and gateways with Lab but no editor cannot add grants here.
+        assertFalse(settings("""{"experimental":true}""").showsWatches)
+        assertFalse(settings("""{"lab":{"watches":true}}""").showsWatches)
+        assertFalse(settings("""{"lab":{"watches":false},"capabilities":{"accessLevelEditing":{"min":1,"max":1}}}""").showsWatches)
+        val fresh = settings("""{"lab":{"watches":true},"capabilities":{"accessLevelEditing":{"min":1,"max":1}}}""")
+        assertEquals(listOf(AccessLevelPage.RELEASE, AccessLevelPage.WATCHES, AccessLevelPage.REVIEW), fresh.createPages().takeLast(3))
+        assertFalse(AccessLevelPage.WATCHES in AccessLevelDraft.opening(null, gateway).createPages())
+
+        val form = AccessAuthorizationForm.initial(request(), gateway, proposal(), offerWatches = true)
+        assertEquals(listOf(AccessLevelPage.RELEASE, AccessLevelPage.WATCHES), authorizationPositions(form).mapNotNull { it.dataPage }.takeLast(2))
+
+        val saved = gateway.levels.first().copy(rules = watchesRules)
+        val editing = AccessLevelDraft.opening(saved, gateway)
+        val updated = editing.withWatches(AccessWatchApproval.ASK)
+        assertTrue(updated.isChangedFrom(saved))
+        assertEquals(AccessLevelPage.WATCHES, updated.changes(gateway).single().page)
+        val disabled = editing.withWatches(AccessWatchApproval.OFF)
+        assertTrue(disabled.showsWatches)
+        assertEquals(AccessLevelPage.WATCHES, disabled.changes(gateway).single().page)
+    }
+
+    @Test fun editing_a_name_preserves_saved_watch_rules_when_status_lacks_the_editor_or_lab() {
+        val gateway = overview()
+        val saved = gateway.levels.first().copy(rules = watchesRules)
+        for (payload in listOf("{}", """{"lab":{"watches":true}}""", """{"experimental":true}""")) {
+            val status = OmnesisJson.decodeFromString(StatusSnapshot.serializer(), payload)
+            val draft = AccessLevelDraft.forSettings(saved, gateway, status.effectiveLabFlags, status.accessLevelEditing)
+            assertEquals(watchesRules, draft.copy(name = "Revised name").rules)
+            assertEquals(AccessWatchApproval.POLICY, draft.watches)
+        }
+    }
+
+    @Test fun the_step_is_offered_only_with_lab_watches_or_when_already_on() {
+        assertFalse(AccessAuthorizationForm.initial(request(), overview(), proposal()).level.showsWatches)
+
+        val lab = AccessAuthorizationForm.initial(request(), overview(), proposal(), offerWatches = true).level
+        assertTrue(lab.showsWatches)
+        assertFalse("Watches sit inside Answer", lab.enabled(AccessCapability.NOTES, true, overview()).enabled(AccessCapability.ANSWER, false, overview()).showsWatches)
+
+        val kept = AccessAuthorizationForm.initial(request(), overview(), proposal(match = match(levelId = null, rules = watchesRules))).level
+        assertTrue("Watches already on can be turned off", kept.showsWatches)
+        assertTrue("Disabling a grant keeps the current page in the wizard", kept.withWatches(AccessWatchApproval.OFF).showsWatches)
+    }
+
+    @Test fun narrowing_or_filtering_answer_refuses_watches() {
+        val form = AccessAuthorizationForm.initial(request(), overview(), proposal(match = match(levelId = null, rules = watchesRules)))
+        assertTrue(form.level.answerReadsEverySource)
+        assertNull(form.level.pageError(AccessLevelPage.RELEASE, overview()))
+
+        val narrowed = form.copy(
+            level = form.level.setBoundary(
+                AccessSourceBoundary(AccessSourceMode.ALLOWLIST, listOf("notes:fictional")),
+                AccessCapability.ANSWER,
+                authoringEnabled = true,
+            ),
+        )
+        assertEquals(WATCHES_NEED_ANSWER_MESSAGE, narrowed.level.pageError(AccessLevelPage.WATCHES, overview()))
+        assertNull(narrowed.selection(request(), overview()))
+        assertNull(narrowed.level.withWatches(AccessWatchApproval.OFF).watchesError)
+
+        val filter = SourceFilter(
+            "files:fictional",
+            FilterAudience(NEW_ACCESS_LEVEL_ID, AccessCapability.ANSWER.wire),
+            listOf(FilterRule(listOf(FilterRef.item("tree", "extra.folderId", "folder-example")), "hide")),
+            "share",
+        )
+        val filtered = form.level.setPolicy(filter, "files:fictional", AccessCapability.ANSWER)
+        assertFalse(filtered.answerReadsEverySource)
+        assertEquals(WATCHES_NEED_ANSWER_MESSAGE, filtered.watchesError)
+    }
+
+    @Test fun rules_without_watches_never_gain_them() {
+        val form = AccessAuthorizationForm.initial(request(), overview(), proposal(match = match(levelId = null)), offerWatches = true)
+        assertEquals(AccessWatchApproval.OFF, form.level.watches)
+        assertTrue(newLevelRules(form).all { it.watches == AccessWatchApproval.OFF })
+    }
+
+    @Test fun a_gateway_without_proposals_carries_watches_into_the_connect_selection() {
+        val reconnect = AccessReconnectProposal(
+            matchedBy = "client",
+            principal = AccessReconnectPrincipal("principal_example", "Fictional research agent"),
+            grant = grant("grant_example", 2, null, watchesRules, null),
+        )
+        val form = AccessAuthorizationForm.initial(request(), overview(), reconnect = reconnect)
+        val selection = form.selection(request(), overview()) as AccessAuthorizationSelection.Connect
+        assertEquals(watchesRules, selection.rules)
     }
 
     /* ── A gateway that predates connections ── */
@@ -441,10 +589,10 @@ class AccessConnectionChoiceTest {
         )
         val form = AccessAuthorizationForm.initial(request(), overview(), reconnect = reconnect)
         assertNull(form.connection)
-        assertTrue(form.notesEnabled)
+        assertEquals(listOf(AccessGrantRule.notes()), form.level.rules)
         assertEquals(
             listOf(AccessAuthorizationStep.PERMISSIONS, AccessAuthorizationStep.REVIEW),
-            authorizationSteps(form, requiresAnswer = false),
+            authorizationSteps(form),
         )
         assertTrue(form.selection(request(), overview()) is AccessAuthorizationSelection.Connect)
         val review = reviewSummary(request(), overview(), form, legacyConnectionName = "Fictional research agent")
@@ -452,6 +600,14 @@ class AccessConnectionChoiceTest {
         assertNull(review.accessLevel)
         assertEquals("Fictional assistant", reviewSummary(request(), overview(), form).connectionName)
     }
+
+    private val watchesRules = listOf(
+        AccessGrantRule.answer(
+            AccessSourceBoundary(AccessSourceMode.ALL, emptyList()),
+            AccessAnswerRelease.reviewed("policy_example"),
+            AccessWatchApproval.POLICY,
+        ),
+    )
 
     private val researchRules = listOf(
         AccessGrantRule.answer(

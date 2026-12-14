@@ -41,6 +41,7 @@ export function policyBody(overrides: Partial<WebCapturePolicy> = {}): WebCaptur
     rules: DEFAULT_WEB_CAPTURE_RULES,
     removedPages: [],
     removedPagesTruncated: false,
+    screenshots: { enabled: false },
     ...overrides,
   };
 }
@@ -90,6 +91,7 @@ export class FakePageChrome {
   readonly openOptionsPage = { calls: 0 };
   readonly permissionRequests: chrome.permissions.Permissions[] = [];
   hostPermission = true;
+  readonly connectionOrigins = new Set<string>();
   /** Whether Chrome's `<all_urls>` screenshot grant is held. */
   screenshotPermission = false;
   /** What the next screenshot-grant prompt answers. */
@@ -152,6 +154,7 @@ export class FakePageChrome {
           origins: [
             ...(this.hostPermission ? ["https://*/*"] : []),
             ...(this.screenshotPermission ? ["<all_urls>"] : []),
+            ...this.connectionOrigins,
           ],
           permissions: ["storage", "alarms"],
         }),
@@ -161,7 +164,8 @@ export class FakePageChrome {
           this.screenshotPermission = this.grantScreenshots;
           return Promise.resolve(this.grantScreenshots);
         }
-        this.hostPermission = true;
+        if (permissions.origins?.includes("https://*/*")) this.hostPermission = true;
+        else for (const origin of permissions.origins ?? []) this.connectionOrigins.add(origin);
         return Promise.resolve(true);
       },
     },

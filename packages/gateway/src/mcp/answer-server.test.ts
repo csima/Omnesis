@@ -12,11 +12,22 @@ import {
   answerOutputSchema,
   answerStatusInputSchema,
   answerToolResult,
+  askOmnesisFiringInputSchema,
   askOmnesisInputSchema,
+  FIRING_ERROR_MESSAGES,
   safeAnswerErrorMessage,
 } from "./answer-server.js";
 
 describe("Answer MCP privacy projection", () => {
+  it("advertises and renders pending receipts without private answer content", () => {
+    const pending = { status: "pending" as const, taskId: "task_fictional" };
+    expect(answerOutputSchema.safeParse(pending).success).toBe(true);
+    const result = answerToolResult(pending);
+    expect(result.structuredContent).toEqual(pending);
+    expect(result.content[0]?.text).toContain("get_answer_status");
+    expect(result.content[0]?.text).toContain("task_fictional");
+  });
+
   it("never exposes held answer content", () => {
     const result = answerToolResult({
       status: "approval_required",
@@ -143,10 +154,52 @@ describe("Answer MCP privacy projection", () => {
     expect(maliciousTask).not.toContain("task\n");
   });
 
+  it("uses only fixed provider and failed-task messages without suggesting capacity retries", () => {
+    for (const [status, code, failure] of [
+      [400, "BAD_REQUEST", "provider_unavailable"],
+      [409, "CONFLICT", "task_failed"],
+    ] as const) {
+      const result = answerToolError(
+        new AnswerMcpGatewayError(
+          status,
+          code,
+          { error: "Fictional private provider diagnostic" },
+          failure,
+        ),
+      );
+      expect(result.isError).toBe(true);
+      expect(result.content[0]?.text).toContain(
+        failure === "provider_unavailable"
+          ? "model provider is unavailable"
+          : "failed without releasing",
+      );
+      expect(result._meta?.[ANSWER_ERROR_META_KEY]).toEqual({ status, code });
+      expect(JSON.stringify(result)).not.toContain("Fictional private provider diagnostic");
+      expect(JSON.stringify(result)).not.toContain("retry with the same requestId");
+      expect(JSON.stringify(result)).not.toContain("Answer capacity");
+    }
+  });
+
   it("maps an unavailable task without suggesting an unrelated feature flag", () => {
     const message = safeAnswerErrorMessage(new AnswerMcpGatewayError(404, "NOT_FOUND"));
     expect(message).toContain("task is unavailable");
     expect(message).not.toContain("experimental");
+  });
+
+  it("says why a question about a firing was refused, and nothing more", () => {
+    expect(safeAnswerErrorMessage(new AnswerMcpGatewayError(404, "FIRING_NOT_FOUND"))).toBe(
+      FIRING_ERROR_MESSAGES.FIRING_NOT_FOUND,
+    );
+    expect(safeAnswerErrorMessage(new AnswerMcpGatewayError(404, "FIRING_TEST"))).toContain(
+      "delivery test",
+    );
+    expect(safeAnswerErrorMessage(new AnswerMcpGatewayError(503, "FIRING_UNAVAILABLE"))).toBe(
+      FIRING_ERROR_MESSAGES.FIRING_UNAVAILABLE,
+    );
+    // A code from anywhere else keeps the status's own sentence.
+    expect(safeAnswerErrorMessage(new AnswerMcpGatewayError(404, "toString"))).toContain(
+      "task is unavailable",
+    );
   });
 
   it("accepts an opt-in profiling flag on ask_omnesis input", () => {
@@ -158,6 +211,18 @@ describe("Answer MCP privacy projection", () => {
     const profiled = askOmnesisInputSchema.safeParse({ ...base, profiling: true });
     expect(profiled.success).toBe(true);
     expect(askOmnesisInputSchema.safeParse({ ...base, profiling: "yes" }).success).toBe(false);
+  });
+
+  it("takes a firingId only in the input of a connection that may ask about firings", () => {
+    const asked = {
+      question: "What landed?",
+      requestId: "req_fictional",
+      firingId: "sf-fictional",
+    };
+    expect(askOmnesisInputSchema.safeParse(asked).success).toBe(false);
+    expect(askOmnesisFiringInputSchema.safeParse(asked).data).toMatchObject({
+      firingId: "sf-fictional",
+    });
   });
 
   it("carries the timing profile in _meta only when one was collected", () => {

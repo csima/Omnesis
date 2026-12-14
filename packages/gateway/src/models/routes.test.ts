@@ -16,6 +16,7 @@ import {
   type CodexBackendStatus,
   type CodexLoginFlow,
   type CodexRuntimeUpdateSnapshot,
+  type InferenceOverview,
   type Manifest,
   type ModelsOverview,
 } from "@omnesis/core";
@@ -439,35 +440,38 @@ describe("POST /admin/models/activate", () => {
     });
   });
 
-  test("targets watch-judge without overwriting the background agent assignment", async () => {
-    const seeded = await configStore.patch({
-      inference: { assignments: { "background-agent": "codex/gpt-5.6-luna" } },
-    });
-    if (!seeded.ok) throw new Error("test config should be valid");
+  test.each(["watch-compiler", "watch-judge"])(
+    "targets %s without overwriting the background agent assignment",
+    async (capability) => {
+      const seeded = await configStore.patch({
+        inference: { assignments: { "background-agent": "codex/gpt-5.6-luna" } },
+      });
+      if (!seeded.ok) throw new Error("test config should be valid");
 
-    const res = await app.request("/admin/models/activate", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        id: "anthropic/claude-sonnet-4-6",
+      const res = await app.request("/admin/models/activate", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          id: "anthropic/claude-sonnet-4-6",
+          role: "agent",
+          capability,
+        }),
+      });
+
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({
         role: "agent",
-        capability: "watch-judge",
-      }),
-    });
-
-    expect(res.status).toBe(200);
-    expect(await res.json()).toMatchObject({
-      role: "agent",
-      capability: "watch-judge",
-      activeId: "anthropic/claude-sonnet-4-6",
-    });
-    expect(configStore.get().inference?.assignments?.["background-agent"]).toBe(
-      "codex/gpt-5.6-luna",
-    );
-    expect(configStore.get().inference?.assignments?.["watch-judge"]).toBe(
-      "anthropic/claude-sonnet-4-6",
-    );
-  });
+        capability,
+        activeId: "anthropic/claude-sonnet-4-6",
+      });
+      expect(configStore.get().inference?.assignments?.["background-agent"]).toBe(
+        "codex/gpt-5.6-luna",
+      );
+      expect(
+        configStore.get().inference?.assignments?.[capability as "watch-compiler" | "watch-judge"],
+      ).toBe("anthropic/claude-sonnet-4-6");
+    },
+  );
 
   test("keeps the legacy role-only request targeting Agent", async () => {
     const res = await app.request("/admin/models/activate", {
@@ -699,6 +703,14 @@ describe("GET /admin/models/recent/:capability", () => {
                 history: history.snapshot(),
                 resolveValue,
               }),
+            getLocalModelSetup: () => ({
+              transcriber: {
+                state: "downloading" as const,
+                modelId: "whisper-small",
+                name: "Whisper small",
+                sizeBytes: 488_000_000,
+              },
+            }),
           }
         : {}),
     });
@@ -760,17 +772,106 @@ describe("GET /admin/models/recent/:capability", () => {
     });
   });
 
+  test("serves the automatic private-model setup in the models overview", async () => {
+    const res = await app.request("/admin/models");
+    expect(await res.json()).toMatchObject({
+      localSetup: { transcriber: { state: "downloading", modelId: "whisper-small" } },
+    });
+  });
+
   test("rejects an unknown capability", async () => {
     const res = await app.request("/admin/models/recent/nonsense");
     expect(res.status).toBe(400);
   });
 
-  test("answers empty entries when the history store is not wired", async () => {
+  test("answers no recent entries and no local setup when neither is wired", async () => {
     configStore.stop();
     rmSync(dir, { recursive: true, force: true });
     await buildApp(false);
     const res = await app.request("/admin/models/recent/agent");
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ capability: "agent", entries: [] });
+    const overview = await app.request("/admin/models");
+    expect(await overview.json()).toMatchObject({ localSetup: {} });
+  });
+});
+
+describe("/admin/inference/backends/:key/attestation", () => {
+  let dir: string;
+  let configStore: ConfigStore;
+  let app: Hono<AppEnv>;
+  const backendAttestation = vi.fn();
+
+  beforeEach(async () => {
+    dir = mkdtempSync(join(tmpdir(), "omnesis-model-attestation-routes-"));
+    configStore = new ConfigStore({ filePath: join(dir, "omnesis.json") });
+    await configStore.load();
+    // The routes only look the backend up; nothing here probes a provider.
+    const overview = {
+      backends: {
+        tinfoil: { type: "http", url: "https://inference.tinfoil.sh", status: "ok" },
+        ollama: { type: "http", url: "http://127.0.0.1:18099", status: "ok" },
+      },
+    } as unknown as InferenceOverview;
+    backendAttestation.mockReset();
+    backendAttestation.mockImplementation(async (key: string, opts?: { fresh?: boolean }) =>
+      key === "tinfoil"
+        ? { provider: "tinfoil", state: opts?.fresh ? "failed" : "verified", steps: {}, report: {} }
+        : undefined,
+    );
+
+    app = new Hono<AppEnv>();
+    app.onError((err, c) => {
+      if (err instanceof HttpError) return errorResponse(c, err);
+      throw err;
+    });
+    app.use("*", async (c, next) => {
+      c.set("auth", {
+        authMethod: "bearer",
+        deviceId: "test-device" as DeviceId,
+        tokenId: "test-token" as TokenId,
+        scopes: [SCOPE_ADMIN] as Scope[],
+      });
+      await next();
+    });
+    registerModelRoutes(strictRoute(app), {
+      modelManager: new ModelManager({ modelsDir: dir, catalog: () => [...CATALOG] }),
+      configStore,
+      getSystemInfo: () => getSystemInfo(dir),
+      getInferenceOverview: () => overview,
+      probeBackend: vi.fn(),
+      verifyModel: vi.fn(),
+      backendAttestation,
+    });
+  });
+
+  afterEach(() => {
+    configStore.stop();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  test("GET serves the current evidence without verifying again", async () => {
+    const res = await app.request("/admin/inference/backends/tinfoil/attestation");
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ provider: "tinfoil", state: "verified" });
+    expect(backendAttestation).toHaveBeenCalledWith("tinfoil", { fresh: false });
+  });
+
+  test("POST verifies the enclave again first", async () => {
+    const res = await app.request("/admin/inference/backends/tinfoil/attestation", {
+      method: "POST",
+    });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ state: "failed" });
+    expect(backendAttestation).toHaveBeenCalledWith("tinfoil", { fresh: true });
+  });
+
+  test("refuses a backend that is not confidential, and one that does not exist", async () => {
+    const plain = await app.request("/admin/inference/backends/ollama/attestation");
+    expect(plain.status).toBe(400);
+    expect(await plain.text()).toMatch(/not a confidential backend/);
+    const missing = await app.request("/admin/inference/backends/nope/attestation");
+    expect(missing.status).toBe(400);
+    expect(backendAttestation).toHaveBeenCalledTimes(1);
   });
 });

@@ -65,7 +65,14 @@ export {
 } from "./ontology/snapshot.js";
 
 export { canonicalJson, declaredSource } from "./ontology/canonical.js";
-export { RecordingOntology } from "./ontology/recording.js";
+export {
+  RecordingOntology,
+  diffSurfaceEntries,
+  type RecordedSurfaceEntry,
+  type SurfaceChange,
+  type SurfaceChangeType,
+  type SurfaceEntryKind,
+} from "./ontology/recording.js";
 
 export {
   WATCH_DIAGNOSTIC_CODES,
@@ -138,7 +145,10 @@ export {
   WatchEngine,
   type AnalyticsPort,
   type EngineOptions,
+  type DocumentTextEvidence,
+  type DocumentTextReader,
   type JournalDocument,
+  watchWaitsForTheIndex,
 } from "./runtime/engine.js";
 export { loadWatch, runWatch, type RunOptions } from "./runtime/run.js";
 export { VirtualClock } from "./runtime/clock.js";
@@ -250,3 +260,28 @@ export {
   type RefusalCode,
 } from "./compiler/refusal.js";
 export { formatBacktest, type LoopBacktest } from "./backtest/loop-backtest.js";
+
+export {
+  containsTerm,
+  lexicalHitOffset,
+  lexicalHits,
+  normalizeForMatch,
+  scanLexical,
+  type LexicalArm,
+  type LexicalMatch,
+  type LexicalScan,
+} from "./runtime/lexical.js";
+export {
+  compileWatchPattern,
+  composeForPattern,
+  MAX_PATTERN_INSTRUCTIONS,
+  MAX_PATTERN_LENGTH,
+  MAX_PATTERN_SIZE,
+  MAX_PATTERN_STEPS,
+  MAX_PATTERN_TEXT,
+  MAX_PATTERNS_PER_ARM,
+  WatchPattern,
+  type PatternCompilation,
+  type PatternProblem,
+  type PatternSearch,
+} from "./runtime/pattern.js";

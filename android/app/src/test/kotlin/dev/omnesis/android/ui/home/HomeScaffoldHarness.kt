@@ -152,7 +152,7 @@ interface HomeScaffoldHarnessEntryPoint {
  * and the held answer it reports is the test's to set. HTTP/1.1 only, so a held reply occupies
  * the one connection carrying that request and no other request queues behind it.
  */
-class MockGateway : AutoCloseable {
+class MockGateway(private val pairedDeviceId: String = "device-test") : AutoCloseable {
     private val leaf = HeldCertificate.Builder().addSubjectAlternativeName("localhost").build()
     private val server = MockWebServer()
     private val approvalsHold = AtomicReference<ApprovalsHold?>(null)
@@ -215,7 +215,7 @@ class MockGateway : AutoCloseable {
                 extraRoutes?.invoke(request)?.let { return it }
                 return when {
                     request.method == "POST" && route == "/devices/pair" -> json(
-                        """{"device":{"id":"device-test","name":"Test phone","kind":"android"},""" +
+                        """{"device":{"id":"$pairedDeviceId","name":"Test phone","kind":"android"},""" +
                             """"tokenId":"token-row-test","token":"token-test","scopes":$pairingScopesJson}""",
                     )
                     route == "/devices/direct-candidates" -> json(directCandidatesJson)
@@ -287,6 +287,14 @@ class MockGateway : AutoCloseable {
     }
 }
 
+/** Initialize the real WorkManager test scheduler before a Hilt session can read gateway status. */
+internal fun initializeHiltWorkManager() {
+    WorkManagerTestInitHelper.initializeTestWorkManager(
+        ApplicationProvider.getApplicationContext<HiltTestApplication>(),
+        Configuration.Builder().setExecutor(SynchronousExecutor()).build(),
+    )
+}
+
 /**
  * Composes [HomeScaffold] into the Hilt host activity and exposes the handles a launch test
  * drives and reads: the navigation controller, the launch bus, the lifecycle, and the gateway.
@@ -294,14 +302,7 @@ class MockGateway : AutoCloseable {
 class HomeScaffoldHarness(
     private val compose: AndroidComposeTestRule<ActivityScenarioRule<HomeScaffoldHostActivity>, HomeScaffoldHostActivity>,
 ) : AutoCloseable {
-    init {
-        // HiltTestApplication does not provide the app's WorkManager configuration.
-        // Status probes also clear disabled Tasks widgets when no widgets exist.
-        WorkManagerTestInitHelper.initializeTestWorkManager(
-            ApplicationProvider.getApplicationContext<HiltTestApplication>(),
-            Configuration.Builder().setExecutor(SynchronousExecutor()).build(),
-        )
-    }
+    init { initializeHiltWorkManager() }
 
     val gateway = MockGateway()
 

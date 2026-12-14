@@ -64,17 +64,16 @@ public actor CollectorCore {
 
     public typealias ProgressHandler = @Sendable (Progress?) async -> Void
 
-    /// What a sync cycle can say about the history the phone still holds for
-    /// a source, published beside that cycle's status.
+    /// What a sync cycle can say about the history the gateway holds for a
+    /// source, published beside that cycle's status. The source makes it
+    /// (`OmnesisSource.coverage(afterPass:)`): a source still on its first
+    /// read of a large history says `partial` and how far it has got.
     ///
-    /// No cycle makes one today: the offline buffer refuses a page rather
-    /// than drop a queued one, so a cycle never loses what it captured. The
-    /// claim stays on the wire for a source that one day bounds its history.
-    ///
-    /// A cycle that kept everything it captured makes no claim at all: most
-    /// sources bound no history, so a coverage line on a healthy source warns
-    /// about nothing, and `complete` is a promise a collector reading one
-    /// upstream page at a time is in no position to make.
+    /// The offline buffer refuses a page rather than drop a queued one, so a
+    /// cycle never loses what it captured. A source with nothing to add makes
+    /// no claim at all: a coverage line on a healthy source warns about
+    /// nothing, and `complete` is a promise a collector reading one upstream
+    /// page at a time is in no position to make.
     public struct CoverageClaim: Equatable, Sendable {
         public let coverage: HistoryCoverage
         /// One sentence for the operator, rendered verbatim by every client.
@@ -92,7 +91,10 @@ public actor CollectorCore {
     /// it tracks the desktop collector's.
     public enum Lifecycle: Equatable, Sendable {
         case started(sourceId: String, displayName: String, startedAt: Date)
-        case progress(sourceId: String, displayName: String, records: Int)
+        /// How far the running pass has gone: what the source reported
+        /// (`SourceProgress`), or for a source that reports nothing, the
+        /// items it has queued so far with no phase and no total.
+        case progress(sourceId: String, displayName: String, progress: SourceProgress)
         /// `coverage` is present only when the cycle has something to say
         /// about the history behind it; absent is the healthy answer.
         case completed(
@@ -124,6 +126,11 @@ public actor CollectorCore {
     private let log = AppLog.make(category: "collector.core")
     private let prepareSource: (@Sendable (String, SourceMultiDeviceMode) async throws -> Void)?
     private var preparedSourceIds: Set<String> = []
+    /// Least time between two published progress reports of one pass.
+    private let progressInterval: TimeInterval
+    /// The progress gate of each running pass, under the pass's own token so
+    /// a report that arrives after its pass ended is dropped.
+    private var progressGates: [String: (pass: UUID, gate: SourceProgressGate)] = [:]
 
     /// The pass running for each source, and the callers sharing it.
     private struct SourceRun {
@@ -163,8 +170,10 @@ public actor CollectorCore {
         sources: [any OmnesisSource],
         prepareSource: (@Sendable (String, SourceMultiDeviceMode) async throws -> Void)? = nil,
         onProgress: ProgressHandler? = nil,
-        onLifecycle: LifecycleHandler? = nil
+        onLifecycle: LifecycleHandler? = nil,
+        progressInterval: TimeInterval = 1
     ) {
+        self.progressInterval = progressInterval
         self.gateway = gateway
         self.buffer = buffer
         self.cursorStore = cursorStore
@@ -358,7 +367,15 @@ public actor CollectorCore {
         // A bounded pass that had no time to read even one page did no sync;
         // reporting it complete would show "synced just now" for nothing.
         var outOfTimeUnread = false
+        var passCursor: SyncCursor?
         let startedAt = Date()
+        let passToken = UUID()
+        progressGates[source.id] = (passToken, SourceProgressGate(interval: progressInterval))
+        let sourceId = source.id
+        let displayName = source.displayName
+        let reporter = SourceProgressReporter { [weak self] progress in
+            await self?.sourceReported(progress, sourceId: sourceId, displayName: displayName, pass: passToken)
+        }
 
         await emitProgress(Progress(
             sourceId: source.id,
@@ -378,7 +395,11 @@ public actor CollectorCore {
                 try await prepareSource?(source.id, source.multiDeviceMode)
                 preparedSourceIds.insert(source.id)
             }
-            var cursor = try await source.beginPass(cursor: cursorStore.load(for: source.id, refresh: true))
+            // Quote the epoch observed with this cursor on every page, even
+            // when a concurrent reset has already advanced the gateway.
+            let position = try await cursorStore.loadPosition(for: source.id, refresh: true)
+            var cursor = try await source.beginPass(cursor: position.cursor)
+            passCursor = cursor
             var pages = 0
             // Cap to avoid runaway loops while a malformed source keeps
             // claiming hasMore=true.
@@ -403,7 +424,7 @@ public actor CollectorCore {
 
                 runs[source.id]?.readingStarted = true
                 let readStarted = budget.clock.now()
-                let result = try await source.sync(cursor: cursor)
+                let result = try await source.sync(cursor: cursor, progress: reporter)
                 readEstimates[source.id, default: Self.initialReadEstimate]
                     .record(budget.clock.now().timeIntervalSince(readStarted))
                 pages += 1
@@ -417,10 +438,12 @@ public actor CollectorCore {
                 }
 
                 cursor = result.cursor
+                passCursor = cursor
                 try await cursorStore.save(
                     sourceId: source.id,
                     cursor: result.cursor,
-                    label: source.displayName
+                    label: source.displayName,
+                    writeEpoch: position.epoch
                 )
 
                 await emitProgress(Progress(
@@ -430,11 +453,7 @@ public actor CollectorCore {
                     pages: pages,
                     batchesBuffered: bufferCount()
                 ))
-                await emitLifecycle(.progress(
-                    sourceId: source.id,
-                    displayName: source.displayName,
-                    records: pass.items
-                ))
+                await emitPageProgress(source: source, items: pass.items)
 
                 if !result.hasMore {
                     break
@@ -458,22 +477,29 @@ public actor CollectorCore {
             let nsError = error as NSError
             let isCancelled = nsError.domain == NSURLErrorDomain
                 && nsError.code == NSURLErrorCancelled
-            if isCancelled || error is CancellationError {
+            // A gateway reset also interrupts the pass. The next wake
+            // refreshes its position without reporting this pass as complete.
+            if isCancelled || error is CancellationError || error is GatewayClient.CursorRejected {
                 wasCancelled = true
-                log
-                    .notice(
-                        // swiftlint:disable:next line_length
-                        "Sync for \(source.id, privacy: .private) cancelled mid-request (likely background suspension); leaving state unchanged for retry"
-                    )
+                log.notice("Sync for \(source.id, privacy: .private) interrupted; retrying on the next wake")
             } else {
                 errorMessage = String(describing: error)
                 log.error("Sync failed for \(source.id, privacy: .private): \(String(describing: error), privacy: .private)")
             }
         }
 
+        // The pass has stopped reading: whatever the source reports from here
+        // on must not follow the terminal status below.
+        progressGates[source.id] = nil
+
         // Drain regardless — batches from prior cycles might be waiting.
         await deliver(for: source.id, budget: passBudget(for: source.id), pass: &pass)
         let stats = pass.lastDrain
+        // The gateway refusing this source's data is a failed sync however
+        // much was read: what was read is queued, not synced.
+        if errorMessage == nil, !wasCancelled, let refusal = pass.refusal {
+            errorMessage = refusal
+        }
         let remaining: Int = if let stats {
             stats.remaining
         } else {
@@ -489,12 +515,13 @@ public actor CollectorCore {
         } else if wasCancelled || outOfTimeUnread {
             await emitLifecycle(.idle(sourceId: source.id, displayName: source.displayName))
         } else {
+            let coverage = await source.coverage(afterPass: passCursor)
             await emitLifecycle(.completed(
                 sourceId: source.id,
                 displayName: source.displayName,
                 records: pass.items,
                 completedAt: Date(),
-                coverage: nil
+                coverage: coverage
             ))
         }
 
@@ -533,6 +560,35 @@ extension CollectorCore {
         /// are captured into the buffer, not delivered.
         var deliveryStalled = false
         var lastDrain: Uploader.Stats?
+        /// What the gateway said when it last refused this source's data in
+        /// this pass; nil once a drain walks the buffer without refusing it.
+        var refusal: String?
+    }
+
+    /// A report from the source in the middle of a page, published when its
+    /// pass's gate lets it through.
+    private func sourceReported(_ progress: SourceProgress, sourceId: String, displayName: String, pass: UUID) async {
+        guard var entry = progressGates[sourceId], entry.pass == pass else { return }
+        let publish = entry.gate.admit(progress, at: passBudget(for: sourceId).clock.now())
+        progressGates[sourceId] = entry
+        guard publish else { return }
+        await emitLifecycle(.progress(sourceId: sourceId, displayName: displayName, progress: progress))
+    }
+
+    /// Publish at the end of a page: the source's latest report if it has not
+    /// been published yet, nothing if it has, and the items queued so far
+    /// when the source reports nothing at all.
+    private func emitPageProgress(source: any OmnesisSource, items: Int) async {
+        guard var entry = progressGates[source.id] else { return }
+        let progress: SourceProgress?
+        if entry.gate.latest == nil {
+            progress = SourceProgress(phase: nil, processed: items)
+        } else {
+            progress = entry.gate.flush(at: passBudget(for: source.id).clock.now())
+            progressGates[source.id] = entry
+        }
+        guard let progress else { return }
+        await emitLifecycle(.progress(sourceId: source.id, displayName: source.displayName, progress: progress))
     }
 
     private func passBudget(for sourceId: String) -> SyncBudget {
@@ -554,6 +610,11 @@ extension CollectorCore {
             // the gateway cannot take right now is no reason to stop
             // delivering this one.
             if stats.failedSources.contains(sourceId) { pass.deliveryStalled = true }
+            // A drain that never walked the buffer (`blocked == nil`) saw
+            // nothing either way, so it keeps what an earlier drain saw.
+            if stats.blocked != nil {
+                pass.refusal = stats.refused.first { $0.sourceId == sourceId }?.message
+            }
             pass.lastDrain = stats
         } catch {
             log.error("Drain failed: \(String(describing: error), privacy: .private)")

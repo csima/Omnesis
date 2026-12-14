@@ -140,7 +140,7 @@
             <li><a href="search">Search</a></li>
             <li><a href="agent">The agent</a></li>
             <li><a href="connect">Agents &amp; MCP</a></li>
-            <li><a href="apps">Mobile apps</a></li>
+            <li><a href="apps">Apps</a></li>
             <li><a href="notifications">Notifications</a></li>
             <li><a href="operating">Operating</a></li>
             <li><a href="security">Security</a></li>
@@ -178,8 +178,8 @@
                 <td>Source</td>
                 <td><em>(default)</em></td>
                 <td>
-                  Node 24.16 or newer within Node 24, or Node 26.1 or newer; git; about 3.5 GB of
-                  memory; a C/C++ toolchain on Linux and Intel macOS
+                  Node 24.22.1 or newer within Node 24, or Node 26.12.1 or newer; git; about 3.5 GB
+                  of memory; a C/C++ toolchain on Linux and Intel macOS
                 </td>
                 <td>You want the default: a checkout of the release, built on the machine.</td>
               </tr>
@@ -226,9 +226,13 @@
             support remains pending.
           </li>
           <li>
-            <strong>Node.js 24.16 or newer within Node 24, or Node.js 26.1 or newer</strong>, for a
-            source install. Node 25 and Node 24.0 to 24.15 are not supported. When no supported Node
-            is on your PATH, the installer installs Node 24. A Docker host does not need Node.
+            <strong>Node.js 24.22.1 or newer within Node 24, or Node.js 26.12.1 or newer</strong>,
+            for source and package installations. Node 25 and Node 24.0 to 24.22.0 are not
+            supported. When no supported Node is on your PATH, the installer tries to install Node
+            24. On macOS this requires a compatible Homebrew package; Intel Macs may need Node
+            installed from <a href="https://nodejs.org">nodejs.org</a> first. Ensure both
+            <code>node</code> and <code>npm</code> select the supported runtime on
+            <code>PATH</code>, then rerun the installer. A Docker host does not need Node.
           </li>
           <li><strong>git</strong>, for a source install only.</li>
           <li>
@@ -254,6 +258,39 @@
             it later. See <a href="operating#full-disk-access">Full Disk Access</a>.
           </p>
         </div>
+
+        <h2 id="mac-server">Keep a Mac gateway available</h2>
+        <p>
+          A desktop Mac that stays powered on, such as a Mac mini, is a useful home for your
+          library. Other devices can reach the gateway only while this Mac is awake, online and
+          running Omnesis. Configuring system sleep is a prerequisite for using the Mac as a
+          gateway. Its display can turn off and its screen can stay locked. After restarting the
+          Mac, sign in to macOS so its user services can start.
+        </p>
+        <ul>
+          <li>
+            <strong>Desktop Mac:</strong> open System Settings → Energy, then turn on
+            <em>Prevent automatic sleeping when the display is off</em>. On macOS 14, the pane is
+            called Energy Saver.
+          </li>
+          <li>
+            <strong>MacBook:</strong> connect its power adapter, then open System Settings → Battery
+            → Options and turn on
+            <em>Prevent automatic sleeping on power adapter when the display is off</em>. Keep the
+            lid open unless you use Apple's supported external-display setup.
+          </li>
+        </ul>
+        <p>
+          See
+          <a href="https://support.apple.com/guide/mac-help/mchle41a6ccd/mac"
+            >Apple's sleep and wake settings</a
+          >
+          for the options available on your Mac. Starting Omnesis at login does not change these
+          settings, and <em>Wake for network access</em> alone does not keep its connection
+          available. The same applies when the gateway runs in Docker on a Mac: the macOS host must
+          stay awake. These steps are unnecessary for a Mac that only joins a gateway elsewhere; its
+          own collection pauses while it sleeps.
+        </p>
 
         <h2 id="guided-install">Guided install with an agent</h2>
         <p>
@@ -300,9 +337,9 @@ Help me install Omnesis across the devices I choose. Read https://omnesis.dev/in
         <ol>
           <li>Checks the platform: macOS or Linux, amd64 or arm64. Anything else is refused.</li>
           <li>
-            Installs Node 24 when no supported Node is on your PATH: Homebrew on macOS, NodeSource
-            through apt or dnf on Linux, and the distribution's own Node 24 LTS package through
-            pacman on Arch Linux.
+            Tries to install Node 24 when no supported Node is on your PATH: Homebrew on macOS,
+            NodeSource through apt or dnf on Linux, and the distribution's own Node 24 LTS package
+            through pacman on Arch Linux.
           </li>
           <li>
             For a Linux source install, installs make, C/C++ compilers and Python 3 if they are
@@ -625,6 +662,13 @@ Help me install Omnesis across the devices I choose. Read https://omnesis.dev/in
                 </td>
               </tr>
               <tr>
+                <td><code>--code-file &lt;path&gt;</code></td>
+                <td>
+                  With the collector role: read the pairing code from a file only its owner can read
+                  (or set <code>OMNESIS_PAIRING_CODE_FILE</code>), so it is on no command line.
+                </td>
+              </tr>
+              <tr>
                 <td><code>--dry-run</code></td>
                 <td>
                   Check the flags and platform, print what would be installed, and exit without
@@ -656,6 +700,10 @@ Help me install Omnesis across the devices I choose. Read https://omnesis.dev/in
         </p>
 
         <h2 id="first-run">First run</h2>
+        <p>
+          If this is a Mac gateway, configure its <a href="#mac-server">sleep settings</a> so your
+          other devices can reach it. The display can turn off and the screen can stay locked.
+        </p>
         <p>
           The installer may ask up to six questions. It reads the answers from your terminal, not
           from standard input, because under <code>curl … | sh</code> standard input is the script
@@ -862,6 +910,10 @@ Help me install Omnesis across the devices I choose. Read https://omnesis.dev/in
         </p>
 
         <h2 id="docker">Docker</h2>
+        <p>
+          A gateway container on a Mac still needs its macOS host to stay awake. Follow the
+          <a href="#mac-server">Mac server steps</a>, and keep Docker running.
+        </p>
         <p>
           The Docker install is the same installer with a flag. The gateway and the collector run as
           containers from published images tagged by release:
@@ -1561,9 +1613,14 @@ Share /Users/maya/Documents/Vault with the collector, read-only? [Y/n]</pre>
 
         <h2 id="from-source">From source</h2>
         <p>
+          When this Mac will run the gateway, configure its
+          <a href="#mac-server">sleep settings</a> as well as starting Omnesis. A Mac running only a
+          collector or client does not need to stay awake for a gateway elsewhere.
+        </p>
+        <p>
           For development, use the Node version recorded in <code>.nvmrc</code>. Source builds
-          require Node 24.16 or newer within Node 24, or Node 26.1 or newer. On macOS or Linux, run
-          the two daemons directly from a checkout:
+          require Node 24.22.1 or newer within Node 24, or Node 26.12.1 or newer. On macOS or Linux,
+          run the two daemons directly from a checkout:
         </p>
         <div class="term">
           <div class="term-bar"><span></span><span></span><span></span></div>
@@ -1593,7 +1650,7 @@ Share /Users/maya/Documents/Vault with the collector, read-only? [Y/n]</pre>
         </p>
         <h3 id="windows-source">Windows x64: manual runtime</h3>
         <p>
-          Use x64 Node 24.16 or newer within Node 24, Python 3, Visual Studio Build Tools with
+          Use x64 Node 24.22.1 or newer within Node 24, Python 3, Visual Studio Build Tools with
           Desktop development with C++ and a Windows SDK, and Git for Windows with OpenSSL. Clone
           the repository, then run these commands in PowerShell from the checkout:
         </p>
@@ -1766,7 +1823,10 @@ node --import tsx packages/cli/src/index.ts status</pre>
             <code>/var/lib/omnesis-gateway</code> and <code>/etc/omnesis-gateway</code>. It is
             refused while anything that uses the config directory would stay. The keyring's root key
             is shared by every Omnesis config directory of your account, so it stays while another
-            one remains, such as a named instance's.
+            one remains, such as a named instance's. With a custom
+            <code>OMNESIS_SECRET_SERVICE</code> namespace, only this directory's scoped keyring
+            entries are removed; the root key and other credentials are retained because that
+            namespace may also serve installations outside the discovered config directories.
           </li>
           <li><code>--dry-run</code> prints the plan and changes nothing.</li>
           <li>

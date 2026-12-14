@@ -14,7 +14,12 @@
  */
 
 import { Worker } from "node:worker_threads";
-import { assertNever, createLogger, resolveWorkerEntry } from "@omnesis/core";
+import {
+  assertNever,
+  createLogger,
+  resolveWorkerEntry,
+  type ConfidentialInferenceConfig,
+} from "@omnesis/core";
 import { UNLIMITED_MAX_AGE } from "@omnesis/config";
 import { ambientAnswerProfiler, type AnswerProfiler } from "../privacy/answer-profile.js";
 import { shutdownWorker } from "./shutdown-worker.js";
@@ -24,6 +29,7 @@ import type { EmbedderEncoding } from "../indexer/embedder-prefixes.js";
 import type { SemanticSearchStatus } from "@omnesis/source-sdk";
 import type { Embedder } from "../indexer/types.js";
 import type { MemoryBudget } from "../memory-budget.js";
+import type { FilterCopyQueueEntry } from "../indexer/filter-copy.js";
 import type {
   IndexerCatchUpSettings,
   IndexerCutoffMap,
@@ -64,6 +70,8 @@ export function buildIndexerCutoffMap(config: {
 }
 
 export interface IndexerWorkerOptions {
+  /** Forget queued version-only changes whose copy rows the worker has written. */
+  completeFilterIndexQueue?: (entries: readonly FilterCopyQueueEntry[]) => Promise<void>;
   lexicalOnly?: boolean;
   /** Bound to this worker's model configuration, never the current replacement. */
   beginModelCall?: () => { success(): void; failure(error: unknown): void };
@@ -123,6 +131,7 @@ export interface IndexerWorkerOptions {
   httpEmbedderApiPathPrefix?: string;
   /** Permit non-loopback HTTP inference for the HTTP embedder. */
   httpEmbedderAllowRemoteInference?: boolean;
+  httpEmbedderConfidential?: ConfidentialInferenceConfig;
   /** Path for the usearch HNSW index file. */
   usearchIndexPath: string;
   /** Optional cold-backfill page size; primarily for scheduling tests. */
@@ -314,6 +323,7 @@ export class IndexerWorkerProxy implements Embedder {
       httpEmbedderApiKey: opts.httpEmbedderApiKey,
       httpEmbedderApiPathPrefix: opts.httpEmbedderApiPathPrefix,
       httpEmbedderAllowRemoteInference: opts.httpEmbedderAllowRemoteInference,
+      httpEmbedderConfidential: opts.httpEmbedderConfidential,
       usearchIndexPath: opts.usearchIndexPath,
       usearchBackfillPageSize: opts.usearchBackfillPageSize,
       usearchCheckpointIntervalMs: opts.usearchCheckpointIntervalMs,
@@ -683,6 +693,14 @@ export class IndexerWorkerProxy implements Embedder {
 
   private handleMessage(msg: IndexerToMain): void {
     switch (msg.type) {
+      case "filterCopyQueued": {
+        void this.opts.completeFilterIndexQueue?.(msg.entries).catch((error: unknown) => {
+          log.warn(
+            `forgetting copied filter queue entries failed: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        });
+        break;
+      }
       case "embeddingStarted": {
         const call = this.opts.beginModelCall?.();
         if (call) this.modelCalls.set(msg.id, call);

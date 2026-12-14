@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 Adrien Conrath
 
+import { t } from "./lib/i18n.js";
+import { offeredModes } from "./lib/resync-options.js";
+import { clearScopeLabels } from "./components/source-filter-labels.js";
+
 import { portalDeviceName, portalInstallId } from "./lib/storage.js";
 import { NOTES_HISTORY_PAGE_SIZE } from "./lib/notes.js";
 
@@ -40,7 +44,7 @@ function resetSessionExpired() {
 /**
  * Single fetch wrapper for every portal API call. Adds
  * `credentials: same-origin` by default, sets the JSON content-type
- * unless overridden, and detects 401 to dispatch the session-expired
+ * unless overridden or the body labels itself (a form, a file), and detects 401 to dispatch the session-expired
  * event. Callers continue to inspect `res.ok` and parse the body
  * themselves — this is the layer underneath `request()` below, used
  * directly by the few view-local fetches (e.g. `search` with its
@@ -52,7 +56,10 @@ export async function apiFetch(input, options = {}) {
   const { stepUpAnnounced = false, ...init } = options;
   const method = String(init.method || "GET").toUpperCase();
   const unsafe = !["GET", "HEAD", "OPTIONS"].includes(method);
-  const headers = { "Content-Type": "application/json", ...(init.headers || {}) };
+  const headers = {
+    ...(sendsOwnContentType(init.body) ? {} : { "Content-Type": "application/json" }),
+    ...(init.headers || {}),
+  };
   if (_csrfToken && unsafe && isSameOriginInput(input)) {
     headers["X-Omnesis-CSRF"] = _csrfToken;
   }
@@ -66,6 +73,14 @@ export async function apiFetch(input, options = {}) {
   if ((res.status === 428 || res.status === 403) && unsafe && isSameOriginInput(input))
     return stepUpAndRetry(input, init, res, headers, stepUpAnnounced);
   return res;
+}
+
+/**
+ * A body the browser labels itself: a form carries its multipart boundary in the Content-Type
+ * fetch derives from it, which a default JSON type would replace.
+ */
+function sendsOwnContentType(body) {
+  return body instanceof FormData || body instanceof Blob || body instanceof URLSearchParams;
 }
 
 // What a person reads when a step-up can't go ahead. Never the gateway's own wording.
@@ -162,8 +177,9 @@ export async function checkSession() {
   try {
     const res = await fetch("/portal/api/session", { credentials: "same-origin", signal: controller.signal });
     const data = await res.json();
+    if (!data.authenticated || _csrfToken !== (data.csrfToken ?? null)) clearScopeLabels();
     _authenticated = data.authenticated;
-    _scope = data.scope ?? null;
+    _scope = data.scope ?? data.scopes ?? null;
     _csrfToken = data.authenticated ? (data.csrfToken ?? null) : null;
     if (data.authenticated) resetSessionExpired();
     return data;
@@ -192,8 +208,9 @@ export async function login(token) {
   });
   const data = await res.json();
   if (data.ok) {
+    clearScopeLabels();
     _authenticated = true;
-    _scope = data.scope;
+    _scope = data.scope ?? data.scopes ?? null;
     _csrfToken = data.csrfToken ?? null;
     resetSessionExpired();
   }
@@ -204,6 +221,7 @@ export async function login(token) {
  * Log out (clear session cookie).
  */
 export async function logout() {
+  clearScopeLabels();
   await fetch("/portal/api/logout", {
     method: "POST",
     credentials: "same-origin",
@@ -217,6 +235,7 @@ export function isAuthenticated() {
   return _authenticated;
 }
 
+/** Cached session scope(s) only; protected requests are always authorized by the gateway. */
 export function getScope() {
   return _scope;
 }
@@ -262,6 +281,7 @@ async function request(method, path, opts = {}) {
     method,
     ...(opts.signal ? { signal: opts.signal } : {}),
     ...(opts.cache ? { cache: opts.cache } : {}),
+    ...(opts.signal ? { signal: opts.signal } : {}),
     headers:
       opts.body !== undefined || (opts.csrf && _csrfToken)
         ? {
@@ -284,7 +304,7 @@ async function request(method, path, opts = {}) {
   }
   // Route through `apiFetch` (not raw `fetch`) so the centralised 401
   // → session-expired event still fires for every consolidated call.
-  const res = await apiFetch(url, init);
+  const res = await apiFetch(url, opts.stepUpAnnounced ? { ...init, stepUpAnnounced: true } : init);
   if (!res.ok) {
     let detail = "";
     try { detail = await res.text(); } catch { /* ignore — non-JSON / consumed body */ }
@@ -297,6 +317,10 @@ async function request(method, path, opts = {}) {
       // The gateway's own sentence about what went wrong, for surfaces that
       // show the operator a message rather than the request line.
       if (typeof envelope?.error === "string") err.serverMessage = envelope.error;
+      // Structured validation diagnostics when a route refuses a definition.
+      if (Array.isArray(envelope?.diagnostics)) err.diagnostics = envelope.diagnostics;
+      // A sentence that goes with that code, e.g. why a refused level save was refused.
+      if (typeof envelope?.message === "string") err.serverDetail = envelope.message;
     } catch {
       // Non-JSON error bodies still use the status/message contract above.
     }
@@ -368,10 +392,6 @@ export const getStatus = () => request("GET", "/status");
 
 export const getDocument = (id) => request("GET", `/documents/${encodeURIComponent(id)}`);
 
-// Delete a single document from the corpus for privacy. The gateway
-// also removes its attachment children. By default it writes a durable
-// tombstone so a re-sync / re-capture can't bring the document back; with
-// `keepCopy` only this copy goes and the source may bring it back.
 // The browser capture policy every paired browser enforces. The portal reads
 // it and flips the shared page-screenshot switch; the rest is edited from the
 // extension.
@@ -379,6 +399,10 @@ export const getWebCapturePolicy = () => request("GET", "/web-capture-policy", {
 export const setWebCaptureScreenshots = (enabled) =>
   request("PUT", "/web-capture-policy/screenshots", { body: { enabled } });
 
+// Delete a single document from the corpus for privacy. The gateway
+// also removes its attachment children. By default it writes a durable
+// tombstone so a re-sync / re-capture can't bring the document back; with
+// `keepCopy` only this copy goes and the source may bring it back.
 export const deleteDocument = (id, { keepCopy = false } = {}) =>
   request(
     "DELETE",
@@ -718,6 +742,10 @@ export const listMergeCandidates = ({
     },
   });
 
+/** The request and answer behind one merge-judge verdict (its decision card's inspection). */
+export const getMergeJudgeDecision = (id) =>
+  request("GET", `/people/merge-judge/decisions/${encodeURIComponent(id)}`);
+
 /** Deny a candidate. Idempotent. */
 export const denyMergeCandidate = (id) =>
   request("POST", `/people/merge-candidates/${encodeURIComponent(id)}/deny`);
@@ -933,6 +961,12 @@ export const getNetworkIdentities = () => request("GET", "/admin/network-identit
  * canonical self exists yet. `{ candidate: { email, sourceId } | null }`.
  */
 export const getSelfCandidate = () => request("GET", "/admin/self/candidate");
+/** Say who the owner is (`{personId}`, `{email}` or `{phone}`); applied at once. Same shape as patchAdminConfig. */
+export async function setSelf(choice) {
+  const res = await apiFetch("/admin/self", { method: "PUT", body: JSON.stringify(choice) });
+  const data = await res.json().catch(() => ({}));
+  return { status: res.status, ok: res.ok, body: data };
+}
 
 /**
  * Mint a pairing code for a device of `kind`. The gateway grants the kind's
@@ -1045,8 +1079,34 @@ export const revokeTokenById = (id) =>
 // --- Delegated MCP access (Portal owner surface) ---
 
 /** Every connection an agent holds on this gateway, with the access levels they can share. */
-export const getAccessOverview = () =>
-  request("GET", "/admin/access", { cache: "no-store" });
+export const getAccessOverview = (signal) =>
+  request("GET", "/admin/access", { cache: "no-store", signal });
+
+/**
+ * One account's filter editor: its devices, and per filterable field the
+ * nouns, the picker, whether a filter can use it yet and its counts.
+ */
+export const getSourceFilterEditor = (sourceId, signal, readinessOnly = false) =>
+  request("GET", `/admin/access/source-filters/${encodeURIComponent(sourceId)}${readinessOnly ? "/readiness" : ""}`, { signal, cache: "no-store" });
+
+/** One page of a field's items: `{ field, q?, parentId?, device?, cursor? }`. */
+export const getSourceFilterOptions = (sourceId, query, signal) =>
+  request("GET", `/admin/access/source-filters/${encodeURIComponent(sourceId)}/options`, { query: { ...query, includeRelatedRefs: "true" }, signal, cache: "no-store" });
+
+/** A typed phone number, email or domain: `{ identifier }` in the gateway's spelling, or the `{ error }` sentence to show. */
+export const checkFilterIdentifier = (type, value, signal) =>
+  request("POST", "/admin/access/source-filters/identifiers", { body: { type, value }, signal });
+
+/** The labels, folders, chats and people a filter would decide this document by, and the source version that wrote it. */
+export const getDocumentFilterDetails = (id, signal) =>
+  request("GET", `/admin/documents/${encodeURIComponent(id)}/filter-details`, { signal, cache: "no-store" });
+
+/** Every access level, its agents, and whether each can read this document through Answer and Direct, and why. */
+export const getDocumentAccess = (id, signal) =>
+  request("GET", `/admin/documents/${encodeURIComponent(id)}/access`, { signal, cache: "no-store" });
+
+export const previewSourceFilter = (sourceId, policy, signal) =>
+  request("POST", `/admin/access/source-filters/${encodeURIComponent(sourceId)}/preview`, { body: { policy }, signal });
 
 /** Only the agent access requests waiting for the owner, light enough to read from every page. */
 export const getPendingAccessRequests = () =>
@@ -1124,6 +1184,24 @@ export const moveConnectionLevel = (connectionId, target, expectedGrantRevision)
 export const getHostIdentity = () =>
   request("GET", "/admin/access/host-identity", { cache: "no-store" });
 
+/**
+ * Bind a connection to the agent host that calls through it: `issuer` is the
+ * host's address, whose published keys check each call, and `audience` the
+ * gateway address the host saved. Changing either removes the agents' levels.
+ */
+export const bindHostIdentity = (connectionId, issuer, audience) =>
+  request("PUT", `/admin/access/connections/${encodeURIComponent(connectionId)}/host-identity`, {
+    body: { issuer, audience },
+  });
+
+/** Unbind a connection from its agent host, removing every agent level and default on it. */
+export const unbindHostIdentity = (connectionId) =>
+  request("DELETE", `/admin/access/connections/${encodeURIComponent(connectionId)}/host-identity`);
+
+/** Ask the gateway to fetch the keys an agent host publishes and count the usable ones. */
+export const checkHostKeys = (issuer) =>
+  request("POST", "/admin/access/host-identity/check", { body: { issuer } });
+
 /** Give every agent of a bound host that no grant names, acting for `person`, an access level. */
 export const setHostAgentDefault = (connectionId, person, levelId) =>
   request("PUT", `/admin/access/connections/${encodeURIComponent(connectionId)}/host-agent-default`, {
@@ -1147,6 +1225,86 @@ export const revokeHostAgent = (grantId, { fallback } = {}) =>
   request("DELETE", `/admin/access/host-agents/${encodeURIComponent(grantId)}`, {
     query: fallback ? { fallback } : undefined,
   });
+
+/** A connection's hook for watch firings, or `{ hook: null }`; 404 while Watches is off. */
+export const getConnectionHook = (connectionId) =>
+  request("GET", `/admin/access/connections/${encodeURIComponent(connectionId)}/hook`, {
+    cache: "no-store",
+  });
+
+/**
+ * Set a connection's hook at `url`, or move it there. A new hook's answer
+ * carries its signing secret, the only time it is shown.
+ */
+export const setConnectionHook = (connectionId, url) =>
+  request("PUT", `/admin/access/connections/${encodeURIComponent(connectionId)}/hook`, {
+    body: { url },
+  });
+
+/** A new signing secret for a connection's hook, shown once; the old one signs for a day more. */
+export const rotateConnectionHookSecret = (connectionId) =>
+  request("POST", `/admin/access/connections/${encodeURIComponent(connectionId)}/hook/rotate`);
+
+/** Remove a connection's hook. */
+export const removeConnectionHook = (connectionId) =>
+  request("DELETE", `/admin/access/connections/${encodeURIComponent(connectionId)}/hook`);
+
+/** Send one signed test firing to a connection's hook and say whether it was accepted. */
+export const testConnectionHook = (connectionId) =>
+  request("POST", `/admin/access/connections/${encodeURIComponent(connectionId)}/hook/test`);
+
+const watchHookPath = (watchId, suffix = "") =>
+  `/admin/watch/watches/${encodeURIComponent(watchId)}/hook${suffix}`;
+
+/**
+ * A watch's own hook and the connections that may be allowed to ask about a
+ * Claude task's firings: `{ hook, askConnections }`, `hook` null when unset.
+ */
+export const getWatchHook = (watchId) => request("GET", watchHookPath(watchId), { cache: "no-store" });
+
+/**
+ * Set a watch's hook: `{ format: "signed", url }` or
+ * `{ format: "claude_task", url, token, askGrantId? }`. A new signed hook's
+ * answer carries its signing secret, the only time it is shown; a task's token
+ * is never sent back.
+ */
+export const setWatchHook = (watchId, body) => request("PUT", watchHookPath(watchId), { body });
+
+/** A new signing secret for a watch's signed hook, shown once; the old one signs for a day more. */
+export const rotateWatchHookSecret = (watchId) => request("POST", watchHookPath(watchId, "/rotate"));
+
+/** Confirm the Claude task an agent supplied, naming the connection that may ask about its firings. */
+export const confirmWatchHook = (watchId, askGrantId) =>
+  request("POST", watchHookPath(watchId, "/confirm"), {
+    body: askGrantId ? { askGrantId } : {},
+  });
+
+/** Remove a watch's hook. */
+export const removeWatchHook = (watchId) => request("DELETE", watchHookPath(watchId));
+
+/** Send one test through a watch's hook and say whether it was accepted. */
+export const testWatchHook = (watchId) => request("POST", watchHookPath(watchId, "/test"));
+
+const watchInstructionsPath = (watchId, suffix = "") =>
+  `/admin/watch/watches/${encodeURIComponent(watchId)}/instructions${suffix}`;
+
+/**
+ * What a connection's watch says to do when it fires:
+ * `{ instructions, prefer, change }`, `change` the version its agent asked
+ * for since, waiting for the owner, or null. 404 for a watch no connection keeps.
+ */
+export const getWatchInstructions = (watchId) =>
+  request("GET", watchInstructionsPath(watchId), { cache: "no-store" });
+
+/**
+ * Decide the change that waits: `approve` makes it the watch's instructions,
+ * `keep` leaves the current ones. Names the change read, so a newer one is
+ * never decided unseen.
+ */
+// Approving may need the owner's passkey first (428 STEP_UP_REQUIRED, run by
+// `apiFetch`); `stepUpAnnounced` when the button already said so.
+export const decideWatchInstructions = (watchId, changeId, decision, { stepUpAnnounced = false } = {}) =>
+  request("POST", watchInstructionsPath(watchId, "/decide"), { body: { changeId, decision }, stepUpAnnounced });
 
 /** Clear a person's default, so a host agent no grant names gets nothing again. */
 export const clearHostAgentDefault = (connectionId, person) =>
@@ -1184,7 +1342,7 @@ export async function getAdminSources(signal) {
   // The canonical Page<T> shape — { items, pageInfo } — plus `pendingRemovals`,
   // the sources that have been removed but whose data is still being deleted.
   // Those have no `sources` row left to appear in `items`.
-  const data = await request("GET", "/admin/sources", { signal });
+  const data = await request("GET", "/admin/sources", { signal, cache: "no-store" });
   return {
     items: data.items ?? data.sources ?? [],
     pageInfo: data.pageInfo,
@@ -1264,10 +1422,19 @@ export const getSourceWatermark = (sourceId) =>
  * RESYNC_NOT_PER_DEVICE (a per-device resync on a source whose mode has no
  * per-device cursor) or RESYNC_PUSH_ONLY.
  */
-export const resyncSource = (sourceId, { deviceId, mode }) =>
-  request("POST", `/admin/sources/${encodeURIComponent(sourceId)}/resync`, {
+export async function resyncSource(sourceId, { deviceId, mode }) {
+  // A portal tab can outlive its gateway. Recheck before posting, including
+  // when a filter editor starts a resync without opening the source dialog.
+  const { items } = await getAdminSources();
+  const source = items.find((row) => row.id === sourceId);
+  const memberGone = deviceId !== undefined &&
+    (!deviceId || !Array.isArray(source?.members) || !source.members.includes(deviceId));
+  if (memberGone || !offeredModes(source, deviceId).includes(mode))
+    throw new Error(t("sources.resync.unavailable"));
+  return request("POST", `/admin/sources/${encodeURIComponent(sourceId)}/resync`, {
     body: deviceId ? { deviceId, mode } : { mode },
   });
+}
 
 export const removeAdminSource = (sourceId) =>
   request("DELETE", `/admin/sources/${encodeURIComponent(sourceId)}`);
@@ -1315,8 +1482,10 @@ export const validateSourceParam = ({ deviceId, descriptorId, paramName, value }
 export const resolveSourceAccount = ({ deviceId, descriptorId, params }) =>
   request("POST", "/admin/sources/resolve-account", { body: { deviceId, descriptorId, params } });
 
-export const addSource = ({ deviceId, descriptorId, accountIds, params }) =>
-  request("POST", "/admin/sources/add", { body: { deviceId, descriptorId, accountIds, params } });
+export const addSource = ({ deviceId, descriptorId, accountIds, params, settings }) =>
+  request("POST", "/admin/sources/add", {
+    body: { deviceId, descriptorId, accountIds, params, ...(settings ? { settings } : {}) },
+  });
 
 // --- Config (unified omnesis.json) ---
 
@@ -1356,6 +1525,31 @@ export async function patchAdminConfig(patch) {
   return { status: res.status, ok: res.ok, body: data };
 }
 
+/**
+ * One source's settings: each setting it and Omnesis declare, with the value
+ * in effect, where that value comes from and what changing it does.
+ */
+export async function getSourceSettings(sourceId) {
+  const res = await apiFetch(`/admin/sources/${encodeURIComponent(sourceId)}/settings`);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data?.error || `HTTP ${res.status}`);
+  return data;
+}
+
+/**
+ * Change some of a source's settings: `{ revision, deviceId?, set?, unset?, resync? }`.
+ * Same structured-failure shape as patchAdminConfig, since a refusal (a stale
+ * revision, a value the source rejects) is shown rather than thrown.
+ */
+export async function patchSourceSettings(sourceId, change) {
+  const res = await apiFetch(`/admin/sources/${encodeURIComponent(sourceId)}/settings`, {
+    method: "PATCH",
+    body: JSON.stringify(change),
+  });
+  const data = await res.json().catch(() => ({}));
+  return { status: res.status, ok: res.ok, body: data };
+}
+
 /** Same structured-failure shape as patchAdminConfig. */
 export async function putAdminConfig(body) {
   const res = await apiFetch("/admin/config", {
@@ -1385,6 +1579,11 @@ export const deleteOperatorInstructions = (expectedUpdatedAt) =>
   });
 
 // --- Answer privacy boundary ---
+
+export const getApprovalHook = () => request("GET", "/admin/privacy/approval-hook", { cache: "no-store" });
+export const configureApprovalHook = (body) => request("PUT", "/admin/privacy/approval-hook", { body });
+export const rotateApprovalHook = () => request("POST", "/admin/privacy/approval-hook/rotate");
+export const revokeApprovalHook = () => request("DELETE", "/admin/privacy/approval-hook");
 
 const privacyRequest = (method, path, opts = {}) =>
   request(method, path, { ...opts, cache: "no-store" });
@@ -1466,15 +1665,24 @@ export const getSubscriptionApproval = (approvalId) =>
     `/admin/privacy/subscription-approvals/${encodeURIComponent(approvalId)}`,
   );
 
-export const resolveSubscriptionApproval = (approvalId, decision) =>
+/**
+ * Decide a watch request. Approving may need the owner's passkey (428
+ * STEP_UP_REQUIRED), which `apiFetch` runs and retries; `stepUpAnnounced`
+ * says the button already said so.
+ */
+export const resolveSubscriptionApproval = (approvalId, decision, confirmTask, { stepUpAnnounced = false } = {}) =>
   privacyRequest(
     "POST",
     `/admin/privacy/subscription-approvals/${encodeURIComponent(approvalId)}/resolve`,
-    { body: { decision } },
+    { body: confirmTask ? { decision, confirmTask } : { decision }, stepUpAnnounced },
   );
 
-export const approveSubscriptionApproval = (approvalId) =>
-  resolveSubscriptionApproval(approvalId, "approve");
+/**
+ * Approve a watch request. `confirmTask` approves the Claude task its agent
+ * supplied in the same decision, naming the connection allowed to ask.
+ */
+export const approveSubscriptionApproval = (approvalId, confirmTask, options) =>
+  resolveSubscriptionApproval(approvalId, "approve", confirmTask, options);
 
 export const denySubscriptionApproval = (approvalId) =>
   resolveSubscriptionApproval(approvalId, "deny");
@@ -1537,6 +1745,52 @@ const watchV2Request = (method, path, opts = {}) =>
 
 export const listWatchV2Watches = () => watchV2Request("GET", "/admin/watch/watches");
 
+// The runtime as a whole: whether it is evaluating, the journal position,
+// compiles, the judge and today's delivery allowance.
+export const getWatchV2Report = () => watchV2Request("GET", "/admin/watch/report");
+
+// A connected app's watch while it compiles: the transcript so far, and the
+// address of its live feed (server-sent events: snapshot, entry, done, beat).
+// Both answer 404 where the gateway holds no live transcript for the watch.
+export const getWatchV2Compile = (watchId) =>
+  watchV2Request("GET", `/admin/watch/watches/${encodeURIComponent(watchId)}/compile`);
+export const watchV2CompileEventsUrl = (watchId) =>
+  `/admin/watch/watches/${encodeURIComponent(watchId)}/compile/events`;
+
+// Agents' watch requests that are not a watch yet: compiling, or not compiled.
+export const listWatchAgentRequests = () => watchV2Request("GET", "/admin/watch/agents/requests");
+
+// One watch compile and its transcripts, readable without the Brain.
+export const getWatchCompile = (runId) =>
+  watchV2Request("GET", `/admin/watch/compiles/${encodeURIComponent(runId)}`);
+export const getWatchCompileTranscript = (runId, fileName) =>
+  watchV2Request(
+    "GET",
+    `/admin/watch/compiles/${encodeURIComponent(runId)}/transcripts/${encodeURIComponent(fileName)}`,
+  );
+
+// What connected agents did with watches (Audit → Watches). Ids, outcomes and
+// webhook hosts only.
+export const listWatchAgentWebhooks = () => watchV2Request("GET", "/admin/watch/agents/webhooks");
+// `watchId` narrows the timeline to one watch on the gateway, paged like the
+// whole timeline; the page then echoes `watchId` at its top level. A page
+// without the echo is the whole timeline (an older gateway ignores the
+// parameter), and the caller narrows the rows itself.
+export const listWatchAgentActivity = ({ limit = 50, cursor = null, watchId = null } = {}) =>
+  watchV2Request("GET", "/admin/watch/agents/activity", {
+    query: { limit, ...(cursor ? { cursor } : {}), ...(watchId ? { watchId } : {}) },
+  });
+
+// How many decisions watches wait on the owner for: new watches and changes to
+// a watch's instructions. Older gateways answer 404.
+export const getWatchPendingDecisions = () => watchV2Request("GET", "/admin/watch/pending-decisions");
+
+// The owner pausing or resuming one watch. Older gateways answer 404.
+export const pauseWatchV2Watch = (watchId) =>
+  watchV2Request("POST", `/admin/watch/watches/${encodeURIComponent(watchId)}/pause`, { body: {} });
+export const resumeWatchV2Watch = (watchId) =>
+  watchV2Request("POST", `/admin/watch/watches/${encodeURIComponent(watchId)}/resume`, { body: {} });
+
 export const getWatchV2Watch = (watchId) =>
   watchV2Request("GET", `/admin/watch/watches/${encodeURIComponent(watchId)}`);
 
@@ -1574,8 +1828,20 @@ export const getWatchV2JudgeExchanges = (watchId, { limit = 20 } = {}) =>
     query: { limit },
   });
 
+// Re-check one watch held because what it reads changed, and resume it if it
+// still validates.
+export const restampWatchV2Watch = (watchId) =>
+  watchV2Request("POST", `/admin/watch/watches/${encodeURIComponent(watchId)}/restamp`);
+
+/** Send a test event through a connected app's watch route now. */
+export const testWatchV2Route = (watchId) =>
+  watchV2Request("POST", `/admin/watch/watches/${encodeURIComponent(watchId)}/route-test`);
+
 export const deleteWatchV2Watch = (watchId) =>
   watchV2Request("DELETE", `/admin/watch/watches/${encodeURIComponent(watchId)}`);
+
+export const restampWatchV2Watches = () =>
+  watchV2Request("POST", "/admin/watch/restamp");
 
 // The Privacy landing feed: every exchange, newest first, across conversations.
 export const listPrivacyExchangeFeed = ({ limit = 50, cursor } = {}) =>
@@ -1801,6 +2067,14 @@ export const removeHttpBackend = (key) =>
 export const probeBackend = (key) =>
   request("POST", `/admin/inference/backends/${encodeURIComponent(key)}/probe`);
 
+/**
+ * A confidential backend's enclave evidence: what the gateway verified and
+ * the provider's own verification document. `fresh` verifies the enclave
+ * again first.
+ */
+export const getBackendAttestation = (key, { fresh = false } = {}) =>
+  request(fresh ? "POST" : "GET", `/admin/inference/backends/${encodeURIComponent(key)}/attestation`);
+
 // Behavioral check that `model` on backend `key` can serve `role` — the
 // gateway issues one minimal call for the role (a transcription of a
 // one-second clip for the transcriber) and caches the verdict.
@@ -1962,8 +2236,9 @@ export const setRecordingTitle = (id, title) =>
   request("PUT", `${recordingPath(id)}/title`, { body: { title } });
 
 /**
- * The owner's enrolled voice: `{ setting, ready, minSpeechMs, profile }`,
- * `profile` null until one is enrolled.
+ * The owner's enrolled voices: `{ setting, ready, minSpeechMs, profile, profiles }`. `profile` is
+ * the one enrolled here (null until one is); `profiles` every one, by the device that recorded it
+ * (`deviceId` null for the one enrolled here).
  */
 export const getSelfVoice = () => request("GET", "/recordings/self-voice", { cache: "no-store" });
 
@@ -1974,8 +2249,34 @@ export function enrollSelfVoice(audio, filename = "voice") {
   return request("PUT", "/recordings/self-voice", { form });
 }
 
-/** Delete the owner's enrolled voice. */
-export const deleteSelfVoice = () => request("DELETE", "/recordings/self-voice");
+/** Delete the owner's voice enrolled here, or the one enrolled on `deviceId`. */
+export const deleteSelfVoice = (deviceId) =>
+  request("DELETE", "/recordings/self-voice", deviceId ? { query: { device: deviceId } } : {});
+
+/**
+ * The voices of other people the owner enrolled:
+ * `{ setting, ready, minSpeechMs, voices }`, each voice
+ * `{ id, personId, name, enrolledAt, speechMs, current }`.
+ */
+export const getKnownVoices = () => request("GET", "/recordings/voices", { cache: "no-store" });
+
+/**
+ * Enrol someone's voice from a clip of them reading aloud, as `who` —
+ * `{ personId }` or `{ name }`; with `voiceId`, enrol that voice again.
+ * Answers the voice.
+ */
+export function enrollKnownVoice(audio, filename, who, voiceId) {
+  const form = new FormData();
+  form.set("audio", audio, filename || "voice");
+  if (who.personId) form.set("personId", who.personId);
+  else form.set("name", who.name);
+  if (voiceId) form.set("voiceId", voiceId);
+  return request("POST", "/recordings/voices", { form });
+}
+
+/** Delete one enrolled voice of someone else. */
+export const deleteKnownVoice = (id) =>
+  request("DELETE", `/recordings/voices/${encodeURIComponent(id)}`);
 
 /**
  * Give conversation `n` of a split all-day recording the owner's title; null
@@ -1985,3 +2286,7 @@ export const setRecordingConversationTitle = (id, n, title) =>
   request("PUT", `${recordingPath(id)}/conversations/${encodeURIComponent(String(n))}/title`, {
     body: { title },
   });
+
+/** Owner inspection of records that a filter cannot judge. */
+export const getUncheckedFilterRecords = (sourceId, policy, options = {}, signal) =>
+  request("POST", `/admin/access/source-filters/${encodeURIComponent(sourceId)}/unchecked`, { body: { policy, ...options }, signal });

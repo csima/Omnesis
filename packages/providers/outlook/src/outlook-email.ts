@@ -27,11 +27,12 @@ import {
 import { normalizeMessage as normalizeOutlookMessage } from "./outlook-normalizer.js";
 import { bodyBackfillSync as runBodyBackfillSync } from "./outlook-body-backfill.js";
 import type { AttachmentExtractionConfig, AttachmentExtractFn } from "@omnesis/core";
-import type { SyncResult } from "@omnesis/source-sdk";
+import type { SyncProgress, SyncResult } from "@omnesis/source-sdk";
 import type {
   SourceId as SourceIdType,
   ProviderId as ProviderIdType,
   DocumentInput,
+  FilterListItem,
 } from "@omnesis/types";
 
 export type { OutlookEmailCursor, OutlookEmailSourceOptions } from "./outlook-types.js";
@@ -169,6 +170,24 @@ export class OutlookEmailSource {
     }
     const backfillIds = [...(state.backfillIds ?? []), ...newBackfillIds];
 
+    // Progress counts messages listed (in-window or not), the unit of
+    // `totalMessages`, rather than documents, which include attachment
+    // children. The running count rides in the cursor across pages.
+    const previouslyListed =
+      typeof state.bootstrapListed === "number" && Number.isFinite(state.bootstrapListed)
+        ? Math.max(0, state.bootstrapListed)
+        : 0;
+    const bootstrapListed = previouslyListed + res.value.filter((msg) => !msg["@removed"]).length;
+    state.bootstrapListed = bootstrapListed;
+    const progress: SyncProgress = {
+      phase: "bootstrap",
+      total: state.totalMessages,
+      processed:
+        typeof state.totalMessages === "number"
+          ? Math.min(bootstrapListed, state.totalMessages)
+          : bootstrapListed,
+    };
+
     // Determine next state
     // Delta pages have no chronological ordering guarantee. Drain the
     // continuation even when a page contains only out-of-window messages;
@@ -181,11 +200,7 @@ export class OutlookEmailSource {
         { ...state, backfillIds },
         {
           hasMore: true,
-          progress: {
-            phase: "bootstrap",
-            total: state.totalMessages,
-            processed: documents.length,
-          },
+          progress,
         },
       );
     }
@@ -217,19 +232,16 @@ export class OutlookEmailSource {
           },
           {
             hasMore: true,
-            progress: {
-              phase: "bootstrap",
-              total: state.totalMessages,
-              processed: documents.length,
-            },
+            progress,
           },
         );
       }
       log.info("Bootstrap complete");
-      return syncPage<OutlookEmailCursor>(documents, {
-        phase: "incremental",
-        folderDeltas: state.folderDeltas,
-      });
+      return syncPage<OutlookEmailCursor>(
+        documents,
+        { phase: "incremental", folderDeltas: state.folderDeltas },
+        { progress },
+      );
     }
 
     return syncPage<OutlookEmailCursor>(
@@ -237,11 +249,7 @@ export class OutlookEmailSource {
       { ...state, backfillIds },
       {
         hasMore: true,
-        progress: {
-          phase: "bootstrap",
-          total: state.totalMessages,
-          processed: documents.length,
-        },
+        progress,
       },
     );
   }
@@ -423,6 +431,33 @@ export class OutlookEmailSource {
     return ids;
   }
 
+  /**
+   * The folders of the mailbox as a filter offers them, for the list
+   * published for `extra.folderId`: every folder the sync reads, each under
+   * the folder it sits in. A top-level folder sits in the mailbox's hidden
+   * root, which is not listed, so it is a root here. Deleted Items and Junk
+   * Email are not read, so neither they nor the folders inside them are
+   * listed. Throws when any page of the walk fails.
+   */
+  async listFolderItems(): Promise<FilterListItem[]> {
+    let folders: GraphMailFolder[];
+    try {
+      folders = await this.fetchAllFolders();
+    } catch (error) {
+      if (error instanceof AuthError) throw toConnectionAuthError(error);
+      throw error;
+    }
+    const listed = new Set(folders.map((folder) => folder.id));
+    return folders.map((folder) => {
+      const parentId = folder.parentFolderId;
+      return {
+        id: folder.id,
+        label: folder.displayName || folder.id,
+        ...(parentId && parentId !== folder.id && listed.has(parentId) ? { parentId } : {}),
+      };
+    });
+  }
+
   private async fetchAllFolders(): Promise<GraphMailFolder[]> {
     const skipIds = await this.resolveSkipFolderIds();
     const allFolders: GraphMailFolder[] = [];
@@ -465,23 +500,25 @@ export class OutlookEmailSource {
     visited: Set<string>,
   ): Promise<GraphMailFolder[]> {
     const result: GraphMailFolder[] = [];
-    const res = await this.graph.get<GraphFolderListResponse>(
-      `/me/mailFolders/${parentId}/childFolders?$top=100`,
-    );
-    for (const folder of res.value) {
-      if (skipIds.has(folder.id)) continue;
-      if (visited.has(folder.id)) {
-        log.warn(
-          `Outlook folder cycle detected under ${parentId}: ${folder.displayName} (${folder.id}) — skipping recursion`,
-        );
-        continue;
+    let nextUrl: string | undefined = `/me/mailFolders/${parentId}/childFolders?$top=100`;
+    while (nextUrl) {
+      const res: GraphFolderListResponse = await this.graph.get<GraphFolderListResponse>(nextUrl);
+      for (const folder of res.value) {
+        if (skipIds.has(folder.id)) continue;
+        if (visited.has(folder.id)) {
+          log.warn(
+            `Outlook folder cycle detected under ${parentId}: ${folder.displayName} (${folder.id}) — skipping recursion`,
+          );
+          continue;
+        }
+        visited.add(folder.id);
+        result.push(folder);
+        if (folder.childFolderCount > 0) {
+          const children = await this.fetchChildFolders(folder.id, skipIds, visited);
+          result.push(...children);
+        }
       }
-      visited.add(folder.id);
-      result.push(folder);
-      if (folder.childFolderCount > 0) {
-        const children = await this.fetchChildFolders(folder.id, skipIds, visited);
-        result.push(...children);
-      }
+      nextUrl = res["@odata.nextLink"];
     }
     return result;
   }

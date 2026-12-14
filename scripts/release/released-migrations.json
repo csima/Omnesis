@@ -1,0 +1,86 @@
+{
+  "format": 1,
+  "releases": {
+    "v0.5.11": {
+      "numberedHead": 181,
+      "keyed": []
+    },
+    "v0.5.12": {
+      "numberedHead": 181,
+      "keyed": []
+    },
+    "v0.5.13": {
+      "numberedHead": 181,
+      "keyed": []
+    },
+    "v0.5.14": {
+      "numberedHead": 183,
+      "keyed": []
+    },
+    "v0.6.0": {
+      "numberedHead": 188,
+      "keyed": []
+    },
+    "v0.7.0": {
+      "numberedHead": 205,
+      "keyed": []
+    },
+    "v0.7.1": {
+      "numberedHead": 205,
+      "keyed": []
+    },
+    "v0.7.2": {
+      "numberedHead": 206,
+      "keyed": []
+    },
+    "v0.7.3": {
+      "numberedHead": 206,
+      "keyed": []
+    },
+    "v0.7.4": {
+      "numberedHead": 206,
+      "keyed": []
+    },
+    "v0.7.5": {
+      "numberedHead": 211,
+      "keyed": []
+    },
+    "v0.7.6": {
+      "numberedHead": 211,
+      "keyed": []
+    },
+    "v0.7.7": {
+      "numberedHead": 211,
+      "keyed": []
+    },
+    "v0.7.8": {
+      "numberedHead": 211,
+      "keyed": []
+    },
+    "v0.8.0": {
+      "numberedHead": 220,
+      "keyed": []
+    },
+    "v0.8.1": {
+      "numberedHead": 220,
+      "keyed": []
+    },
+    "v0.9.0": {
+      "numberedHead": 225,
+      "keyed": [
+        "2026-12-01-sync-cursor-compat-keys",
+        "2026-12-02-realtime-calling-lab",
+        "2026-12-02-mcp-watch-events",
+        "2026-12-02-watch-firing-delivery",
+        "2026-12-02-watch-agent-hosts",
+        "2026-12-03-watch-hooks",
+        "2026-12-03-mcp-event-streams",
+        "2026-12-03-watch-instructions",
+        "2026-12-03-snapshot-membership-coverage",
+        "2026-12-03-staged-membership-inventories",
+        "2026-12-03-approval-hook-attribution"
+      ]
+    }
+  },
+  "forks": {}
+}

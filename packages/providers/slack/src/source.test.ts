@@ -3,7 +3,7 @@
 
 import { describe, it, expect } from "vitest";
 import { SourceId, ProviderId } from "@omnesis/types";
-import { SlackSource } from "./source.js";
+import { SlackSource, USERS_TTL_MS } from "./source.js";
 import { CHANNEL, CREDENTIAL, FakeSlack, IDENTITY, MemoryAnalytics } from "./fake-slack.js";
 import { DAY, slackTs } from "./types.js";
 import type { SlackCursor } from "./state.js";
@@ -64,6 +64,49 @@ async function cycle(h: ReturnType<typeof harness>, prior: SlackCursor | null = 
 }
 const msg = (ms: number, text = "Example message") => ({ ts: slackTs(ms), user: "UOTHER0", text });
 describe("Slack sync", () => {
+  it("reuses the people listing across cycles and refreshes it once for someone new", async () => {
+    const h = harness();
+    const listings = () => h.server.calls.filter((c) => c.method === "users.list").length;
+    // Two people per fake page: the listing costs one call per two people.
+    const pages = () => Math.ceil(h.server.users.length / 2);
+    h.server.messages = [msg(NOW - DAY, "From someone known")];
+    const first = await cycle(h);
+    expect(listings()).toBe(pages());
+    h.advance(15 * 60_000);
+    let cursor = (await cycle(h, first.cursor)).cursor;
+    expect(listings()).toBe(pages());
+    // Someone joins and writes: the listing is read again and names them.
+    h.server.users = [
+      ...h.server.users,
+      { id: "UNEW000", name: "sam", profile: { display_name: "Sam Example" } },
+    ];
+    h.server.messages.push({ ts: slackTs(NOW + 20 * 60_000), user: "UNEW000", text: "Hello" });
+    h.advance(15 * 60_000);
+    const before = listings();
+    const fresh = await cycle(h, cursor);
+    cursor = fresh.cursor;
+    expect(listings() - before).toBe(pages());
+    expect(fresh.docs.at(-1)?.content).toContain("Sam Example");
+    // Someone the listing never contains (an external guest) costs one refresh, not one per cycle.
+    h.server.messages.push({
+      ts: slackTs(NOW + 35 * 60_000),
+      user: "UGUEST0",
+      text: "Hi from outside",
+    });
+    h.advance(15 * 60_000);
+    const beforeGuest = listings();
+    cursor = (await cycle(h, cursor)).cursor;
+    expect(listings() - beforeGuest).toBe(pages());
+    h.server.messages.push({ ts: slackTs(NOW + 50 * 60_000), user: "UGUEST0", text: "Again" });
+    h.advance(15 * 60_000);
+    const afterGuest = listings();
+    cursor = (await cycle(h, cursor)).cursor;
+    expect(listings()).toBe(afterGuest);
+    // Once the listing expires it is read again at the start of a cycle.
+    h.advance(USERS_TTL_MS);
+    await cycle(h, cursor);
+    expect(listings()).toBeGreaterThan(afterGuest);
+  });
   it("bootstraps 180 whole UTC days, resumes mid-import with a new instance and pins every boundary", async () => {
     const h = harness();
     const firstDay = midnight(NOW - 180 * DAY);
@@ -392,6 +435,85 @@ describe("Slack sync", () => {
         `/archives/CEXAMPLE/p\\d+\\?thread_ts=${root.ts.replace(".", "\\.")}&cid=CEXAMPLE$`,
       ),
     );
+  });
+  it("writes each message's facts and rebuilds a stored day into the rows its first read wrote", async () => {
+    const h = harness();
+    h.server.conversations = [{ id: "DEXAMPLE", is_im: true, user: "UOTHER0" }];
+    h.server.users.push({ id: "UBUILD0", name: "build-notices", is_bot: true });
+    const day = midnight(NOW - 10 * DAY);
+    const root = {
+      ...msg(day + 3600_000, "Review for <@USELF00>"),
+      reply_count: 1,
+      latest_reply: slackTs(NOW - 9 * DAY),
+    };
+    const notice = { ts: slackTs(day + 3660_000), user: "UBUILD0", text: "Build passed" };
+    const own = { ts: slackTs(day + 3720_000), user: "USELF00", text: "On it" };
+    const reply = { ...msg(NOW - 9 * DAY, "First reply"), thread_ts: root.ts };
+    h.server.messages = [root, notice, own, reply];
+    const first = await cycle(h);
+    const rows = () =>
+      new Map(
+        (h.db.tables.get("slack_messages") ?? []).map((r) => [String(r.ts), JSON.stringify(r)]),
+      );
+    const before = rows();
+    const facts = (ts: string) => {
+      const r = JSON.parse(before.get(ts)!) as Record<string, unknown>;
+      return [r.from_self, r.mentions_self, r.automated, r.conversation_kind];
+    };
+    expect(facts(root.ts)).toEqual([false, true, false, "dm"]);
+    expect(facts(notice.ts)).toEqual([false, false, true, "dm"]);
+    expect(facts(own.ts)).toEqual([true, false, false, "dm"]);
+    expect(facts(reply.ts)).toEqual([false, false, false, "dm"]);
+    h.server.messages.push({ ...msg(NOW - 1000, "Late reply"), thread_ts: root.ts });
+    h.server.messages[0] = { ...root, latest_reply: slackTs(NOW - 1000), reply_count: 2 };
+    const calls = h.server.calls.length;
+    const second = await cycle(h, first.cursor);
+    expect(second.docs.map((d) => d.externalId)).toEqual(["DEXAMPLE:2026-05-10"]);
+    // The day's roots came from stored raw: nothing read its history again.
+    expect(
+      h.server.calls
+        .slice(calls)
+        .filter(
+          (c) => c.method === "conversations.history" && c.params.get("oldest") === slackTs(day),
+        ),
+    ).toHaveLength(0);
+    const after = rows();
+    expect(after.size).toBe(before.size + 1);
+    for (const [ts, json] of before) expect(after.get(ts), ts).toBe(json);
+  });
+  it("leaves no fact unset on a synced row and marks a reply in a thread the owner posted in", async () => {
+    const h = harness();
+    const day = midnight(NOW - 10 * DAY);
+    const root = { ...msg(day + 3600_000, "Draft agenda"), reply_count: 2 };
+    const own = { ts: slackTs(day + 3660_000), user: "USELF00", text: "Add the budget item" };
+    const answer = msg(day + 3720_000, "Added");
+    const aside = msg(day + 3780_000, "Unrelated message");
+    h.server.messages = [
+      { ...root, latest_reply: answer.ts },
+      { ...own, thread_ts: root.ts },
+      { ...answer, thread_ts: root.ts },
+      aside,
+    ];
+    await cycle(h);
+    const stored = h.db.tables.get("slack_messages") ?? [];
+    expect(stored).toHaveLength(4);
+    const fact = [
+      "from_self",
+      "mentions_self",
+      "automated",
+      "conversation_kind",
+      "replies_to_self",
+    ];
+    for (const r of stored)
+      for (const name of fact) expect(r[name] ?? null, `${String(r.ts)} ${name}`).not.toBeNull();
+    expect(
+      Object.fromEntries(stored.map((r) => [String(r.ts), fact.map((name) => r[name])])),
+    ).toEqual({
+      [root.ts]: [false, false, false, "channel", false],
+      [own.ts]: [true, false, false, "channel", false],
+      [answer.ts]: [false, false, false, "channel", true],
+      [aside.ts]: [false, false, false, "channel", false],
+    });
   });
   it("does not expire old indexed history; daily 30-day reconciliation catches an older edit", async () => {
     const h = harness();

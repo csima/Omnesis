@@ -140,10 +140,12 @@ async function loadProvider(
       }
       return new HttpVlmOcr({
         url: resolved.url,
+        apiPathPrefix: resolved.apiPathPrefix,
         model: resolved.model,
         apiKey: deps.getBackendApiKey?.(resolved.backendKey),
         fetchFn: deps.fetchFn,
         allowRemoteInference: resolved.allowRemoteInference,
+        confidential: resolved.confidential,
       });
     }
     case "anthropic":

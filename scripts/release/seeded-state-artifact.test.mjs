@@ -43,6 +43,7 @@ import {
 import { startHistoryCleanupJob } from "../../packages/gateway/src/storage/history-cleanup-store.js";
 import { LATEST_SCHEMA_VERSION } from "../../packages/gateway/src/data/schema-version.js";
 import { createTranscriptionVocabularyTables } from "../../packages/gateway/src/transcribe/vocabulary/storage.js";
+import { createSourceFilterListTables } from "../../packages/gateway/src/data/repositories/SourceFilterListRepository.js";
 import { createIndexDatabase } from "../../packages/gateway/src/indexer/db.js";
 import {
   createLiveVoiceUsageTable,
@@ -273,6 +274,53 @@ describe("seeded-state artifacts", () => {
     output.close();
   });
 
+  it("preserves published filter lists with their items and members", () => {
+    const paths = fixture();
+    const source = new Database(paths.sourcePath);
+    createSourceFilterListTables(source);
+    source.exec(`
+      INSERT INTO source_filter_lists
+        (source_id, field, device_id, generation, digest, item_count, published_at)
+        VALUES ('filing:northstar', 'extra.groupId', '', 3, 'digest-3', 1, 1000);
+      INSERT INTO source_filter_items
+        (source_id, field, device_id, generation, item_id, parent_id, label)
+        VALUES ('filing:northstar', 'extra.groupId', '', 3, 'g-team', NULL, 'Atlas team');
+      INSERT INTO source_filter_item_members
+        (source_id, field, device_id, generation, item_id, identifier_type, identifier_value)
+        VALUES ('filing:northstar', 'extra.groupId', '', 3, 'g-team', 'email',
+          'maya.reeves@example.com');
+    `);
+    source.close();
+    const tables = ["source_filter_lists", "source_filter_items", "source_filter_item_members"];
+    createSeededStateArtifact(
+      {
+        ...spec(paths, tables),
+        expected: {
+          rowCounts: { "omnesis.db": Object.fromEntries(tables.map((table) => [table, 1])) },
+        },
+      },
+      paths.artifact,
+    );
+    const output = new Database(join(paths.artifact, "omnesis.db"), { readonly: true });
+    // The join every read makes still resolves in the copy.
+    expect(
+      output
+        .prepare(
+          `SELECT l.digest, i.label, m.identifier_value AS member
+             FROM source_filter_lists l
+             JOIN source_filter_items i
+               ON i.source_id = l.source_id AND i.field = l.field
+              AND i.device_id = l.device_id AND i.generation = l.generation
+             JOIN source_filter_item_members m
+               ON m.source_id = i.source_id AND m.field = i.field
+              AND m.device_id = i.device_id AND m.generation = i.generation
+              AND m.item_id = i.item_id`,
+        )
+        .get(),
+    ).toEqual({ digest: "digest-3", label: "Atlas team", member: "maya.reeves@example.com" });
+    output.close();
+  });
+
   it("preserves voice accounting schema without copying installation call records", () => {
     const paths = fixture();
     const source = openFixtureDatabase(paths.sourcePath);
@@ -384,6 +432,34 @@ describe("seeded-state artifacts", () => {
       expect(unclassified).toEqual([]);
       database.close();
     }
+  });
+
+  it("omits source-filter authority and Answer readsets even from explicit export requests", () => {
+    const paths = fixture();
+    const forbidden = [
+      "access_scope_capabilities",
+      "access_scope_legacy_denials",
+      "access_scope_policy_sources",
+      "scope_policy_mutation_context",
+      "answer_task_scope",
+      "answer_task_scope_documents",
+    ];
+    const source = new Database(paths.sourcePath);
+    for (const table of forbidden) {
+      source.exec(`CREATE TABLE ${table}(private_authority TEXT);`);
+      source.prepare(`INSERT INTO ${table} VALUES(?)`).run("must-not-ship");
+      expect(seededStateTableSpec(table, ["private_authority"])).toBeNull();
+    }
+    source.close();
+    createSeededStateArtifact(spec(paths), paths.artifact);
+    const output = new Database(join(paths.artifact, "omnesis.db"), { readonly: true });
+    for (const table of forbidden) {
+      expect(output.prepare(`SELECT count(*) FROM ${table}`).pluck().get()).toBe(0);
+      expect(() =>
+        createSeededStateArtifact(spec(paths, ["documents", table]), join(paths.root, table)),
+      ).toThrow(/cannot be exported/);
+    }
+    output.close();
   });
 
   it("round-trips forgotten source provenance without reviving device credentials", () => {
@@ -650,6 +726,143 @@ describe("seeded-state artifacts", () => {
     expect(output.prepare("SELECT deleted FROM knowledge_source_revisions").pluck().get()).toBe(1);
     output.close();
   });
+
+  it.each(["default policy", "explicit allowlist"])(
+    "retains replica replay schema but clears receipt authority with %s",
+    (policy) => {
+      const root = mkdtempSync(join(tmpdir(), "omnesis-seeded-replica-receipts-"));
+      temporaryDirectories.push(root);
+      const sourcePath = join(root, "source.db");
+      const seedPath = join(root, "seed.json");
+      const artifact = join(root, "artifact");
+      writeFileSync(seedPath, '{"universe":"fictional-replica-receipts"}\n');
+      const source = createDatabase(sourcePath);
+      source
+        .prepare(
+          `INSERT INTO replica_snapshot_observations
+        (namespace, source_id, device_id, stream_id, observation_id, observed_at, matured_keys)
+        VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          "provider-fictional",
+          "source-fictional",
+          "device-fictional",
+          "",
+          "observation-fictional",
+          200,
+          '["retired-item-fictional"]',
+        );
+      const schema = source
+        .prepare(
+          `SELECT type, name, sql FROM sqlite_schema
+        WHERE tbl_name = 'replica_snapshot_observations' AND type IN ('table', 'index')
+        ORDER BY type, name`,
+        )
+        .all();
+      const names = ["applied_migrations", "replica_snapshot_observations"];
+      const tables =
+        policy === "default policy" ? names.map((name) => seededStateTableSpec(name, [])) : names;
+      source.close();
+
+      const manifest = createSeededStateArtifact(
+        {
+          formatVersion: 1,
+          productVersion: "0.8.1",
+          schemaVersion: LATEST_SCHEMA_VERSION,
+          seed: {
+            name: "fictional-replica-receipts",
+            inputs: [{ name: "seed.json", path: seedPath }],
+          },
+          databases: [{ source: sourcePath, target: "omnesis.db", tables }],
+        },
+        artifact,
+      );
+      const output = openFixtureDatabase(join(artifact, "omnesis.db"), { readonly: true });
+      expect(
+        output
+          .prepare(
+            `SELECT type, name, sql FROM sqlite_schema
+        WHERE tbl_name = 'replica_snapshot_observations' AND type IN ('table', 'index')
+        ORDER BY type, name`,
+          )
+          .all(),
+      ).toEqual(schema);
+      expect(schema.some((entry) => entry.type === "index" && entry.sql !== null)).toBe(true);
+      expect(output.prepare("SELECT * FROM replica_snapshot_observations").all()).toEqual([]);
+      expect(manifest.databases[0].rowCounts.replica_snapshot_observations).toBe(0);
+      // The clone already records this additive migration: it cannot depend
+      // on rerunning it to recreate a missing replay table or lookup index.
+      expect(
+        output
+          .prepare("SELECT key FROM applied_migrations WHERE key = ?")
+          .pluck()
+          .get("2026-12-03-snapshot-membership-coverage"),
+      ).toBe("2026-12-03-snapshot-membership-coverage");
+      output.close();
+    },
+  );
+
+  it.each(["default policy", "explicit allowlist"])(
+    "retains staged membership schema without cloning inventory authority with %s",
+    (policy) => {
+      const root = mkdtempSync(join(tmpdir(), "omnesis-seeded-inventories-"));
+      temporaryDirectories.push(root);
+      const sourcePath = join(root, "source.db");
+      const seedPath = join(root, "seed.json");
+      const artifact = join(root, "artifact");
+      writeFileSync(seedPath, '{"universe":"fictional-inventory"}\n');
+      const source = createDatabase(sourcePath);
+      source.exec(`INSERT INTO membership_inventory_scopes VALUES('fictional:source','generation','fingerprint','device','stage');
+        INSERT INTO membership_inventory_stages(id,source_id,provider_id,device_id,generation,sealed,reconciled,updated_at) VALUES('stage','fictional:source','fictional','device','generation',1,1,1);
+        INSERT INTO membership_inventory_items VALUES('stage','private-membership-id');
+        INSERT INTO membership_inventory_pages(stage_id,sequence,digest) VALUES('stage',0,'receipt-digest');`);
+      const names = [
+        "applied_migrations",
+        "membership_inventory_scopes",
+        "membership_inventory_stages",
+        "membership_inventory_items",
+        "membership_inventory_pages",
+      ];
+      const schema = source
+        .prepare(
+          "SELECT type,name,sql FROM sqlite_schema WHERE tbl_name LIKE 'membership_inventory_%' AND type IN ('table','index') ORDER BY type,name",
+        )
+        .all();
+      source.close();
+      const tables =
+        policy === "default policy" ? names.map((name) => seededStateTableSpec(name, [])) : names;
+      const manifest = createSeededStateArtifact(
+        {
+          formatVersion: 1,
+          productVersion: "0.8.1",
+          schemaVersion: LATEST_SCHEMA_VERSION,
+          seed: { name: "fictional-inventory", inputs: [{ name: "seed.json", path: seedPath }] },
+          databases: [{ source: sourcePath, target: "omnesis.db", tables }],
+        },
+        artifact,
+      );
+      const output = openFixtureDatabase(join(artifact, "omnesis.db"), { readonly: true });
+      expect(
+        output
+          .prepare(
+            "SELECT type,name,sql FROM sqlite_schema WHERE tbl_name LIKE 'membership_inventory_%' AND type IN ('table','index') ORDER BY type,name",
+          )
+          .all(),
+      ).toEqual(schema);
+      expect(schema.some((entry) => entry.type === "index" && entry.sql !== null)).toBe(true);
+      for (const name of names.slice(1)) {
+        expect(output.prepare(`SELECT count(*) FROM ${name}`).pluck().get()).toBe(0);
+        expect(manifest.databases[0].rowCounts[name]).toBe(0);
+      }
+      expect(
+        output
+          .prepare("SELECT key FROM applied_migrations WHERE key=?")
+          .pluck()
+          .get("2026-12-03-staged-membership-inventories"),
+      ).toBe("2026-12-03-staged-membership-inventories");
+      output.close();
+    },
+  );
 
   it("retains operational schemas but resets reconciliation and cleanup work", () => {
     const root = mkdtempSync(join(tmpdir(), "omnesis-seeded-absence-"));

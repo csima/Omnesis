@@ -90,8 +90,11 @@ function forkLineageOf(db: Db, version: number): ForkLineage | undefined {
  * schema and every row as they were, and the stored web pages are scanned
  * for redaction once more. A database is taken for the fork's only when every
  * history row it holds past the base is the fork's, so upstream databases,
- * and any database already past the lineage's last number, are never touched.
- * Runs before the migration runner, in one transaction.
+ * and any database already past the lineage's last number, are never touched:
+ * one at the numbered head, 225, or one whose migrations are recorded by key,
+ * whose `user_version` is far above every lineage. The numbered chain is
+ * closed, so no later numbering can overlap these. Runs before the downgrade
+ * check and the migration runner, in one transaction.
  */
 export function rewindForkLineage(db: Db, opts?: { log?: Logger }): boolean {
   const logger = opts?.log ?? log;

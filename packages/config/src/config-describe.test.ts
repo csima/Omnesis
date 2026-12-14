@@ -176,6 +176,10 @@ const EXPECTED_INVENTORY = [
   "/gateway/backfill/mergeCandidates/idleDelay [duration]",
   "/gateway/backfill/mergeCandidates/interval [duration]",
   "/gateway/backfill/mergeCandidates/judge [enum]",
+  "/gateway/backfill/mergeCandidates/judgeThresholds/individualsDismissAt [number]",
+  "/gateway/backfill/mergeCandidates/judgeThresholds/individualsMergeAt [number]",
+  "/gateway/backfill/mergeCandidates/judgeThresholds/samePersonDismissAt [number]",
+  "/gateway/backfill/mergeCandidates/judgeThresholds/samePersonMergeAt [number]",
   "/gateway/backfill/mergePass/interval [duration]",
   "/gateway/backfill/mergeRulesEval/idleDelay [duration]",
   "/gateway/backfill/mergeRulesEval/interval [duration]",
@@ -230,6 +234,7 @@ const EXPECTED_INVENTORY = [
   "/gateway/reauthReminders/reservationTtl [duration]",
   "/gateway/searchWorker/cacheSizeBytes [number]",
   "/gateway/searchWorker/concurrency [number]",
+  "/gateway/searchWorker/filteredTimeoutMs [number]",
   "/gateway/searchWorker/maxInflightBeforeFallback [number]",
   "/gateway/sharedAddressDemotion/maxEmails [number]",
   "/gateway/sharedAddressDemotion/nameThreshold [number]",
@@ -237,6 +242,7 @@ const EXPECTED_INVENTORY = [
   "/gateway/snapshotAbsence/maxMarksPerSnapshot [number]",
   "/gateway/snapshotAbsence/minAge [duration]",
   "/gateway/snapshotAbsence/minObservations [number]",
+  "/gateway/sql/timeout [duration]",
   "/gateway/stalls/enabled [boolean]",
   "/gateway/stalls/profile/cooldown [duration]",
   "/gateway/stalls/profile/duration [duration]",
@@ -279,6 +285,7 @@ const EXPECTED_INVENTORY = [
   "/gateway/watch/idleIntervalMs [number]",
   "/gateway/watch/judge/dailyCap [number]",
   "/gateway/watch/judge/perWatchDailyCap [number]",
+  "/gateway/watch/maxAutoApprovedFiringsPerDay [number]",
   "/gateway/watch/promptPeople [number]",
   "/gateway/watch/queueCapacity [number]",
   "/gateway/watch/traceRetained [number]",
@@ -296,6 +303,7 @@ const EXPECTED_INVENTORY = [
   "/gateway/watchV2/idleIntervalMs [number]",
   "/gateway/watchV2/judge/dailyCap [number]",
   "/gateway/watchV2/judge/perWatchDailyCap [number]",
+  "/gateway/watchV2/maxAutoApprovedFiringsPerDay [number]",
   "/gateway/watchV2/promptPeople [number]",
   "/gateway/watchV2/queueCapacity [number]",
   "/gateway/watchV2/traceRetained [number]",
@@ -321,6 +329,7 @@ const EXPECTED_INVENTORY = [
   "/indexer/reindexMissingAtBoot [boolean]",
   "/indexer/reindexMissingInterval [duration]",
   "/inference [object owned:Models]",
+  "/locale [enum]",
   "/multiDevice/leaseTtl [duration]",
   "/nearDuplicates/algorithm/bands [number]",
   "/nearDuplicates/algorithm/hashSeed [number]",
@@ -370,6 +379,7 @@ const EXPECTED_INVENTORY = [
   "/search/diversity/maxPerSourceInTopK [number]",
   "/search/diversity/topK [number]",
   "/search/embedderPrefixes/enabled [boolean]",
+  "/search/lexicalIndex/deltaMaxPostings [number]",
   "/search/params/bm25Weight [number]",
   "/search/params/candidateLimit [number]",
   "/search/params/nearTopRankBonus [number]",
@@ -389,6 +399,8 @@ const EXPECTED_INVENTORY = [
   "/search/temporal/enabled [boolean]",
   "/search/temporal/weight [number]",
   "/search/vector/alwaysOverFetch [boolean]",
+  "/search/vector/filteredAnnMaxCandidates [number]",
+  "/search/vector/filteredMinSimilarity [number]",
   "/search/vector/hnswOverFetch [number]",
   "/self/emails [stringArray]",
   "/self/name [string]",
@@ -396,6 +408,7 @@ const EXPECTED_INVENTORY = [
   "/sources/*/attachmentMaxSizeBytes [number]",
   "/sources/*/attachmentMaxTextLength [number]",
   "/sources/*/attachmentTypes [stringArray]",
+  "/sources/*/documentPreviews [boolean]",
   "/sources/*/extractAttachments [boolean]",
   "/sources/*/maxAge [duration]",
   "/sources/*/params [object owned:Sources]",
@@ -446,6 +459,20 @@ describe("describeConfigSchema", () => {
         ),
       ).toBe(false);
     }
+  });
+
+  it("describes the firing approval default and the deprecated spelling's inheritance", () => {
+    const leaves = renderedLeaves(describeConfigSchema());
+    const canonicalPath = ["gateway", "watch", "maxAutoApprovedFiringsPerDay"];
+    const legacyPath = ["gateway", "watchV2", "maxAutoApprovedFiringsPerDay"];
+    const byPath = new Map(leaves.map((leaf) => [leaf.path.join("/"), leaf]));
+    expect(configDefaultAt(canonicalPath)).toBe(10);
+    expect(byPath.get(canonicalPath.join("/"))?.default).toBe(10);
+    expect(configDefaultAt(legacyPath)).toBeUndefined();
+    expect(byPath.get(legacyPath.join("/"))?.default).toBeUndefined();
+    expect(byPath.get(legacyPath.join("/"))?.unsetDescription).toBe(
+      "Uses the matching gateway.watch.maxAutoApprovedFiringsPerDay setting.",
+    );
   });
 
   it("matches the config knob inventory (update when you add/remove/relocate a knob)", () => {
@@ -587,7 +614,9 @@ describe("describeConfigSchema", () => {
     const sync = byPath.get("/sources/*/syncInterval")?.unsetDescription;
     const maxAge = byPath.get("/sources/*/maxAge")?.unsetDescription;
 
-    expect(sync).toContain("account setting, source-type setting, sources.default.syncInterval");
+    expect(sync).toContain(
+      "account setting, source-type setting, the source's own default interval, sources.default.syncInterval",
+    );
     expect(sync).toContain("OMNESIS_SYNC_INTERVAL");
     expect(sync).toContain("5 minutes");
     expect(sync).not.toMatch(/inherits sources\.default/i);

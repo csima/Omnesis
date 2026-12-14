@@ -33,6 +33,8 @@ import {
   normalizeEmail,
   normalizePhone,
   readPackageVersion,
+  readWindowsPrivateFileSync,
+  ownedProcessCleanupReceipt,
   writeSecretTextFileSync,
   type ClientVersionState,
   type DiscoveredGateway,
@@ -73,12 +75,11 @@ import {
   EXIT_USER_ERROR,
   expandHomePath,
   pickGatewayExitCode,
+  gatewayRefusalText,
   GATEWAY_REQUEST_URL,
 } from "../utils.js";
 import { forgetDeviceFromCli } from "./device-forget.js";
 import { showPhonePairing } from "./phone-pairing.js";
-
-export { expandHomePath };
 
 export interface DeviceCorpusCredential {
   credentialLabel?: string;
@@ -1015,11 +1016,22 @@ export async function redeemPairingCode(
 ): Promise<RedeemedPairing> {
   // A gateway behind Cloudflare Access is reached with this machine's service
   // token, the trust probe and the redeem alike.
+  let access: Awaited<ReturnType<typeof enableGatewayAccess>>;
   try {
-    await enableGatewayAccess([gatewayUrl], trustConfigDir);
+    access = await enableGatewayAccess([gatewayUrl], trustConfigDir);
   } catch (err) {
     throw new CliError(
       `${c.red}${err instanceof Error ? err.message : String(err)}${c.reset}`,
+      EXIT_USER_ERROR,
+    );
+  }
+  // A pinned redeem goes through its own TLS client, which carries no Access
+  // headers, and the edge serves Cloudflare's certificate rather than the
+  // gateway's, so the pin could never match.
+  if (expectedFingerprint && access && access.origins.length > 0) {
+    throw new CliError(
+      `${c.red}--trust-fingerprint cannot be used with the Cloudflare Access service token for ${gatewayUrl}: ` +
+        `Cloudflare's edge serves its own certificate, which is verified without a pin. Leave the flag out.${c.reset}`,
       EXIT_USER_ERROR,
     );
   }
@@ -1397,6 +1409,14 @@ export function readPairingCodeFile(source: string): string {
       EXIT_USER_ERROR,
     );
   };
+  if (process.platform === "win32") {
+    try {
+      return readWindowsPrivateFileSync(path).toString("utf8").trim();
+    } catch (err) {
+      if (ownedProcessCleanupReceipt(err) !== undefined) throw err;
+      return fail((err as NodeJS.ErrnoException).code ?? "unreadable");
+    }
+  }
   // Opened once and checked through the descriptor, so the file that is read
   // is the file that was checked, and a symlink is never followed.
   let fd: number;
@@ -1408,16 +1428,14 @@ export function readPairingCodeFile(source: string): string {
   try {
     const st = fstatSync(fd);
     if (!st.isFile()) fail("not a regular file");
-    if (process.platform !== "win32") {
-      if ((st.mode & 0o077) !== 0) {
-        throw new CliError(
-          `${c.red}${path} is open to other users; a pairing code file must be owner-only (chmod 600 ${path}).${c.reset}`,
-          EXIT_USER_ERROR,
-        );
-      }
-      if (typeof process.getuid === "function" && st.uid !== process.getuid()) {
-        fail("owned by another user");
-      }
+    if ((st.mode & 0o077) !== 0) {
+      throw new CliError(
+        `${c.red}${path} is open to other users; a pairing code file must be owner-only (chmod 600 ${path}).${c.reset}`,
+        EXIT_USER_ERROR,
+      );
+    }
+    if (typeof process.getuid === "function" && st.uid !== process.getuid()) {
+      fail("owned by another user");
     }
     return readFileSync(fd, "utf8").trim();
   } catch (err) {
@@ -1757,8 +1775,9 @@ const devicesRevokeCommand = defineCommand({
         ),
     );
     if (!res.ok) {
+      const body = await res.text();
       throw new CliError(
-        `${c.red}Failed: ${res.status} ${await res.text()}${c.reset}`,
+        `${c.red}${gatewayRefusalText(res.status, body, `Failed: ${res.status} ${body}`)}${c.reset}`,
         pickGatewayExitCode(res.status),
       );
     }
@@ -2331,11 +2350,9 @@ export function pairInstructionLines(
 }
 
 /**
- * The store listing of the browser extension. The portal's Sources card and
- * pairing dialog link the same address from
- * `packages/gateway/portal/js/lib/extension-links.js`; the two are asserted
- * equal by the CLI's tests, since the portal's copy is plain JS the CLI
- * cannot import.
+ * The store listing of the browser extension. The provider-owned source
+ * installation guide exposes the same address through the source registry;
+ * the CLI's tests keep the two entry points aligned.
  */
 export const CHROME_WEB_STORE_URL =
   "https://chromewebstore.google.com/detail/omnesis-browser-capture/akojepkcdbncipjdonhnnfmjacknplmn";

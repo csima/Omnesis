@@ -65,6 +65,27 @@ export async function isOmnesisAuthUnlinked(folder: string): Promise<boolean> {
   }
 }
 
+/**
+ * The close status code WhatsApp gave when it refused this link, recorded with
+ * the unlink marker, or null when the link is not refused or no code was kept.
+ * Read only behind the unlink marker, so a code left behind by a version that
+ * cleared the marker alone never counts.
+ */
+export async function readOmnesisAuthRefusal(folder: string): Promise<number | null> {
+  if (!(await isOmnesisAuthUnlinked(folder))) return null;
+  try {
+    const code = Number((await readFile(refusalPath(folder), "utf8")).trim());
+    return Number.isInteger(code) && code > 0 ? code : null;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+}
+
+function refusalPath(folder: string): string {
+  return `${folder}.refusal`;
+}
+
 function sealedPath(folder: string): string {
   return `${folder}.sealed`;
 }
@@ -334,8 +355,8 @@ function hasRehydratableKeyData(value: Record<string, unknown>): boolean {
  * Deliberately not a per-type shape check. Exactly two fragments have a shape
  * Omnesis itself depends on: credentials, checked separately above, and an
  * app-state sync key, which this module rehydrates through protobuf before
- * returning it. Everything else is libsignal's own state — written by its
- * `serialize()`, read by its `deserialize()`, never inspected in between.
+ * returning it. Everything else is libsignal's own state — written and read
+ * by libsignal, never inspected in between.
  *
  * A table describing those shapes is a second copy of a third-party format that
  * moves between releases, and it was wrong in both directions at once: it
@@ -347,8 +368,8 @@ function hasRehydratableKeyData(value: Record<string, unknown>): boolean {
  * to understand it.
  *
  * Note that Baileys' own `SignalDataTypeMap` types a session as `Uint8Array`,
- * which is where the mistaken table came from. The runtime stores what
- * `SessionRecord.serialize()` returns, so the declaration cannot be trusted as
+ * which is where the mistaken table came from. The runtime stores libsignal's
+ * `{_sessions, version}` JSON record, so the declaration cannot be trusted as
  * a description of what reaches disk.
  */
 function isValidSignalFragment(filename: string, value: unknown): boolean {
@@ -496,6 +517,7 @@ export async function promoteOmnesisMultiFileAuthState(
         throw new Error("Promoted WhatsApp auth state failed verification");
       }
       await rm(`${destinationFolder}.unlinked`, { force: true });
+      await rm(refusalPath(destinationFolder), { force: true });
     } catch (err) {
       await unlink(destinationCredentials).catch(() => undefined);
       throw err;
@@ -514,7 +536,7 @@ export async function useOmnesisMultiFileAuthState(
 ): Promise<{
   state: AuthenticationState;
   saveCreds: () => Promise<void>;
-  setLinkedState: (linked: boolean) => Promise<void>;
+  setLinkedState: (linked: boolean, refusalStatusCode?: number) => Promise<void>;
 }> {
   const folderInfo = await stat(folder).catch(() => undefined);
   if (folderInfo) {
@@ -578,13 +600,25 @@ export async function useOmnesisMultiFileAuthState(
       readData<AuthenticationState["creds"]>("creds.json"),
     )) || initAuthCreds();
   return {
-    setLinkedState: (linked) =>
+    setLinkedState: (linked, refusalStatusCode) =>
       trackFolderWrite(folder, () =>
         withAuthDirectoryLock(folder, async () => {
           if (!(await isCurrent())) return;
           const path = `${folder}.unlinked`;
-          if (linked) await rm(path, { force: true });
-          else await atomicWriteFile(path, "unlinked", { mode: 0o600, ensureDir: true });
+          if (linked) {
+            await rm(path, { force: true });
+            await rm(refusalPath(folder), { force: true });
+            return;
+          }
+          // The code first, so the marker never stands with a stale one.
+          if (refusalStatusCode === undefined) await rm(refusalPath(folder), { force: true });
+          else {
+            await atomicWriteFile(refusalPath(folder), String(refusalStatusCode), {
+              mode: 0o600,
+              ensureDir: true,
+            });
+          }
+          await atomicWriteFile(path, "unlinked", { mode: 0o600, ensureDir: true });
         }),
       ),
     state: {

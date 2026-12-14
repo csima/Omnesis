@@ -2,10 +2,22 @@
 // Copyright (c) 2026 Adrien Conrath
 
 import { google, type gmail_v1 } from "googleapis";
+import {
+  appendGmailMembership,
+  GmailDraftAdmissionIncomplete,
+  type GmailMembershipApi,
+} from "./gmail-membership-inventory.js";
+
+import {
+  googleMembershipBudget,
+  googleMembershipRequestOptions,
+  type GoogleMembershipBudget,
+} from "./google-membership-budget.js";
 
 type OAuth2Client = InstanceType<typeof google.auth.OAuth2>;
 import {
   createLogger,
+  parseDuration,
   computeContentHash,
   extractSchemaOrgDatesFromHtml,
   isAutomatedSenderAddress,
@@ -23,8 +35,9 @@ import {
   formatAttachmentMarkers,
   deriveAttachmentStableId,
   isInlineDecorationImage,
+  DEFAULT_MAX_SIZE_BYTES,
 } from "@omnesis/core";
-import { makeCursorValidator, applyDataCutoff } from "@omnesis/source-sdk";
+import { makeCursorValidator, applyDataCutoff, decodeBoundedBase64 } from "@omnesis/source-sdk";
 import {
   SourceId,
   ProviderId,
@@ -47,9 +60,11 @@ import {
   GMAIL_QUOTA_INCREASE_UNITS_PER_MINUTE,
   GMAIL_QUOTA_QUIET_PERIOD_MS,
   GMAIL_QUOTA_HOLD_MS,
+  GMAIL_SYNC_BUDGET_MS,
   type GmailRequest,
 } from "./constants.js";
 import { googleApiStatus, mapGoogleApiError } from "./api-error.js";
+import { readGoogleDownload } from "./download-response.js";
 import { QuotaPacer } from "./quota-pacer.js";
 import {
   addsToMessage,
@@ -60,6 +75,12 @@ import {
   partHeader,
   selfAuthoredMailText,
 } from "./gmail-message.js";
+import { syncGmailBootstrap } from "./gmail-bootstrap-live.js";
+import {
+  gmailCoverageDetail,
+  type GmailPageCursor,
+  type GmailSyncCursor,
+} from "./gmail-sync-state.js";
 import {
   gmailDirection,
   gmailHeaderFields,
@@ -68,93 +89,26 @@ import {
   gmailTriageHeaderFields,
 } from "./gmail-reply.js";
 import { gmailDraftExternalId } from "./gmail-draft.js";
+import { GmailDraftIdentities } from "./gmail-draft-identities.js";
+import { gmailLabelItems, gmailListedLabelIds, gmailRecordLabelIds } from "./gmail-labels.js";
 import type {
   AttachmentInfo,
   AttachmentExtractionConfig,
   AttachmentExtractFn,
 } from "@omnesis/core";
 import type {
+  SourceHost,
   SyncCursor,
   SyncOptions,
   SyncResult,
   HistoryCoverage,
   SyncRun,
 } from "@omnesis/source-sdk";
-import type { DocumentInput } from "@omnesis/types";
+import type { DocumentInput, FilterListItem } from "@omnesis/types";
+
+export type { GmailSyncCursor } from "./gmail-sync-state.js";
 
 const log = createLogger("source:gmail");
-
-export interface GmailSyncCursor extends SyncCursor {
-  historyId?: string;
-  pageToken?: string;
-  totalMessages?: number;
-  phase: "bootstrap" | "incremental";
-  /** historyId captured when the bootstrap walk starts, and the incremental
-   *  starting point however the walk ends. The walk lists mail older than its
-   *  start, so the history from here is what fetches the mail that arrives,
-   *  and the changes made, while it runs. */
-  bootstrapHistoryId?: string;
-  /** When the bootstrap walk started (ISO), taken with `bootstrapHistoryId`.
-   *  Becomes `lastSyncAt` when the walk ends, because the walk vouches for the
-   *  mailbox up to its start and no later. Absent on a walk that started
-   *  before this field existed. */
-  bootstrapStartedAt?: string;
-  /** Cumulative docs ingested across bootstrap pages. Compared with totalMessages
-   *  to detect "we have enough, transition to incremental even if pagination keeps
-   *  serving more". Reset to undefined post-transition. */
-  processedDocs?: number;
-  /** nextPageToken from a multi-page history.list response. Persists between
-   *  syncs so we can resume pagination without losing pages 2+. Cleared once
-   *  the final page lands and historyId advances. */
-  historyPageToken?: string;
-  /** Set only on a *recovery* bootstrap — the one we fall back to when an
-   *  incremental historyId 404s. Narrows `messages.list` to `after:<date>` so
-   *  we backfill just the missed window instead of re-walking the whole
-   *  mailbox. Carried across bootstrap pages, cleared on the transition to
-   *  incremental. */
-  recoverAfter?: string;
-  /** The instant up to which the corpus is known to hold the mailbox (ISO):
-   *  the start of the walk that ended the bootstrap, then the time of each
-   *  incremental sync that drained the history. The watermark a 404 recovery
-   *  backfills from (minus a safety overlap). Absent when nothing has
-   *  established one → recovery uses a bounded fallback look-back instead. */
-  lastSyncAt?: string;
-  /**
-   * What the completed walk reached, settled when bootstrap ends.
-   *
-   * Coverage describes the corpus, and only the walk that built it knows how
-   * far back it got. Incremental pages have no way to re-derive that — they
-   * see one history delta — so the answer is carried here and restated rather
-   * than recomputed. Absent on cursors written before this field existed,
-   * which reads as a source that has not said.
-   */
-  coverage?: HistoryCoverage;
-  /**
-   * Set on a recovery bootstrap whose floor was anchored on a watermark, so
-   * the walk it starts knows the gap it is backfilling was already covered
-   * below that point and the result keeps the coverage it had.
-   */
-  recoveryVouched?: boolean;
-  /**
-   * When the oldest message this bootstrap walk has listed reached the
-   * mailbox (its `internalDate`, ISO). Where a walk resumes when Gmail
-   * refuses the saved `pageToken`. Cleared when the walk ends.
-   */
-  oldestListedAt?: string;
-  /**
-   * The `before:` bound of the listing the current `pageToken` belongs to,
-   * set once a walk has resumed after Gmail refused a saved `pageToken`.
-   * Cleared when the walk ends.
-   */
-  listBefore?: string;
-  /**
-   * The drafts the corpus holds, as `draftId → id of the message the draft
-   * held when it was read`. Editing a draft gives it a new message, so a
-   * changed message id is what marks a draft to read again, and an id missing
-   * from the next listing is a draft sent or discarded. Carried on every page.
-   */
-  drafts?: Record<string, string>;
-}
 
 /**
  * How far back a walk bounded by `afterFloor` can claim to reach.
@@ -176,17 +130,6 @@ function reachOf(
   if (recoverAfter) return recoveryVouched ? (prior ?? "unknown") : "unknown";
   if (dataCutoff) return "partial";
   return "complete";
-}
-
-/** The wording for a claim, phrased about the corpus rather than the moment. */
-function reachDetail(coverage: HistoryCoverage): string | undefined {
-  if (coverage === "unknown") {
-    return "Gmail's change history expired before this account could be resynced, so mail from the gap that has since been deleted cannot be re-listed.";
-  }
-  if (coverage === "partial") {
-    return "Only mail after the configured cutoff was fetched.";
-  }
-  return undefined;
 }
 
 /** A checkpoint must describe a real mailbox instant within this listing's floor. */
@@ -274,7 +217,30 @@ function isInvalidPageTokenError(err: unknown): boolean {
 export function isGmailSyncCursor(v: unknown): v is GmailSyncCursor {
   if (!v || typeof v !== "object") return false;
   const c = v as Record<string, unknown>;
-  return c.phase === "bootstrap" || c.phase === "incremental";
+  if (c.phase !== "bootstrap" && c.phase !== "incremental") return false;
+  if (c.bootstrapLive === undefined) return true;
+  const live = c.bootstrapLive;
+  if (!live || typeof live !== "object") return false;
+  const l = live as Record<string, unknown>;
+  const page = (value: unknown): boolean =>
+    !!value &&
+    typeof value === "object" &&
+    ((value as Record<string, unknown>).phase === "bootstrap" ||
+      (value as Record<string, unknown>).phase === "incremental") &&
+    (value as Record<string, unknown>).bootstrapLive === undefined;
+  const history = l.history as Record<string, unknown> | undefined;
+  return (
+    page(history) &&
+    history?.phase === "incremental" &&
+    typeof history.historyId === "string" &&
+    history.historyId.length > 0 &&
+    (l.recovery === undefined ||
+      (page(l.recovery) && (l.recovery as Record<string, unknown>).phase === "bootstrap")) &&
+    (l.next !== "recovery" || l.recovery !== undefined) &&
+    !(l.backfillComplete === true && l.next === "backfill") &&
+    (l.next === "history" || l.next === "recovery" || l.next === "backfill") &&
+    (l.backfillComplete === undefined || typeof l.backfillComplete === "boolean")
+  );
 }
 
 const validateGmailSyncCursor = makeCursorValidator(isGmailSyncCursor);
@@ -295,12 +261,39 @@ interface AttachmentPartInfo {
   charset?: string;
 }
 
+/** Admission evidence must come from real metadata, never the display date fallback. */
+function draftAdmissionDate(message: gmail_v1.Schema$Message): string | undefined {
+  const header = Date.parse(
+    (message.payload ? partHeader(message.payload, "date") : undefined) ?? "",
+  );
+  const internal =
+    message.internalDate && /^\d+$/.test(message.internalDate) ? Number(message.internalDate) : NaN;
+  const valid = (value: number) => Number.isFinite(value) && value >= 0 && value <= Date.now();
+  const value = valid(header) ? header : valid(internal) ? internal : NaN;
+  return Number.isFinite(value) ? new Date(value).toISOString() : undefined;
+}
+
 export interface GmailSourceOptions {
+  importPolicy?: SourceHost["importPolicy"];
+  checkExistingDocumentVersions?: SourceHost["checkExistingDocumentVersions"];
+  /** Presence of caller-supplied IDs, scoped to this source by its host. */
+  checkExistingExternalIds?: (externalIds: readonly string[]) => Promise<readonly string[]>;
+  /** Clock for periodic membership re-enumeration. */
+  now?: () => number;
   isTranscriptionVocabularyEnabled?: () => boolean;
   attachmentConfig?: AttachmentExtractionConfig;
   extractAttachment?: AttachmentExtractFn;
   /** Paces this account's Gmail requests. Defaults to the per-user budget. */
   quota?: QuotaPacer;
+  /**
+   * Whether the owner's unsent drafts are indexed. Defaults to true. When
+   * false, no drafts request is made and the drafts already indexed are
+   * deleted on the next sync.
+   */
+  indexDrafts?: boolean;
+  /** Source-owned identity mirror, retained when an in-place resync clears its cursor. */
+  draftIdentityPath?: string;
+  configDir?: string;
 }
 
 /**
@@ -374,15 +367,6 @@ function isDraftAccessDenied(err: unknown): boolean {
 // actually opens the specific message rather than the inbox or composer.
 
 /**
- * How long one sync may run before it ends and leaves the rest to the next.
- * A first sync of a large mailbox pages through every message for hours; the
- * host stops a sync that runs too long and reports it as an error, while a
- * sync that ends on its own keeps its pages and reports none. The cursor
- * already records where the walk stands, so the next sync continues it.
- */
-const GMAIL_SYNC_BUDGET_MS = 20 * 60 * 1000;
-
-/**
  * What fetching one message came to: its documents and when it reached the
  * mailbox, or that Gmail no longer has it.
  */
@@ -397,11 +381,21 @@ export class GmailSource {
   readonly providerId: ProviderId;
 
   private gmail: gmail_v1.Gmail;
+  private readonly membershipNow: () => number;
+  private readonly importPolicy?: SourceHost["importPolicy"];
+  private readonly checkExistingDocumentVersions?: SourceHost["checkExistingDocumentVersions"];
+  private readonly checkExistingExternalIds?: GmailSourceOptions["checkExistingExternalIds"];
+  private membershipDraftsRun?: string;
+  private membershipRun?: { id: string; budget: GoogleMembershipBudget };
   private dataCutoff?: Date;
   private attachmentConfig: AttachmentExtractionConfig;
   private extractAttachment?: AttachmentExtractFn;
   private labelMap: Map<string, string> | null = null;
   private labelMapFetchedAt = 0;
+  /** The ids of the account's labels a filter can name, as of the last listing. */
+  private listedLabelIds: ReadonlySet<string> = new Set();
+  /** Ids seen on a message that the last listing, made for them, did not contain. */
+  private readonly absentLabelIds = new Set<string>();
   /**
    * When the current sync began, and the host run it belongs to. A page from
    * a different run starts a fresh budget, so a sync the host abandoned
@@ -442,6 +436,9 @@ export class GmailSource {
    * retry of it can name a change the carried copy predates.
    */
   private readonly carried = new Map<string, Fetched>();
+  /** See {@link GmailSourceOptions.indexDrafts}. */
+  private readonly indexDrafts: boolean;
+  private readonly draftIdentities: GmailDraftIdentities;
   constructor(
     auth: OAuth2Client,
     accountId?: string,
@@ -450,12 +447,24 @@ export class GmailSource {
   ) {
     this.gmail = google.gmail({ version: "v1", auth, retryConfig: GMAIL_RETRY_CONFIG });
     this.quota = opts?.quota ?? gmailQuotaPacer();
+    this.membershipNow = opts?.now ?? Date.now;
+    this.checkExistingExternalIds = opts?.checkExistingExternalIds;
+    this.importPolicy =
+      opts?.importPolicy === undefined ? undefined : Object.freeze({ ...opts.importPolicy });
+    this.checkExistingDocumentVersions = opts?.checkExistingDocumentVersions;
     this.id = SourceId(accountId ? `gmail:${accountId}` : "gmail");
     this.providerId = ProviderId(accountId ? `google:${accountId}` : "google");
     this.accountEmail = accountId;
     this.isTranscriptionVocabularyEnabled = opts?.isTranscriptionVocabularyEnabled ?? (() => false);
     this.attachmentConfig = opts?.attachmentConfig ?? resolveAttachmentConfig();
     this.extractAttachment = opts?.extractAttachment;
+    this.indexDrafts = opts?.indexDrafts ?? true;
+    this.draftIdentities = new GmailDraftIdentities(
+      this.providerId,
+      this.id,
+      opts?.draftIdentityPath,
+      opts?.configDir,
+    );
     if (dataCutoff) {
       this.dataCutoff = new Date(dataCutoff);
       log.info(`Data cutoff: ${dataCutoff}`);
@@ -477,37 +486,66 @@ export class GmailSource {
       return this.labelMap;
     }
     try {
-      const res = await this.request("labelsList", () =>
-        this.gmail.users.labels.list({ userId: "me" }),
-      );
-      const map = new Map<string, string>();
-      for (const label of res.data.labels ?? []) {
-        if (label.id && label.name) map.set(label.id, label.name);
-      }
-      this.labelMap = map;
-      this.labelMapFetchedAt = Date.now();
-      return map;
+      await this.fetchLabels();
+      return this.labelMap!;
     } catch (err) {
       // A rate limit fails the page: the fallback below would tag messages
       // with raw label ids, and the page would land with them.
       if (isRateLimit(err)) throw err;
+      // With no listing at all, a message's label ids could not be told from
+      // "none", so the page fails and is read again.
+      // The same goes for a listing asked for because a message names a
+      // label the last one lacks: its id would be left off the record.
+      if (!this.labelMap || forceRefresh) throw err;
       log.warn(`Failed to fetch Gmail labels: ${err instanceof Error ? err.message : String(err)}`);
-      return this.labelMap ?? new Map();
+      return this.labelMap;
+    }
+  }
+
+  /**
+   * The account's labels, from one `labels.list` request, which Gmail does
+   * not page. Every read also renews the id-to-name map messages are tagged
+   * from, so a renamed label is known by its new name from then on.
+   */
+  private async fetchLabels(): Promise<gmail_v1.Schema$Label[]> {
+    const res = await this.request("labelsList", () =>
+      this.gmail.users.labels.list({ userId: "me" }),
+    );
+    const labels = res.data.labels ?? [];
+    const map = new Map<string, string>();
+    for (const label of labels) {
+      if (label.id && label.name) map.set(label.id, label.name);
+    }
+    this.labelMap = map;
+    this.listedLabelIds = gmailListedLabelIds(labels);
+    this.absentLabelIds.clear();
+    this.labelMapFetchedAt = Date.now();
+    return labels;
+  }
+
+  /**
+   * The labels that exist in the account, for the list a filter picks from.
+   * One paced `labels.list` request however many messages the mailbox holds;
+   * a failure throws, so a list is never published in part.
+   */
+  async listLabels(): Promise<FilterListItem[]> {
+    try {
+      return gmailLabelItems(await this.fetchLabels());
+    } catch (error: unknown) {
+      throw mapGoogleApiError(error);
     }
   }
 
   private async resolveLabels(labelIds: string[]): Promise<string[]> {
     if (labelIds.length === 0) return [];
     let map = await this.getLabelMap();
-    let needsRefresh = false;
-    for (const id of labelIds) {
-      if (id.startsWith("Label_") && !map.has(id)) {
-        needsRefresh = true;
-        break;
-      }
-    }
-    if (needsRefresh) {
+    // A label made since the last listing: list again, once. An id the fresh
+    // listing still lacks belongs to a label deleted meanwhile, and is not
+    // asked about again until the next listing.
+    const unlisted = (id: string) => !map.has(id) && !this.absentLabelIds.has(id);
+    if (labelIds.some(unlisted)) {
       map = await this.getLabelMap(true);
+      for (const id of labelIds) if (!map.has(id)) this.absentLabelIds.add(id);
     }
     return labelIds.map((id) => map.get(id) ?? id);
   }
@@ -523,13 +561,50 @@ export class GmailSource {
     // request died. It is also where a rate limit learns how many syncs in a
     // row have ended on one, which sets how long the host waits.
     const startedAt = this.budgetStart(opts?.run);
+    const inventoryBudget = this.inventoryBudget(opts);
     this.attempt = {};
     try {
       const bootstrapping = state.phase === "bootstrap" || !state.historyId;
-      const result = bootstrapping
-        ? await this.bootstrapSync(state)
+      let result: SyncResult = bootstrapping
+        ? await syncGmailBootstrap(state, {
+            bootstrap: (page) => this.bootstrapSync(page),
+            incremental: (page) => this.incrementalSync(page),
+            recoverHistory: (page) => this.recoverFromExpiredHistory(page, "unanchored"),
+            historicalCoverage: (page) =>
+              reachOf(
+                this.dataCutoff,
+                page.recoverAfter ? new Date(page.recoverAfter) : undefined,
+                page.recoveryVouched === true,
+                page.coverage,
+              ),
+            pinHistory: async () => {
+              const startedAt = new Date().toISOString();
+              const profile = await this.request("getProfile", () =>
+                this.gmail.users.getProfile({ userId: "me" }),
+              );
+              if (!profile.data.historyId) throw new Error("Gmail profile returned no history ID");
+              return { historyId: profile.data.historyId, startedAt };
+            },
+          })
         : await this.incrementalSync(state);
-      await this.attachDrafts(state, result, bootstrapping);
+      const draftRun = opts?.membershipInventory ? opts.run?.id : undefined;
+      const draftsRead = await this.attachDrafts(
+        state,
+        result,
+        bootstrapping,
+        draftRun !== undefined && this.membershipDraftsRun === draftRun,
+        opts?.signal,
+        inventoryBudget,
+      );
+      if (draftsRead && draftRun !== undefined) this.membershipDraftsRun = draftRun;
+      result = await appendGmailMembership(
+        state,
+        result,
+        opts,
+        this.membershipApi(opts?.signal, result.cursor as GmailSyncCursor, inventoryBudget),
+        this.membershipNow(),
+        inventoryBudget,
+      );
       if (result.hasMore && Date.now() - startedAt >= GMAIL_SYNC_BUDGET_MS) {
         log.info(
           `Sync of ${this.id} paused after ${Math.round(GMAIL_SYNC_BUDGET_MS / 60_000)} minutes; the next sync continues it`,
@@ -562,40 +637,153 @@ export class GmailSource {
    * Bring the drafts up to date on the sync's result. Drafts are read on the
    * first page of a bootstrap, so they show before a long walk ends, and on
    * the last page of every incremental sync; other pages carry the map along.
+   *
+   * Draft API failures never cost the mail page they ride on: when reading them fails,
+   * rate limit included, the page lands with the drafts as they were known,
+   * and the next page that reads drafts tries again. Identity-state conflicts
+   * or failed durable writes reject the page so it cannot commit a new identity.
+   *
+   * With drafts switched off, no drafts request is made: the page deletes the
+   * documents of every draft the map holds and carries an empty map, so
+   * switching them back on starts from a fresh listing. Only the draft map is
+   * touched either way; the mail cursor is the page's own.
    */
   private async attachDrafts(
     state: GmailSyncCursor,
     result: SyncResult,
     bootstrapping: boolean,
-  ): Promise<void> {
+    draftsAlreadyRead = false,
+    signal?: AbortSignal,
+    inventoryBudget?: GoogleMembershipBudget,
+  ): Promise<boolean> {
     const cursor = result.cursor as GmailSyncCursor;
-    const due = bootstrapping
-      ? !state.pageToken
-      : cursor.phase === "incremental" && !result.hasMore;
-    let drafts = state.drafts;
-    if (due) {
-      const synced = await this.syncDrafts(state.drafts ?? {});
-      result.documents.push(...synced.documents);
-      result.deletedExternalIds.push(...synced.deletedExternalIds);
-      drafts = synced.drafts;
+    const identities = await this.draftIdentities.load(state.draftExternalIds);
+    // Cursors from the draft-namespace implementation already prove their identity.
+    for (const id of Object.keys(state.drafts ?? {})) {
+      const canonical = gmailDraftExternalId(id);
+      if (
+        state.draftExternalIds === undefined &&
+        identities[id] !== undefined &&
+        identities[id] !== canonical
+      ) {
+        throw new Error("Gmail draft cursor identity conflicts with retained source state");
+      }
+      identities[id] ??= canonical;
     }
+    if (!this.indexDrafts) {
+      for (const id of Object.keys(state.drafts ?? {})) {
+        const externalId = identities[id]!;
+        if (
+          externalId === gmailDraftExternalId(id) ||
+          (await this.canRetireDraftAnchor(externalId, signal, inventoryBudget))
+        ) {
+          result.deletedExternalIds.push(externalId);
+        }
+      }
+      await this.draftIdentities.commit(identities, signal);
+      result.cursor = {
+        ...cursor,
+        drafts: undefined,
+        draftExternalIds: identities,
+        draftDates: undefined,
+        draftsRetired: undefined,
+      } satisfies GmailSyncCursor;
+      return false;
+    }
+    const due =
+      !draftsAlreadyRead &&
+      (bootstrapping
+        ? !state.pageToken && !state.bootstrapLive
+        : cursor.phase === "incremental" && !result.hasMore);
+    let drafts = state.drafts;
+    let draftDates = state.draftDates;
+    let draftsRetired = state.draftsRetired;
+    if (due) {
+      try {
+        const synced = await this.syncDrafts(
+          state.drafts ?? {},
+          identities,
+          state.draftDates ?? {},
+          state.draftsRetired ?? {},
+          signal,
+          inventoryBudget,
+        );
+        // History may already see a sent message while the draft read still
+        // reports its preceding state. Never retire mail this page just read.
+        const currentMail = new Set(result.documents.map((document) => document.externalId));
+        result.documents.push(
+          ...synced.documents.filter((document) => !currentMail.has(document.externalId)),
+        );
+        result.deletedExternalIds = [
+          ...new Set([
+            ...result.deletedExternalIds,
+            ...synced.deletedExternalIds.filter((id) => !currentMail.has(id)),
+          ]),
+        ];
+        drafts = synced.drafts;
+        draftDates = synced.draftDates;
+        draftsRetired = synced.draftsRetired;
+      } catch (error: unknown) {
+        const reason = mapGoogleApiError(error).message;
+        log.warn(
+          `Gmail drafts not synced for ${this.accountLabel}, keeping known drafts: ${reason}`,
+        );
+      }
+    }
+    // Do not let history retire an older message id still anchoring an active draft.
+    const activeAnchors = new Set(Object.keys(drafts ?? {}).map((id) => identities[id]));
+    result.deletedExternalIds = result.deletedExternalIds.filter((id) => !activeAnchors.has(id));
+    await this.draftIdentities.commit(identities, signal);
     result.cursor = {
       ...cursor,
+      draftExternalIds: identities,
       drafts: drafts && Object.keys(drafts).length > 0 ? drafts : undefined,
+      draftDates: draftDates && Object.keys(draftDates).length > 0 ? draftDates : undefined,
+      draftsRetired:
+        draftsRetired && Object.keys(draftsRetired).length > 0 ? draftsRetired : undefined,
     } satisfies GmailSyncCursor;
+    return due;
+  }
+
+  /** Negative admission uses the current clock and the immutable semantic policy. */
+  private draftVersionAdmissible(sourceCreatedAt?: string): boolean {
+    if (this.importPolicy === undefined) return this.dataCutoff === undefined;
+    if (this.importPolicy.maxAge === null) return true;
+    const date = sourceCreatedAt ? Date.parse(sourceCreatedAt) : NaN;
+    return (
+      Number.isFinite(date) &&
+      date >= this.membershipNow() - parseDuration(this.importPolicy.maxAge)
+    );
   }
 
   /**
    * List the active drafts (up to {@link GMAIL_MAX_DRAFTS}), read the new and
    * edited ones, and delete the documents of those no longer listed. A mailbox
-   * that refuses drafts (403/404) keeps what it had and loses nothing else.
+   * that refuses drafts (403/404) keeps what it had and loses nothing else, and
+   * a draft that cannot be read keeps what was indexed of it. Any other failure
+   * to list, and a rate limit anywhere, throws.
    */
-  private async syncDrafts(known: Record<string, string>): Promise<{
+  private async syncDrafts(
+    known: Record<string, string>,
+    identities: Record<string, string>,
+    priorDates: NonNullable<GmailSyncCursor["draftDates"]>,
+    priorRetired: Record<string, string>,
+    signal?: AbortSignal,
+    inventoryBudget?: GoogleMembershipBudget,
+  ): Promise<{
     documents: DocumentInput[];
     deletedExternalIds: string[];
     drafts: Record<string, string>;
+    draftDates: NonNullable<GmailSyncCursor["draftDates"]>;
+    draftsRetired: Record<string, string>;
   }> {
-    const unchanged = { documents: [], deletedExternalIds: [], drafts: known };
+    const unchanged = {
+      documents: [],
+      deletedExternalIds: [],
+      drafts: known,
+      draftDates: priorDates,
+      draftsRetired: priorRetired,
+    };
     const listed = new Map<string, string>();
     let complete = true;
     try {
@@ -626,15 +814,147 @@ export class GmailSource {
       return unchanged;
     }
 
-    const toFetch = [...listed].filter(([id, messageId]) => !messageId || known[id] !== messageId);
+    let admitted: Set<string> | undefined;
+    if (this.checkExistingExternalIds && listed.size) {
+      try {
+        const ids = [
+          ...new Set(
+            [...listed.keys()]
+              .flatMap((id) => (identities[id] === undefined ? [] : [identities[id]!]))
+              .concat([...listed.values()].filter(Boolean)),
+          ),
+        ];
+        const existing: string[] = [];
+        for (let offset = 0; offset < ids.length; offset += 500)
+          existing.push(...(await this.checkExistingExternalIds(ids.slice(offset, offset + 500))));
+        admitted = new Set(existing);
+      } catch {
+        log.warn(
+          `Gmail draft identity presence unavailable for ${this.accountLabel}; preserving legacy identities`,
+        );
+      }
+    }
+    const draftDates: NonNullable<GmailSyncCursor["draftDates"]> = {};
+    for (const [id, messageId] of listed) {
+      const cached = priorDates[id];
+      if (!cached || cached.messageId !== messageId) continue;
+      const date = cached.sourceCreatedAt ? Date.parse(cached.sourceCreatedAt) : NaN;
+      const contentHash =
+        typeof cached.contentHash === "string" &&
+        cached.contentHash.length > 0 &&
+        cached.contentHash.length <= 256
+          ? cached.contentHash
+          : undefined;
+      if (Number.isFinite(date) || contentHash)
+        draftDates[id] = {
+          messageId,
+          ...(Number.isFinite(date) ? { sourceCreatedAt: new Date(date).toISOString() } : {}),
+          ...(contentHash ? { contentHash } : {}),
+        };
+    }
+    let matchingVersions: Set<string> | undefined;
+    if (this.checkExistingDocumentVersions) {
+      const expected = [...listed].flatMap(([id, messageId]) =>
+        identities[id] !== undefined &&
+        draftDates[id]?.messageId === messageId &&
+        draftDates[id]?.contentHash
+          ? [{ externalId: identities[id]!, contentHash: draftDates[id]!.contentHash! }]
+          : [],
+      );
+      if (expected.length)
+        try {
+          const matching = await this.checkExistingDocumentVersions(expected);
+          if (matching !== undefined) matchingVersions = new Set(matching);
+        } catch {
+          log.warn(
+            `Gmail draft anchor versions unavailable for ${this.accountLabel}; preserving legacy identities`,
+          );
+        }
+    }
+    // A legacy bookmark is not proof that its body was admitted. Metadata can
+    // rule out an aged replacement without downloading that body again.
+    const confirmedDrafts = new Set<string>();
+    const needsDate =
+      this.importPolicy === undefined
+        ? this.dataCutoff !== undefined
+        : this.importPolicy.maxAge !== null;
+    const dateChecks = [...listed]
+      .filter(
+        ([id, messageId]) =>
+          known[id] === messageId &&
+          ((needsDate && !draftDates[id]?.sourceCreatedAt) ||
+            (admitted?.has(messageId) &&
+              matchingVersions?.has(identities[id]!) &&
+              priorRetired[id] !== messageId &&
+              this.draftVersionAdmissible(draftDates[id]?.sourceCreatedAt))),
+      )
+      .slice(0, GMAIL_PAGE_SIZE);
+    await pMap(
+      dateChecks,
+      async ([id, messageId]) => {
+        if (
+          inventoryBudget &&
+          inventoryBudget.deadline - inventoryBudget.now() <= inventoryBudget.commitReserveMs
+        )
+          return;
+        try {
+          const res = await this.request("draftsGetMetadata", () =>
+            this.gmail.users.drafts.get(
+              {
+                userId: "me",
+                id,
+                format: "metadata",
+                fields: "message(id,labelIds,internalDate,payload(headers))",
+              },
+              googleMembershipRequestOptions(signal, inventoryBudget),
+            ),
+          );
+          const message = res.data.message;
+          if (message?.id !== messageId || !message.labelIds?.includes("DRAFT")) return;
+          confirmedDrafts.add(id);
+          const sourceCreatedAt = draftAdmissionDate(message);
+          if (sourceCreatedAt) draftDates[id] = { ...draftDates[id], messageId, sourceCreatedAt };
+        } catch (error: unknown) {
+          if (isRateLimit(error)) throw error;
+        }
+      },
+      { concurrency: GOOGLE_FETCH_CONCURRENCY },
+    );
+    const contentAdmissible = (id: string, messageId: string) =>
+      !this.dataCutoff ||
+      (draftDates[id]?.messageId === messageId &&
+        !!draftDates[id]?.sourceCreatedAt &&
+        draftDates[id]!.sourceCreatedAt! >= this.dataCutoff.toISOString());
+    const toFetch = [...listed].filter(([id, messageId]) => {
+      if (draftDates[id]?.messageId === messageId && !contentAdmissible(id, messageId))
+        return false;
+      if (known[id] === messageId && this.dataCutoff && !draftDates[id]?.sourceCreatedAt)
+        return false;
+      if (
+        draftDates[id]?.sourceCreatedAt &&
+        this.importPolicy?.maxAge !== null &&
+        this.importPolicy !== undefined &&
+        !this.draftVersionAdmissible(draftDates[id]?.sourceCreatedAt)
+      )
+        return false;
+      return (
+        !messageId ||
+        known[id] !== messageId ||
+        !draftDates[id]?.contentHash ||
+        (identities[id] === gmailDraftExternalId(id) &&
+          ((admitted !== undefined && !admitted.has(identities[id]!)) ||
+            (matchingVersions !== undefined && !matchingVersions.has(identities[id]!))))
+      );
+    });
     const fetched = await pMap(
       toFetch,
       async ([id]) => {
         try {
           return await this.fetchDraft(id);
         } catch (error: unknown) {
-          if (isRateLimit(error) || !isDraftAccessDenied(error)) throw error;
-          log.warn(`Gmail draft ${id} unavailable for ${this.accountLabel}: skipping it`);
+          if (isRateLimit(error)) throw error;
+          const reason = isDraftAccessDenied(error) ? "unavailable" : "unreadable";
+          log.warn(`Gmail draft ${id} ${reason} for ${this.accountLabel}: skipping it`);
           return "denied" as const;
         }
       },
@@ -642,42 +962,143 @@ export class GmailSource {
     );
 
     const drafts: Record<string, string> = {};
+    const draftsRetired: Record<string, string> = {};
     const documents: DocumentInput[] = [];
+    const deletedExternalIds: string[] = [];
     for (const [id, messageId] of listed) {
-      if (known[id] === messageId && messageId) drafts[id] = messageId;
+      if (known[id] !== undefined) drafts[id] = known[id];
+      if (priorRetired[id] !== undefined) draftsRetired[id] = priorRetired[id];
+      if (
+        known[id] === messageId &&
+        messageId &&
+        identities[id] !== messageId &&
+        matchingVersions?.has(identities[id]!) &&
+        this.draftVersionAdmissible(draftDates[id]?.sourceCreatedAt) &&
+        priorRetired[id] !== messageId
+      ) {
+        const anchor = identities[id]!;
+        if (
+          anchor === gmailDraftExternalId(id) ||
+          (await this.canRetireDraftAnchor(anchor, signal, inventoryBudget))
+        ) {
+          if (admitted?.has(messageId) && confirmedDrafts.has(id))
+            deletedExternalIds.push(messageId);
+          if (admitted !== undefined && (!admitted.has(messageId) || confirmedDrafts.has(id)))
+            draftsRetired[id] = messageId;
+        }
+      }
     }
-    fetched.forEach((result, i) => {
+    let identityCount = Object.keys(identities).length;
+    for (const [i, result] of fetched.entries()) {
       const [id] = toFetch[i]!;
       if (result === "denied") {
         // Keep what was indexed of it until it can be read again.
         if (known[id] !== undefined) drafts[id] = known[id];
-      } else if (result !== null) {
-        documents.push(result.document);
+      } else if (result === null) {
+        // A draft can be sent or discarded after its listing. Retire its
+        // indexed copy on the same page that forgets its bookmark.
+        if (known[id] !== undefined) {
+          const anchor = identities[id]!;
+          if (
+            anchor === gmailDraftExternalId(id) ||
+            (await this.canRetireDraftAnchor(anchor, signal, inventoryBudget))
+          )
+            deletedExternalIds.push(anchor);
+        }
+        delete drafts[id];
+        delete draftDates[id];
+        delete draftsRetired[id];
+      } else {
+        if (identities[id] === undefined && identityCount >= GMAIL_MAX_DRAFTS) continue;
+        const anchor = identities[id] ?? result.messageId;
+        if (identities[id] === undefined) identityCount++;
+        identities[id] = anchor;
+        draftDates[id] = {
+          messageId: result.messageId,
+          contentHash: result.document.contentHash,
+          ...(result.admissionDate ? { sourceCreatedAt: result.admissionDate } : {}),
+        };
+        if (!contentAdmissible(id, result.messageId)) continue;
+        const anchorWritable =
+          anchor === result.messageId ||
+          anchor === gmailDraftExternalId(id) ||
+          (await this.canRetireDraftAnchor(anchor, signal, inventoryBudget));
+        if (anchorWritable) documents.push({ ...result.document, externalId: anchor });
+        else
+          log.warn(
+            `Gmail draft ${id} cannot replace its original mail identity: holding draft content`,
+          );
+        // A distinct raw revision retires only after its current body is
+        // confirmed at the stable anchor and the live import policy admits it.
+        if (
+          anchorWritable &&
+          anchor !== result.messageId &&
+          matchingVersions?.has(anchor) &&
+          priorDates[id]?.contentHash === result.document.contentHash &&
+          this.draftVersionAdmissible(result.admissionDate) &&
+          priorRetired[id] !== result.messageId
+        ) {
+          if (admitted?.has(result.messageId)) deletedExternalIds.push(result.messageId);
+          draftsRetired[id] = result.messageId;
+        }
         drafts[id] = result.messageId;
       }
-    });
+    }
 
-    const deletedExternalIds: string[] = [];
     for (const id of Object.keys(known)) {
       if (listed.has(id)) continue;
-      if (complete) deletedExternalIds.push(gmailDraftExternalId(id));
-      else drafts[id] = known[id]!;
+      if (complete) {
+        const anchor = identities[id]!;
+        if (
+          anchor === gmailDraftExternalId(id) ||
+          (await this.canRetireDraftAnchor(anchor, signal, inventoryBudget))
+        )
+          deletedExternalIds.push(anchor);
+      } else drafts[id] = known[id]!;
     }
-    return { documents, deletedExternalIds, drafts };
+    if (complete) {
+      for (const id of Object.keys(identities)) if (!listed.has(id)) delete identities[id];
+    }
+    return { documents, deletedExternalIds, drafts, draftDates, draftsRetired };
+  }
+
+  /** Raw legacy draft ids also name mail: a missing draft alone cannot retire them. */
+  private async canRetireDraftAnchor(
+    externalId: string,
+    signal?: AbortSignal,
+    budget?: GoogleMembershipBudget,
+  ): Promise<boolean> {
+    try {
+      const reply = await this.request("messagesGetFull", () =>
+        this.gmail.users.messages.get(
+          { userId: "me", id: externalId, format: "minimal" },
+          googleMembershipRequestOptions(signal, budget),
+        ),
+      );
+      return reply.data.id === externalId && reply.data.labelIds?.includes("DRAFT") === true;
+    } catch (error: unknown) {
+      if (googleApiStatus(error) === 404) return true;
+      throw error;
+    }
   }
 
   /** One draft as a document, or null when it was sent or discarded since it was listed. */
   private async fetchDraft(
     draftId: string,
-  ): Promise<{ document: DocumentInput; messageId: string } | null> {
+  ): Promise<{ document: DocumentInput; messageId: string; admissionDate?: string } | null> {
     const res = await this.request("draftsGet", () =>
       this.gmail.users.drafts.get({ userId: "me", id: draftId, format: "full" }),
     ).catch((error: unknown) => {
       if (googleApiStatus(error) === 404) return null;
       throw error;
     });
-    const msg = res?.data.message;
-    if (!msg?.id || !msg.payload) return null;
+    if (res === null) return null;
+    const msg = res.data.message;
+    // A malformed successful reply does not prove deletion. The caller keeps
+    // the previous bookmark so a later read or complete listing can settle it.
+    if (!msg?.id || !msg.payload || !msg.labelIds?.includes("DRAFT")) {
+      throw new Error("Gmail draft reply has no readable draft message");
+    }
 
     const payload = msg.payload;
     await this.fetchDeferredBodyText(msg.id, payload);
@@ -697,6 +1118,7 @@ export class GmailSource {
 
     return {
       messageId: msg.id,
+      admissionDate: draftAdmissionDate(msg),
       document: {
         providerId: this.providerId,
         sourceId: this.id,
@@ -718,6 +1140,8 @@ export class GmailSource {
             isDraft: true,
             draftId,
             threadId: msg.threadId,
+            // Written as on a message, so a label filter places a draft too.
+            labelIds: gmailRecordLabelIds(labels, this.listedLabelIds),
             direction: "sent",
             unread: false,
             archived: false,
@@ -728,7 +1152,6 @@ export class GmailSource {
               cc,
               bcc,
               replyTo: getHeader("Reply-To"),
-              xChiefOperationId: getHeader("X-Chief-Operation-Id"),
               labelIds: labels,
             }),
             ...gmailReplyFields({
@@ -741,6 +1164,173 @@ export class GmailSource {
         },
         sourceCreatedAt: sourceDate,
         sourceUpdatedAt: Number.isNaN(saved) ? sourceDate : new Date(saved).toISOString(),
+      },
+    };
+  }
+
+  /** Metadata-only reads have their own deadline and use the shared quota. */
+  private membershipApi(
+    signal: AbortSignal | undefined,
+    confirmed: GmailSyncCursor,
+    budget?: GoogleMembershipBudget,
+  ): GmailMembershipApi {
+    const requestOptions = () => googleMembershipRequestOptions(signal, budget);
+    const activeDraftIdentities = new Set(
+      this.indexDrafts ? Object.values(confirmed.draftExternalIds ?? {}) : [],
+    );
+    return {
+      isActiveDraftIdentity: (id) => activeDraftIdentities.has(id),
+      pinHistory: async () => {
+        const reply = await this.request("getProfile", () =>
+          this.gmail.users.getProfile({ userId: "me" }, requestOptions()),
+        );
+        return reply.data.historyId ?? "";
+      },
+      listMessages: async (pageToken) => {
+        const reply = await this.request("messagesList", () =>
+          this.gmail.users.messages.list(
+            {
+              userId: "me",
+              maxResults: 500,
+              q: "-in:spam -in:trash -label:DRAFT",
+              includeSpamTrash: false,
+              pageToken,
+              fields: "messages(id),nextPageToken",
+            },
+            requestOptions(),
+          ),
+        );
+        return {
+          ids: (reply.data.messages ?? []).slice(0, 501).map((message) => message.id ?? ""),
+          nextPageToken: reply.data.nextPageToken ?? undefined,
+        };
+      },
+      listDrafts: async (pageToken) => {
+        if (!this.indexDrafts) return { ids: [] };
+        const reply = await this.request("draftsList", () =>
+          this.gmail.users.drafts.list(
+            {
+              userId: "me",
+              // A draft can contribute its stable anchor and a retained raw revision.
+              maxResults: 250,
+              includeSpamTrash: false,
+              pageToken,
+              fields: "drafts(id,message(id)),nextPageToken",
+            },
+            requestOptions(),
+          ),
+        );
+        const listed = (reply.data.drafts ?? []).slice(0, 251);
+        if (listed.length > 250) throw new Error("Gmail draft metadata page exceeded its bound");
+        const ids: string[] = [];
+        const expected: Array<{ externalId: string; contentHash: string; retainRaw?: string }> = [];
+        for (const draft of listed) {
+          const id = draft.id;
+          const messageId = draft.message?.id;
+          const anchor = id ? confirmed.draftExternalIds?.[id] : undefined;
+          if (!id || !messageId || !anchor)
+            throw new GmailDraftAdmissionIncomplete("Stable draft identity is not confirmed");
+          ids.push(anchor);
+          const cached = confirmed.draftDates?.[id];
+          if (
+            confirmed.drafts?.[id] !== messageId ||
+            !cached ||
+            cached.messageId !== messageId ||
+            !cached.contentHash
+          )
+            throw new GmailDraftAdmissionIncomplete("Draft representation is not confirmed");
+          const ageAdmitted = this.draftVersionAdmissible(cached.sourceCreatedAt);
+          const knownAgedVersion =
+            typeof this.importPolicy?.maxAge === "string" &&
+            cached.sourceCreatedAt !== undefined &&
+            Number.isFinite(Date.parse(cached.sourceCreatedAt));
+          if (!ageAdmitted && !knownAgedVersion)
+            throw new GmailDraftAdmissionIncomplete("Draft import policy or date is not confirmed");
+          expected.push({
+            externalId: anchor,
+            contentHash: cached.contentHash,
+            retainRaw: anchor !== gmailDraftExternalId(id) || !ageAdmitted ? messageId : undefined,
+          });
+        }
+        if (expected.length) {
+          if (!this.checkExistingDocumentVersions)
+            throw new GmailDraftAdmissionIncomplete("Draft version admission is not confirmed");
+          const matching = await this.checkExistingDocumentVersions(
+            expected.map(({ externalId, contentHash }) => ({ externalId, contentHash })),
+          );
+          if (
+            matching === undefined ||
+            expected.some(({ externalId }) => !matching.includes(externalId))
+          )
+            throw new GmailDraftAdmissionIncomplete(
+              "Draft anchor versions are not durably admitted",
+            );
+          for (const { retainRaw } of expected) if (retainRaw) ids.push(retainRaw);
+        }
+        return { ids: [...new Set(ids)], nextPageToken: reply.data.nextPageToken ?? undefined };
+      },
+      listHistory: async (historyId, pageToken) => {
+        const reply = await this.request("historyList", () =>
+          this.gmail.users.history.list(
+            {
+              userId: "me",
+              startHistoryId: historyId,
+              pageToken,
+              maxResults: 25,
+              historyTypes: ["messageAdded", "messageDeleted", "labelAdded", "labelRemoved"],
+              fields:
+                "history(messagesAdded(message(id)),messagesDeleted(message(id)),labelsAdded(message(id)),labelsRemoved(message(id))),historyId,nextPageToken",
+            },
+            requestOptions(),
+          ),
+        );
+        const changed = new Set<string>();
+        let examined = 0;
+        history: for (const history of reply.data.history ?? []) {
+          for (const events of [
+            history.messagesAdded,
+            history.messagesDeleted,
+            history.labelsAdded,
+            history.labelsRemoved,
+          ]) {
+            for (const event of events ?? []) {
+              changed.add(event.message?.id ?? "");
+              if (++examined > 100) {
+                changed.add("");
+                break history;
+              }
+            }
+          }
+        }
+        return {
+          changedIds: [...changed],
+          historyId: reply.data.historyId ?? "",
+          nextPageToken: reply.data.nextPageToken ?? undefined,
+        };
+      },
+      messageLabels: async (id) => {
+        const reply = await this.request("messagesGetMinimal", () =>
+          this.gmail.users.messages.get(
+            {
+              userId: "me",
+              id,
+              format: "minimal",
+              fields: "id,labelIds",
+            },
+            requestOptions(),
+          ),
+        ).catch((error: unknown) => {
+          if (googleApiStatus(error) === 404) return null;
+          throw error;
+        });
+        if (reply === null) return null;
+        if (reply.data.id !== id)
+          throw new Error("Gmail membership metadata returned a different message");
+        const labels = reply.data.labelIds ?? [];
+        if (!Array.isArray(labels) || labels.some((label) => typeof label !== "string")) {
+          throw new Error("Gmail membership returned malformed labels");
+        }
+        return labels;
       },
     };
   }
@@ -787,6 +1377,18 @@ export class GmailSource {
    * When the sync this page belongs to began. The host names its run on every
    * page; without a run, a sync is the pages up to one that ends it.
    */
+  private inventoryBudget(options?: SyncOptions): GoogleMembershipBudget | undefined {
+    const run = options?.membershipInventory ? options.run : undefined;
+    if (run?.deadline === undefined || !Number.isFinite(run.deadline)) return undefined;
+    if (this.membershipRun?.id !== run.id) {
+      this.membershipRun = {
+        id: run.id,
+        budget: googleMembershipBudget(run.deadline, this.membershipNow),
+      };
+    }
+    return this.membershipRun.budget;
+  }
+
   private budgetStart(run: SyncRun | undefined): number {
     if (!this.budget || (run !== undefined && run.id !== this.budget.runId)) {
       this.budget = { runId: run?.id, startedAt: Date.now() };
@@ -805,7 +1407,11 @@ export class GmailSource {
     ids: readonly string[],
     carry: boolean,
     afterFloor?: Date,
-  ): Promise<{ documents: DocumentInput[]; gone: string[]; oldestReceivedAt?: number }> {
+  ): Promise<{
+    documents: DocumentInput[];
+    gone: string[];
+    oldestReceivedAt?: number;
+  }> {
     const attempt = this.attempt;
     const listed = new Set(ids);
     for (const id of this.carried.keys()) if (!carry || !listed.has(id)) this.carried.delete(id);
@@ -837,10 +1443,14 @@ export class GmailSource {
         oldestReceivedAt = result.receivedAt;
       }
     });
-    return { documents, gone, ...(oldestReceivedAt === undefined ? {} : { oldestReceivedAt }) };
+    return {
+      documents,
+      gone,
+      ...(oldestReceivedAt === undefined ? {} : { oldestReceivedAt }),
+    };
   }
 
-  private async bootstrapSync(state: GmailSyncCursor): Promise<SyncResult> {
+  private async bootstrapSync(state: GmailPageCursor): Promise<SyncResult<GmailPageCursor>> {
     // Fetch totalMessages + pin a starting historyId on the first bootstrap page.
     // The pinned historyId is what we transition to "incremental" with, however
     // the walk ends and however many syncs it spans.
@@ -999,8 +1609,10 @@ export class GmailSource {
         pageToken: hasMore ? (res.data.nextPageToken ?? undefined) : undefined,
         totalMessages: hasMore ? totalMessages : undefined,
         phase: hasMore ? "bootstrap" : "incremental",
-        bootstrapHistoryId: hasMore ? bootstrapHistoryId : undefined,
-        bootstrapStartedAt: hasMore ? bootstrapStartedAt : undefined,
+        // The orchestrator uses the anchor to close an unanchored listing's
+        // gap, then removes it when handing off to ordinary incremental sync.
+        bootstrapHistoryId,
+        bootstrapStartedAt,
         processedDocs: hasMore ? processedDocs : undefined,
         recoverAfter: hasMore ? state.recoverAfter : undefined,
         // Carried for as long as the floor it qualifies. Dropping it left page
@@ -1027,7 +1639,9 @@ export class GmailSource {
         total: totalMessages,
         processed: processedDocs,
         coverage: settledReach,
-        ...(reachDetail(settledReach) ? { detail: reachDetail(settledReach)! } : {}),
+        ...(gmailCoverageDetail(settledReach)
+          ? { detail: gmailCoverageDetail(settledReach)! }
+          : {}),
       },
     };
   }
@@ -1078,7 +1692,7 @@ export class GmailSource {
     }
   }
 
-  private async incrementalSync(state: GmailSyncCursor): Promise<SyncResult> {
+  private async incrementalSync(state: GmailPageCursor): Promise<SyncResult<GmailPageCursor>> {
     const deletedExternalIds: string[] = [];
     // historyId expired — the change-gap is unrecoverable via history.list.
     // Recover by re-bootstrapping, but bound the walk to the *recent* window
@@ -1091,10 +1705,12 @@ export class GmailSource {
     // Only a 404 from `history.list` itself means that: a message deleted
     // between being listed in the history and being fetched 404s too, and is
     // handled where it is fetched.
+    const historyStartedAt = state.historyStartedAt ?? new Date().toISOString();
     const res = await this.request("historyList", () =>
       this.gmail.users.history.list({
         userId: "me",
         startHistoryId: state.historyId,
+        maxResults: GMAIL_PAGE_SIZE,
         pageToken: state.historyPageToken ?? undefined,
         historyTypes: ["messageAdded", "messageDeleted", "labelAdded", "labelRemoved"],
       }),
@@ -1172,9 +1788,10 @@ export class GmailSource {
         historyId: advancedHistoryId,
         phase: "incremental",
         historyPageToken: nextHistoryPageToken,
+        historyStartedAt: nextHistoryPageToken ? historyStartedAt : undefined,
         // Advanced with the historyId: until the last page lands, the corpus
         // is only known to hold the mailbox up to the watermark it had.
-        lastSyncAt: nextHistoryPageToken ? state.lastSyncAt : new Date().toISOString(),
+        lastSyncAt: nextHistoryPageToken ? state.lastSyncAt : historyStartedAt,
         coverage: state.coverage,
       } satisfies GmailSyncCursor,
       hasMore: !!nextHistoryPageToken,
@@ -1188,7 +1805,9 @@ export class GmailSource {
               phase: "incremental",
               processed: documents.length,
               coverage: state.coverage,
-              ...(reachDetail(state.coverage) ? { detail: reachDetail(state.coverage)! } : {}),
+              ...(gmailCoverageDetail(state.coverage)
+                ? { detail: gmailCoverageDetail(state.coverage)! }
+                : {}),
             },
           }
         : {}),
@@ -1196,10 +1815,17 @@ export class GmailSource {
   }
 
   /** Hand an incremental cursor whose history expired to a bounded recovery bootstrap. */
-  private recoverFromExpiredHistory(state: GmailSyncCursor): SyncResult {
+  private recoverFromExpiredHistory(
+    state: GmailPageCursor,
+    reason: "expired" | "unanchored" = "expired",
+  ): SyncResult<GmailPageCursor> {
     const recoverAfter = this.recoveryFloor(state);
+    const gap =
+      reason === "expired"
+        ? `historyId ${state.historyId} expired`
+        : "bootstrap has no starting history anchor";
     log.warn(
-      `Gmail historyId ${state.historyId} expired; backfilling messages after ${recoverAfter} instead of re-walking the full mailbox`,
+      `Gmail ${gap}; backfilling messages after ${recoverAfter} instead of re-walking the full mailbox`,
     );
     // `recoveryFloor` anchors the backfill window on `lastSyncAt` when the
     // cursor carries one: everything before that watermark was already
@@ -1235,7 +1861,7 @@ export class GmailSource {
               // outlives the recovery that raised it, so a sentence in the
               // present progressive would still be on screen describing a
               // recovery that finished months earlier.
-              detail: reachDetail("unknown")!,
+              detail: gmailCoverageDetail("unknown")!,
             },
           }),
     };
@@ -1276,8 +1902,8 @@ export class GmailSource {
     if (labels.includes("SPAM") || labels.includes("TRASH")) {
       return { documents: [], ...received };
     }
-    // An unsent draft is indexed as `gmail-draft:<draftId>` by the draft sync;
-    // indexing its message too would leave a duplicate that outlives the draft.
+    // The draft lane owns stable draft identities, including raw message ids
+    // from released collectors. History must not retire those raw anchors.
     if (labels.includes("DRAFT")) return { documents: [], ...received };
 
     const payload = msg.payload;
@@ -1318,6 +1944,10 @@ export class GmailSource {
       content += formatAttachmentMarkers(attachments.infos);
     }
 
+    // Resolving the names lists the account's labels when a message names one
+    // not seen before, so the ids written below are judged against that listing.
+    const tags = await this.resolveLabels(labels);
+
     const emailDoc: DocumentInput = {
       providerId: this.providerId,
       sourceId: this.id,
@@ -1327,7 +1957,7 @@ export class GmailSource {
       contentHash: computeContentHash(content),
       metadata: {
         sourceUrl: gmailMessageUrl(msg.id, this.accountEmail),
-        tags: await this.resolveLabels(labels),
+        tags,
         documentType: "email",
         ...(this.isTranscriptionVocabularyEnabled() &&
         labels.includes("SENT") &&
@@ -1369,7 +1999,6 @@ export class GmailSource {
             cc,
             bcc,
             replyTo: getHeader("Reply-To"),
-            xChiefOperationId: getHeader("X-Chief-Operation-Id"),
             labelIds: labels,
           }),
           ...gmailReplyFields({
@@ -1378,6 +2007,10 @@ export class GmailSource {
             references: getHeader("References"),
           }),
           ...gmailTriageHeaderFields(msg.payload?.headers),
+          // The ids the account's label list contains, and no other. Always
+          // written, empty for a message with none, so a reader can tell "no
+          // labels" from a record that predates the field.
+          labelIds: gmailRecordLabelIds(labels, this.listedLabelIds),
           ...(attachments.infos.length > 0 ? { attachments: attachments.infos } : {}),
         },
       },
@@ -1453,6 +2086,10 @@ export class GmailSource {
       let info: AttachmentInfo;
       try {
         const data = await this.downloadAttachment(messageId, part.attachmentId);
+        if (data === null) {
+          if (!decoration) infos.push({ ...base, extracted: false, reason: "too-large" });
+          continue;
+        }
         const typed = part.charset ? `${mimeType}; charset=${part.charset}` : mimeType;
         const result = await this.extractAttachment(data, typed, {
           maxTextLength: this.attachmentConfig.maxTextLength,
@@ -1474,6 +2111,14 @@ export class GmailSource {
         // failure that advances the cursor past the message forever.
         // Optional OCR failures are normalized to null before this boundary.
         if (isTransientSyncError(err) || isRateLimit(err)) throw err;
+        const mapped = mapGoogleApiError(err);
+        if (
+          mapped.kind === "network" ||
+          mapped.kind === "transient" ||
+          mapped.kind === "auth" ||
+          mapped.kind === "rate-limit"
+        )
+          throw mapped;
         log.warn(
           `Failed to download attachment ${part.filename} from ${messageId}: ${err instanceof Error ? err.message : String(err)}`,
         );
@@ -1550,10 +2195,8 @@ export class GmailSource {
     const isText = part.mimeType === "text/plain" || part.mimeType === "text/html";
     if (isText && !part.filename && part.body?.attachmentId && !part.body.data) {
       const attachmentId = part.body.attachmentId;
-      const res = await this.request("attachmentsGet", () =>
-        this.gmail.users.messages.attachments.get({ userId: "me", messageId, id: attachmentId }),
-      );
-      if (res.data.data) part.body.data = res.data.data;
+      const data = await this.fetchAttachmentData(messageId, attachmentId, DEFAULT_MAX_SIZE_BYTES);
+      if (data?.encoded) part.body.data = data.encoded;
     }
     for (const child of part.parts ?? []) await this.fetchDeferredBodyText(messageId, child);
   }
@@ -1561,13 +2204,54 @@ export class GmailSource {
   /**
    * Download an attachment via the Gmail API.
    */
-  private async downloadAttachment(messageId: string, attachmentId: string): Promise<Uint8Array> {
-    const res = await this.request("attachmentsGet", () =>
-      this.gmail.users.messages.attachments.get({ userId: "me", messageId, id: attachmentId }),
-    );
-    const data = res.data.data;
-    if (!data) throw new Error("Attachment data is empty");
-    return new Uint8Array(Buffer.from(data, "base64url"));
+  private async downloadAttachment(
+    messageId: string,
+    attachmentId: string,
+  ): Promise<Uint8Array | null> {
+    const data = await this.fetchAttachmentData(messageId, attachmentId);
+    if (data === null) return null;
+    if (!data.encoded) throw new Error("Attachment data is empty");
+    return data.bytes;
+  }
+
+  /** Stream the JSON envelope before decoding its independently bounded base64 payload. */
+  private async fetchAttachmentData(
+    messageId: string,
+    attachmentId: string,
+    maxBytes = this.attachmentConfig.maxSizeBytes,
+  ): Promise<{ encoded: string; bytes: Uint8Array } | null> {
+    const maxResponseBytes = Math.ceil(maxBytes / 3) * 4 + 64 * 1024;
+    return this.request("attachmentsGet", async () => {
+      const res = await this.gmail.users.messages.attachments.get(
+        { userId: "me", messageId, id: attachmentId },
+        { responseType: "stream" },
+      );
+      const response: unknown = res.data;
+      let payload: unknown;
+      if (
+        response &&
+        typeof response === "object" &&
+        !(Symbol.asyncIterator in response) &&
+        "data" in response
+      ) {
+        // An SDK adapter can supply the parsed response directly. Its base64
+        // bytes still pass the same ceiling before any decoded allocation.
+        payload = response;
+      } else {
+        const bytes = await readGoogleDownload(response, maxResponseBytes);
+        if (bytes === null) return null;
+        payload = JSON.parse(new TextDecoder().decode(bytes)) as unknown;
+      }
+      const encoded =
+        payload &&
+        typeof payload === "object" &&
+        "data" in payload &&
+        typeof payload.data === "string"
+          ? payload.data
+          : "";
+      const bytes = decodeBoundedBase64(encoded, maxBytes);
+      return bytes === null ? null : { encoded, bytes };
+    });
   }
 
   private computeRelevanceScore(

@@ -67,6 +67,10 @@ final class AdminCoordinator {
     private(set) var sourceAccentColorById: [String: String] = [:]
     /// Device represented by lifecycle events emitted by this app instance.
     private(set) var localDeviceId: String?
+    /// The last sync status this phone published for each of its sources,
+    /// sent again whenever the socket connects (see `LocalSyncStatusLedger`).
+    @ObservationIgnored
+    private var publishedSyncStatuses = LocalSyncStatusLedger()
     /// Per-source-type unit name ("gmail" → "emails", "strava" →
     /// "activities") declared by the provider package via
     /// `SourceDescriptor.unitName`. Populated from
@@ -75,7 +79,13 @@ final class AdminCoordinator {
     /// the provider package — adding a new provider with `unitName:
     /// "voicemails"` automatically labels its results correctly.
     private(set) var sourceUnitNameByType: [String: String] = [:]
+    /// Source types whose descriptor is marked experimental. The search
+    /// tab's source chips leave them out unless the gateway runs in
+    /// experimental mode.
+    private(set) var experimentalSourceTypes: Set<String> = []
     private(set) var statusSnapshot: StatusSnapshot?
+    /// Invalidates feature discovery even when the refreshed Lab flags are unchanged.
+    private(set) var gatewayCapabilityRevision = UUID()
     private(set) var indexStats: IndexStats?
     /// Open tasks on today's page, for the device's local day — the number
     /// the drawer's Tasks entry carries ("Tasks (4)"). 0 whenever the gateway
@@ -141,6 +151,8 @@ final class AdminCoordinator {
     /// still in flight cannot land over a newer one.
     @ObservationIgnored
     private var pendingAccessRequestsGeneration = 0
+    @ObservationIgnored
+    private var privacyCountGeneration = 0
 
     @ObservationIgnored
     private var onError: @MainActor (String?) -> Void = { _ in }
@@ -278,24 +290,22 @@ final class AdminCoordinator {
         }
     }
 
-    /// Refresh `privacyPendingCount` from the gateway's ledgers, on the same
-    /// refresh-on-open cadence as the Tasks badge. `privacyPendingDecisionTotal`
-    /// carries how the number is composed and why. Requests for a standing
-    /// watch only exist where the experimental surface that raises them does.
-    /// Any failure zeroes the badge rather than surfacing.
+    /// The drawer, an incoming approval and a closing sheet can ask at
+    /// once. Only the newest read on the current pairing may update the
+    /// badge. An unpaired app or a failed read shows no count.
+    /// Watch decisions count only where the gateway offers Watches.
+    /// The badge stays in the app and never changes the Home Screen icon.
     func refreshPrivacyPendingCount() async {
+        privacyCountGeneration += 1
+        let generation = privacyCountGeneration
         guard let client = privacyClient else {
             privacyPendingCount = 0
             return
         }
-        do {
-            privacyPendingCount = try await privacyPendingDecisionTotal(
-                client: client,
-                includesWatchRequests: statusSnapshot?.watchesEnabled == true
-            )
-        } catch {
-            privacyPendingCount = 0
-        }
+        let watches = statusSnapshot?.watchesEnabled == true ? watchesClient : nil
+        let count = try? await privacyPendingDecisionTotal(client: client, watches: watches)
+        guard generation == privacyCountGeneration, client === privacyClient else { return }
+        privacyPendingCount = count ?? 0
     }
 
     /// Refresh `pendingAccessRequests` from the access overview. Any failure
@@ -412,6 +422,7 @@ final class AdminCoordinator {
         wsState = .disconnected
         didInitialConnect = false
         localDeviceId = nil
+        publishedSyncStatuses = LocalSyncStatusLedger()
     }
 
     /// Wipe the cached sources / sync-status / device-name maps. Called
@@ -492,6 +503,7 @@ final class AdminCoordinator {
         guard revision == sourceRegistryRevision, searchClient === client else { return }
         if let s {
             statusSnapshot = s
+            gatewayCapabilityRevision = UUID()
             if !s.tasksAvailable { TaskWidgetAppBridge.clearSnapshot() }
         }
         if let i {
@@ -581,8 +593,10 @@ final class AdminCoordinator {
         var descriptorBgByType: [String: String] = [:]
         var descriptorAccentByType: [String: String] = [:]
         var unitByType: [String: String] = [:]
+        var experimentalTypes: Set<String> = []
         do {
             for d in try await admin.listDescriptors() {
+                if d.experimental == true { experimentalTypes.insert(d.typeId) }
                 if let unit = d.unitName, !unit.isEmpty { unitByType[d.typeId] = unit }
                 if !d.name.isEmpty { descriptorLabelByType[d.typeId] = d.name }
                 if let art = d.icon?.imageDataUri ?? d.icon?.url, !art.isEmpty {
@@ -594,6 +608,7 @@ final class AdminCoordinator {
                 }
             }
             sourceUnitNameByType = unitByType
+            experimentalSourceTypes = experimentalTypes
         } catch {
             // Best-effort: the descriptor route needs an online collector, so
             // it is the rung most likely to be missing. Losing it leaves the
@@ -720,8 +735,8 @@ final class AdminCoordinator {
     /// package holding a name for them — so a client grouping the corpus by
     /// type has nothing but this to show.
     ///
-    /// Treated as best-effort — the cursor-wipe race motivates the
-    /// early-return on getSyncState failure.
+    /// Best effort. A reset or a sync page can land during registration,
+    /// so this must never read and write back the cursor.
     func pushSourceIdentity(
         pairing: Pairing,
         sourceId: String,
@@ -729,34 +744,8 @@ final class AdminCoordinator {
     ) async {
         let log = AppLog.make(category: "app")
         let gateway = GatewayClient(baseURL: pairing.url, token: pairing.token)
-        let existing: SyncStateResponse?
         do {
-            existing = try await gateway.getSyncState(sourceId: sourceId)
-        } catch {
-            log.warning(
-                "pushSourceIdentity: skipped — getSyncState failed for \(sourceId, privacy: .private) (cursor preserved): \(String(describing: error), privacy: .private)"
-            )
-            return
-        }
-        guard let existing else {
-            log.debug(
-                "pushSourceIdentity: no existing sync_state row for \(sourceId, privacy: .private); deferring icon push until first sync"
-            )
-            return
-        }
-        let cursor = existing.cursor ?? [:]
-        do {
-            try await gateway.setSyncState(
-                sourceId: sourceId,
-                cursor: cursor,
-                label: identity.label,
-                icon: identity.icon,
-                // Identity is chosen by source TYPE, and a phone-hosted source
-                // has one account per type — so this account's name and glyph
-                // are also its family's. Declaring it says so, instead of
-                // leaving a reader to guess a family from one account's row.
-                family: SourceFamilyDescriptor(icon: identity.icon, label: identity.label)
-            )
+            try await gateway.setSourceIdentity(sourceId: sourceId, label: identity.label, icon: identity.icon)
         } catch {
             log.warning(
                 "Could not push identity for \(sourceId, privacy: .private): \(String(describing: error), privacy: .private)"
@@ -809,6 +798,7 @@ final class AdminCoordinator {
         case .connected:
             wsConnected = true
             Task { await onConnected() }
+            Task { await republishLocalSyncStatuses() }
             // Refetch the source-meta catalogue (icons, labels, brand colors)
             // and the source list on every *re*connect. After a gateway
             // restart the device socket reconnects but the cached icon maps go
@@ -934,7 +924,8 @@ final class AdminCoordinator {
     /// + local-cache concerns. AppStore drives both via its
     /// `onLifecycleEvent` wiring.
     func forwardLifecycle(_ event: CollectorCore.Lifecycle) async {
-        let (sourceId, state, startedAtMs, completedAtMs, errorMessage, processed) = lifecycleFields(event)
+        let (sourceId, state, startedAtMs, completedAtMs, errorMessage) = lifecycleFields(event)
+        let progress = syncStatusProgress(of: event)
 
         let payload: [String: JSONValue] = {
             var p: [String: JSONValue] = [
@@ -950,8 +941,8 @@ final class AdminCoordinator {
             if let errorMessage {
                 p["errorMessage"] = .string(errorMessage)
             }
-            if let progress = syncStatusProgressPayload(for: event, processed: processed) {
-                p["progress"] = .object(progress)
+            if let progressPayload = syncStatusProgressPayload(for: event, progress: progress) {
+                p["progress"] = .object(progressPayload)
             }
             return p
         }()
@@ -969,9 +960,9 @@ final class AdminCoordinator {
             completedAt: completedAtMs,
             lastUpdated: now,
             errorMessage: errorMessage,
-            progress: processed.map {
+            progress: progress.map {
                 SyncStatusBroadcast.BroadcastProgress(
-                    phase: nil, total: nil, processed: $0, percentComplete: nil, message: nil
+                    phase: $0.phase, total: $0.total, processed: $0.processed, percentComplete: nil, message: nil
                 )
             },
             consentExpiresAt: nil,
@@ -979,29 +970,30 @@ final class AdminCoordinator {
         )
         applySyncStatusBroadcast(broadcast, sourceId: sourceId)
 
+        publishedSyncStatuses.record(payload, sourceId: sourceId)
         await deviceSocket?.emitEvent(type: "sync.status", payload: payload)
     }
 
     private func lifecycleFields(
         _ event: CollectorCore.Lifecycle
     )
-        -> (sourceId: String, state: String, startedAt: Int64?, completedAt: Int64?, errorMessage: String?, processed: Int?) {
+        -> (sourceId: String, state: String, startedAt: Int64?, completedAt: Int64?, errorMessage: String?) {
         switch event {
         case .started(let sourceId, _, let startedAt):
-            (sourceId, "syncing", Int64(startedAt.timeIntervalSince1970 * 1000), nil, nil, nil)
-        case .progress(let sourceId, _, let records):
-            (sourceId, "syncing", nil, nil, nil, records)
-        case .completed(let sourceId, _, let records, let completedAt, _):
-            (sourceId, "completed", nil, Int64(completedAt.timeIntervalSince1970 * 1000), nil, records)
+            (sourceId, "syncing", Int64(startedAt.timeIntervalSince1970 * 1000), nil, nil)
+        case .progress(let sourceId, _, _):
+            (sourceId, "syncing", nil, nil, nil)
+        case .completed(let sourceId, _, _, let completedAt, _):
+            (sourceId, "completed", nil, Int64(completedAt.timeIntervalSince1970 * 1000), nil)
         case .error(let sourceId, _, let message):
-            (sourceId, "error", nil, nil, message, nil)
+            (sourceId, "error", nil, nil, message)
         case .idle(let sourceId, _):
-            (sourceId, "idle", nil, nil, nil, nil)
+            (sourceId, "idle", nil, nil, nil)
         case .sourceRejected(let sourceId, _):
             // Not a sync status — the AppStore intercepts `.sourceRejected`
             // before `forwardLifecycle`, so this never reaches the gateway. The
             // case exists only to keep the switch exhaustive.
-            (sourceId, "idle", nil, nil, nil, nil)
+            (sourceId, "idle", nil, nil, nil)
         }
     }
 
@@ -1181,6 +1173,20 @@ private func preservingDerivedOverlay(_ incoming: String, existing: SourceSyncSt
     return prior
 }
 
+@available(iOS 17.0, *)
+extension AdminCoordinator {
+    /// Send each local source's last published status again. A status sent
+    /// while the socket was down is dropped, and the gateway keeps the one
+    /// before it — so a pass that ended during a reconnect would otherwise
+    /// read as syncing on the gateway, and on this phone once it refreshes
+    /// from there, until that source's next pass.
+    func republishLocalSyncStatuses() async {
+        for payload in publishedSyncStatuses.replay {
+            await deviceSocket?.emitEvent(type: "sync.status", payload: payload)
+        }
+    }
+}
+
 #if DEBUG
 @available(iOS 17.0, *)
 extension AdminCoordinator {
@@ -1233,6 +1239,11 @@ extension AdminCoordinator {
         self.sourceUnitNameByType = sourceUnitNameByType
         self.sourceBgColorByType = sourceBgColorByType
         self.sourceAccentColorByType = sourceAccentColorByType
+    }
+
+    func installPrivacyPreviewClient(_ client: PrivacyClient, watches: WatchesClient? = nil) {
+        privacyClient = client
+        if let watches { watchesClient = watches }
     }
 
     /// Stamp in a sources-fetch error for previews + snapshot tests

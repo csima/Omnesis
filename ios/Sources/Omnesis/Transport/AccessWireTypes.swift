@@ -52,22 +52,47 @@ extension AccessAnswerRelease: Codable {
     }
 }
 
+/// Whether an Answer rule lets its connections keep watches, and who approves
+/// each watch: `off` keeps none, `ask` waits for the owner, `policy` is
+/// approved by the privacy policy. Omission means off on older gateways.
+/// When revoking a saved permission, say so explicitly on a level update.
+public enum AccessWatchApproval: String, Codable, Equatable, Sendable {
+    case off
+    case policy
+    case ask
+}
+
 public enum AccessGrantRule: Equatable, Sendable {
     case notes
-    case direct(sources: AccessSourceBoundary)
-    case answer(sources: AccessSourceBoundary, release: AccessAnswerRelease)
+    case direct(sources: AccessSourceBoundary, filterRevision: Int? = nil, scopePolicies: [ScopePolicy] = [])
+    /// `watches` is an option on Answer rather than a capability of its own:
+    /// a connection learns what a watch saw only by asking Answer.
+    case answer(
+        sources: AccessSourceBoundary,
+        release: AccessAnswerRelease,
+        watches: AccessWatchApproval = .off,
+        filterRevision: Int? = nil,
+        scopePolicies: [ScopePolicy] = []
+    )
 }
 
 extension AccessGrantRule: Codable {
-    private enum CodingKeys: String, CodingKey { case capability, sources, release }
+    private enum CodingKeys: String, CodingKey {
+        case capability, sources, scopeSources, release, watches, filterRevision, scopePolicies
+    }
+
     private enum Capability: String, Codable { case direct, answer, notes }
 
+    /// A filtered rule carries its real boundary in `scopeSources`, and in `sources` the one a client
+    /// that knows no filters can apply safely. A rule without filters, and a gateway that sends no
+    /// `scopeSources`, carry the real boundary in `sources`. Only `sources` is ever sent.
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
-        let sources = try values.decode(AccessSourceBoundary.self, forKey: .sources)
+        let listed = try values.decode(AccessSourceBoundary.self, forKey: .sources)
+        let sources = try values.decodeIfPresent(AccessSourceBoundary.self, forKey: .scopeSources) ?? listed
         switch try values.decode(Capability.self, forKey: .capability) {
         case .notes:
-            guard sources == AccessSourceBoundary(mode: .all, sourceIds: []), !values.contains(.release) else {
+            guard listed == AccessSourceBoundary(mode: .all, sourceIds: []), !values.contains(.release) else {
                 throw DecodingError.dataCorruptedError(
                     forKey: .sources,
                     in: values,
@@ -76,28 +101,55 @@ extension AccessGrantRule: Codable {
             }
             self = .notes
         case .direct:
-            self = .direct(sources: sources)
+            self = try .direct(
+                sources: sources,
+                filterRevision: values.decodeIfPresent(Int.self, forKey: .filterRevision),
+                scopePolicies: values.decodeIfPresent([ScopePolicy].self, forKey: .scopePolicies) ?? []
+            )
         case .answer:
+            // A value this app does not know reads as off, as the portal reads it.
+            let watches = try values.decodeIfPresent(String.self, forKey: .watches)
+                .flatMap(AccessWatchApproval.init(rawValue:)) ?? .off
             self = try .answer(
                 sources: sources,
-                release: values.decode(AccessAnswerRelease.self, forKey: .release)
+                release: values.decode(AccessAnswerRelease.self, forKey: .release),
+                watches: watches,
+                filterRevision: values.decodeIfPresent(Int.self, forKey: .filterRevision),
+                scopePolicies: values.decodeIfPresent([ScopePolicy].self, forKey: .scopePolicies) ?? []
             )
         }
     }
 
     public func encode(to encoder: Encoder) throws {
+        try encode(to: encoder, revokingWatches: false)
+    }
+
+    func encode(to encoder: Encoder, revokingWatches: Bool) throws {
         var values = encoder.container(keyedBy: CodingKeys.self)
+        func encodeFilters(_ revision: Int?, _ policies: [ScopePolicy]) throws {
+            if !policies.isEmpty {
+                try values.encode(revision ?? 0, forKey: .filterRevision)
+                try values.encode(policies, forKey: .scopePolicies)
+            } else if let revision, revision != 0 {
+                try values.encode(revision, forKey: .filterRevision)
+            }
+        }
         switch self {
         case .notes:
             try values.encode(Capability.notes, forKey: .capability)
             try values.encode(AccessSourceBoundary(mode: .all, sourceIds: []), forKey: .sources)
-        case .direct(let sources):
+        case .direct(let sources, let revision, let policies):
             try values.encode(Capability.direct, forKey: .capability)
             try values.encode(sources, forKey: .sources)
-        case .answer(let sources, let release):
+            try encodeFilters(revision, policies)
+        case .answer(let sources, let release, let watches, let revision, let policies):
             try values.encode(Capability.answer, forKey: .capability)
             try values.encode(sources, forKey: .sources)
+            try encodeFilters(revision, policies)
             try values.encode(release, forKey: .release)
+            if watches != .off || revokingWatches {
+                try values.encode(watches, forKey: .watches)
+            }
         }
     }
 }
@@ -107,6 +159,9 @@ public struct AccessSourceInstance: Codable, Equatable, Identifiable, Sendable {
     public let name: String
     public let icon: String?
     public let available: Bool
+    public var sourceType: String?
+    /// Whether the account's source declares a field a filter can use. The filter editor says which.
+    public var filterable: Bool?
 
     public init(id: String, name: String, icon: String? = nil, available: Bool = true) {
         self.id = id
@@ -190,12 +245,27 @@ public struct AccessGrantSummary: Codable, Equatable, Identifiable, Sendable {
 
 /// A named, reusable set of permissions several connections can share.
 public struct AccessLevelSummary: Codable, Equatable, Identifiable, Sendable {
+    /// A paired device whose own questions are answered under this level.
+    public struct Device: Codable, Equatable, Identifiable, Sendable {
+        public let id: String
+        public let name: String
+        public let kind: String
+
+        public init(id: String, name: String, kind: String) {
+            self.id = id
+            self.name = name
+            self.kind = kind
+        }
+    }
+
     public let id: String
     public let name: String
     public let revision: Int
     public let rules: [AccessGrantRule]
     /// How many live connections use this level.
     public let connectionCount: Int
+    /// The integrations on this level. Nil from a gateway that does not report them.
+    public let devices: [Device]?
     public let createdAt: Int64
     public let updatedAt: Int64
 
@@ -205,6 +275,7 @@ public struct AccessLevelSummary: Codable, Equatable, Identifiable, Sendable {
         revision: Int,
         rules: [AccessGrantRule],
         connectionCount: Int,
+        devices: [Device]? = nil,
         createdAt: Int64,
         updatedAt: Int64
     ) {
@@ -213,6 +284,7 @@ public struct AccessLevelSummary: Codable, Equatable, Identifiable, Sendable {
         self.revision = revision
         self.rules = rules
         self.connectionCount = connectionCount
+        self.devices = devices
         self.createdAt = createdAt
         self.updatedAt = updatedAt
     }
@@ -244,6 +316,8 @@ public struct AccessPendingRequest: Codable, Equatable, Identifiable, Sendable {
 }
 
 public struct AccessOverview: Equatable, Sendable {
+    public struct SourceFilters: Codable, Equatable, Sendable { public var enabled: Bool }
+    public var sourceFilters: SourceFilters?
     public let principals: [AccessPrincipalSummary]
     public let sources: [AccessSourceInstance]
     public let policyFamilies: [AccessPolicyFamilySummary]
@@ -280,7 +354,7 @@ public struct AccessOverview: Equatable, Sendable {
 
 extension AccessOverview: Codable {
     private enum CodingKeys: String, CodingKey {
-        case principals, sources, policyFamilies, privacyPolicies, defaultPolicyFamilyId, pendingRequests, levels
+        case principals, sources, policyFamilies, privacyPolicies, defaultPolicyFamilyId, pendingRequests, levels, sourceFilters
     }
 
     public init(from decoder: Decoder) throws {
@@ -297,6 +371,7 @@ extension AccessOverview: Codable {
         )
         pendingRequests = try values.decodeIfPresent([AccessPendingRequest].self, forKey: .pendingRequests)
         levels = try values.decodeIfPresent([AccessLevelSummary].self, forKey: .levels) ?? []
+        sourceFilters = try values.decodeIfPresent(SourceFilters.self, forKey: .sourceFilters)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -307,6 +382,7 @@ extension AccessOverview: Codable {
         try values.encodeIfPresent(defaultPolicyFamilyId, forKey: .defaultPolicyFamilyId)
         try values.encodeIfPresent(pendingRequests, forKey: .pendingRequests)
         try values.encode(levels, forKey: .levels)
+        try values.encodeIfPresent(sourceFilters, forKey: .sourceFilters)
     }
 }
 
@@ -507,13 +583,6 @@ public struct AccessSourceSelectionState: Equatable, Sendable {
         }
     }
 
-    public static func newGrant(knownSourceIds: Set<String>) -> Self {
-        Self(
-            boundary: AccessSourceBoundary(mode: .allowlist, sourceIds: []),
-            knownSourceIds: knownSourceIds
-        )
-    }
-
     public mutating func setMode(_ newMode: AccessSourceMode, knownSourceIds: Set<String>) {
         mode = newMode
         switch newMode {
@@ -569,18 +638,6 @@ public struct AccessSourceSelectionState: Equatable, Sendable {
             if mode == .all { mode = .denylist }
             if mode == .denylist { explicitlyDeniedIds.insert(sourceId) }
         }
-    }
-
-    public mutating func allowAll(_ knownSourceIds: Set<String>) {
-        allowedSourceIds.formUnion(knownSourceIds)
-        explicitlyDeniedIds.subtract(knownSourceIds)
-        unavailableReferencedIds.subtract(knownSourceIds)
-    }
-
-    public mutating func blockAll(_ knownSourceIds: Set<String>) {
-        allowedSourceIds.subtract(knownSourceIds)
-        if mode == .all { mode = .denylist }
-        if mode == .denylist { explicitlyDeniedIds.formUnion(knownSourceIds) }
     }
 
     public func boundary(knownSourceIds: Set<String>) -> AccessSourceBoundary {

@@ -63,6 +63,9 @@ describe("Claude Code session source", () => {
       "agent-name",
       "agent-color",
       "agent-setting",
+      "api-request",
+      "api-request-blob",
+      "api-request-shape",
       "artifact-autoreact-ledger",
       "artifact-comment-monitor",
       "atis-latch",
@@ -70,12 +73,16 @@ describe("Claude Code session source", () => {
       "bridge-session",
       "content-replacement",
       "cost-state",
+      "data-flow-incomplete",
+      "data-flow-records",
+      "derived-from",
       "ended-by-model",
       "file-history-delta",
       "fork-context-ref",
       "frame-link",
       "history-suppression",
       "isolation-latch",
+      "launched",
       "marble-origami-commit",
       "marble-origami-reset",
       "marble-origami-snapshot",
@@ -84,6 +91,8 @@ describe("Claude Code session source", () => {
       "permission-mode",
       "pr-link",
       "relocated",
+      "session-owner",
+      "tools-used",
       "failed",
       "result",
       "started",
@@ -163,6 +172,96 @@ describe("Claude Code session source", () => {
     expect(result.documents[0]!.content).toContain("Check the current transcript");
     expect(result.documents[0]!.content).toContain("The current transcript is readable.");
     expect(result.presentExternalIds).toEqual(["cli:claude-session-1:2026-01-07"]);
+  });
+
+  test("API request copies leave a session complete and are reused on the next pass", async () => {
+    root = mkdtempSync(join(tmpdir(), "claude-code-sessions-"));
+    const rows: Array<Record<string, unknown>> = [
+      {
+        ...base("user", "u1", null),
+        message: { role: "user", content: "Rename the config loader" },
+      },
+      {
+        type: "api-request-shape",
+        sessionId: "claude-session-1",
+        shapeHash: "shape-1",
+        timestamp: iso(1),
+        version: "9.9.9",
+        shape: { system: [{ type: "text", text: "You are a fictional build helper." }] },
+      },
+      {
+        type: "api-request-blob",
+        sessionId: "claude-session-1",
+        hash: "blob-system",
+        message: {
+          role: "system",
+          content: [{ type: "text", text: "You are a fictional build helper." }],
+        },
+      },
+      {
+        type: "api-request-blob",
+        sessionId: "claude-session-1",
+        hash: "blob-user",
+        message: {
+          role: "user",
+          content: [
+            { type: "text", text: "<system-reminder>Workspace notes</system-reminder>" },
+            { type: "text", text: "Rename the config loader" },
+          ],
+        },
+      },
+      {
+        type: "api-request",
+        sessionId: "claude-session-1",
+        id: "request-1",
+        timestamp: iso(1),
+        version: "9.9.9",
+        querySource: "repl_main_thread",
+        shapeHash: "shape-1",
+        params: { model: "claude-fictional" },
+        keep: ["blob-system"],
+        tail: ["blob-user"],
+        cacheControl: {},
+        requestDigest: "digest-1",
+      },
+      {
+        ...base("assistant", "a1", "u1"),
+        message: {
+          role: "assistant",
+          model: "claude-fictional",
+          stop_reason: "end_turn",
+          content: [{ type: "text", text: "Renamed it to loadSettings." }],
+        },
+      },
+    ];
+    writeFileSync(
+      join(root, "claude-session-1.jsonl"),
+      `${rows.map((row) => JSON.stringify(row)).join("\n")}\n`,
+    );
+
+    const instance = await source.create!({
+      accountId: "local",
+      sourceId: SOURCE_ID,
+      providerId: PROVIDER_ID,
+      config: { sessionsPath: root },
+    });
+    const first = await instance.sync(null);
+
+    // Complete: the pass names everything present, which it withholds for a
+    // file it could not fully read.
+    expect(first.presentExternalIds).toEqual(["cli:claude-session-1:2026-01-07"]);
+    expect(first.documents).toHaveLength(1);
+    const content = first.documents[0]!.content;
+    expect(content.match(/Rename the config loader/g)).toHaveLength(1);
+    expect(content).toContain("Renamed it to loadSettings.");
+    expect(content).not.toContain("fictional build helper");
+    expect(content).not.toContain("Workspace notes");
+
+    // An unchanged complete file is not read again.
+    const second = await instance.sync(first.cursor);
+    expect(second.documents).toEqual([]);
+    expect(second.progress?.total).toBeUndefined();
+    expect(second.presentExternalIds).toEqual(["cli:claude-session-1:2026-01-07"]);
   });
 
   test.each([false, true])(
@@ -647,6 +746,90 @@ describe("Claude Code session source", () => {
       expect(removed.issues).toEqual([]);
     },
   );
+
+  // Claude Code keeps adding bookkeeping record types. One this parser has
+  // never heard of, with no tree edge and no message body, must not make the
+  // file unreadable: that would pause deletion reconciliation for the whole
+  // root until the type was named in code.
+  test("unknown bookkeeping records beside a conversation do not withhold reconciliation", async () => {
+    root = mkdtempSync(join(tmpdir(), "claude-code-sessions-"));
+    const kept = join(root, "kept.jsonl");
+    const removed = join(root, "removed.jsonl");
+    const conversation = (id: string, text: string) =>
+      [
+        { type: "api-request-route", provider: "fictional", credential: "login", sessionId: id },
+        { type: "future-bookkeeping", sessionId: id, counters: { turns: 2 } },
+        {
+          ...base("user", `${id}-prompt`, null),
+          sessionId: id,
+          message: { role: "user", content: text },
+        },
+      ]
+        .map((row) => JSON.stringify(row))
+        .join("\n");
+    writeFileSync(kept, `${conversation("kept-session", "Review the fictional widget")}\n`);
+    writeFileSync(removed, `${conversation("removed-session", "Plan the fictional launch")}\n`);
+    const instance = await source.create!({
+      accountId: "local",
+      sourceId: SOURCE_ID,
+      providerId: PROVIDER_ID,
+      config: { sessionsPath: root },
+    });
+    const first = await instance.sync(null);
+    expect(first.documents).toHaveLength(2);
+    expect(first.issues).toEqual([]);
+    expect(first.presentExternalIds).toHaveLength(2);
+    const keptId = first.documents.find((doc) => doc.content.includes("fictional widget"))!;
+
+    rmSync(removed);
+    const after = await instance.sync(first.cursor);
+    expect(after.issues).toEqual([]);
+    expect(after.presentExternalIds).toEqual([keptId.externalId]);
+  });
+
+  test.each([
+    // An unknown record with a body or an edge is read as part of the tree.
+    { type: "future-turn", sessionId: "s", message: { role: "user", content: "Hidden" } },
+    { type: "future-turn", sessionId: "s", uuid: "orphan" },
+    // A conversation record that lost its edge is damage, not bookkeeping.
+    { type: "user", sessionId: "s", message: { role: "user", content: "No edge" } },
+  ])("tree-shaped unknown or damaged records still fail closed: %j", async (row) => {
+    root = mkdtempSync(join(tmpdir(), "claude-code-sessions-"));
+    writeFileSync(
+      join(root, "session.jsonl"),
+      `${JSON.stringify({
+        ...base("user", "prompt", null),
+        message: { role: "user", content: "Review the fictional widget" },
+      })}\n${JSON.stringify(row)}\n`,
+    );
+    const instance = await source.create!({
+      accountId: "local",
+      sourceId: SOURCE_ID,
+      providerId: PROVIDER_ID,
+      config: { sessionsPath: root },
+    });
+    const result = await instance.sync(null);
+    expect(result.presentExternalIds).toBeUndefined();
+    expect(result.issues).not.toEqual([]);
+  });
+
+  test("a file of nothing but unknown records still fails closed", async () => {
+    root = mkdtempSync(join(tmpdir(), "claude-code-sessions-"));
+    writeFileSync(
+      join(root, "session.jsonl"),
+      `${JSON.stringify({ type: "future-turn-format", sessionId: "s", text: "Unreadable" })}\n`,
+    );
+    const instance = await source.create!({
+      accountId: "local",
+      sourceId: SOURCE_ID,
+      providerId: PROVIDER_ID,
+      config: { sessionsPath: root },
+    });
+    const result = await instance.sync(null);
+    expect(result.documents).toEqual([]);
+    expect(result.presentExternalIds).toBeUndefined();
+    expect(result.issues).not.toEqual([]);
+  });
 
   test("a partial conversation after metadata preserves the same file's prior documents", async () => {
     root = mkdtempSync(join(tmpdir(), "claude-code-sessions-"));
@@ -1134,6 +1317,47 @@ describe("Claude Code compaction", () => {
     const files = Object.values(cursor.files ?? {});
     expect(files).toHaveLength(1);
     expect(files[0]!.complete).toBe(false);
+  });
+
+  test("a bridge to a message compacted away unwritten continues from the last kept message", async () => {
+    // Claude Code can name, as the message a compaction continues from, one it
+    // summarised away without ever writing to the file. The boundary also
+    // names the last message it kept, which is in the file, so the history
+    // before the compaction is still whole.
+    const result = await syncRows([
+      ...beforeCompaction,
+      {
+        ...boundary("d2b", "never-written", at(6, 0)),
+        compactMetadata: { preservedSegment: { tailUuid: "d1a" } },
+      },
+      ...afterCompaction,
+      { type: "last-prompt", sessionId: "claude-session-1", leafUuid: "d2a" },
+    ]);
+
+    const cursor = result.cursor as { files?: Record<string, { complete?: boolean }> };
+    expect(Object.values(cursor.files ?? {}).map((file) => file.complete)).toEqual([true]);
+    const ids = result.documents.map((doc) => doc.externalId).sort();
+    expect(ids).toEqual(["cli:claude-session-1:2026-01-05", "cli:claude-session-1:2026-01-06"]);
+    const dayOne = result.documents.find((doc) => doc.externalId.endsWith("2026-01-05"))!;
+    expect(dayOne.content).toContain("Plan drafted for the harbour tier.");
+  });
+
+  test.each([
+    ["a kept message the file does not hold", "also-missing"],
+    ["a kept message written after the boundary", "d2a"],
+  ])("a missing bridge naming %s still fails the file closed", async (_label, tailUuid) => {
+    const result = await syncRows([
+      ...beforeCompaction,
+      {
+        ...boundary("d2b", "never-written", at(6, 0)),
+        compactMetadata: { preservedSegment: { tailUuid } },
+      },
+      ...afterCompaction,
+      { type: "last-prompt", sessionId: "claude-session-1", leafUuid: "d2a" },
+    ]);
+
+    const cursor = result.cursor as { files?: Record<string, { complete?: boolean }> };
+    expect(Object.values(cursor.files ?? {}).map((file) => file.complete)).toEqual([false]);
   });
 
   test("only a compaction boundary may bridge chains", async () => {

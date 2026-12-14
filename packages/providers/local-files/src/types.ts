@@ -8,7 +8,8 @@
  * externalId emitted to the gateway so renames and moves don't churn the
  * corpus. Identity ladder mirrors Obsidian: a just-vanished file with a
  * matching `(rawHash, size)` is a pure move, a matching inode is a
- * rename-plus-edit, otherwise `ino:<dev>:<ino>`.
+ * rename-plus-edit, otherwise a persisted opaque ID. Filesystem device numbers are observations,
+ * never the identity of a newly indexed document.
  */
 export interface LocalFileState {
   mtime: number;
@@ -50,9 +51,9 @@ export interface LocalFilesSyncCursor {
    */
   cycleQueueTotal?: number;
   /**
-   * Documents emitted so far this cycle, so progress reports a running
-   * total rather than the current page's count. Cleared with
-   * `cycleQueueTotal` when the cycle ends.
+   * Queued files the cycle has worked through so far, emitted or skipped, so
+   * progress reports the cycle's position rather than the current page's
+   * count. Cleared with `cycleQueueTotal` when the cycle ends.
    */
   cycleProcessed?: number;
   // Paging slices the recomputed queue from zero: every attempted file is

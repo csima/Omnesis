@@ -30,6 +30,12 @@ import {
   AUDIO_UNREADABLE,
   TRANSCRIBER_UNAVAILABLE,
 } from "@omnesis/core";
+import {
+  bestContactName,
+  buildContactIndex,
+  contactsForJid,
+  usableName,
+} from "./contact-identity.js";
 import type { LocalStoreProbeResult } from "@omnesis/source-sdk";
 import type {
   StoredMessage,
@@ -403,6 +409,21 @@ function deriveLidMapping(contact: StoredContact): [string, string] | null {
 }
 
 /**
+ * What decides how a contact is shown in a chat: the name Omnesis would pick
+ * for them and the identities that link that name to a chat. Raw field churn
+ * that changes none of these (a new push name under a saved name, say)
+ * leaves the key unchanged.
+ */
+function presentationKey(contact: StoredContact | undefined): string {
+  if (!contact) return "";
+  return JSON.stringify([
+    bestContactName([contact]) ?? "",
+    contact.lid ?? "",
+    contact.phoneNumber ?? "",
+  ]);
+}
+
+/**
  * Reduce a Baileys LID JID to its bare user part (no `@lid` / `:device`).
  * Accepts both `"229969796026444@lid"` and `"229969796026444:0@lid"`.
  */
@@ -528,6 +549,7 @@ export class MessageStore {
     markDeleted: Database.Statement;
     updateText: Database.Statement;
     upsertDirty: Database.Statement;
+    markChatDaysDirty: Database.Statement;
     upsertChat: Database.Statement;
     upsertContact: Database.Statement;
     upsertLid: Database.Statement;
@@ -684,7 +706,8 @@ export class MessageStore {
         kind TEXT,
         parent_community_jid TEXT,
         participants_json TEXT,
-        participants_fetched_at INTEGER
+        participants_fetched_at INTEGER,
+        roster_complete INTEGER
       );
 
       CREATE TABLE IF NOT EXISTS contacts (
@@ -754,6 +777,16 @@ export class MessageStore {
       `);
     }
 
+    const chatCols = new Set(
+      (db.prepare(`PRAGMA table_info(chats)`).all() as { name: string }[]).map((c) => c.name),
+    );
+    // A roster stored before this column existed may have been built from
+    // membership events alone, so it stays unconfirmed until the next full
+    // roster WhatsApp delivers.
+    if (!chatCols.has("roster_complete")) {
+      db.exec(`ALTER TABLE chats ADD COLUMN roster_complete INTEGER`);
+    }
+
     // Created here (not in the CREATE block above) because it references the
     // media columns, which on an upgraded DB exist only after the ALTERs run.
     db.exec(
@@ -799,17 +832,24 @@ export class MessageStore {
         INSERT INTO dirty_days (chat_jid, date, emit_seq) VALUES (?, ?, NULL)
         ON CONFLICT(chat_jid, date) DO UPDATE SET emit_seq = NULL
       `),
+      markChatDaysDirty: this.db.prepare(`
+        INSERT INTO dirty_days (chat_jid, date)
+        SELECT DISTINCT chat_jid, strftime('%Y-%m-%d', ts, 'unixepoch')
+        FROM messages WHERE chat_jid = ? AND deleted = 0
+        ON CONFLICT(chat_jid, date) DO UPDATE SET emit_seq = NULL
+      `),
       upsertChat: this.db.prepare(`
         INSERT INTO chats (jid, name, is_group, kind, parent_community_jid,
-          participants_json, participants_fetched_at)
+          participants_json, participants_fetched_at, roster_complete)
         VALUES (@jid, @name, @is_group, @kind, @parent_community_jid,
-          @participants_json, @participants_fetched_at)
+          @participants_json, @participants_fetched_at, @roster_complete)
         ON CONFLICT(jid) DO UPDATE SET
           name = excluded.name, is_group = excluded.is_group,
           kind = COALESCE(excluded.kind, chats.kind),
           parent_community_jid = COALESCE(excluded.parent_community_jid, chats.parent_community_jid),
           participants_json = excluded.participants_json,
-          participants_fetched_at = excluded.participants_fetched_at
+          participants_fetched_at = excluded.participants_fetched_at,
+          roster_complete = excluded.roster_complete
       `),
       upsertContact: this.db.prepare(`
         INSERT INTO contacts (jid, name, push_name, phone_number, lid, verified_name, username)
@@ -878,6 +918,7 @@ export class MessageStore {
       parentCommunityJid: (row.parent_community_jid as string) ?? undefined,
       participants,
       participantsFetchedAt: (row.participants_fetched_at as number) ?? undefined,
+      rosterComplete: row.roster_complete ? true : undefined,
     };
   }
 
@@ -890,6 +931,7 @@ export class MessageStore {
       parent_community_jid: chat.parentCommunityJid ?? null,
       participants_json: chat.participants ? JSON.stringify(chat.participants) : null,
       participants_fetched_at: chat.participantsFetchedAt ?? null,
+      roster_complete: chat.rosterComplete ? 1 : null,
     });
   }
 
@@ -1124,17 +1166,25 @@ export class MessageStore {
         // Preserve roster fields if already populated and the incoming record
         // omits them (chats.upsert events carry no participant list).
         const existing = this.chats.get(chat.jid);
+        // Keep a real name when the incoming record carries none: an upsert
+        // without a name arrives as the JID, and WhatsApp sends a masked
+        // phone number for people whose number it keeps private.
+        const name =
+          !usableName(chat.name) && usableName(existing?.name) ? existing!.name : chat.name;
         const next: StoredChat =
           existing && chat.participants === undefined && existing.participants !== undefined
             ? {
                 ...chat,
+                name,
                 participants: existing.participants,
                 participantsFetchedAt: existing.participantsFetchedAt,
+                rosterComplete: existing.rosterComplete,
                 kind: chat.kind ?? existing.kind,
                 parentCommunityJid: chat.parentCommunityJid ?? existing.parentCommunityJid,
               }
             : {
                 ...chat,
+                name,
                 kind: chat.kind ?? existing?.kind,
                 parentCommunityJid: chat.parentCommunityJid ?? existing?.parentCommunityJid,
               };
@@ -1146,19 +1196,26 @@ export class MessageStore {
   }
 
   /**
-   * Replace a group's full participant roster. Does NOT mark days dirty — a
+   * Replace a group's full participant roster, as WhatsApp's group metadata
+   * gives it; the roster then names every member. Does NOT mark days dirty — a
    * roster change alone re-renders lazily on the next message for that chat.
    */
   updateGroupRoster(jid: string, participants: string[]): void {
     const existing = this.chats.get(jid);
     const next: StoredChat = existing
-      ? { ...existing, participants: [...participants], participantsFetchedAt: nowSeconds() }
+      ? {
+          ...existing,
+          participants: [...participants],
+          participantsFetchedAt: nowSeconds(),
+          rosterComplete: true,
+        }
       : {
           jid,
           name: jid,
           isGroup: jid.endsWith("@g.us"),
           participants: [...participants],
           participantsFetchedAt: nowSeconds(),
+          rosterComplete: true,
         };
     this.chats.set(jid, next);
     this.writeChat(next);
@@ -1185,6 +1242,8 @@ export class MessageStore {
       parentCommunityJid: existing?.parentCommunityJid,
       participants: [...set],
       participantsFetchedAt: nowSeconds(),
+      // Adding to a whole roster keeps it whole; adding to none does not make one.
+      rosterComplete: existing?.rosterComplete,
     };
     this.chats.set(jid, next);
     this.writeChat(next);
@@ -1203,9 +1262,18 @@ export class MessageStore {
     this.writeChat(next);
   }
 
+  /**
+   * Merge contacts into the store. When a merge changes how a person is
+   * shown — the name Omnesis would pick for them, or the LID or phone that
+   * links that name to a chat — every day of that person's one-to-one chats
+   * is marked dirty so its title and sender labels re-render in place.
+   * WhatsApp re-sends unchanged contacts on every connection; those change
+   * nothing and mark nothing.
+   */
   addContacts(contacts: StoredContact[]): void {
     if (contacts.length === 0) return;
     const tx = this.db.transaction((batch: StoredContact[]) => {
+      const changed: StoredContact[] = [];
       for (const contact of batch) {
         const existing = this.contacts.get(contact.jid);
         const merged: StoredContact = existing
@@ -1227,6 +1295,31 @@ export class MessageStore {
 
         const mapping = deriveLidMapping(merged);
         if (mapping) this.recordLidPhone(mapping[0], mapping[1]);
+
+        if (bestContactName([merged]) && presentationKey(existing) !== presentationKey(merged)) {
+          changed.push(merged);
+        }
+      }
+      if (changed.length === 0) return;
+
+      // The chats to re-render are every identity of the person, found the
+      // same way the normalizer finds their name: through each stored contact
+      // for them, not only the one that changed.
+      const index = buildContactIndex(this.contacts, this._lidPhoneMap);
+      const chatJids = new Set<string>();
+      for (const contact of changed) {
+        for (const jid of index.identitiesOf.get(contact) ?? []) {
+          for (const sameParty of contactsForJid(jid, this.contacts, index)) {
+            for (const identity of index.identitiesOf.get(sameParty) ?? []) chatJids.add(identity);
+          }
+        }
+      }
+      let marked = 0;
+      for (const chatJid of chatJids) {
+        marked += this.stmts.markChatDaysDirty.run(chatJid).changes;
+      }
+      if (marked > 0) {
+        log.info(`Names changed for ${changed.length} contacts: ${marked} chat days to re-render`);
       }
     });
     tx(contacts);
@@ -1292,6 +1385,20 @@ export class MessageStore {
 
   get lidPhoneMap(): Map<string, string> {
     return this._lidPhoneMap;
+  }
+
+  /** Whether WhatsApp has given this LID more than one phone, so that none is trusted. */
+  isLidContested(lid: string): boolean {
+    return this._contestedLids.has(bareLid(lid));
+  }
+
+  /** Every chat WhatsApp has told this account about, with or without messages. */
+  get allChats(): ReadonlyMap<string, StoredChat> {
+    return this.chats;
+  }
+
+  get allContacts(): Map<string, StoredContact> {
+    return this.contacts;
   }
 
   // ───────────────────────────── edits / deletes ────────────────────────────

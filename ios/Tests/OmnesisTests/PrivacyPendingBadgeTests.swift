@@ -27,6 +27,60 @@ final class PrivacyPendingBadgeTests: PrivacyClientTestCase {
         "{\"approvals\":[],\"nextCursor\":null,\"totalCount\":\(totalCount)}"
     }
 
+    func testStandaloneTaskIsCountedAndOfferedOnce() async throws {
+        let session = MockSession()
+        session.responder = { [weak self] request in
+            let body = switch request.url?.path {
+            case "/admin/watch/pending-decisions": #"{"total":1,"taskConfirmations":1,"watchIds":["w1"]}"#
+            case "/admin/watch/watches":
+                #"{"watches":[{"id":"w1","name":"Budget","status":"active","firings":0,"awaitingTaskConfirmation":true}]}"#
+            default: #"{"approvals":[],"totalCount":0}"#
+            }
+            return self!.response(request, body: body)
+        }
+        let client = PrivacyClient(baseURL: baseURL, token: "omn_test", session: session)
+        let watches = WatchesClient(baseURL: baseURL, token: "omn_test", session: session)
+        let count = try await privacyPendingDecisionTotal(client: client, watches: watches)
+        XCTAssertEqual(count, 1)
+        var offers = PrivacyApprovalOffers()
+        let offer = await offers.next(client: client, watches: watches)
+        XCTAssertEqual(offer, .watchTask(watchId: "w1"))
+        try offers.offered.insert(XCTUnwrap(offer).key)
+        let again = await offers.next(client: client, watches: watches)
+        XCTAssertNil(again)
+        let listed = try await watches.listWatches()
+        let sections = watchesListSections(watches: listed, pendingApprovals: [], requests: [])
+        XCTAssertEqual(sections.needsApproval.first?.watch?.id, "w1")
+        XCTAssertTrue(sections.watches.isEmpty)
+    }
+
+    func testAnOfferDoesNotWaitForLowerPriorityReads() async {
+        let session = MockSession()
+        session.responder = { [weak self] request in
+            if request.url?.path == "/admin/privacy/approvals" {
+                return self!.response(request, body: self!.page(1))
+            }
+            return self!.response(request, body: """
+            {"approvals":[{"id":"request","subscriptionId":"subscription","workflowHandle":"workflow",
+             "integration":{"displayName":"Studio agent","source":"token"},"status":"pending",
+             "interpretedCondition":{"summary":"A document arrived","pushDetail":"existence"},
+             "revisionId":"revision","revision":1,"createdAt":100,"expiresAt":200}],"nextCursor":null,"totalCount":1}
+            """)
+        }
+        let privacy = PrivacyClient(baseURL: baseURL, token: "omn_test", session: session)
+        let watches = WatchesClient(baseURL: baseURL, token: "omn_test", session: session)
+        var offers = PrivacyApprovalOffers()
+        let answer = await offers.next(client: privacy, watches: watches)
+        XCTAssertEqual(answer, .answer(id: "approval-0"))
+        XCTAssertEqual(session.requests.count, 1)
+
+        offers.offered.insert("approval-0")
+        let watch = await offers.next(client: privacy, watches: watches)
+        XCTAssertEqual(watch, .watchRequest(id: "request"))
+        XCTAssertEqual(session.requests.count, 3)
+        XCTAssertEqual(session.requests.last?.url?.path, "/admin/privacy/subscription-approvals")
+    }
+
     /// The ledger reports 7 open decisions while the requested page holds one
     /// row. The badge must read 7.
     func testCountsTheLedgerTotalNotThePageLength() async throws {
@@ -38,7 +92,7 @@ final class PrivacyPendingBadgeTests: PrivacyClientTestCase {
 
         let total = try await privacyPendingDecisionTotal(
             client: client,
-            includesWatchRequests: false
+            watches: nil
         )
 
         XCTAssertEqual(total, 7)
@@ -62,11 +116,46 @@ final class PrivacyPendingBadgeTests: PrivacyClientTestCase {
 
         let total = try await privacyPendingDecisionTotal(
             client: client,
-            includesWatchRequests: true
+            watches: WatchesClient(baseURL: baseURL, token: "omn_test", session: session)
         )
 
         XCTAssertEqual(total, 5)
-        XCTAssertEqual(session.requests.count, 2)
+        XCTAssertEqual(
+            session.requests.map { $0.url?.path ?? "" },
+            ["/admin/privacy/approvals", "/admin/privacy/subscription-approvals", "/admin/watch/pending-decisions"]
+        )
+    }
+
+    /// An instruction change an agent asked for waits for the owner like a
+    /// watch request, so it is counted too; a gateway without the count adds
+    /// nothing.
+    func testAddsInstructionChangesWhereTheGatewayCountsThem() async throws {
+        let session = MockSession()
+        var counts = true
+        session.responder = { [weak self] request in
+            switch request.url?.path {
+            case "/admin/watch/pending-decisions":
+                return counts
+                    ? self!.response(
+                        request,
+                        body: #"{"total":3,"newWatches":2,"instructionChanges":1,"watchIds":["w-1","w-2","w-3"]}"#
+                    )
+                    : self!.response(request, status: 404, body: "{}")
+            case "/admin/privacy/subscription-approvals":
+                return self!.response(request, body: self!.watchRequestPage(2))
+            default:
+                return self!.response(request, body: self!.page(3))
+            }
+        }
+        let client = PrivacyClient(baseURL: baseURL, token: "omn_test", session: session)
+        let watches = WatchesClient(baseURL: baseURL, token: "omn_test", session: session)
+
+        let counted = try await privacyPendingDecisionTotal(client: client, watches: watches)
+        counts = false
+        let older = try await privacyPendingDecisionTotal(client: client, watches: watches)
+
+        XCTAssertEqual(counted, 6)
+        XCTAssertEqual(older, 5)
     }
 
     /// A gateway that does not serve the watch-request route must not take the
@@ -85,7 +174,7 @@ final class PrivacyPendingBadgeTests: PrivacyClientTestCase {
 
         let total = try await privacyPendingDecisionTotal(
             client: client,
-            includesWatchRequests: true
+            watches: WatchesClient(baseURL: baseURL, token: "omn_test", session: session)
         )
 
         XCTAssertEqual(total, 3)
@@ -101,7 +190,10 @@ final class PrivacyPendingBadgeTests: PrivacyClientTestCase {
         let client = PrivacyClient(baseURL: baseURL, token: "omn_test", session: session)
 
         do {
-            _ = try await privacyPendingDecisionTotal(client: client, includesWatchRequests: true)
+            _ = try await privacyPendingDecisionTotal(
+                client: client,
+                watches: WatchesClient(baseURL: baseURL, token: "omn_test", session: session)
+            )
             XCTFail("expected the ledger failure to propagate")
         } catch {
             // Expected.

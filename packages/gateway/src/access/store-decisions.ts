@@ -3,6 +3,7 @@
 
 import { randomUUID } from "node:crypto";
 import { assertNever } from "@omnesis/core";
+import { ScopePolicyEditError } from "./scope-policy-store.js";
 
 import { findDeviceBoundSignIn } from "./store-connections.js";
 import { getConnectionGrant } from "./store-levels.js";
@@ -20,6 +21,7 @@ import {
   uniqueLiveName,
 } from "./store-level-writes.js";
 import {
+  addsWatchesWhileLabOff,
   normalizeGrantRules,
   readLevelRuleInputs,
   type StoredGrantRules,
@@ -189,10 +191,12 @@ function createDecisionLevel(
   } catch {
     throw new DecisionRefusedError("invalid-selection");
   }
+  if (addsWatchesWhileLabOff(db, rules, [])) throw new DecisionRefusedError("invalid-selection");
   let levelId: string;
   try {
     levelId = insertLevel(db, name, rules, actorTokenId, now).id;
   } catch (error) {
+    if (error instanceof ScopePolicyEditError) throw new DecisionRefusedError("invalid-selection");
     if (isLevelNameConflict(error)) throw new DecisionRefusedError("level-name-taken");
     throw error;
   }
@@ -287,6 +291,7 @@ export function resolveSelection(
   if (levelId === undefined) {
     const rules = normalizeGrantRules(selection.rules);
     validateGrantRuleReferences(db, rules);
+    if (addsWatchesWhileLabOff(db, rules, [])) throw new DecisionRefusedError("invalid-selection");
     levelId = insertLevel(
       db,
       uniqueLiveName(db, "access_levels", principalName),

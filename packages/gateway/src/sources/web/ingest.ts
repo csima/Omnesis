@@ -3,8 +3,14 @@
 
 import { computeContentHash, createLogger, normalizeUrl } from "@omnesis/core";
 import { judgeCaptureUrl, type WebCapturePolicy } from "@omnesis/provider-web/capture-policy";
-import { redactSecrets, redactShapedSecrets } from "@omnesis/provider-web/redact-secrets";
+import {
+  capCapturedText,
+  MAX_CAPTURED_TITLE_CHARS,
+  redactSecrets,
+  redactShapedSecrets,
+} from "@omnesis/provider-web/redact-secrets";
 import { SCOPE_ADMIN, SCOPE_WRITE_ALL, scopeSatisfies, sourceTypeOf } from "@omnesis/types";
+import { yieldToEventLoop } from "../../async-yield.js";
 import { ForbiddenError } from "../../http/errors.js";
 import { WEB_SOURCE_ID } from "../../web-dataset.js";
 import type { DocumentInput, Scope } from "@omnesis/types";
@@ -22,13 +28,16 @@ const PAGE_VISITS_TABLE = "page_visits";
  * an older or modified extension may do neither, so the gateway does both
  * again on ingest, before anything is stored or indexed:
  *
- * - every web document's title, text, address, tags and extra metadata, and
- *   every visit row's title, address and browser label, are redacted with the
- *   extension's own rules (`@omnesis/provider-web/redact-secrets`);
- * - a page or visit whose address the policy refuses — a built-in mail,
- *   messaging or password-manager site, one of the operator's own sites, an
- *   excluded or owned domain, a credential path — is turned away the way a
- *   page deleted for good is.
+ * - a page or visit whose address the policy refuses (a built-in mail,
+ *   messaging or password-manager app, one of the operator's own sites, an
+ *   excluded or owned domain, a credential path or token link) is turned
+ *   away the way a page deleted for good is. It is judged by the address it arrived with, before redaction
+ *   could hide the token that makes it a token link;
+ * - every remaining web document's title, text, address, tags and extra
+ *   metadata, and every visit row's title, address and browser label, are
+ *   redacted with the extension's own rules
+ *   (`@omnesis/provider-web/redact-secrets`), after its text is cut to the
+ *   extension's own length cap.
  *
  * Redaction is idempotent, so a page the extension already redacted is stored
  * exactly as sent, content hash included; a page this pass changes gets the
@@ -62,8 +71,8 @@ export function assertCanonicalWebSourceIds(
 
 /**
  * An address as it is stored: without a user or password, normalized (which
- * strips credential params, in the fragment too) and redacted with the shaped
- * rules only — an address holds no assignments, and a path such as
+ * strips known credential parameters, in the fragment too) and redacted with
+ * the shaped rules only — an address holds no assignments, and a path such as
  * `/token=…/docs` must keep its shape.
  */
 function redactUrl(url: string): string {
@@ -117,18 +126,39 @@ function redactMetadata(
 }
 
 /**
- * Redact one web document, with every rule by default or with the given
- * redactor (the stored-page pass uses only the shaped rules); the same object
+ * Redact one web document, its text first cut to the extension's own cap; the
+ * same object when nothing changed.
+ */
+export function redactWebDocument(document: DocumentInput): DocumentInput {
+  return redactWebDocumentWith(document, redactSecrets, true);
+}
+
+/**
+ * Redact one web document that is already stored, for the stored-page pass
+ * (`backfill.ts`): with the shaped rules only, and at its stored length. The
+ * assignment and table rules judge a value by its look, which is right for a
+ * page arriving now and too loose to rewrite stored text that cannot be
+ * recovered; cutting it would lose text for the same reason. The same object
  * when nothing changed.
  */
-export function redactWebDocument(
+export function redactStoredWebDocument(document: DocumentInput): DocumentInput {
+  return redactWebDocumentWith(document, redactShapedSecrets, false);
+}
+
+function redactWebDocumentWith(
   document: DocumentInput,
-  redact: (text: string) => string = redactSecrets,
+  redact: (text: string) => string,
+  cap: boolean,
 ): DocumentInput {
   if (!isWebSourceId(document.sourceId)) return document;
-  const title = typeof document.title === "string" ? redact(document.title) : document.title;
+  const title =
+    typeof document.title === "string"
+      ? redact(cap ? document.title.slice(0, MAX_CAPTURED_TITLE_CHARS) : document.title)
+      : document.title;
   const content =
-    typeof document.content === "string" ? redact(document.content) : document.content;
+    typeof document.content === "string"
+      ? redact(cap ? capCapturedText(document.content) : document.content)
+      : document.content;
   const metadata = redactMetadata(document.metadata, redact);
   if (title === document.title && content === document.content && metadata === document.metadata) {
     return document;
@@ -142,14 +172,30 @@ export function redactWebDocument(
   };
 }
 
-/** Redact every web document in a batch; other sources' documents are returned as they are. */
-export function redactWebDocuments(documents: readonly DocumentInput[]): DocumentInput[] {
+/** How long redaction runs on the main thread before it lets other requests in. */
+const REDACTION_TURN_MS = 20;
+
+/**
+ * Redact every web document in a batch; other sources' documents are returned
+ * as they are. A large page takes a few milliseconds, so a batch of them
+ * returns control to the event loop between pages once a turn has run for
+ * {@link REDACTION_TURN_MS}.
+ */
+export async function redactWebDocuments(
+  documents: readonly DocumentInput[],
+): Promise<DocumentInput[]> {
   let changed = 0;
-  const out = documents.map((document) => {
+  let turnStart = performance.now();
+  const out: DocumentInput[] = [];
+  for (const document of documents) {
+    if (performance.now() - turnStart >= REDACTION_TURN_MS) {
+      await yieldToEventLoop();
+      turnStart = performance.now();
+    }
     const redacted = redactWebDocument(document);
     if (redacted !== document) changed += 1;
-    return redacted;
-  });
+    out.push(redacted);
+  }
   if (changed > 0) log.info(`Redacted secrets from ${changed} captured web page(s) on ingest`);
   return out;
 }
@@ -159,26 +205,43 @@ function isWebVisitBatch(sourceId: string | undefined, tableName: string): boole
   return isWebSourceId(sourceId) && tableName.toLowerCase() === PAGE_VISITS_TABLE;
 }
 
-/** Redact the title, address and browser label of a web `page_visits` batch; any other batch is returned as is. */
-export function redactWebVisitRecords(
+/**
+ * Redact the title, address and browser label of a web `page_visits` batch,
+ * letting other requests in between rows as {@link redactWebDocuments} does;
+ * any other batch is returned as is.
+ */
+export async function redactWebVisitRecords(
   sourceId: string | undefined,
   tableName: string,
   records: Record<string, unknown>[],
-): Record<string, unknown>[] {
+): Promise<Record<string, unknown>[]> {
   if (!isWebVisitBatch(sourceId, tableName)) return records;
-  return records.map((record) => {
-    const next = { ...record };
-    if (typeof next.title === "string") next.title = redactSecrets(next.title);
-    if (typeof next.url === "string") next.url = redactUrl(next.url);
-    if (typeof next.browser_profile_label === "string") {
-      next.browser_profile_label = redactSecrets(next.browser_profile_label);
+  let turnStart = performance.now();
+  const out: Record<string, unknown>[] = [];
+  for (const record of records) {
+    if (performance.now() - turnStart >= REDACTION_TURN_MS) {
+      await yieldToEventLoop();
+      turnStart = performance.now();
     }
-    return next.title === record.title &&
-      next.url === record.url &&
-      next.browser_profile_label === record.browser_profile_label
-      ? record
-      : next;
-  });
+    out.push(redactVisitRecord(record));
+  }
+  return out;
+}
+
+function redactVisitRecord(record: Record<string, unknown>): Record<string, unknown> {
+  const next = { ...record };
+  if (typeof next.title === "string") {
+    next.title = redactSecrets(next.title.slice(0, MAX_CAPTURED_TITLE_CHARS));
+  }
+  if (typeof next.url === "string") next.url = redactUrl(next.url);
+  if (typeof next.browser_profile_label === "string") {
+    next.browser_profile_label = redactSecrets(next.browser_profile_label);
+  }
+  return next.title === record.title &&
+    next.url === record.url &&
+    next.browser_profile_label === record.browser_profile_label
+    ? record
+    : next;
 }
 
 /** Whether `url` is an http(s) address, the only kind a browser captures. */

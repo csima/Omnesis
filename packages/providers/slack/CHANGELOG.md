@@ -1,5 +1,10 @@
 # @omnesis/provider-slack
 
-## 0.7.8
+## 0.9.0
 
-- Add official-token and experimental local-session Slack readers.
+### Patch Changes
+
+- Updated dependencies [f407e83]
+  - @omnesis/core@0.9.0
+  - @omnesis/source-sdk@0.9.0
+  - @omnesis/types@0.9.0

@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Adrien Conrath
 
 import { createLogger } from "@omnesis/core";
+import { readRetainedDecisionInput } from "../../brain/decision-read-privacy.js";
 import {
   getDocumentPeople,
   getDocumentsPeopleSummary,
@@ -42,7 +43,10 @@ import {
 } from "../../domain/merge/rule-groups.js";
 import { ValidationError } from "../errors.js";
 import { listSelfIdentitySources } from "../../self-identity-sources.js";
-import { matchDocumentIdPrefix } from "../../data/like-prefix-seek.js";
+import {
+  knowledgeDocumentsReadable,
+  matchReadableDocumentIdPrefix,
+} from "../../brain/knowledge/retrieval-fence.js";
 import type {
   PersonBrowseCursor,
   PersonSortBy,
@@ -298,8 +302,18 @@ export class PersonService {
     return result;
   }
 
+  /** People per document; a document the reader may not see reports none, like an unknown id. */
   bulkAssignDocumentsSummary(ids: string[]) {
-    return getDocumentsPeopleSummary(this.db, ids);
+    const readable = knowledgeDocumentsReadable(
+      this.db,
+      ids.map((documentId) => ({ documentId })),
+    );
+    const summary = getDocumentsPeopleSummary(
+      this.db,
+      ids.filter((_, index) => readable[index]),
+    );
+    for (const id of ids) summary[id] ??= { people: [], total: 0 };
+    return summary;
   }
 
   // ───────────────────────────────────────────────────────────────────────
@@ -320,6 +334,26 @@ export class PersonService {
     return this.ioGate
       ? this.ioGate.browsePeople(q, limit, opts)
       : searchPeople(this.db, q, limit, opts);
+  }
+
+  /**
+   * The request and answer behind one merge-judge verdict, as the decision
+   * card's inspection reads them: the row's retained copy, which activity
+   * retention clears. Null when no merge-judge row has this id, so the route
+   * never serves another purpose's decision.
+   */
+  mergeJudgeDecisionInput(id: string) {
+    const row = this.db
+      .prepare<[string], { id: string }>(
+        "SELECT id FROM cognition_decisions WHERE id = ? AND purpose = 'merge-judge'",
+      )
+      .get(id);
+    if (!row) return null;
+    const retained = readRetainedDecisionInput(this.db, id);
+    return {
+      input: { availability: "unavailable" as const, request: null, response: null, error: null },
+      ...(retained ? { retained } : {}),
+    };
   }
 
   getById(id: string) {
@@ -363,7 +397,7 @@ export class PersonService {
     matches: string[];
     people: ReturnType<typeof getDocumentPeople>;
   } {
-    const matches = matchDocumentIdPrefix(this.db, idPrefix);
+    const matches = matchReadableDocumentIdPrefix(this.db, idPrefix);
     return {
       matches,
       people: matches.length === 1 ? getDocumentPeople(this.db, matches[0]!) : [],

@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Adrien Conrath
 
 // First, so a sign-in handed over in the URL fragment leaves the address bar before anything reads it.
+import { setManagedInstallation } from "./lib/managed-installation.js";
 import {
   redeemPortalHandoff,
   takeAccountSignIn,
@@ -20,6 +21,7 @@ import { lazy } from "./lib/lazy.js";
 // etc. transitively pulled in by the heavier views) down to just the
 // preact + htm + search-view shell on first paint of /portal/.
 import { SearchView } from "./views/search.js";
+import { RecordingRestoreReview } from "./components/recording-restore-review.js";
 import {
   checkSession,
   login,
@@ -29,10 +31,24 @@ import {
   getTaskCounts,
 } from "./api.js";
 import { clearOmnesisStorage } from "./lib/storage.js";
-import { getTheme, toggleTheme } from "./lib/theme.js";
+import { clearCaptureDraft } from "./lib/capture-draft.js";
+import { getTheme, getThemePreference, applyTheme, observeThemePreference, toggleTheme } from "./lib/theme.js";
+import {
+  LOCALE_CHANGE_EVENT,
+  applyGatewayLocale,
+  getLocale,
+  getLocalePreference,
+  loadLocale,
+  observeLocalePreference,
+  setLocalePreference,
+  t,
+  tRich,
+} from "./lib/i18n.js";
+import { isPlainNavigation, routeLabel, routeDestination } from "./lib/navigation.js";
 import { DevAnnotationButton } from "./components/dev-annotation-button.js";
 import { DevAnnotationComposer } from "./components/dev-annotation-composer.js";
 import { LoadMore } from "./components/load-more.js";
+import { RowActionMenu } from "./components/row-action-menu.js";
 import { useCursorPage } from "./lib/use-cursor-page.js";
 import {
   CONVERSATION_SEARCH_DEBOUNCE_MS,
@@ -50,6 +66,7 @@ import { TestInstanceCard } from "./components/test-instance-card.js";
 import { countLabel, localDay, supportsTaskConversations } from "./lib/tasks-model.js";
 import { onTaskCounts } from "./lib/task-counts.js";
 import { CloudPairingLogin } from "./components/cloud-pairing-login.js";
+import { WaitingApprovals } from "./components/waiting-approvals.js";
 import { WaitingDevicesBanner } from "./components/waiting-devices-banner.js";
 import { TelemetryNotice } from "./components/telemetry.js";
 import { AttentionIcon } from "./components/attention-icon.js";
@@ -57,8 +74,10 @@ import { navAttention } from "./lib/attention.js";
 import { useAttention } from "./lib/use-attention.js";
 
 const DocumentView = lazy(() => import("./views/document.js").then((m) => m.DocumentView));
+const DocumentAccessView = lazy(() => import("./views/document-access.js").then((m) => m.DocumentAccessView));
 const PeopleView = lazy(() => import("./views/people.js").then((m) => m.PeopleView));
 const SourcesView = lazy(() => import("./views/sources.js").then((m) => m.SourcesView));
+const AddSourcePage = lazy(() => import("./views/add-source.js").then((m) => m.AddSourcePage));
 const SourceRecentView = lazy(() => import("./views/source-recent.js").then((m) => m.SourceRecentView));
 const SettingsView = lazy(() => import("./views/settings.js").then((m) => m.SettingsView));
 // Reached only by the OAuth consent redirect, which renders the grant decision
@@ -108,9 +127,9 @@ class ErrorBoundary extends Component {
     if (this.state.error) {
       return html`
         <div class="error-card" role="alert">
-          <h2>Something went wrong</h2>
+          <h2>${t("shell.error.title")}</h2>
           <p>${this.state.error.message ?? String(this.state.error)}</p>
-          <button class="sql-run-btn" onClick=${() => location.reload()}>Reload</button>
+          <button class="sql-run-btn" onClick=${() => location.reload()}>${t("shell.error.reload")}</button>
         </div>
       `;
     }
@@ -148,10 +167,10 @@ function LoginView({ reason } = {}) {
       if (result.ok) {
         window.location.reload();
       } else {
-        setError(result.error || "Invalid token");
+        setError(result.error || t("shell.login.invalidToken"));
       }
     } catch {
-      setError("Failed to connect");
+      setError(t("shell.login.failedConnect"));
     }
     setLoading(false);
   };
@@ -159,17 +178,17 @@ function LoginView({ reason } = {}) {
   return html`
     <div class="login-container">
       <div class="login-card">
-        <span class="login-logo omnesis-mark" style="width:72px;height:72px" role="img" aria-label="Omnesis"></span>
+        <span class="login-logo omnesis-mark" style="width:72px;height:72px" role="img" aria-label=${t("shell.login.logoLabel")}></span>
         <h1 class="login-title">Omnesis</h1>
         ${reason
           ? html`<p class="login-subtitle login-reason">${reason}</p>`
-          : !collapsed && html`<p class="login-subtitle">Enter an API token or a pairing code to continue</p>`}
+          : !collapsed && html`<p class="login-subtitle">${t("shell.login.subtitle")}</p>`}
         ${!collapsed && html`<form onSubmit=${handleSubmit}>
           <input
             type="password"
             class="login-input"
-            placeholder="omn_… or pairing code"
-            aria-label="API token or pairing code"
+            placeholder=${t("shell.login.tokenPlaceholder")}
+            aria-label=${t("shell.login.tokenLabel")}
             value=${token}
             onInput=${(e) => setToken(e.target.value)}
             autofocus
@@ -177,17 +196,20 @@ function LoginView({ reason } = {}) {
           />
           ${error && html`<p class="login-error">${error}</p>`}
           <button type="submit" class="login-button" disabled=${loading || !token.trim()}>
-            ${loading ? "Authenticating..." : "Log in"}
+            ${loading ? t("shell.login.authenticating") : t("shell.login.submit")}
           </button>
         </form>`}
         <${CloudPairingLogin} onReady=${() => setAccountSignIn(true)} />
         ${collapsed
           ? html`<button type="button" class="cloud-pairing-quiet" onClick=${() => setShowForm(true)}>
-              Have a pairing code? Enter it
+              ${t("shell.login.hasPairingCode")}
             </button>`
           : html`<p class="login-hint">
-              Your default token is in <code>~/.config/omnesis/token</code>, or run
-              ${" "}<code>omnesis devices pair</code> with <code>kind=portal</code> for a one-shot code.
+              ${tRich("shell.login.hint", {
+                tokenPath: html`<code>~/.config/omnesis/token</code>`,
+                pairCommand: html`<code>omnesis devices pair</code>`,
+                kindFlag: html`<code>kind=portal</code>`,
+              })}
             </p>`}
       </div>
     </div>
@@ -200,17 +222,17 @@ function LoginView({ reason } = {}) {
 // integration can require an operator decision in normal operation. Tasks
 // appear once /status says the gateway serves them (`tasks.available`).
 const NAV_ITEMS = [
-  { view: "agent", href: "/portal/agent", label: "Ask", icon: "agent", isNewConvo: true },
-  { view: "search", href: "/portal/search", label: "Search", icon: "search" },
-  { view: "sources", href: "/portal/sources", label: "Sources", icon: "sources" },
-  { view: "people", href: "/portal/people", label: "People", icon: "people" },
-  { view: "capture", href: "/portal/capture", label: "Tell Omnesis", icon: "capture" },
-  { view: "recordings", href: "/portal/recordings", label: "Recordings", icon: "recordings", lab: "recordings" },
-  { view: "tasks", href: "/portal/tasks", label: "Tasks", icon: "tasks", requiresTasks: true },
-  { view: "watches", href: "/portal/watches", label: "Watches", icon: "watches", lab: "watches" },
-  { view: "privacy", href: "/portal/audit", label: "Audit", icon: "privacy" },
-  { view: "debug", href: "/portal/debug", label: "Debug", icon: "debug" },
-  { view: "settings", href: "/portal/settings", label: "Settings", icon: "settings" },
+  { view: "agent", href: "/portal/agent", labelKey: "shell.nav.agent", icon: "agent", isNewConvo: true },
+  { view: "search", href: "/portal/search", labelKey: "shell.nav.search", icon: "search" },
+  { view: "sources", href: "/portal/sources", labelKey: "shell.nav.sources", icon: "sources" },
+  { view: "people", href: "/portal/people", labelKey: "shell.nav.people", icon: "people" },
+  { view: "capture", href: "/portal/capture", labelKey: "shell.nav.capture", icon: "capture" },
+  { view: "recordings", href: "/portal/recordings", labelKey: "shell.nav.recordings", icon: "recordings", lab: "recordings" },
+  { view: "tasks", href: "/portal/tasks", labelKey: "shell.nav.tasks", icon: "tasks", requiresTasks: true },
+  { view: "watches", href: "/portal/watches", labelKey: "shell.nav.watches", icon: "watches", lab: "watches" },
+  { view: "privacy", href: "/portal/audit", labelKey: "shell.nav.privacy", icon: "privacy" },
+  { view: "debug", href: "/portal/debug", labelKey: "shell.nav.debug", icon: "debug" },
+  { view: "settings", href: "/portal/settings", labelKey: "shell.nav.settings", icon: "settings" },
 ];
 
 // Sidebar nav icons. Each one is decorative — the adjacent
@@ -251,6 +273,17 @@ const PIN_ICON = html`<svg aria-hidden="true" viewBox="0 0 24 24" width="14" hei
 
 function App() {
   const [route, setRoute] = useState(parseRoute());
+  const mainRef = useRef(null);
+  const destinationRef = useRef(routeDestination(route));
+  const focusDestination = useRef(false);
+  useLayoutEffect(() => {
+    document.title = `${routeLabel(route)} · Omnesis`;
+    if (focusDestination.current) {
+      const activeDialog = document.activeElement?.closest?.('[role="dialog"], [role="alertdialog"]');
+      if (!activeDialog) mainRef.current?.focus({ preventScroll: true });
+      focusDestination.current = false;
+    }
+  }, [route]);
   const [, setSourceMetaReady] = useState(false);
   useEffect(() => {
     let mounted = true;
@@ -266,7 +299,9 @@ function App() {
   useLayoutEffect(() => {
     if (!mobileNavigationOpen) return;
     const closeOnEscape = (event) => {
-      if (event.key !== "Escape") return;
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      const nestedWidget = '[role="dialog"], [role="alertdialog"], [aria-modal="true"], [role="menu"]';
+      if (event.target?.closest?.(nestedWidget) || document.activeElement?.closest?.(nestedWidget)) return;
       setMobileNavigationOpen(false);
       mobileNavigationButton.current?.focus();
     };
@@ -295,7 +330,7 @@ function App() {
     loadPage: async ({ limit, cursor }) => {
       const path = conversationListPath({ limit, cursor, query: conversationQuery });
       const res = await apiFetch(path, { cache: "no-store" });
-      if (!res.ok) throw new Error("Conversations are unavailable.");
+      if (!res.ok) throw new Error(t("shell.convos.unavailable"));
       const body = await res.json();
       return {
         items: body?.conversations ?? [],
@@ -314,11 +349,37 @@ function App() {
   // Which sidebar convo row currently has its action menu open. null when
   // no menu is open. Mirrors ChatGPT's per-row "…" overflow menu.
   const [menuOpenId, setMenuOpenId] = useState(null);
-  const menuRootRef = useRef(null);
-  // Mirrors the applied light/dark theme so the Settings toggle's icon/label
-  // re-render on flip. The actual application + persistence lives in
-  // lib/theme.js; this is just the local copy that drives the button.
+  // Settings reflects both the browser-local preference and its resolved palette.
   const [theme, setThemeState] = useState(getTheme());
+  const [themePreference, setThemePreference] = useState(getThemePreference());
+  useEffect(() => {
+    const changed = () => {
+      setThemeState(getTheme());
+      setThemePreference(getThemePreference());
+    };
+    window.addEventListener("omnesis:themechange", changed);
+    const stop = observeThemePreference();
+    return () => {
+      window.removeEventListener("omnesis:themechange", changed);
+      stop();
+    };
+  }, []);
+  // The interface language: re-render the whole shell when it changes, so
+  // every `t()` reads the new catalog.
+  const [locale, setLocale] = useState(getLocale());
+  const [localePreference, setLocalePreferenceState] = useState(getLocalePreference());
+  useEffect(() => {
+    const changed = () => {
+      setLocale(getLocale());
+      setLocalePreferenceState(getLocalePreference());
+    };
+    window.addEventListener(LOCALE_CHANGE_EVENT, changed);
+    const stop = observeLocalePreference();
+    return () => {
+      window.removeEventListener(LOCALE_CHANGE_EVENT, changed);
+      stop();
+    };
+  }, []);
   // Whether the gateway runs in experimental mode (OMNESIS_EXPERIMENTAL=1).
   // Gates discovery of the experimental surfaces. Read from /status; stays
   // false until the first successful response, so experimental features never
@@ -395,6 +456,7 @@ function App() {
       const status = await getStatus();
       if (generation !== statusRequestGeneration.current) return;
       setModelHealth(status?.modelHealth ?? { warnings: [] });
+      applyGatewayLocale(status?.locale);
       setStoragePressure(status?.storagePressure ?? null);
       setExperimental(status?.experimental === true);
       setLabAvailable(status?.labAvailable === true);
@@ -405,6 +467,7 @@ function App() {
         recordings: status?.lab?.recordings === true,
       });
       setTailscaleEmbed(status?.tailscaleEmbed === true);
+      setManagedInstallation(status?.managed ?? null);
       setDeveloper(status?.developer === true);
       setDemo(status?.demo === true);
       setTestInstance(status?.testInstance ?? null);
@@ -437,7 +500,11 @@ function App() {
   useEffect(() => {
     return onRouteChange(() => {
       setMobileNavigationOpen(false);
-      setRoute(parseRoute());
+      const next = parseRoute();
+      const destination = routeDestination(next);
+      focusDestination.current = destination !== destinationRef.current;
+      destinationRef.current = destination;
+      setRoute(next);
     });
   }, []);
 
@@ -546,26 +613,9 @@ function App() {
     return () => window.removeEventListener("omnesis:conversations-changed", onChange);
   }, [conversationPage.reload]);
 
-  // Close the row menu on outside click or Escape. Bound only while a
-  // menu is actually open so we're not eating every document click.
-  useEffect(() => {
-    if (menuOpenId == null) return;
-    const onDown = (e) => {
-      if (menuRootRef.current && menuRootRef.current.contains(e.target)) return;
-      setMenuOpenId(null);
-    };
-    const onKey = (e) => { if (e.key === "Escape") setMenuOpenId(null); };
-    document.addEventListener("mousedown", onDown);
-    document.addEventListener("keydown", onKey);
-    return () => {
-      document.removeEventListener("mousedown", onDown);
-      document.removeEventListener("keydown", onKey);
-    };
-  }, [menuOpenId]);
-
   const handleDeleteConvo = async (id) => {
     setMenuOpenId(null);
-    if (!confirm("Delete this conversation? This cannot be undone.")) return;
+    if (!confirm(t("shell.convos.deleteConfirm"))) return;
     const removedIndex = conversationPage.items.findIndex((conversation) => conversation.id === id);
     const removedConversation = conversationPage.items[removedIndex];
     try {
@@ -586,7 +636,7 @@ function App() {
       });
     } catch (err) {
       console.error("[portal] failed to delete conversation", err);
-      alert(`Couldn't delete conversation: ${err.message ?? String(err)}`);
+      alert(t("shell.convos.deleteError", { error: err.message ?? String(err) }));
     }
   };
 
@@ -600,7 +650,7 @@ function App() {
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
     } catch (err) {
       console.error("[portal] failed to update conversation pin", err);
-      alert(`Couldn't ${pinned ? "pin" : "unpin"} conversation: ${err.message ?? String(err)}`);
+      alert(t(pinned ? "shell.convos.pinError" : "shell.convos.unpinError", { error: err.message ?? String(err) }));
       return;
     }
     // Optimistically reflect the new pin state; the broadcast then triggers
@@ -609,6 +659,15 @@ function App() {
     window.dispatchEvent(new Event("omnesis:conversations-changed"));
   };
 
+  const handleThemeChange = (preference) => {
+    setThemeState(applyTheme(preference));
+    setThemePreference(getThemePreference());
+  };
+  const handleLocaleChange = async (preference) => {
+    await setLocalePreference(preference);
+    setLocale(getLocale());
+    setLocalePreferenceState(getLocalePreference());
+  };
   const handleThemeToggle = () => {
     setThemeState(toggleTheme());
   };
@@ -619,11 +678,12 @@ function App() {
     // login form re-renders, so the next sign-in on this machine starts
     // from a clean slate.
     clearOmnesisStorage();
+    clearCaptureDraft();
     window.location.reload();
   };
 
   if (sessionExpired) {
-    return html`<${LoginView} reason="Your session expired. Log in again to continue." />`;
+    return html`<${LoginView} reason=${t("shell.login.sessionExpired")} />`;
   }
 
   // A client opened this window to ask one question, so it gets one question.
@@ -635,12 +695,13 @@ function App() {
       <div class="consent-layout">
         <div class="consent-brand">
           <span class="omnesis-mark" style="width:28px;height:28px" aria-hidden="true"></span>
-          <span>OMNESIS</span>
+          <span>${t("shell.brand.name")}</span>
         </div>
         <main class="consent-main">
           <${AccessView}
             authorizationId=${route.accessAuthorizationId}
             completeInPortal
+            offerWatches=${lab.watches}
           />
         </main>
       </div>
@@ -648,29 +709,33 @@ function App() {
   }
 
   return html`
-    <div class=${`app-layout${route.view === "debug" ? " debug-mobile-shell" : ""}`}>
+    <div class="app-layout portal-mobile-shell">
+      <a class="skip-link" href="#portal-main">${t("shell.skipToMain")}</a>
       <aside class="app-sidebar">
-        <a class="sidebar-brand" href="/portal/" onClick=${(e) => { e.preventDefault(); navigate("/portal/"); }}>
+        <a class="sidebar-brand" aria-label=${t("shell.brand.home")} href="/portal/" onClick=${(e) => { if (isPlainNavigation(e)) { e.preventDefault(); navigate("/portal/"); } }}>
           <span class="omnesis-mark" style="width:32px;height:32px" aria-hidden="true"></span>
           <div class="sidebar-brand-text">
-            <span class="sidebar-brand-name">OMNESIS</span>
-            <span class="sidebar-brand-sub">Personal index</span>
+            <span class="sidebar-brand-name">${t("shell.brand.name")}</span>
+            <span class="sidebar-brand-sub">${t("shell.brand.sub")}</span>
           </div>
         </a>
 
-        ${route.view === "debug" && html`<button
+        <div class="mobile-location" aria-hidden="true">${routeLabel(route)}</div>
+        <button
           class="debug-mobile-navigation-toggle"
           ref=${mobileNavigationButton}
           type="button"
-          aria-label=${mobileNavigationOpen ? "Close navigation" : "Open navigation"}
+          aria-label=${mobileNavigationOpen ? t("shell.nav.close") : t("shell.nav.open")}
           aria-expanded=${mobileNavigationOpen}
           aria-controls="global-navigation-panel"
           onClick=${() => setMobileNavigationOpen((open) => !open)}
-        ><span aria-hidden="true">${mobileNavigationOpen ? "×" : "☰"}</span> Menu</button>`}
+        ><svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
+          ${mobileNavigationOpen ? html`<path d="M4 4l8 8M12 4l-8 8"/>` : html`<path d="M2 4h12M2 8h12M2 12h12"/>`}
+        </svg> ${t("shell.nav.menu")}</button>
         <div id="global-navigation-panel" class=${`global-navigation-panel${mobileNavigationOpen ? " is-open" : ""}`}>
         ${demo === false && html`<${TestInstanceCard} instance=${testInstance} />`}
 
-        <nav class="sidebar-nav" aria-label="Main navigation">
+        <nav class="sidebar-nav" aria-label=${t("shell.nav.label")}>
           ${NAV_ITEMS.filter(
             (item) => (!item.lab || lab[item.lab]) && (!item.requiresTasks || tasksAvailable),
           ).map((item) => {
@@ -690,9 +755,11 @@ function App() {
                 key=${item.view}
                 class=${isActive ? "sidebar-item active" : "sidebar-item"}
                 href=${href}
+                aria-current=${isActive ? "page" : undefined}
                 onClick=${(e) => {
+                  if (!isPlainNavigation(e)) return;
                   e.preventDefault();
-                  navigate(href);
+                  if (navigate(href) === false) return;
                   if (item.isNewConvo) {
                     window.dispatchEvent(new CustomEvent("omnesis:new-conversation"));
                   }
@@ -700,9 +767,9 @@ function App() {
               >
                 <span class="sidebar-icon">${ICONS[item.icon]}</span>
                 <span class="sidebar-label"
-                  >${item.view === "tasks" ? countLabel(item.label, openTasksToday) : item.label}</span
+                  >${item.view === "tasks" ? countLabel(t(item.labelKey), openTasksToday) : t(item.labelKey)}</span
                 >
-                ${storageWarning ? html`<${WarningTriangle} label="Storage needs attention" />` : modelWarning && html`<${WarningTriangle} label="Models need attention" />`}
+                ${storageWarning ? html`<${WarningTriangle} label=${t("shell.attention.storage")} />` : modelWarning && html`<${WarningTriangle} label=${t("shell.attention.models")} />`}
                 ${waiting && html`<${AttentionIcon} label=${waiting.label} />`}
               </a>
             `;
@@ -711,12 +778,13 @@ function App() {
 
         ${demo === false && html`<${FleetHostUpdate} releaseUpdate=${releaseUpdate} />`}
 
-        <div class="sidebar-convos" ref=${menuRootRef}>
-          <input
-            class="sidebar-convos-search"
+        <div class="sidebar-convos">
+          <label class="sidebar-convos-search">
+            <span class="sidebar-convos-search-icon">${ICONS.search}</span>
+            <input
             type="search"
-            placeholder="Search conversations"
-            aria-label="Search conversations"
+            placeholder=${t("shell.convos.searchPlaceholder")}
+            aria-label=${t("shell.convos.searchLabel")}
             maxlength=${MAX_CONVERSATION_QUERY_LENGTH}
             value=${conversationSearchInput}
             onInput=${(e) => setConversationSearchInput(e.currentTarget.value)}
@@ -726,13 +794,14 @@ function App() {
                 setConversationSearchInput("");
               }
             }}
-          />
+            />
+          </label>
           <div class="sidebar-convos-list">
             ${conversations.length === 0 && !conversationPage.error
               ? html`<div class="sidebar-convos-empty">
                   ${conversationPage.loading
-                    ? conversationQuery ? "Searching…" : "Loading conversations…"
-                    : conversationQuery ? "No conversations match." : "No conversations yet."}
+                    ? conversationQuery ? t("shell.convos.searching") : t("shell.convos.loading")
+                    : conversationQuery ? t("shell.convos.noMatch") : t("shell.convos.empty")}
                 </div>`
               : orderSidebarConversations(conversations, conversationQuery).map((c) => {
                 const isActive = activeConvoId === c.id;
@@ -749,71 +818,40 @@ function App() {
                     <a
                       class="sidebar-convo-item"
                       href=${`/portal/agent/${encodeURIComponent(c.id)}`}
-                      onClick=${(e) => { e.preventDefault(); navigate(`/portal/agent/${encodeURIComponent(c.id)}`); }}
-                      title=${c.title || "(untitled)"}
+                      aria-current=${isActive ? "page" : undefined}
+                      onClick=${(e) => { if (isPlainNavigation(e)) { e.preventDefault(); navigate(`/portal/agent/${encodeURIComponent(c.id)}`); } }}
+                      title=${c.title || t("shell.convos.untitled")}
                     >
                       ${isUnread
                         ? html`<span class="sidebar-convo-unread" aria-hidden="true"></span
-                            ><span class="sr-only">Unread. </span>`
+                            ><span class="sr-only">${t("shell.convos.unreadSr")}</span>`
                         : null}
                       ${c.pinned
-                        ? html`<span class="sidebar-convo-pin" aria-label="Pinned" title="Pinned">${PIN_ICON}</span>`
+                        ? html`<span class="sidebar-convo-pin" aria-label=${t("shell.convos.pinned")} title=${t("shell.convos.pinned")}>${PIN_ICON}</span>`
                         : null}
-                      <span class=${`sidebar-convo-title${isUnread ? " unread" : ""}`}>${c.title || "(untitled)"}</span>
+                      <span class=${`sidebar-convo-title${isUnread ? " unread" : ""}`}>${c.title || t("shell.convos.untitled")}</span>
                       ${c.match?.snippet
                         ? html`<span class="sidebar-convo-snippet">${c.match.snippet}</span>`
                         : null}
                     </a>
-                    <button
-                      class="sidebar-convo-actions"
-                      type="button"
-                      aria-label="Conversation options"
-                      aria-haspopup="menu"
-                      aria-expanded=${isMenuOpen}
-                      title="More"
-                      onClick=${(e) => {
-                        e.preventDefault();
-                        e.stopPropagation();
-                        setMenuOpenId(isMenuOpen ? null : c.id);
-                      }}
-                    >
-                      <svg aria-hidden="true" viewBox="0 0 16 16" width="14" height="14" fill="currentColor">
-                        <circle cx="3" cy="8" r="1.4"/>
-                        <circle cx="8" cy="8" r="1.4"/>
-                        <circle cx="13" cy="8" r="1.4"/>
-                      </svg>
-                    </button>
-                    ${isMenuOpen
-                      ? html`
-                        <div class="sidebar-convo-menu" role="menu">
-                          <button
-                            class="sidebar-convo-menu-item"
-                            type="button"
-                            role="menuitem"
-                            onClick=${(e) => { e.preventDefault(); e.stopPropagation(); handleTogglePin(c.id, !c.pinned); }}
-                          >
-                            ${PIN_ICON}
-                            <span>${c.pinned ? "Unpin" : "Pin"}</span>
-                          </button>
-                          ${canDeleteConversation(c)
-                            ? html`<button
-                                class="sidebar-convo-menu-item destructive"
-                                type="button"
-                                role="menuitem"
-                                onClick=${(e) => { e.preventDefault(); e.stopPropagation(); handleDeleteConvo(c.id); }}
-                              >
-                                <svg aria-hidden="true" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-                                  <path d="M3 4h10"/>
-                                  <path d="M5 4V2.5h6V4"/>
-                                  <path d="M4.5 4l.5 9.5h6l.5-9.5"/>
-                                  <path d="M6.5 6.5v5M9.5 6.5v5"/>
-                                </svg>
-                                <span>Delete</span>
-                              </button>`
-                            : null}
-                        </div>
-                      `
-                      : null}
+                    <${RowActionMenu}
+                      label=${t("shell.convos.options")}
+                      className="sidebar-convo-menu-wrap"
+                      triggerClass="sidebar-convo-actions"
+                      popoverClass="sidebar-convo-menu row-action-popover"
+                      itemClass="sidebar-convo-menu-item row-action-item"
+                      onOpenChange=${(open) => setMenuOpenId((current) => open ? c.id : current === c.id ? null : current)}
+                      items=${[
+                        { label: html`${PIN_ICON}<span>${c.pinned ? t("shell.convos.unpin") : t("shell.convos.pin")}</span>`, onSelect: () => handleTogglePin(c.id, !c.pinned) },
+                        ...(canDeleteConversation(c) ? [{
+                          label: html`<svg aria-hidden="true" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                            <path d="M3 4h10M5 4V2.5h6V4M4.5 4l.5 9.5h6l.5-9.5M6.5 6.5v5M9.5 6.5v5"/>
+                          </svg><span>${t("shell.convos.delete")}</span>`,
+                          danger: true,
+                          onSelect: () => handleDeleteConvo(c.id),
+                        }] : []),
+                      ]}
+                    />
                   </div>
                 `;
               })}
@@ -824,7 +862,7 @@ function App() {
               onLoadMore=${conversationPage.error
                 ? conversationPage.reload
                 : conversationPage.loadMore}
-              label="Load older conversations"
+              label=${t("shell.convos.loadOlder")}
               className="sidebar-convos-pager"
             />
           </div>
@@ -833,15 +871,21 @@ function App() {
         </div>
       </aside>
 
-      <main class="app-main">
+      <main class="app-main" id="portal-main" tabindex="-1" ref=${mainRef} aria-label=${routeLabel(route)}>
+        <${RecordingRestoreReview} refreshKey=${`${route.view}:${route.tab ?? ""}`} />
         <${WaitingDevicesBanner}
           devices=${attention.devices}
           paused=${route.view === "settings" && route.tab === "devices"}
         />
+        <${WaitingApprovals} attention=${attention} route=${route} />
         ${route.view === "document"
           ? html`<${DocumentView} id=${route.id} />`
+          : route.view === "document-access"
+          ? html`<${DocumentAccessView} id=${route.id} />`
           : route.view === "people"
           ? html`<${PeopleView} personId=${route.personId} tab=${route.tab} initialQuery=${route.query} experimental=${experimental} />`
+          : route.view === "sources" && route.addSource
+          ? html`<${AddSourcePage} sourceType=${route.sourceType} />`
           : route.view === "sources"
           ? html`<${SourcesView} demo=${demo} />`
           : route.view === "source-recent"
@@ -859,6 +903,7 @@ function App() {
               accessLevelId=${route.accessLevelId}
               accessNewLevel=${route.accessNewLevel}
               accessConnect=${route.accessConnect}
+              accessApprovalHook=${route.accessApprovalHook}
               pair=${route.pair ?? null}
               device=${route.device ?? null}
               deviceAction=${route.deviceAction ?? null}
@@ -870,7 +915,12 @@ function App() {
               lab=${lab}
               labAvailable=${labAvailable}
               theme=${theme}
+              themePreference=${themePreference}
+              onThemeChange=${handleThemeChange}
               onThemeToggle=${handleThemeToggle}
+              locale=${locale}
+              localePreference=${localePreference}
+              onLocaleChange=${handleLocaleChange}
               onLogout=${handleLogout}
             />`
           : route.view === "browser-find"
@@ -887,7 +937,11 @@ function App() {
               conversationId=${route.conversationId}
               taskId=${route.taskId}
               directTab=${route.directTab ?? false}
+              watchesTab=${route.watchesTab ?? false}
+              watchesAvailable=${lab.watches === true}
               directSessionId=${route.directSessionId ?? null}
+              watchReviewId=${route.watchReviewId ?? null}
+              auditWatchId=${route.auditWatchId ?? null}
               waitingAnswers=${attention.answers.count}
             />`
           : route.view === "recordings" && lab.recordings
@@ -897,9 +951,13 @@ function App() {
               watchApprovalId=${route.watchApprovalId}
               watchId=${route.watchId}
               watchFiringId=${route.watchFiringId}
+              watchRecordId=${route.watchRecordId ?? null}
+              watchCompileId=${route.watchCompileId ?? null}
+              watchTab=${route.watchTab ?? "activity"}
+              watchSeq=${route.watchSeq ?? null}
             />`
           : route.view === "debug"
-          ? html`<${DebugView} tab=${route.tab} graphParams=${route.graph} dataParams=${route.data} sqlParams=${route.sql} experimental=${experimental} lab=${lab} developer=${developer} cognitionTab=${route.cognitionTab} cognitionId=${route.cognitionId} calendarId=${route.calendarId} watchDebugId=${route.watchDebugId} watchDebugSeq=${route.watchDebugSeq} />`
+          ? html`<${DebugView} tab=${route.tab} graphParams=${route.graph} dataParams=${route.data} sqlParams=${route.sql} experimental=${experimental} lab=${lab} developer=${developer} cognitionTab=${route.cognitionTab} cognitionId=${route.cognitionId} calendarId=${route.calendarId} />`
           : route.view === "agent"
           ? html`<${AgentView} convoId=${route.convoId} experimental=${experimental} developer=${developer} />`
           : html`<${SearchView} initialQuery=${route.query || ""} />`
@@ -933,6 +991,7 @@ async function consumeUrlToken() {
 
 // Authenticate before rendering. Source metadata loads after the shell mounts.
 async function init() {
+  await loadLocale();
   await consumeUrlToken();
   let session = await checkSession();
   // A signed-in portal on another address opened this one: sign in with what it handed over.
@@ -943,7 +1002,7 @@ async function init() {
     if (await redeemPortalHandoff(handoff)) session = await checkSession();
     else
       handoffReason =
-        "That link expired or was already used. Go back to the page you came from and open it again, or sign in below.";
+        t("content.app.handoffExpired");
   }
 
   // Only the sign-in view can use a handed-over sign-in; a signed-in portal drops it.
@@ -952,6 +1011,12 @@ async function init() {
   if (window.location.pathname === "/portal/approve") {
     const { ApproveView } = await import("./views/approve.js");
     render(html`<${ErrorBoundary}><${ApproveView} /></${ErrorBoundary}>`, document.getElementById("app"));
+    return;
+  }
+  // Nor does confirming an app's change: the app opened this page and collects the result itself.
+  if (window.location.pathname === "/portal/step-up") {
+    const { StepUpView } = await import("./views/step-up.js");
+    render(html`<${ErrorBoundary}><${StepUpView} /></${ErrorBoundary}>`, document.getElementById("app"));
     return;
   }
   if (session.authenticated) {

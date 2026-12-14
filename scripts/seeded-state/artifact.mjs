@@ -115,16 +115,28 @@ const FORBIDDEN_TABLES = new Set([
   "recording_speakers",
   "recording_suggestion_dismissals",
   // The owner's enrolled voice is biometric and belongs to this installation;
-  // a clone recognises nobody until its owner enrols there.
+  // a clone recognises nobody until its owner enrols there. The single-voice
+  // table of older gateways is named too, for a source not yet upgraded.
   "recording_voice_profile",
+  "recording_voice_profiles",
+  // So are the voices of others the owner enrolled: a clone recognises them
+  // only once they are enrolled there.
+  "recording_known_voices",
   "access_audit_events",
   "access_grant_capabilities",
   "access_grants",
+  // Agent hosts bound to a connection and the access level of each of their
+  // agents belong to this installation's connections, like the grants above.
   "access_host_agent_grants",
   "access_host_identity_bindings",
   "access_level_capabilities",
   "access_levels",
   "access_principals",
+  // Saved external grants and their rollback quarantine are installation authority.
+  "access_scope_capabilities",
+  "access_scope_legacy_denials",
+  "access_scope_policy_sources",
+  "scope_policy_mutation_context",
   "agent_pairing_redemption_receipts",
   "pairing_redemption_receipts",
   "answer_approvals",
@@ -166,6 +178,9 @@ const FORBIDDEN_TABLES = new Set([
   "answer_releases",
   "answer_request_tombstones",
   "answer_tasks",
+  // Authorization snapshots and fetched-document readsets belong to those tasks.
+  "answer_task_scope",
+  "answer_task_scope_documents",
   "answer_workflow_disclosure",
   "answer_workflow_grants",
   "answer_workflows",
@@ -181,12 +196,30 @@ const FORBIDDEN_TABLES = new Set([
   "subscription_revisions",
   "subscription_workflow_disclosure",
   "subscriptions",
+  // An MCP connection's event log, the webhooks it registered (with their
+  // signing secrets) and the outbox: delivery authority and state for this
+  // installation's connections, never a seed.
+  "mcp_event_deliveries",
+  "mcp_event_subscriptions",
+  "mcp_events",
+  // Push streams a client holds open and the receive-only tickets that open
+  // one: live delivery authority for this installation, never a seed.
+  "mcp_event_streams",
+  "mcp_event_tickets",
+  // What a connection's watch says to do when it fires: a connection's own
+  // text, approved by this installation's owner, never a seed.
+  "watch_instructions",
+  // Approval forecasts belong to this installation's connection authority.
+  "watch_compile_estimates",
 ]);
 
 // Export is deliberately default-deny. Adding a production table requires an
 // explicit classification here or above so schema drift cannot silently move
 // credentials, delivery payloads, leases, or other live authority into a seed.
 const SAFE_TABLES = new Set([
+  // Which keyed migrations the copied schema has applied; it travels with
+  // the `user_version` the artifact records, so a clone runs none twice.
+  "applied_migrations",
   "agent_messages",
   "brief_citations",
   "brief_claims",
@@ -223,11 +256,37 @@ const SAFE_TABLES = new Set([
   "document_absence_scopes",
   "document_absences",
   "document_extracted_dates",
+  // Derived work: documents whose source version rose with nothing else
+  // changed, waiting for whoever keeps a copy of that version.
+  "document_filter_index_queue",
+  // The filter details of every record as indexed postings and the size of
+  // each of their levels, the numbered
+  // records and values they refer to, the running counts of records, which
+  // declaration each account's rows were cut under, and the records waiting
+  // to be cut. Derived from the documents: a clone starts with none and the
+  // background pass cuts its own.
+  "document_filter_levels",
+  "document_filter_postings",
+  "document_filter_record_counts",
+  "document_filter_records",
+  "document_filter_slots",
+  "document_filter_terms",
+  "document_filter_value_queue",
+  "document_filter_value_sources",
+  "source_filter_indexing",
   "document_links",
   "document_people",
   "document_temporal_projection_sources",
   "document_temporal_projections",
   "documents",
+  // The search index's copy of what source filters read. Derived from the
+  // corpus and rebuilt by the indexer, so a clone starts with none of it.
+  "index_filter_documents",
+  "index_filter_item_members",
+  "index_filter_items",
+  "index_filter_lists",
+  "index_filter_sources",
+  "index_filter_generation",
   "index_meta",
   "index_totals",
   "index_versions",
@@ -330,10 +389,22 @@ const SAFE_TABLES = new Set([
   "refresh_meta",
   "removed_documents",
   "removed_sources",
+  // Which devices hosted each removed source: the tombstone's own detail.
+  "removed_source_hosts",
   "replica_deletion_claims",
+  "replica_snapshot_observations",
+  "membership_inventory_scopes",
+  "membership_inventory_stages",
+  "membership_inventory_items",
+  "membership_inventory_pages",
   "retired_loops",
   "schema_migrations",
   "source_document_profiles",
+  // Lists collectors published for filterable fields: names and trees of an
+  // account, kept with the corpus so saved filters keep resolving in a clone.
+  "source_filter_item_members",
+  "source_filter_items",
+  "source_filter_lists",
   "source_devices",
   "source_device_archives",
   "source_inventories",
@@ -349,11 +420,16 @@ const SAFE_TABLES = new Set([
   "source_mode_transitions",
   "source_watermarks",
   "source_wipe_epoch",
+  // How many documents each source holds per source version: kept by triggers
+  // on `documents`, which the copy installs after the rows, so the counts
+  // travel with the documents they count.
+  "source_version_counts",
   "source_wire_contracts",
   "source_sync_issues",
   "sources",
   "snapshot_absence_cascade_outbox",
   "snapshot_absence_deletions",
+  "document_deletions",
   "sync_state",
   "temporal_annotation_documents",
   "temporal_annotation_evidence",
@@ -408,6 +484,25 @@ const SAFE_ROW_FILTERS = new Map([
   ["document_absence_observations", "0"],
   ["document_absence_scopes", "0"],
   ["document_absences", "0"],
+  // Pending derived work restarts empty; a clone's copies of a document's
+  // source version are rebuilt from the documents themselves.
+  ["document_filter_index_queue", "0"],
+  ["document_filter_levels", "0"],
+  ["document_filter_postings", "0"],
+  ["document_filter_record_counts", "0"],
+  ["document_filter_records", "0"],
+  ["document_filter_slots", "0"],
+  ["document_filter_terms", "0"],
+  ["document_filter_value_queue", "0"],
+  ["document_filter_value_sources", "0"],
+  ["source_filter_indexing", "0"],
+  // Rebuilt from the clone's own documents, lists and declarations.
+  ["index_filter_documents", "0"],
+  ["index_filter_item_members", "0"],
+  ["index_filter_items", "0"],
+  ["index_filter_lists", "0"],
+  ["index_filter_sources", "0"],
+  ["index_filter_generation", "0"],
   // Doctor runs are transient observations about one installation's hosts.
   // Preserve the table shape without cloning host-local health details.
   ["device_doctor_runs", "0"],
@@ -415,9 +510,17 @@ const SAFE_ROW_FILTERS = new Map([
   ["live_voice_usage", "0"],
   ["snapshot_absence_cascade_outbox", "0"],
   ["snapshot_absence_deletions", "0"],
+  // What each deleted document last looked like, kept for this installation's
+  // watches to hear of the deletion afterwards; a clone starts with none.
+  ["document_deletions", "0"],
   // Replica deletion verdicts describe one installation's members disagreeing
   // about items; a clone starts with no dispute to inherit.
   ["replica_deletion_claims", "0"],
+  ["replica_snapshot_observations", "0"],
+  ["membership_inventory_scopes", "0"],
+  ["membership_inventory_stages", "0"],
+  ["membership_inventory_items", "0"],
+  ["membership_inventory_pages", "0"],
   // A cleanup journal carries live destructive work for one installation.
   // Keep its schema in a seed, never its pending or completed jobs.
   ["source_stream_cleanups", "0"],
@@ -808,6 +911,10 @@ export function installSeededStateArtifact(artifactDirectory, stateDirectory, op
   if (manifest.productVersion !== options?.productVersion) {
     throw new Error("seeded-state product version does not match this runtime");
   }
+  // Every build with keyed migrations reports the same schema version, so this
+  // guards only against a numbered schema newer than the runtime; the exact
+  // product-version match above is what ties an artifact to the migrations
+  // its database applied.
   if (
     !Number.isSafeInteger(options?.maxSchemaVersion) ||
     manifest.schemaVersion > options.maxSchemaVersion

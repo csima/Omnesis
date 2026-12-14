@@ -41,6 +41,7 @@ import {
   type WsCommand,
   type WsRequestPayload,
   type WsResponsePayload,
+  runsInManagedRuntime,
   setDefaultPhoneRegion,
 } from "@omnesis/core";
 import {
@@ -135,16 +136,6 @@ export function wsHeartbeatTimeoutMs(): number | undefined {
   return pairedGatewayRequestUrl() ? PAIRED_TRANSPORT_WS_HEARTBEAT_TIMEOUT_MS : undefined;
 }
 
-export interface GatewayUrlResolution {
-  url: string;
-  /**
-   * Where the URL came from: the paired transport's local endpoint, the
-   * operator's setting, the LAN, or the built-in default.
-   */
-  source: "paired" | "env" | "mdns" | "default";
-  fingerprint?: string;
-}
-
 /**
  * Resolve the gateway URL the collector should connect to.
  *
@@ -159,6 +150,16 @@ export interface GatewayUrlResolution {
  * trust flow as the first-sight fingerprint — a non-interactive collector on
  * a fresh host can then trust the discovered gateway without a TTY prompt.
  */
+export interface GatewayUrlResolution {
+  url: string;
+  /**
+   * Where the URL came from: this device's relay pairing, the operator's
+   * setting, the LAN, or the built-in default.
+   */
+  source: "paired" | "env" | "mdns" | "default";
+  fingerprint?: string;
+}
+
 export async function resolveGatewayUrl(): Promise<GatewayUrlResolution> {
   const paired = pairedGatewayRequestUrl();
   if (paired) return { url: paired, source: "paired" };
@@ -179,8 +180,7 @@ export async function resolveGatewayUrl(): Promise<GatewayUrlResolution> {
 /**
  * The gateway URLs the Cloudflare Access service token may be offered to:
  * only one the operator named. A gateway found over mDNS is whatever answered
- * on the LAN, and the paired transport's endpoint and the default are this
- * machine, which Access never fronts.
+ * on the LAN, and the default is this machine, which Access never fronts.
  */
 export function gatewayAccessTargets(resolution: GatewayUrlResolution): string[] {
   return resolution.source === "env" ? [resolution.url] : [];
@@ -257,6 +257,11 @@ export function registerSourceUpdatedCommand(
  * disk only after the gateway boots. On a TLS cert error this loop re-runs
  * the trust flow so the freshly written `<configDir>/tls/cert.pem` gets
  * picked up instead of looping on an untrusted handshake forever.
+ *
+ * Each probe is bounded by `PROBE_TIMEOUT_MS`: a connection the gateway
+ * accepted but never answered would otherwise hold this loop forever, since
+ * an unanswered request neither succeeds nor fails. An abandoned probe counts
+ * as no answer, and the next attempt opens a fresh connection.
  */
 export async function waitForGateway(
   gatewayUrl: string,
@@ -275,7 +280,7 @@ export async function waitForGateway(
     const local = localGatewayRequestUrl(gatewayUrl, configDir);
     if (local !== gatewayUrl) {
       try {
-        const res = await fetch(`${local}/health`);
+        const res = await boundedProbe(`${local}/health`);
         if (res.ok) {
           log.info(
             `The gateway on this machine answers at ${local}; using it instead of ${gatewayUrl}`,
@@ -287,7 +292,7 @@ export async function waitForGateway(
       }
     }
     try {
-      const res = await fetch(`${gatewayUrl}/health`);
+      const res = await boundedProbe(`${gatewayUrl}/health`);
       // Access answers a refused request with its login page, a 200 that is
       // not the gateway; the gateway is only up when it answers itself.
       const refusal = await cloudflareAccessRefusal(`${gatewayUrl}/health`, res);
@@ -329,6 +334,24 @@ export async function waitForGateway(
       lastLog = Date.now();
     }
     await new Promise((r) => setTimeout(r, 1000));
+  }
+}
+
+/**
+ * GET `url`, abandoned after `PROBE_TIMEOUT_MS` without an answer. The bound
+ * is a timer rather than `AbortSignal.timeout` so it runs on the same clock as
+ * the retry loops around it.
+ */
+async function boundedProbe(url: string): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(
+    () => controller.abort(new Error(`No answer from ${url} within ${PROBE_TIMEOUT_MS}ms`)),
+    PROBE_TIMEOUT_MS,
+  );
+  try {
+    return await fetch(url, { signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -439,7 +462,7 @@ export type CollectorTokenResolution =
 export async function resolveCollectorToken(
   gatewayUrl: string,
   configDir: string,
-  opts: { selfPairRetryDelaysMs?: readonly number[] } = {},
+  opts: { selfPairRetryDelaysMs?: readonly number[]; allowSelfPair?: boolean } = {},
 ): Promise<CollectorTokenResolution> {
   const persisted = readCollectorPairingState(configDir);
   // The name this collector last paired as is the identity the gateway knows
@@ -475,6 +498,8 @@ export async function resolveCollectorToken(
     }
     existingWasRefused = verdict === "needs-pairing";
   }
+
+  if (opts.allowSelfPair === false) return { outcome: "needs-pairing" };
 
   // Find a bootstrap/admin token to self-pair with. OMNESIS_TOKEN env var
   // takes priority (remote collectors where the token file isn't local),
@@ -719,9 +744,9 @@ export async function main() {
   try {
     await enableGatewayAccess(gatewayAccessTargets(resolution), configDir);
   } catch (err) {
+    ownedShutdown.observeFailure(err);
     log.error(`Cannot start: ${toErrorMessage(err)}`);
-    await new Promise<void>((resolve) => process.stderr.write("", () => resolve()));
-    process.exit(1);
+    return ownedShutdown.finish(1);
   }
 
   try {
@@ -757,7 +782,9 @@ export async function main() {
 
   let resolved: CollectorTokenResolution;
   try {
-    resolved = await resolveCollectorToken(gatewayUrl, configDir);
+    resolved = await resolveCollectorToken(gatewayUrl, configDir, {
+      allowSelfPair: process.env.OMNESIS_DESKTOP_COLLECTOR_RESTART !== "1",
+    });
   } catch (err) {
     ownedShutdown.observeFailure(err);
     log.error(toErrorMessage(err));
@@ -816,7 +843,11 @@ export async function main() {
   gateway.setOcrRequestTimeoutMs(ocrTimeoutMsFromConfig(unifiedConfig));
   const config = toLegacyConfig(unifiedConfig);
 
-  const engine = new SyncEngine(gateway, { ingestionContext });
+  const engine = new SyncEngine(gateway, {
+    ingestionContext,
+    enforceReadAccess: runsInManagedRuntime(),
+  });
+  ownedShutdown.attach(engine.permissionAccess);
   // Voice notes are transcribed through the gateway. Image / scanned-PDF OCR is
   // additionally gated by the live config assignment so "OCR disabled" never
   // turns into a sync-time call to /inference/ocr.
@@ -886,6 +917,11 @@ export async function main() {
   const wsClient = new GatewayWsClient(gatewayUrl, token, {
     heartbeatTimeoutMs: wsHeartbeatTimeoutMs(),
     onSocketError: retrustOnCertError,
+    onAuthenticated: (identity) => {
+      if (runsInManagedRuntime() && process.connected && process.send) {
+        process.send({ type: "desktop-collector-ready", deviceId: identity.deviceId }, () => {});
+      }
+    },
     capabilities: {
       sourceContract: SOURCE_CONTRACT_WIRE_RANGE,
       hostname: collectorHostname(),
@@ -897,6 +933,11 @@ export async function main() {
       hostableSourceTypes: manager.getDescriptors().map((d) => d.id),
       syncLease: true,
       deviceDoctor: true,
+      sourcePermissions: true,
+      ...(process.env.OMNESIS_REQUIRE_ENCRYPTED_STORAGE === "1"
+        ? { requiresEncryptedStorage: true as const }
+        : {}),
+      sourceSettings: true,
       pushBasedSourceTypes: manager
         .getDescriptors()
         .filter((d) => d.pushBased)
@@ -1216,9 +1257,9 @@ export async function main() {
         // Take the same route a fresh boot would: on the gateway host the
         // bootstrap admin token is still there and reclaims the revoked row,
         // so the two paths cannot disagree about what a revoke means here.
-        const recovered = await resolveCollectorToken(gatewayUrl, configDir).catch(
-          () => ({ outcome: "needs-pairing" }) as CollectorTokenResolution,
-        );
+        const recovered = await resolveCollectorToken(gatewayUrl, configDir, {
+          allowSelfPair: process.env.OMNESIS_DESKTOP_COLLECTOR_RESTART !== "1",
+        }).catch(() => ({ outcome: "needs-pairing" }) as CollectorTokenResolution);
         if (recovered.outcome === "token") {
           log.info("Re-paired with the gateway — restarting to pick up the new credential");
           await new Promise<void>((resolve) => process.stderr.write("", () => resolve()));

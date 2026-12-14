@@ -1,6 +1,6 @@
 {
   "name": "@omnesis/cloud-relay",
-  "version": "0.8.1",
+  "version": "0.9.0",
   "license": "AGPL-3.0-or-later",
   "type": "module",
   "main": "src/index.ts",
@@ -15,12 +15,14 @@
   },
   "dependencies": {
     "@omnesis/core": "*",
-    "@simplewebauthn/server": "^14.1.0",
+    "@peculiar/asn1-schema": "^2.11.1",
+    "@peculiar/asn1-x509": "^2.11.1",
+    "@simplewebauthn/server": "^14.2.0",
     "acme-client": "^5.4.0",
     "better-sqlite3": "^13.2.0",
-    "jose": "^6.2.18",
+    "jose": "^6.3.0",
     "tsx": "^4.19.0",
-    "ws": "^8.23.0",
+    "ws": "^8.23.2",
     "zod": "^4.6.7"
   },
   "devDependencies": {

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 Caleb Sima
 
+import { CONVERSATION_KINDS } from "./types.js";
 import type { AnalyticsTableSchema, ColumnDefinition, ColumnType } from "@omnesis/source-sdk";
 const col = (
   name: string,
@@ -36,6 +37,29 @@ export const messagesSchema: AnalyticsTableSchema = {
     col("posted_at", "TIMESTAMPTZ", "Message timestamp"),
     col("source_url", "VARCHAR", "Message permalink"),
     col("self_id", "VARCHAR", "Account user ID"),
+    col("from_self", "BOOLEAN", "Whether the account's own user posted the message", true),
+    col(
+      "mentions_self",
+      "BOOLEAN",
+      "Whether the text mentions the account's own user by ID; @here, @channel and @everyone do not count",
+      true,
+    ),
+    col(
+      "automated",
+      "BOOLEAN",
+      "Whether a bot or app user, or no user at all, posted the message",
+      true,
+    ),
+    {
+      ...col("conversation_kind", "VARCHAR", "Kind of conversation the message is in", true),
+      allowedValues: [...CONVERSATION_KINDS],
+    },
+    col(
+      "replies_to_self",
+      "BOOLEAN",
+      "Whether someone else replied in a thread after the account's own user posted in it",
+      true,
+    ),
   ],
   primaryKey: ["source_account_id", "conversation_id", "day", "ts"],
   deleteKey: ["source_account_id", "conversation_id", "day"],
@@ -51,7 +75,7 @@ export const daysSchema: AnalyticsTableSchema = {
     owner,
     channel,
     col("day", "VARCHAR", "UTC document day"),
-    col("hash", "VARCHAR", "Last rendered content hash"),
+    { ...col("hash", "VARCHAR", "Last rendered content hash"), volatile: true },
   ],
   primaryKey: ["source_account_id", "conversation_id", "day"],
 };
@@ -64,10 +88,13 @@ export const positionsSchema: AnalyticsTableSchema = {
     owner,
     channel,
     col("workspace_id", "VARCHAR", "Workspace ID"),
-    col("kind", "VARCHAR", "dm, group-dm, channel or private-channel"),
+    {
+      ...col("kind", "VARCHAR", "dm, group-dm, channel or private-channel"),
+      allowedValues: [...CONVERSATION_KINDS],
+    },
     col("last_read", "VARCHAR", "Read-through Slack timestamp"),
     col("thread_reads", "JSON", "Object mapping root timestamp to read-through timestamp"),
-    col("observed_at", "TIMESTAMPTZ", "When Slack provided this marker"),
+    { ...col("observed_at", "TIMESTAMPTZ", "When Slack provided this marker"), volatile: true },
   ],
   primaryKey: ["source_account_id", "conversation_id"],
 };

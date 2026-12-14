@@ -234,6 +234,12 @@ export interface CommandSpec {
    * why the second attempt is worth making.
    */
   retry?: { reset?: CommandSpec; why: string };
+  /**
+   * A global npm install that can meet a version the registry lists but does
+   * not serve yet, for a few minutes after it is published; it runs again
+   * after a pause while npm says so (see npm-publish-lag.ts).
+   */
+  retriesNpmPublishLag?: true;
 }
 
 /** `npm view omnesis@<tag> version` — resolve the channel's target version. */
@@ -252,7 +258,7 @@ export function npmViewVersionSpec(distTag: string, registry?: string): CommandS
 export function npmGlobalInstallSpec(versionOrTag: string, registry?: string): CommandSpec {
   const args = ["install", "-g", `${CLI_PACKAGE}@${versionOrTag}`];
   if (registry) args.push("--registry", registry);
-  return { command: "npm", args };
+  return { command: "npm", args, retriesNpmPublishLag: true };
 }
 
 // ── Docker command lines ────────────────────────────────────────────────
@@ -467,6 +473,8 @@ const SOURCE_COMMIT_PATTERN = /^[0-9a-f]{40}$/;
  * phase deliberately retains the last known-good commit: a process killed
  * during either the apply or its rollback can therefore repair from the same
  * baseline on the next run without mistaking a matching HEAD for a build.
+ * `runtime-starting` instead makes the target the format-compatible baseline:
+ * it may have written state, but its readiness is not established.
  */
 export type SourceApplyState =
   | {
@@ -480,7 +488,7 @@ export type SourceApplyState =
       version: 1;
       method: "source";
       rootDir: string;
-      phase: "applying" | "rolling-back";
+      phase: "applying" | "rolling-back" | "runtime-starting";
       targetCommit: string;
       lastCompletedCommit: string;
     };
@@ -502,7 +510,7 @@ export type DockerApplyState =
       version: 1;
       method: "docker";
       projectDir: string;
-      phase: "applying" | "rolling-back";
+      phase: "applying" | "rolling-back" | "runtime-starting";
       targetTag: string;
       lastCompletedTag: string;
     };
@@ -516,7 +524,8 @@ export type DockerApplyState =
  */
 export type UpdateApplyState = SourceApplyState | DockerApplyState;
 
-export type SourceApplyRecovery = "none" | "unrecorded" | "unfinished" | "mismatch";
+export type SourceApplyRecovery =
+  "none" | "unrecorded" | "unfinished" | "mismatch" | "forward-repair";
 
 export interface DockerApplyEvidence {
   /** True only when the record proves the recorded tag was served. */
@@ -568,7 +577,12 @@ export function parseUpdateApplyState(raw: string | null): UpdateApplyState | nu
         }
       : null;
   }
-  if (value.phase !== "applying" && value.phase !== "rolling-back") return null;
+  if (
+    value.phase !== "applying" &&
+    value.phase !== "rolling-back" &&
+    value.phase !== "runtime-starting"
+  )
+    return null;
   return typeof value.targetCommit === "string" &&
     SOURCE_COMMIT_PATTERN.test(value.targetCommit) &&
     typeof value.lastCompletedCommit === "string" &&
@@ -603,7 +617,12 @@ function parseDockerApplyState(value: Record<string, unknown>): DockerApplyState
         }
       : null;
   }
-  if (value.phase !== "applying" && value.phase !== "rolling-back") return null;
+  if (
+    value.phase !== "applying" &&
+    value.phase !== "rolling-back" &&
+    value.phase !== "runtime-starting"
+  )
+    return null;
   return typeof value.targetTag === "string" &&
     IMAGE_TAG_PATTERN.test(value.targetTag) &&
     typeof value.lastCompletedTag === "string" &&
@@ -648,6 +667,9 @@ export function assessSourceApplyEvidence(
       recovery: complete || state.commit === headCommit ? "none" : "mismatch",
     };
   }
+  if (state?.phase === "runtime-starting") {
+    return { complete: false, previousCommit: state.targetCommit, recovery: "forward-repair" };
+  }
   if (state) {
     return {
       complete: false,
@@ -681,6 +703,14 @@ export function assessDockerApplyEvidence(
   const invalid = rawState !== null && state === null;
   const serves = (tag: string): boolean => servedVersion !== null && servedVersion === tag;
 
+  if (state?.phase === "runtime-starting") {
+    return {
+      complete: false,
+      previousTag: state.targetTag,
+      recovery: "forward-repair",
+      attested: false,
+    };
+  }
   if (state?.phase === "complete") {
     if (state.tag === recordedTag && recordedTag === targetTag) {
       // What the record proves and what is running must still agree: a
@@ -782,9 +812,11 @@ export function sourceTargetVersionSpec(rootDir: string, target: string): Comman
 }
 
 /**
- * `git log <target>..<baseline>` — the commits a checkout on `baseline` has
- * that `target` does not, newest first, as `<short sha> <subject>` lines.
- * What an update from `baseline` to `target` leaves behind.
+ * The commits a checkout on `baseline` has that `target` does not, newest
+ * first, as `<short sha> <subject>` lines: what an update from `baseline` to
+ * `target` leaves behind. A commit whose change `target` carries under another
+ * commit — a fix cherry-picked onto a patch release from the branch `target`
+ * was cut from — is not left behind, so `--cherry-pick` omits it.
  */
 export function sourceLeftBehindSpec(
   rootDir: string,
@@ -794,7 +826,14 @@ export function sourceLeftBehindSpec(
 ): CommandSpec {
   return {
     command: "git",
-    args: ["log", "--format=%h %s", `--max-count=${limit}`, `${target}..${baseline}`],
+    args: [
+      "log",
+      "--format=%h %s",
+      "--cherry-pick",
+      "--right-only",
+      `--max-count=${limit}`,
+      `${target}...${baseline}`,
+    ],
     cwd: rootDir,
   };
 }

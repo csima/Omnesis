@@ -15,10 +15,11 @@ import {
 } from "../utils.js";
 
 /**
- * The gateway cuts a sqlite query off at 15 s by default and at most 60 s
- * (`OMNESIS_SQL_TIMEOUT_MS`). The CLI waits a little past that ceiling so it
- * reports the gateway's own 504 (with its hint) instead of hanging or
- * aborting first.
+ * The gateway stops a `--db sqlite` query at `gateway.sql.timeout`: 15 s by
+ * default, at most 60 s. The CLI waits a little past that ceiling so it
+ * reports the gateway's own 504, with its hint, instead of giving up first.
+ * Analytics queries, and every query on a gateway too old to stop them, are
+ * bounded by this wait alone.
  */
 export const DEFAULT_REQUEST_TIMEOUT_S = 65;
 
@@ -58,7 +59,7 @@ export const sqlCommand = defineCommand({
     },
     timeout: {
       type: "string",
-      description: `request timeout in seconds (default: ${DEFAULT_REQUEST_TIMEOUT_S})`,
+      description: `seconds to wait for the answer (default: ${DEFAULT_REQUEST_TIMEOUT_S}); the gateway stops a --db sqlite query sooner, at gateway.sql.timeout (15s unless configured, at most 60s)`,
     },
   },
   async run(ctx) {
@@ -70,7 +71,7 @@ export const sqlCommand = defineCommand({
     const sql = args.query;
     if (!sql) {
       throw new CliError(
-        `${c.red}Usage: omnesis sql "<query>" [--db sqlite|duckdb]${c.reset}`,
+        `${c.red}Usage: omnesis sql "<query>" [--db sqlite|duckdb] [--timeout <seconds>]${c.reset}`,
         EXIT_USER_ERROR,
       );
     }

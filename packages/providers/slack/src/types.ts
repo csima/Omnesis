@@ -68,8 +68,13 @@ export function tsMs(ts: string): number {
 export function accountKey(identity: Pick<Identity, "team_id" | "user_id">): string {
   return `${idSchema.parse(identity.team_id)}-${idSchema.parse(identity.user_id)}`;
 }
-export function conversationKind(c: Conversation): string {
+export const CONVERSATION_KINDS = ["dm", "group-dm", "channel", "private-channel"] as const;
+export function conversationKind(c: Conversation): (typeof CONVERSATION_KINDS)[number] {
   return c.is_im ? "dm" : c.is_mpim ? "group-dm" : c.is_private ? "private-channel" : "channel";
+}
+/** Users a message addresses by ID. `<!here>`, `<!channel>` and `<!everyone>` name nobody. */
+export function mentionedUserIds(text: string): string[] {
+  return [...text.matchAll(/<@([A-Z0-9]+)>/g)].map((match) => match[1]);
 }
 export function workspaceUrl(value: string): string {
   const u = new URL(value);

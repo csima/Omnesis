@@ -4,12 +4,18 @@ import type { AccountDescriptor } from "./account-descriptor.js";
 import type { RowKey } from "./row-key.js";
 import type { SnapshotClaim } from "./snapshot.js";
 import type {
+  MembershipInventoryContext,
+  MembershipInventoryPage,
+} from "./membership-inventory.js";
+import type {
   DocumentInput,
   PersonMention,
   AccountId,
   SourceId,
   SourceType,
   ProviderId,
+  FilterListPublication,
+  FilterListReceipt,
 } from "@omnesis/types";
 import type { SourceWatermark, SyncCursor } from "./source.js";
 import type { PendingStructuredPage, PrepareStructuredPage } from "./pending-source-page.js";
@@ -179,12 +185,28 @@ export interface SourceSyncMeta {
   family?: SourceFamilyMeta;
 }
 
+/**
+ * One source type's document-event profile as a collector publishes it.
+ *
+ * `outputRevision` is the source version the profile describes. The gateway
+ * keeps the profile of the highest revision it has been sent, so a collector
+ * on an older build cannot replace a newer description with its own. A
+ * publication without one counts as revision 0.
+ */
+export interface DocumentEventProfilePublication {
+  sourceType: string;
+  outputRevision?: number;
+  profile: DocumentEventProfile;
+}
+
 /** See {@link SourceSyncMeta.family}. */
 export interface SourceFamilyMeta {
   icon?: string;
   label?: string;
   bgColor?: string;
   accentColor?: string;
+  /** The definition's `resyncCost` sentence. See `SourceDefinition.resyncCost`. */
+  resyncCost?: string;
 }
 
 /** Generic initial enumeration identity, resumed independently of provider cursor contents. */
@@ -268,6 +290,8 @@ export interface ReconcileResponse {
 
 /** POST /documents/with-cursor response. */
 export interface UpsertWithCursorResponse {
+  /** Current stage after this atomic page; never infer an absent reply as an empty inventory. */
+  membershipInventory?: MembershipInventoryContext;
   /** Number of documents upserted (the body's `documents.length`). */
   ingested: number;
   /**
@@ -303,12 +327,18 @@ export interface UpsertWithCursorResponse {
   indexCleanedRows: number;
   /** True when a newer sync attempt or wipe revoked this page's write authority. */
   rejected?: true;
-  /** Why the page was refused when not by a newer attempt: the sync lease is another device's. */
-  reason?: "lease";
+  /** A lease handover, stale inventory or changed factory parameters refused the page. */
+  reason?: "lease" | "inventory" | "parameters";
   /** The device holding the lease when `reason` is `lease`. */
   holder?: string;
   /** True when durable source removal refused this page. */
   rejectedAsRemoved?: true;
+  /**
+   * What became of each list page the request carried, in the order sent.
+   * Absent when it carried none, when the page was refused, and on a gateway
+   * that does not store lists.
+   */
+  filterLists?: FilterListReceipt[];
   /** @deprecated Snapshot work is recorded in one bounded pass; retries are unnecessary. */
   retrySnapshot?: true;
 }
@@ -319,9 +349,16 @@ export interface DocumentCountResponse {
 }
 
 /** POST /documents/exists response. */
+export interface DocumentVersionExpectation {
+  externalId: string;
+  contentHash: string;
+}
+
 export interface DocumentExistsResponse {
   /** Subset of the requested externalIds that already exist in the store. */
   existingIds: string[];
+  /** Present only when the gateway checked the supplied source content hashes. */
+  matchingIds?: string[];
 }
 
 /** POST /documents/delete-all/{source,provider}/:id response. */
@@ -367,7 +404,7 @@ export interface IngestAnalyticsResponse {
   /** A whole-page lease rejection, or individual paused/removed sources. */
   rejected?: true | AnalyticsSourcePushRejection[];
   /** Why the page was refused. */
-  reason?: "lease";
+  reason?: "lease" | "parameters";
   /** The device holding the handoff lease when the page was refused. */
   holder?: string;
 }
@@ -391,6 +428,8 @@ export function isAnalyticsLeaseRejection(
  * page chose, which is how one table came to be addressed two ways.
  */
 export interface AnalyticsPageIngest {
+  /** Optional immutable factory binding for negative authority; older clients omit it. */
+  snapshotParamsFingerprint?: string;
   pendingPageId?: string;
   writeOrdinal?: number;
   tableName: string;
@@ -521,6 +560,8 @@ export interface GatewayClient {
     providerId: ProviderId,
     sourceId: SourceId,
     presentExternalIds: string[],
+    membershipCoverage?: "all-history",
+    snapshotParamsFingerprint?: string,
   ): Promise<number>;
 
   /**
@@ -531,6 +572,8 @@ export interface GatewayClient {
     providerId: ProviderId,
     sourceId: SourceId,
     presentExternalIds: string[],
+    membershipCoverage?: "all-history",
+    snapshotParamsFingerprint?: string,
   ): Promise<SnapshotAbsenceOutcome | undefined>;
 
   /** Get the document count for a specific source */
@@ -541,6 +584,16 @@ export interface GatewayClient {
 
   /** Get the last sync state for a source */
   getSyncState(sourceId: SourceId): Promise<SyncState | null>;
+  /**
+   * Read committed state retained for source initialization, including the state
+   * before an in-place reset. Identity hints only: never use this as the next
+   * sync checkpoint. Optional on older gateways and host implementations.
+   * A gateway without retention can lend an existing checkpoint or prove an
+   * untouched stream with a null checkpoint, null last-sync time and epoch 0.
+   * Empty or ambiguous reset state requires a gateway update before identities
+   * can be initialized.
+   */
+  getSourceBootstrapState?(sourceId: SourceId): Promise<SyncCursor | null>;
   /** Resume an initial enumeration whose first cursor page was interrupted. */
   getInitialSourceInventory?(sourceId: SourceId): Promise<InitialSourceInventory | undefined>;
   /**
@@ -553,6 +606,23 @@ export interface GatewayClient {
    * armed across the wipe it was built for.
    */
   getWipeEpoch(sourceId: SourceId): Promise<number | undefined>;
+
+  /**
+   * The digest of each list the gateway holds for the source's filterable
+   * fields, keyed by field path, read from the source's sync state. A list
+   * the gateway has never been sent has no entry. `undefined` means the
+   * gateway does not store lists, and none should be sent.
+   */
+  getFilterListDigests?(sourceId: SourceId): Promise<Record<string, string> | undefined>;
+
+  /** Declared source-container fields and their persisted list digests, independent of filter indexing. */
+  getSourceContainerListState?(sourceId: SourceId): Promise<
+    | {
+        fields: string[];
+        digests: Record<string, string>;
+      }
+    | undefined
+  >;
 
   /**
    * Claim a new per-source write epoch. Optional for compatibility with older
@@ -584,6 +654,21 @@ export interface GatewayClient {
 
   /** @deprecated Cursor writes belong in `upsertWithCursor`. */
   setSyncState(sourceId: SourceId, cursor: SyncCursor, meta?: SourceSyncMeta): Promise<void>;
+  /** Negotiate staged whole-source inventories; undefined means unsupported. */
+  getMembershipInventory?(
+    sourceId: SourceId,
+    writeEpoch: number,
+    paramsFingerprint: string,
+  ): Promise<MembershipInventoryContext | undefined>;
+  /** Finish one sealed stage after its durable document/cursor commit, before journal ACK. */
+  reconcileMembershipInventory?(
+    sourceId: SourceId,
+    page: { id: string; pendingPageId: string; writeEpoch: number },
+  ): Promise<{
+    completed: true;
+    absence?: SnapshotAbsenceOutcome;
+    membershipInventory: MembershipInventoryContext;
+  }>;
   getPendingStructuredPage?(sourceId: SourceId): Promise<PendingStructuredPage | null>;
   prepareStructuredPage?(
     sourceId: SourceId,
@@ -698,9 +783,7 @@ export interface GatewayClient {
    * without the compiler holding any source-specific knowledge. Replaces
    * whatever was previously stored.
    */
-  setDocumentEventProfiles(
-    entries: Array<{ sourceType: string; profile: DocumentEventProfile }>,
-  ): Promise<void>;
+  setDocumentEventProfiles(entries: DocumentEventProfilePublication[]): Promise<void>;
 
   /**
    * Push the union of external widget-vendor origins declared by every KNOWN
@@ -732,8 +815,10 @@ export interface GatewayClient {
    * currently-registered canonicalizers. Idempotent. Useful right after
    * `setUrlCanonicalizers` for installs whose documents were ingested
    * before the canonicalizers were known.
+   * Waits for completion unless background mode is explicitly requested.
+   * Older gateways may still wait when background mode is requested.
    */
-  recomputeSourceUrls(): Promise<void>;
+  recomputeSourceUrls(options?: { background?: boolean }): Promise<void>;
 
   /**
    * Atomic per-page sync write. Bundles upserts +
@@ -752,6 +837,8 @@ export interface GatewayClient {
    * the source's snapshot enumeration is complete.
    */
   upsertWithCursor(args: {
+    inventoryPage?: MembershipInventoryPage;
+    snapshotParamsFingerprint?: string;
     initialInventory?: InitialSourceInventory;
     providerId: ProviderId;
     sourceId: SourceId;
@@ -763,6 +850,8 @@ export interface GatewayClient {
     documentTemporalProjections?: DocumentTemporalProjectionSpec[];
     deletedExternalIds?: string[];
     presentExternalIds?: string[];
+    /** Complete membership inventory; requires this page's stable observationId on HTTP. */
+    membershipCoverage?: "all-history";
     /** See `SyncResult.presentClaims`. Mutually exclusive with the above. */
     presentClaims?: SnapshotClaim[];
     /** Stable identity of this completed attempt for replay-safe snapshot evidence. */
@@ -783,6 +872,20 @@ export interface GatewayClient {
     consentExpiresAt?: string | null;
     watermark?: SourceWatermark;
     meta?: Omit<SourceSyncMeta, "contentRetention">;
+    /**
+     * Pages of the lists the source publishes for its filterable fields. The
+     * gateway stores them once the page is accepted and answers for each in
+     * the response's `filterLists`.
+     */
+    filterLists?: FilterListPublication[];
+    /**
+     * The source's output revision (`contract.outputRevision`), applied to
+     * every document on the page. The gateway stores it per document, never
+     * lowering a stored one, and counts a page that carries none as 0.
+     */
+    sourceVersion?: number;
+    /** What the source said about having read everything; see `SyncResult.fullReadComplete`. */
+    fullReadComplete?: boolean;
   }): Promise<UpsertWithCursorResponse>;
 
   /** List documents with filtering and pagination. The wire envelope is
@@ -801,6 +904,13 @@ export interface GatewayClient {
     sourceId: SourceId,
     externalIds: string[],
   ): Promise<string[]>;
+
+  /** Exact versions of supplied known IDs; undefined means an older gateway cannot prove this. */
+  checkExistingDocumentVersions?(
+    providerId: ProviderId,
+    sourceId: SourceId,
+    expectedContentHashes: readonly DocumentVersionExpectation[],
+  ): Promise<string[] | undefined>;
 
   /** Delete all documents and sync state for a source */
   deleteAllBySource(sourceId: SourceId): Promise<number>;

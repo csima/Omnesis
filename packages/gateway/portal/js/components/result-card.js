@@ -2,12 +2,14 @@
 // Copyright (c) 2026 Adrien Conrath
 
 import { html } from "htm/preact";
+import { useState } from "preact/hooks";
 import { navigate } from "../lib/router.js";
 import { timeAgo, formatScore, sourceIcon, sourceLabel, docTypeLabel, docHref, isExternalDocHref } from "../lib/format.js";
 import { FileTypeIcon, fileTypeKind, fileTypeLabel } from "../lib/file-type-icons.js";
 import { ScoreDetails } from "./score-details.js";
 import { PeopleBubbles } from "./people-bubbles.js";
 import { PreviewThumbnail, previewSrc } from "./document-preview.js";
+import { t } from "../lib/i18n.js";
 
 // Document types that represent a concrete file blob (vs. an email,
 // conversation, event, …). For these we replace the generic
@@ -53,15 +55,19 @@ export function ResultCard({ result, verbose, onClick, peopleSummary }) {
   }
 
   // Any document with a preview — a photo's thumbnail, a page's screenshot —
-  // shows it beside its text. Decorative: the title beside it names it.
-  const hasThumb = previewSrc(result.preview) !== null;
+  // shows it beside its text. Decorative: the title beside it names it. An
+  // image that fails to load (a preview deleted since the search ran) gives
+  // its column back to the text.
+  const thumbSrc = previewSrc(result.preview);
+  const [failedThumbSrc, setFailedThumbSrc] = useState(null);
+  const hasThumb = thumbSrc !== null && failedThumbSrc !== thumbSrc;
 
   return html`
     <a class=${hasThumb ? "result-card result-card-with-thumb" : "result-card"} data-type=${docType} href=${href}
        target=${external ? "_blank" : undefined} rel=${external ? "noopener" : undefined}
        onClick=${handleClick}>
       <div class="result-body">
-        <div class="result-title">${result.title || "Untitled"}</div>
+        <div class="result-title">${result.title || t("content.resultCard.untitled")}</div>
         <div class="result-meta">
           <span>${sourceIcon(result.sourceId)} ${sourceLabel(result.sourceId)}</span>
           ${docType && html`
@@ -73,7 +79,7 @@ export function ResultCard({ result, verbose, onClick, peopleSummary }) {
           ${result.author && html`<span>${result.author}</span>`}
           <span>${timeAgo(result.sourceCreatedAt)}</span>
           <span class="result-score">${formatScore(result.score)}</span>
-          ${result.refCount > 0 && html`<span class="ref-badge">${result.refCount} refs</span>`}
+          ${result.refCount > 0 && html`<span class="ref-badge">${t("content.resultCard.refsCount", { count: result.refCount })}</span>`}
           ${peopleSummary && peopleSummary.people?.length > 0 && html`
             <${PeopleBubbles} people=${peopleSummary.people} totalCount=${peopleSummary.total} maxVisible=${4} />
           `}
@@ -81,7 +87,11 @@ export function ResultCard({ result, verbose, onClick, peopleSummary }) {
         <blockquote class="result-snippet">${truncatedSnippet}</blockquote>
         ${verbose && result.scoreBreakdown && html`<${ScoreDetails} breakdown=${result.scoreBreakdown} />`}
       </div>
-      ${hasThumb && html`<${PreviewThumbnail} preview=${result.preview} className="result-thumb" />`}
+      ${hasThumb && html`<${PreviewThumbnail}
+        preview=${result.preview}
+        className="result-thumb"
+        onError=${() => setFailedThumbSrc(thumbSrc)}
+      />`}
     </a>
   `;
 }

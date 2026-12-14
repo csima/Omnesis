@@ -4,7 +4,13 @@
 import { describe, expect, test } from "vitest";
 import { SyncError } from "@omnesis/types";
 import { parseRetryAfterMs, QuoClient } from "./client.js";
-import { FAKE_API_KEY, FAKE_ORG_ID, FAKE_ORG_NAME, FakeQuo, MAIN_LINE } from "./fake-quo.js";
+import {
+  FAKE_API_KEY,
+  FAKE_ORG_ID,
+  FAKE_ORG_NAME,
+  FakeQuo,
+  MAIN_LINE,
+} from "./testing/fake-quo.js";
 
 function client(fake: FakeQuo, sleeps: number[] = [], key = FAKE_API_KEY) {
   return new QuoClient(key, {
@@ -128,7 +134,10 @@ describe("QuoClient", () => {
       minSpacingMs: 0,
       fetchImpl: () => Promise.reject(new Error("getaddrinfo ENOTFOUND api.quo.com")),
     });
-    expect((await failure(c.listMessages({}))).kind).toBe("network");
+    const err = await failure(c.listMessages({}));
+    expect(err.kind).toBe("network");
+    expect(err.message).not.toContain("ENOTFOUND");
+    expect(err.cause).toBeUndefined();
   });
 
   test("a body that is not JSON is refused at the boundary", async () => {
@@ -154,6 +163,30 @@ describe("QuoClient", () => {
     await c.listMessages({});
     await c.listMessages({});
     expect(sleeps).toEqual([120, 120]);
+  });
+
+  test("concurrent requests from both sources each wait for their own slot", async () => {
+    const fake = new FakeQuo();
+    const sentAt: number[] = [];
+    const spacing = 25;
+    let now = 0;
+    const c = new QuoClient(FAKE_API_KEY, {
+      fetchImpl: (input, init) => {
+        sentAt.push(now);
+        return fake.fetch(input, init);
+      },
+      minSpacingMs: spacing,
+      now: () => now,
+      sleep: async (ms) => {
+        // Yield before advancing time so concurrent waiters can overlap.
+        await Promise.resolve();
+        now += ms;
+      },
+    });
+    for (let i = 0; i < 4; i++) {
+      await Promise.all([c.listUsers(), c.listPhoneNumbers(), c.listCalls({})]);
+    }
+    expect(sentAt).toEqual(Array.from({ length: 12 }, (_, i) => i * spacing));
   });
 });
 

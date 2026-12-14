@@ -9,8 +9,10 @@ import {
   enableGatewayAccess,
   ensureGatewayTrust,
   readPackageVersion,
+  scrubGatewayAccessSecretFromEnv,
   DEFAULT_CONFIG_DIR,
 } from "@omnesis/core";
+import { ct } from "./i18n/index.js";
 import { GATEWAY_REQUEST_URL, GATEWAY_URL } from "./utils.js";
 import { isDefaultGatewayTrustExempt } from "./trust-preflight.js";
 import { SUB_COMMANDS, visibleSubCommands } from "./subcommands.js";
@@ -29,7 +31,7 @@ const main = defineCommand({
   meta: {
     name: "omnesis",
     version: CLI_VERSION,
-    description: "Index and search your entire digital life. Fully local, fully private.",
+    description: ct("cli.main.description"),
   },
   subCommands: SUB_COMMANDS,
 });
@@ -45,10 +47,12 @@ const rawArgs = process.argv.slice(2).filter((a) => a !== "--");
 // Daemon subcommands host long-lived processes that register their own
 // SIGINT/SIGTERM graceful-shutdown handlers — runCli's default
 // exit(130)-on-SIGINT would preempt them, so it's disabled for these.
-const isDaemonGroup = rawArgs[0] === "gateway" || rawArgs[0] === "collector";
+// The desktop group runs the app's managed lifecycle, which owns its processes and its trust.
+const isDaemonGroup = ["gateway", "collector", "desktop"].includes(rawArgs[0] ?? "");
 const isDaemonInvocation =
   (rawArgs[0] === "gateway" && rawArgs[1] === "serve") ||
-  (rawArgs[0] === "collector" && rawArgs[1] === "run");
+  (rawArgs[0] === "collector" && rawArgs[1] === "run") ||
+  rawArgs[0] === "desktop";
 const isUpdateInvocation = rawArgs[0] === "update";
 
 // Commands that never call the default gateway (or do so only best-effort)
@@ -61,6 +65,11 @@ const isLocalInvocation = isDefaultGatewayTrustExempt(rawArgs);
 
 const configDir = process.env.OMNESIS_CONFIG_DIR ?? DEFAULT_CONFIG_DIR;
 
+// An inline Cloudflare Access secret leaves the environment before anything
+// else runs, whatever the command, so no process this one starts — a daemon's
+// children included — inherits it. The collector still reads it from here.
+scrubGatewayAccessSecretFromEnv();
+
 // A gateway behind Cloudflare Access is reached with this machine's service
 // token on every request to it, the trust probe below included. The daemons
 // read it themselves, for the gateway they resolve, and `gateway access-token`
@@ -70,7 +79,7 @@ if (!isDaemonGroup) {
     await enableGatewayAccess([GATEWAY_REQUEST_URL, GATEWAY_URL], configDir);
   } catch (err) {
     process.stderr.write(
-      `Warning: the Cloudflare Access service token was not loaded: ${err instanceof Error ? err.message : String(err)}\n`,
+      `${ct("cli.main.cfAccessWarn", { error: err instanceof Error ? err.message : String(err) })}\n`,
     );
   }
 }
@@ -84,12 +93,12 @@ if (!isDaemonGroup && !isLocalInvocation) {
       verifyServed: true,
     });
     if (tofu.action === "insecure-mode") {
-      process.stderr.write(
-        "Warning: OMNESIS_INSECURE_TLS is set — TLS certificate verification disabled\n",
-      );
+      process.stderr.write(`${ct("cli.main.insecureTlsWarn")}\n`);
     }
   } catch (err) {
-    process.stderr.write(`TLS trust failed: ${err instanceof Error ? err.message : err}\n`);
+    process.stderr.write(
+      `${ct("cli.main.tlsTrustFailed", { error: err instanceof Error ? err.message : String(err) })}\n`,
+    );
     process.exit(1);
   }
 }

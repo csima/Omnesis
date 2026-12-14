@@ -23,6 +23,7 @@ const apiMocks = vi.hoisted(() => ({
   getDoctorReport: vi.fn(),
   listDevices: vi.fn(async () => ({ items: [] as unknown[] })),
   getAccessOverview: vi.fn(async () => ({ levels: [] })),
+  getAdminSources: vi.fn(async () => ({ items: [] as unknown[] })),
   listTokens: vi.fn(async () => ({ items: [] })),
   setDeviceAccessLevel: vi.fn(),
   pairDevice: vi.fn(),
@@ -84,8 +85,8 @@ beforeEach(() => {
   relayApi.stopTrustingSignIn.mockReset();
   relayApi.stopTrustingSignIn.mockResolvedValue({});
 });
-afterEach(() => {
-  render(null, host);
+afterEach(async () => {
+  await act(() => render(null, host));
   vi.unstubAllGlobals();
 });
 const card = (props: Record<string, unknown> = {}) =>

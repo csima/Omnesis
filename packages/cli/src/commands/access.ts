@@ -260,7 +260,11 @@ const auditCommand = defineCommand({
 interface AccessLevelRuleDto {
   capability: "answer" | "direct" | "notes";
   sources: { mode: "all" | "allowlist" | "denylist"; sourceIds: string[] };
+  /** The rule's whole boundary when it has source filters; `sources` then leaves the filtered accounts out. */
+  scopeSources?: { mode: "all" | "allowlist" | "denylist"; sourceIds: string[] };
   release?: { mode: "reviewed"; policyFamilyId: string } | { mode: "unreviewed" };
+  /** Answer only; absent means off. */
+  watches?: "off" | "policy" | "ask";
 }
 
 export interface AccessLevelsOverviewDto {
@@ -286,12 +290,13 @@ function ruleSources(
   const connected = sources
     .filter((source) => source.available !== false)
     .map((source) => source.id);
-  const named = new Set(rule.sources.sourceIds);
-  if (rule.sources.mode === "all" || (rule.sources.mode === "denylist" && named.size === 0)) {
+  const boundary = rule.scopeSources ?? rule.sources;
+  const named = new Set(boundary.sourceIds);
+  if (boundary.mode === "all" || (boundary.mode === "denylist" && named.size === 0)) {
     return "all sources";
   }
   const allowed = connected.filter((id) =>
-    rule.sources.mode === "allowlist" ? named.has(id) : !named.has(id),
+    boundary.mode === "allowlist" ? named.has(id) : !named.has(id),
   ).length;
   return `${allowed} of ${connected.length} sources`;
 }
@@ -326,7 +331,13 @@ export function formatAccessLevels(overview: AccessLevelsOverviewDto): string[] 
             : ` · reviewed under “${policyName.get(rule.release.policyFamilyId) ?? "an unavailable policy"}”`;
       const reach =
         rule.capability === "notes" ? "" : ` from ${ruleSources(rule, overview.sources)}`;
-      lines.push(`  ${rule.capability}${reach}${release}`);
+      const watches =
+        rule.watches === "ask"
+          ? " · keeps watches you approve"
+          : rule.watches === "policy"
+            ? " · keeps watches the privacy policy approves"
+            : "";
+      lines.push(`  ${rule.capability}${reach}${release}${watches}`);
     }
     if (devices.length > 0) {
       lines.push(

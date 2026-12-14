@@ -9,7 +9,9 @@
 // `omnesis dev-annotations`, not by the Omnesis agent.
 
 import { html } from "htm/preact";
-import { useEffect, useRef, useState } from "preact/hooks";
+import { t } from "../lib/i18n.js";
+import { useEffect, useId, useRef, useState } from "preact/hooks";
+import { useDialogFocus } from "./dialog-focus.js";
 import { createDevAnnotation } from "../api.js";
 import { devAnnotationContext, onDevAnnotateRequest } from "../lib/dev-annotate.js";
 
@@ -19,6 +21,10 @@ export function DevAnnotationComposer() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(null);
   const inputRef = useRef(null);
+  const panelRef = useRef(null);
+  const titleId = useId();
+  const inputId = useId();
+  useDialogFocus({ open: Boolean(target), panelRef, initialFocus: () => inputRef.current, onClose: close });
 
   useEffect(() => {
     return onDevAnnotateRequest((requested) => {
@@ -29,16 +35,6 @@ export function DevAnnotationComposer() {
       setBusy(false);
     });
   }, []);
-
-  useEffect(() => {
-    if (!target) return undefined;
-    inputRef.current?.focus();
-    const onKey = (e) => {
-      if (e.key === "Escape") close();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [target]);
 
   function close() {
     setTarget(null);
@@ -62,7 +58,7 @@ export function DevAnnotationComposer() {
       });
       close();
     } catch (err) {
-      setError(err?.message || "Failed to file annotation.");
+      setError(err?.message || t("debug.devAnnotation.failed"));
       setBusy(false);
     }
   }
@@ -72,30 +68,30 @@ export function DevAnnotationComposer() {
   return html`
     <div
       class="confirm-modal-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="dev-annotation-title"
-      onClick=${close}
+      onClick=${(event) => { event.stopPropagation(); close(); }}
     >
-      <div class="confirm-modal" onClick=${(ev) => ev.stopPropagation()}>
-        <div id="dev-annotation-title" class="confirm-modal-title">Developer annotation</div>
+      <div ref=${panelRef} tabindex="-1" role="dialog" aria-modal="true" aria-labelledby=${titleId} class="confirm-modal" onClick=${(ev) => ev.stopPropagation()}>
+        <div id=${titleId} class="confirm-modal-title">${t("debug.devAnnotation.title")}</div>
         <div class="confirm-modal-body">
           <span class="dev-annotation-target">${target.label}</span>
         </div>
         <form onSubmit=${submit}>
+          <label for=${inputId}>${t("debug.devAnnotation.promptLabel")}</label>
           <textarea
+            id=${inputId}
+            required
             ref=${inputRef}
             class="dev-annotation-textarea"
-            placeholder="What's wrong or inconsistent here?"
+            placeholder=${t("debug.devAnnotation.placeholder")}
             value=${note}
             onInput=${(ev) => setNote(ev.target.value)}
             rows="4"
           ></textarea>
-          ${error ? html`<div class="dev-annotation-error">${error}</div>` : null}
+          ${error ? html`<div class="dev-annotation-error" role="alert">${error}</div>` : null}
           <div class="confirm-modal-actions">
-            <button type="button" class="btn-ghost" onClick=${close}>Cancel</button>
+            <button type="button" class="btn-ghost" onClick=${close}>${t("debug.devAnnotation.cancel")}</button>
             <button type="submit" class="btn-primary" disabled=${busy || !note.trim()}>
-              ${busy ? "Filing…" : "File note"}
+              ${busy ? t("debug.devAnnotation.filing") : t("debug.devAnnotation.submit")}
             </button>
           </div>
         </form>

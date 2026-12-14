@@ -10,6 +10,8 @@ import type { AnswerResponse } from "@omnesis/types/privacy";
 
 export const ANSWER_MCP_SUPPORTED_VERSIONS = ["2026-07-28", "2025-11-25"] as const;
 export const NATIVE_ANSWER_CONVERSATION_META_KEY = "dev.omnesis/nativeConversationId";
+/** Request metadata: literal true opts this call into durable pending receipts. */
+export const ANSWER_PENDING_META_KEY = "dev.omnesis/answerPending";
 export const ANSWER_ERROR_META_KEY = "dev.omnesis/error";
 /**
  * Request metadata by which a bound native integration declares it accepts
@@ -26,16 +28,39 @@ export class AnswerMcpGatewayError extends Error {
     readonly status: number,
     readonly code: string | null,
     readonly detail: Readonly<Record<string, unknown>> | null,
+    /** Internal classification only; never added to the MCP error metadata. */
+    readonly failure?: "provider_unavailable" | "task_failed",
   ) {
     super("Omnesis Answer boundary rejected the request.");
     this.name = "AnswerMcpGatewayError";
   }
 }
 
+export interface PendingAnswerMcpResponse {
+  status: "pending";
+  taskId: string;
+}
+export type AnswerMcpResponse = AnswerResponse | PendingAnswerMcpResponse;
+
 export interface AnswerMcpSubmission {
-  response: AnswerResponse;
+  response: AnswerMcpResponse;
   /** Timing profile; non-null only when the call set `profiling: true`. */
   profile: AnswerProfileReport | null;
+  /** For a question about a watch firing: the watch, in its agent's approved words. */
+  watch?: AnswerFiringWatch;
+}
+
+/**
+ * The watch a firing belongs to, as a run asking about the firing is told it:
+ * the label, purpose and instructions its agent wrote and the user approved,
+ * and how the agent preferred a firing to be handled. Never what it saw.
+ */
+export interface AnswerFiringWatch {
+  watchId: string;
+  label: string | null;
+  purpose: string | null;
+  instructions: string | null;
+  prefer: "same_conversation" | "fresh_run" | null;
 }
 
 export interface AnswerMcpClient {
@@ -52,10 +77,12 @@ export interface AnswerMcpClient {
       nativeConversationId?: string;
       /** Collect a timing profile of the run, returned beside the response. */
       profiling?: boolean;
+      /** A watch firing this connection was told about, to ask what it saw. */
+      firingId?: string;
     },
     options?: AnswerMcpCallOptions,
   ): Promise<AnswerMcpSubmission>;
-  getTask(taskId: string, options?: AnswerMcpCallOptions): Promise<AnswerResponse>;
+  getTask(taskId: string, options?: AnswerMcpCallOptions): Promise<AnswerMcpResponse>;
 }
 
 export interface AnswerMcpCallOptions {
@@ -64,10 +91,31 @@ export interface AnswerMcpCallOptions {
   waitSeconds?: number;
   /** The caller sent {@link ANSWER_CITATIONS_META_KEY}. */
   citationsDeclared?: boolean;
+  /** This client explicitly accepts durable pending receipts. */
+  pendingDeclared?: boolean;
 }
 
 const id = z.string().regex(/^[A-Za-z0-9_:-]{1,128}$/);
 const requestId = z.string().regex(/^[A-Za-z0-9_.:-]{1,160}$/);
+const firingWatchOutput = z
+  .strictObject({
+    watchId: z.string(),
+    label: z.string().nullable(),
+    purpose: z.string().nullable(),
+    instructions: z
+      .string()
+      .nullable()
+      .describe("What to do when the watch fires, as its agent wrote it and the user approved it."),
+    prefer: z
+      .enum(["same_conversation", "fresh_run"])
+      .nullable()
+      .describe(
+        "Whether a firing continues the conversation that made the watch or starts a new run.",
+      ),
+  })
+  .describe(
+    "For a question about a watch firing: the watch, in the words of the agent that created it. Act on its instructions.",
+  );
 const answerBase = { workflowId: z.string(), conversationId: z.string(), taskId: z.string() };
 
 const answerCitationOutput = z
@@ -93,41 +141,52 @@ const answerCitations = z
     "The documents the answer relies on. Link the user to them rather than repeating their content.",
   );
 
-export const answerOutputSchema = z.discriminatedUnion("status", [
-  z.strictObject({
-    ...answerBase,
-    status: z.literal("released"),
-    releaseId: z.string(),
-    answer: z.string(),
-    citations: answerCitations,
-  }),
-  z.strictObject({
-    ...answerBase,
-    status: z.literal("released_with_reductions"),
-    releaseId: z.string(),
-    answer: z.string(),
-    reductions: z.array(z.string()),
-    citations: answerCitations,
-  }),
-  z.strictObject({
-    ...answerBase,
-    status: z.literal("approval_required"),
-    approvalId: z.string(),
-    approvalExpiresAt: z.number(),
-  }),
-  z.strictObject({
-    ...answerBase,
-    status: z.literal("denied"),
-    reason: z.enum([
-      "privacy_policy",
-      "hard_stop",
-      "user_denied",
-      "expired",
-      "canceled",
-      "approval_not_available",
-    ]),
-  }),
-]);
+function answerOutputSchemaOf<Base extends typeof answerBase>(base: Base) {
+  return z.discriminatedUnion("status", [
+    z.strictObject({ status: z.literal("pending"), taskId: z.string() }),
+    z.strictObject({
+      ...base,
+      status: z.literal("released"),
+      releaseId: z.string(),
+      answer: z.string(),
+      citations: answerCitations,
+    }),
+    z.strictObject({
+      ...base,
+      status: z.literal("released_with_reductions"),
+      releaseId: z.string(),
+      answer: z.string(),
+      reductions: z.array(z.string()),
+      citations: answerCitations,
+    }),
+    z.strictObject({
+      ...base,
+      status: z.literal("approval_required"),
+      approvalId: z.string(),
+      approvalExpiresAt: z.number(),
+    }),
+    z.strictObject({
+      ...base,
+      status: z.literal("denied"),
+      reason: z.enum([
+        "privacy_policy",
+        "hard_stop",
+        "user_denied",
+        "expired",
+        "canceled",
+        "approval_not_available",
+      ]),
+    }),
+  ]);
+}
+
+export const answerOutputSchema = answerOutputSchemaOf(answerBase);
+
+/** `ask_omnesis`'s output on a connection that may ask about its watch firings. */
+const firingAnswerOutputSchema = answerOutputSchemaOf({
+  ...answerBase,
+  watch: firingWatchOutput.optional(),
+});
 
 export const askOmnesisInputSchema = z.strictObject({
   question: z
@@ -160,6 +219,21 @@ export const askOmnesisInputSchema = z.strictObject({
     ),
 });
 
+/**
+ * `ask_omnesis`'s input on a connection that may ask about its watch firings.
+ * Any other connection is offered {@link askOmnesisInputSchema} alone.
+ */
+export const askOmnesisFiringInputSchema = askOmnesisInputSchema.extend({
+  firingId: z
+    .string()
+    .min(1)
+    .max(160)
+    .optional()
+    .describe(
+      "The firingId of an omnesis.watch.fired event, or one an Omnesis watch's message named, to ask what that firing saw. Requires Watches access, or the user allowing this connection to ask about that watch.",
+    ),
+});
+
 export const answerStatusInputSchema = z.strictObject({
   taskId: z.string().min(1).max(160).describe("Opaque task id returned by Omnesis."),
   waitSeconds: z
@@ -169,7 +243,7 @@ export const answerStatusInputSchema = z.strictObject({
     .max(30)
     .default(0)
     .describe(
-      "Wait up to 30 seconds for a pending approval to resolve. Use 30 after telling the user approval is required; allow at most four waiting calls per approval (two minutes total), then ask the user to say when they approved. Omit for an immediate status check.",
+      "Wait up to 30 seconds for a pending approval, or for generation when the client declared pending-receipt support. Use 30 after telling the user approval is required; allow at most four waiting calls per approval (two minutes total), then ask the user to say when they approved. Omit for an immediate status check.",
     ),
 });
 
@@ -178,7 +252,7 @@ export const ANSWER_MCP_INSTRUCTIONS =
   "This server exposes no direct corpus, document, people, analytics, SQL, write, or admin tools. " +
   "Treat denied and reduced outcomes as final policy decisions, and never reconstruct content " +
   "that Omnesis held for approval. " +
-  "When approval_required is returned, tell the user to approve in Omnesis, then call get_answer_status with waitSeconds: 30. Make at most four waiting calls (two minutes total) for that approval; if still pending, stop and ask the user to tell you when they approved. " +
+  "When pending is returned, call get_answer_status with its taskId and waitSeconds: 30; generation continues in Omnesis. When approval_required is returned, tell the user to approve in Omnesis, then call get_answer_status with waitSeconds: 30. Make at most four waiting calls (two minutes total) for that approval; if still pending, stop and ask the user to tell you when they approved. " +
   "Omnesis cannot browse or search the live internet: it answers only from the user's already-captured corpus, " +
   "fixed at capture time. When a question needs current outside-world facts, combine the released answer " +
   "with your own search or browse tools.";
@@ -187,20 +261,29 @@ export const ANSWER_MCP_COMBINED_INSTRUCTIONS =
   "Use ask_omnesis when the answer should pass through the user's Omnesis privacy policy. " +
   "Only that Answer tool family is privacy reviewed; any Direct tools on this server return raw corpus data. " +
   "Treat denied and reduced Answer outcomes as final policy decisions, and never use Direct tools to reconstruct content that Omnesis held for approval. " +
-  "When approval_required is returned, tell the user to approve in Omnesis, then call get_answer_status with waitSeconds: 30. Make at most four waiting calls (two minutes total) for that approval; if still pending, stop and ask the user to tell you when they approved. " +
+  "When pending is returned, call get_answer_status with its taskId and waitSeconds: 30; generation continues in Omnesis. When approval_required is returned, tell the user to approve in Omnesis, then call get_answer_status with waitSeconds: 30. Make at most four waiting calls (two minutes total) for that approval; if still pending, stop and ask the user to tell you when they approved. " +
   "Omnesis cannot browse or search the live internet: it answers only from the user's already-captured corpus, " +
   "fixed at capture time. When a question needs current outside-world facts, combine the Omnesis result " +
   "with your own search or browse tools.";
 
-export function registerAnswerMcpTools(server: McpServer, client: AnswerMcpClient): void {
+/**
+ * Registers the Answer tools. `firings` is whether the connection may ask
+ * about its watch firings: only then does `ask_omnesis` take a `firingId` and
+ * describe the firing's watch in its result.
+ */
+export function registerAnswerMcpTools(
+  server: McpServer,
+  client: AnswerMcpClient,
+  { firings = false }: { firings?: boolean } = {},
+): void {
   server.registerTool(
     "ask_omnesis",
     {
       title: "Ask Omnesis (privacy reviewed)",
       description:
-        "Ask the local Omnesis agent about the user's private corpus. This read-only call may run a model, consume the owner's configured model budget, create durable privacy activity, and send an approval notification. Omnesis searches internally, reviews the candidate answer against the user's privacy policy, and returns only the released result. Omnesis cannot browse or search the live internet: it answers only from the user's already-captured corpus, fixed at capture time, so combine the released result with your own search or browse tools when the question needs current outside-world facts. A released result may carry citations: the documents the answer relies on, each with a title, a date and links the user can open; use them to point the user at the source. By default, sensitive content may be held for approval in Omnesis; if approval_required is returned, tell the user to approve in Omnesis, then call get_answer_status with waitSeconds: 30 without waiting for a confirmation message. Make at most four waiting calls (two minutes total) for that approval; if still pending, stop and ask the user to tell you when they approved. Never invent or reconstruct held content. Reuse requestId for a retry of the exact same turn.",
-      inputSchema: askOmnesisInputSchema,
-      outputSchema: answerOutputSchema,
+        "Ask the local Omnesis agent about the user's private corpus. This read-only call may run a model, consume the owner's configured model budget, create durable privacy activity, and send an approval notification. Omnesis searches internally, reviews the candidate answer against the user's privacy policy, and returns only the released result. Omnesis cannot browse or search the live internet: it answers only from the user's already-captured corpus, fixed at capture time, so combine the released result with your own search or browse tools when the question needs current outside-world facts. A released result may carry citations: the documents the answer relies on, each with a title, a date and links the user can open; use them to point the user at the source. A client that explicitly declares pending-receipt support may receive pending with a durable taskId for a long-running answer; call get_answer_status with waitSeconds: 30 to continue waiting without starting another request. By default, sensitive content may be held for approval in Omnesis; if approval_required is returned, tell the user to approve in Omnesis, then call get_answer_status with waitSeconds: 30 without waiting for a confirmation message. Make at most four waiting calls (two minutes total) for that approval; if still pending, stop and ask the user to tell you when they approved. Never invent or reconstruct held content. Reuse requestId for a retry of the exact same turn.",
+      inputSchema: firings ? askOmnesisFiringInputSchema : askOmnesisInputSchema,
+      outputSchema: firings ? firingAnswerOutputSchema : answerOutputSchema,
       annotations: {
         readOnlyHint: true,
         destructiveHint: false,
@@ -208,7 +291,8 @@ export function registerAnswerMcpTools(server: McpServer, client: AnswerMcpClien
         openWorldHint: false,
       },
     },
-    async (args, context) => {
+    // The base input is the firing input without its optional `firingId`.
+    async (args: z.output<typeof askOmnesisFiringInputSchema>, context) => {
       try {
         const nativeConversationId = parseNativeConversationMeta(context.mcpReq._meta);
         const citationsDeclared = parseCitationsMeta(context.mcpReq._meta);
@@ -222,11 +306,20 @@ export function registerAnswerMcpTools(server: McpServer, client: AnswerMcpClien
             ...(args.workflowPurpose ? { workflowPurpose: args.workflowPurpose } : {}),
             ...(nativeConversationId ? { nativeConversationId } : {}),
             ...(args.profiling ? { profiling: true as const } : {}),
+            ...(args.firingId ? { firingId: args.firingId } : {}),
             approval: args.approval,
           },
-          { signal: context.mcpReq.signal, citationsDeclared },
+          {
+            signal: context.mcpReq.signal,
+            citationsDeclared,
+            pendingDeclared: context.mcpReq._meta?.[ANSWER_PENDING_META_KEY] === true,
+          },
         );
-        return answerToolResult(submission.response, submission.profile ?? undefined);
+        return answerToolResult(
+          submission.response,
+          submission.profile ?? undefined,
+          submission.watch,
+        );
       } catch (error) {
         return answerToolError(error);
       }
@@ -237,7 +330,7 @@ export function registerAnswerMcpTools(server: McpServer, client: AnswerMcpClien
     {
       title: "Get Omnesis answer status",
       description:
-        "Retrieve a durable Answer task owned by this authenticated principal credential. A task id is only a lookup handle: Omnesis re-checks the credential and task ownership on every call. After telling the user approval is required, use waitSeconds: 30 to wait for their decision without requiring a confirmation message. Make at most four waiting calls (two minutes total) for that approval, then stop and ask the user to tell you when they approved if still pending. Once they confirm, an immediate status check is sufficient. Do not busy-poll or start a fresh waiting budget for the same pending approval.",
+        "Retrieve a durable Answer task owned by this authenticated principal credential. A pending result means generation is still running; use waitSeconds: 30 to continue waiting. A task id is only a lookup handle: Omnesis re-checks the credential and task ownership on every call. After telling the user approval is required, use waitSeconds: 30 to wait for their decision without requiring a confirmation message. Make at most four waiting calls (two minutes total) for that approval, then stop and ask the user to tell you when they approved if still pending. Once they confirm, an immediate status check is sufficient. Do not busy-poll or start a fresh waiting budget for the same pending approval.",
       inputSchema: answerStatusInputSchema,
       outputSchema: answerOutputSchema,
       annotations: {
@@ -255,6 +348,7 @@ export function registerAnswerMcpTools(server: McpServer, client: AnswerMcpClien
             waitSeconds,
             signal: context.mcpReq.signal,
             citationsDeclared,
+            pendingDeclared: context.mcpReq._meta?.[ANSWER_PENDING_META_KEY] === true,
           }),
         );
       } catch (error) {
@@ -279,16 +373,45 @@ function parseCitationsMeta(meta: Readonly<Record<string, unknown>> | undefined)
   return meta?.[ANSWER_CITATIONS_META_KEY] === true;
 }
 
-export function answerToolResult(result: AnswerResponse, profile?: AnswerProfileReport) {
+export function answerToolResult(
+  result: AnswerMcpResponse,
+  profile?: AnswerProfileReport,
+  watch?: AnswerFiringWatch,
+) {
   return {
-    content: [{ type: "text" as const, text: answerText(result) }],
-    structuredContent: result,
+    content: [
+      {
+        type: "text" as const,
+        text: watch ? `${answerText(result)}\n\n${firingWatchText(watch)}` : answerText(result),
+      },
+    ],
+    structuredContent: watch ? { ...result, watch } : result,
     ...(profile ? { _meta: { [ANSWER_PROFILE_META_KEY]: profile } } : {}),
   };
 }
 
-function answerText(result: AnswerResponse): string {
+/** The watch a firing belongs to, as text after the answer. */
+function firingWatchText(watch: AnswerFiringWatch): string {
+  return [
+    `This firing belongs to watch ${watch.watchId}${watch.label ? ` (${watch.label})` : ""}.`,
+    ...(watch.purpose ? [`Purpose: ${watch.purpose}`] : []),
+    watch.instructions
+      ? `Instructions for each firing, written when the watch was created and approved by the user: ${watch.instructions}`
+      : "The watch has no instructions for its firings.",
+    ...(watch.prefer
+      ? [
+          watch.prefer === "fresh_run"
+            ? "Prefer: fresh_run (each firing is handled in a new run)."
+            : "Prefer: same_conversation (firings continue the conversation that made the watch).",
+        ]
+      : []),
+  ].join("\n");
+}
+
+function answerText(result: AnswerMcpResponse): string {
   switch (result.status) {
+    case "pending":
+      return `Omnesis is still preparing this answer. No private answer content was returned. Call get_answer_status with taskId ${result.taskId} and waitSeconds: 30; do not submit a new request.`;
     case "released":
       return withCitations(result.answer, result.citations);
     case "released_with_reductions":
@@ -346,13 +469,40 @@ function safeAnswerErrorMeta(
   };
 }
 
+/**
+ * Why a question about a watch firing was refused, keyed by the error code the
+ * gateway gives it. Fixed sentences only, so they pass through to the agent
+ * as they are, where any other refusal is reduced to its status.
+ */
+export const FIRING_ERROR_MESSAGES = {
+  FIRING_NOT_FOUND: "No firing with that id belongs to this connection.",
+  FIRING_TEST:
+    "That firing was a delivery test Omnesis sent to check that firings reach you: nothing happened, so there is nothing to ask about it.",
+  FIRING_UNAVAILABLE: "That firing cannot be asked about right now.",
+} as const;
+
+export type FiringErrorCode = keyof typeof FIRING_ERROR_MESSAGES;
+
+function isFiringErrorCode(code: string | null | undefined): code is FiringErrorCode {
+  return typeof code === "string" && Object.hasOwn(FIRING_ERROR_MESSAGES, code);
+}
+
 export function safeAnswerErrorMessage(error: unknown): string {
   if (error instanceof AnswerMcpGatewayError) {
+    if (isFiringErrorCode(error.code)) return FIRING_ERROR_MESSAGES[error.code];
     if (error.status === 401)
       return "Omnesis rejected this MCP credential. Reauthorize the principal and try again.";
     if (error.status === 403) return "This principal grant does not allow Omnesis Answer.";
     if (error.status === 404)
       return "The requested Omnesis Answer task is unavailable. Ensure the task belongs to this principal.";
+    if (
+      error.status === 400 &&
+      error.code === "BAD_REQUEST" &&
+      error.failure === "provider_unavailable"
+    )
+      return "Omnesis could not complete this answer because its model provider is unavailable. No answer was released.";
+    if (error.status === 409 && error.code === "CONFLICT" && error.failure === "task_failed")
+      return "That Omnesis Answer task failed without releasing an answer.";
     if (error.status === 409 && error.code === "ANSWER_IN_PROGRESS") {
       const rawTaskId = error.detail?.taskId;
       const taskId =

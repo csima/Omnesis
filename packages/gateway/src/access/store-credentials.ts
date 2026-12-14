@@ -9,8 +9,11 @@ import { activeAccessTokenPredicate } from "./active-access-token.js";
 import { getOAuthClient, oauthClientAuthenticates } from "./store-clients.js";
 import { appendAudit, getActiveCredential, hashSecret, issueTokenPair } from "./store-helpers.js";
 import { parseStringArray } from "./store-rules.js";
+import { isScopeQuarantined } from "./scope-quarantine.js";
+import { readScopeState } from "./scope-policy-store.js";
 import type {
   AccessCapability,
+  WatchApprovalMode,
   AccessGrantCapability,
   OAuthClientCredentials,
   OAuthTokenSet,
@@ -157,8 +160,17 @@ export function lookupPrincipalAccessToken(
   audience: string,
   now = Date.now(),
 ): PrincipalAccessTokenInfo | null {
-  // Resolve the token, credential, grant revision, principal, and capability
-  // rows in one SQLite statement.  Separate autocommit reads are unsafe here:
+  return db.transaction(() => lookupPrincipalAccessTokenSnapshot(db, rawToken, audience, now))();
+}
+
+function lookupPrincipalAccessTokenSnapshot(
+  db: Db,
+  rawToken: string,
+  audience: string,
+  now: number,
+): PrincipalAccessTokenInfo | null {
+  // Resolve token identity and both capability representations in one snapshot.
+  // Separate autocommit reads are unsafe here:
   // a writer could revise the grant after the revision check but before the
   // capability read, allowing a stale token to inherit newly-added authority
   // for one request.
@@ -182,6 +194,7 @@ export function lookupPrincipalAccessToken(
         source_ids: string;
         release_mode: "reviewed" | "unreviewed" | null;
         policy_family_id: string | null;
+        watches: WatchApprovalMode;
         policy_revision: string | null;
         policy_archived_at: number | null;
       }
@@ -192,7 +205,7 @@ export function lookupPrincipalAccessToken(
          c.id AS credential_id, c.oauth_client_id, c.execution_device_id,
          g.id AS grant_id, p.id AS principal_id, p.name AS principal_name,
          cap.capability, cap.source_mode, cap.source_ids,
-         cap.release_mode, cap.policy_family_id,
+         cap.release_mode, cap.policy_family_id, cap.watches,
          ps.revision AS policy_revision, pf.archived_at AS policy_archived_at
        FROM oauth_access_tokens t
        JOIN principal_credentials c ON c.id = t.credential_id
@@ -210,11 +223,20 @@ export function lookupPrincipalAccessToken(
   if (!first) return null;
   const capabilities: AccessGrantCapability[] = [];
   for (const row of rows) {
+    const scope = readScopeState(db, "grant", row.grant_id, row.capability);
+    if (isScopeQuarantined(db, "grant", row.grant_id, row.capability)) {
+      row.source_mode = "allowlist";
+      row.source_ids = "[]";
+    } else if (scope?.scopePolicies.length) {
+      row.source_mode = scope.sourceMode;
+      row.source_ids = JSON.stringify(scope.sourceIds);
+    }
     const sourceIds = parseStringArray(row.source_ids);
     if (
       sourceIds === null ||
       (row.source_mode === "all" && sourceIds.length !== 0) ||
       (row.capability === "notes" && (row.source_mode !== "all" || sourceIds.length !== 0)) ||
+      (row.capability !== "answer" && row.watches !== "off") ||
       (row.capability !== "answer"
         ? row.release_mode !== null || row.policy_family_id !== null
         : !(
@@ -229,11 +251,13 @@ export function lookupPrincipalAccessToken(
     }
     capabilities.push({
       capability: row.capability,
+      ...(scope ?? {}),
       sourceMode: row.source_mode,
       sourceIds,
       releaseMode: row.release_mode,
       policyFamilyId: row.policy_family_id,
       policyRevision: row.policy_revision,
+      watches: row.watches,
       privacyPolicy:
         row.policy_family_id === DEFAULT_PRIVACY_POLICY_FAMILY_ID
           ? "default"

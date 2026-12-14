@@ -4,9 +4,9 @@
 import { html } from "htm/preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { getTelemetryStatus, patchAdminConfig } from "../api.js";
+import { t, tRich } from "../lib/i18n.js";
 
 const TELEMETRY_DOCS = "https://github.com/omnesis-dev/Omnesis/blob/main/TELEMETRY.md";
-const TELEMETRY_PREFERENCE_CHANGE = "omnesis:telemetry-preference-change";
 
 /** Refresh from gateway state, including choices made in another browser. */
 function useTelemetryStatus() {
@@ -24,7 +24,6 @@ function useTelemetryStatus() {
     void refresh();
     const onVisible = () => { if (document.visibilityState !== "hidden") void refresh(); };
     document.addEventListener("visibilitychange", onVisible);
-    window.addEventListener(TELEMETRY_PREFERENCE_CHANGE, refresh);
     let events;
     try {
       if (typeof EventSource !== "undefined") {
@@ -36,14 +35,12 @@ function useTelemetryStatus() {
       disposed = true;
       sequence.current++;
       document.removeEventListener("visibilitychange", onVisible);
-      window.removeEventListener(TELEMETRY_PREFERENCE_CHANGE, refresh);
       events?.close?.();
     };
   }, []);
   const update = (next) => {
     sequence.current++;
     setStatus(next);
-    window.dispatchEvent(new window.Event(TELEMETRY_PREFERENCE_CHANGE));
   };
   return [status, update];
 }
@@ -71,11 +68,11 @@ export function TelemetryNotice() {
       const result = await patchAdminConfig({
         telemetry: { acknowledged: true, ...(disable ? { enabled: false } : {}) },
       });
-      if (!result.ok) throw new Error("Your preference could not be saved. Please try again.");
+      if (!result.ok) throw new Error(t("settings.telemetry.saveError"));
       // Agree only acknowledges: it never re-enables a preference disabled elsewhere.
       update({ ...status, acknowledged: true, enabled: disable ? false : status.enabled });
     } catch {
-      setError("Your preference could not be saved. Please try again.");
+      setError(t("settings.telemetry.saveError"));
     } finally {
       setBusy(false);
     }
@@ -83,70 +80,17 @@ export function TelemetryNotice() {
 
   return html`
     <aside class="telemetry-notice" role="region" aria-labelledby="telemetry-notice-title">
-      <span class="telemetry-eyebrow">Installation statistics</span>
-      <h2 id="telemetry-notice-title">Help us improve Omnesis</h2>
-      <p>Omnesis collects minimal installation statistics to help us understand adoption and improve platform support.</p>
-      <p>Once a day, your gateway shares its version, Git commit, operating system, CPU architecture and a randomly derived identifier that changes every month.</p>
-      <p>Your personal data, connected accounts, indexed content and conversations are never included. IP addresses are not retained for analytics.</p>
-      <p class="telemetry-notice-settings">You can change this preference at any time in <a href="/portal/settings/config">Settings</a>. <a href=${TELEMETRY_DOCS} target="_blank" rel="noopener noreferrer">Read about telemetry ↗</a></p>
+      <span class="telemetry-eyebrow">${t("settings.telemetry.eyebrow")}</span>
+      <h2 id="telemetry-notice-title">${t("settings.telemetry.title")}</h2>
+      <p>${t("settings.telemetry.p1")}</p>
+      <p>${t("settings.telemetry.p2")}</p>
+      <p>${t("settings.telemetry.p3")}</p>
+      <p class="telemetry-notice-settings">${tRich("settings.telemetry.settingsHint", { setting: html`<code>telemetry.enabled</code>`, settingsLink: html`<a href="/portal/settings/config">${t("settings.telemetry.settingsLink")}</a>`, readLink: html`<a href=${TELEMETRY_DOCS} target="_blank" rel="noopener noreferrer">${t("settings.telemetry.readLink")}</a>` })}</p>
       ${error && html`<p class="telemetry-error" role="alert">${error}</p>`}
       <div class="telemetry-notice-actions">
-        <button type="button" class="btn-secondary" disabled=${busy} onClick=${() => acknowledge(true)}>Disable telemetry</button>
-        <button type="button" class="btn-primary" disabled=${busy} onClick=${() => acknowledge(false)}>Agree</button>
+        <button type="button" class="btn-secondary" disabled=${busy} onClick=${() => acknowledge(true)}>${t("settings.telemetry.disable")}</button>
+        <button type="button" class="btn-primary" disabled=${busy} onClick=${() => acknowledge(false)}>${t("settings.telemetry.agree")}</button>
       </div>
     </aside>
-  `;
-}
-
-/** A compact preference action after acknowledgement; the explanation is shown only beforehand. */
-export function TelemetrySettings({ draftPending = false } = {}) {
-  const [status, update] = useTelemetryStatus();
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState(null);
-  const toggle = async () => {
-    if (!status || busy || status.forcedDisabled || draftPending) return;
-    const enabled = !status.configuredEnabled;
-    setBusy(true);
-    setError(null);
-    try {
-      const result = await patchAdminConfig({ telemetry: { enabled, acknowledged: true } });
-      if (!result.ok) throw new Error("Preference not saved");
-      update({ ...status, configuredEnabled: enabled, enabled: enabled && status.runtimeAllowed, acknowledged: true });
-    } catch {
-      setError("Your preference could not be saved. Please try again.");
-    } finally {
-      setBusy(false);
-    }
-  };
-  if (!status) return null;
-  const actions = html`
-    <div class="telemetry-settings-actions">
-      <button type="button" class="btn-secondary" disabled=${busy || status.forcedDisabled || draftPending} onClick=${toggle}>${busy ? "Saving…" : status.configuredEnabled ? "Disable telemetry" : "Enable telemetry"}</button>
-      <a href=${TELEMETRY_DOCS} target="_blank" rel="noopener noreferrer">Telemetry documentation ↗</a>
-    </div>
-  `;
-  if (status.acknowledged) return html`
-    <section class="telemetry-preference" aria-label="Installation telemetry">
-      ${status.forcedDisabled && html`<p>Reporting is disabled by <code>OMNESIS_TELEMETRY</code>.</p>`}
-      ${error && html`<p class="telemetry-error" role="alert">${error}</p>`}
-      ${draftPending && html`<p>Save or discard your configuration draft before changing this preference.</p>`}
-      ${actions}
-    </section>
-  `;
-  return html`
-    <section class="telemetry-settings" aria-label="Installation telemetry">
-      <div>
-        <h2>Installation telemetry</h2>
-        <p>Minimal installation statistics, once a day, with an identifier that changes monthly. Personal content is never included.</p>
-        ${status?.forcedDisabled
-          ? html`<p>Reporting is disabled by <code>OMNESIS_TELEMETRY</code>. The environment setting takes precedence over configuration.</p>`
-          : status && !status.runtimeAllowed
-          ? html`<p>Reporting is unavailable in this development or test gateway.</p>`
-          : status && html`<p>Reporting is <strong>${status.enabled ? "enabled" : "disabled"}</strong>.</p>`}
-        ${error && html`<p class="telemetry-error" role="alert">${error}</p>`}
-        ${draftPending && html`<p>Save or discard your configuration draft before changing this preference.</p>`}
-      </div>
-      ${actions}
-    </section>
   `;
 }

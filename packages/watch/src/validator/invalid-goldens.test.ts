@@ -16,8 +16,9 @@
  *   breaking change and must show up as a diff.
  *
  * The corpus also pins something stronger than any individual case: **every**
- * declared diagnostic code must be reachable. A code nobody can trigger is a
- * lie in the API surface.
+ * declared validator diagnostic code must be reachable. Authoring-only codes
+ * are exercised by compiler/judge-contract.test.ts, because rejecting stored
+ * plans for those conditions would break compatibility.
  */
 
 import { readFileSync, readdirSync } from "node:fs";
@@ -26,7 +27,11 @@ import { describe, expect, it } from "vitest";
 
 import { loadOntology, universeDir } from "../universe/paths.js";
 import { UniverseDocumentFrequency } from "../universe/doc-frequency.js";
-import { WATCH_DIAGNOSTIC_CODES, type ValidationResult } from "./diagnostics.js";
+import {
+  COMPILER_ONLY_DIAGNOSTIC_CODES,
+  WATCH_DIAGNOSTIC_CODES,
+  type ValidationResult,
+} from "./diagnostics.js";
 import { validateWatch } from "./validate.js";
 
 const INVALID_DIR = join(universeDir(), "invalid");
@@ -61,6 +66,8 @@ const EXPECTED_CODES: Record<string, readonly string[]> = {
   ],
   "date-trunc-nonsense-arguments": ["EXPRESSION_DATE_TRUNC_UNIT", "EXPRESSION_DATE_TRUNC_VALUE"],
   "deleted-event-op": ["EVENT_OP_UNSUPPORTED"],
+  "deleted-event-with-exact-lexical": ["EVENT_OP_UNSUPPORTED"],
+  "deleted-event-with-lexical-recall": ["LEXICAL_DELETED_TITLE_ONLY"],
   "document-filter-vocabulary-errors": [
     "DOCUMENT_TYPE_UNDECLARED",
     "LINT_METADATA_VALUE_NONCANONICAL",
@@ -121,6 +128,7 @@ const EXPECTED_CODES: Record<string, readonly string[]> = {
     "REF_NODE_UNKNOWN",
   ],
   "row-predicate-escapes-into-a-query": ["SQL_PREDICATE_NOT_AN_EXPRESSION"],
+  "exact-lexical-with-judge-output": ["EXACT_LEXICAL_WITH_JUDGEMENT"],
   "semantic-identifier-query": ["SEMANTIC_ARM_IDENTIFIER_QUERY"],
   "lexical-terms-that-flood-the-judge": [
     "LEXICAL_TERM_EMPTY",
@@ -145,6 +153,12 @@ const EXPECTED_CODES: Record<string, readonly string[]> = {
   "unknown-person": ["PERSON_UNKNOWN"],
   "source-connected-but-unwatchable": ["SOURCE_NOT_WATCHABLE"],
   "unknown-source": ["SOURCE_UNKNOWN"],
+  "regex-patterns-a-linear-matcher-refuses": [
+    "REGEX_INVALID",
+    "REGEX_MATCHES_EMPTY",
+    "REGEX_TOO_COMPLEX",
+    "REGEX_UNSUPPORTED",
+  ],
   "unreachable-node": ["NODE_UNREACHABLE_FROM_SINK"],
 };
 
@@ -184,14 +198,18 @@ describe("invalid-DSL goldens", () => {
     expect({ valid, diagnostics }).toEqual(expected);
   });
 
-  it("every declared diagnostic code is reachable", () => {
+  it("every declared validator diagnostic code is reachable", () => {
     const produced = new Set<string>();
     for (const name of names) {
       for (const d of validateWatch(read(name, ".json"), ontology, { docFrequency }).diagnostics) {
         produced.add(d.code);
       }
     }
-    const unreachable = WATCH_DIAGNOSTIC_CODES.filter((code) => !produced.has(code));
+    const compileOnly = new Set<string>(COMPILER_ONLY_DIAGNOSTIC_CODES);
+    expect([...produced].filter((code) => compileOnly.has(code))).toEqual([]);
+    const unreachable = WATCH_DIAGNOSTIC_CODES.filter(
+      (code) => !compileOnly.has(code) && !produced.has(code),
+    );
     expect(unreachable).toEqual([]);
   });
 

@@ -77,16 +77,14 @@ const CHANGES_BATCH = 250;
 const CHANGES_BUDGET_MS = 25;
 /**
  * Past this many live delta postings a ranker declines until the next build — a
- * memory bound, at about 24 bytes a posting (some 200 MB per ranker when
- * full). Every rebuild briefly holds a second index and reads the whole
- * corpus, so the cap also sets how often a busy corpus rebuilds: at about 111
- * postings a chunk, half of it is some 36k changed chunks.
+ * memory bound. The operator setting `search.lexicalIndex.deltaMaxPostings`
+ * replaces it; this is its default.
  */
-const DELTA_MAX_POSTINGS = 8_000_000;
+export const DEFAULT_DELTA_MAX_POSTINGS = 2_000_000;
 /**
  * Share of the delta cap at which a ranker asks for a rebuild. Half the cap
  * leaves the other half for the changes written while the rebuild runs: at
- * about 111 postings a chunk the cap is about 18k changed chunks, and a build
+ * about 111 postings a chunk the default cap is about 18k changed chunks, and a build
  * of a 6M-chunk index takes about 11 minutes, so the old ranker keeps serving
  * through it at up to about 800 changed chunks a minute, and the new one
  * starts well under its cap.
@@ -121,7 +119,7 @@ export class LexicalIndex implements LexicalRanker {
     this.limits = {
       changesBatch: options.changesBatch ?? CHANGES_BATCH,
       changesBudgetMs: options.changesBudgetMs ?? CHANGES_BUDGET_MS,
-      maxDeltaPostings: options.maxDeltaPostings ?? DELTA_MAX_POSTINGS,
+      maxDeltaPostings: options.maxDeltaPostings ?? DEFAULT_DELTA_MAX_POSTINGS,
       deltaCompactMinRetired: options.deltaCompactMinRetired ?? DELTA_COMPACT_MIN_RETIRED,
       rebuildAtDeltaFraction: options.rebuildAtDeltaFraction ?? REBUILD_AT_DELTA_FRACTION,
     };
@@ -195,11 +193,15 @@ export class LexicalIndex implements LexicalRanker {
     db: Db,
     query: string,
     k: number,
-    opts?: { prefixLastToken?: boolean; filter?: LexicalFilter },
+    opts?: { prefixLastToken?: boolean; wordsOnly?: boolean; filter?: LexicalFilter },
   ): RankedChunk[] | null {
     const trimmed = query.trim();
+    const wordsOnly = opts?.wordsOnly === true;
     // Quoted phrases need positions, which this index does not keep.
-    if (!trimmed || (trimmed.length > 1 && trimmed.startsWith('"') && trimmed.endsWith('"'))) {
+    if (
+      !trimmed ||
+      (!wordsOnly && trimmed.length > 1 && trimmed.startsWith('"') && trimmed.endsWith('"'))
+    ) {
       return null;
     }
     const words = queryWords(trimmed, opts?.prefixLastToken);
@@ -211,8 +213,13 @@ export class LexicalIndex implements LexicalRanker {
     for (let i = 0; i < words.length; i++) {
       if (i === prefixWord) continue;
       // FTS5 reads a word that tokenizes into several tokens (`foo_bar`) as a
-      // phrase, which needs positions.
-      if (tokens[i].length !== 1) return null;
+      // phrase, which needs positions. Prose has no phrases: its tokens are
+      // scored one by one.
+      if (tokens[i].length !== 1) {
+        if (!wordsOnly) return null;
+        phrases.push(...tokens[i]);
+        continue;
+      }
       phrases.push(tokens[i][0]);
     }
     let prefix = "";
@@ -253,7 +260,40 @@ export class LexicalIndex implements LexicalRanker {
     // stay corpus-wide, as FTS5's are under a filtered join.
     const keep =
       filter && this.data.attributes ? compileFilter(filter, this.data.attributes) : null;
-    const keepDelta = keep ? (d: number) => keep.delta(delta.attrs[d]) : null;
+    let permitted: ReadonlySet<number> | undefined;
+    if (filter?.authorizeRowids) {
+      // Source/type/date attributes reject unrelated sources without SQL reads.
+      // Only query-matched postings reach the permission resolver.
+      const matched = new Set<number>();
+      const collect = (t: number) => {
+        if (t < 0) return;
+        for (let p = postingStart[t]; p < postingStart[t + 1]; p++) {
+          const d = postingDoc[p];
+          if (!masked[d] && (!keep || keep.built(d))) matched.add(this.data.rowids[d]);
+        }
+      };
+      const collectDelta = (list: DeltaPostings | undefined) => {
+        for (const d of list?.docs ?? []) {
+          if (!delta.dead[d] && (!keep || keep.delta(delta.attrs[d]))) matched.add(delta.rowids[d]);
+        }
+      };
+      for (const phrase of phrases) {
+        collect(this.findTerm(phrase));
+        collectDelta(delta.postings.get(phrase));
+      }
+      if (prefix) {
+        for (const t of this.expandPrefix(prefix)) collect(t);
+        for (const [term, list] of delta.postings) if (term.startsWith(prefix)) collectDelta(list);
+      }
+      permitted = filter.authorizeRowids([...matched]);
+    }
+    const builtPasses = (d: number) =>
+      (!keep || keep.built(d)) && (!permitted || permitted.has(this.data.rowids[d]));
+    const keepDelta =
+      keep || permitted
+        ? (d: number) =>
+            (!keep || keep.delta(delta.attrs[d])) && (!permitted || permitted.has(delta.rowids[d]))
+        : null;
 
     // Each query token is one FTS5 phrase, summed in query order; a repeated
     // token counts again, as in FTS5.
@@ -264,10 +304,10 @@ export class LexicalIndex implements LexicalRanker {
       const end = t < 0 ? 0 : postingStart[t + 1];
       if (end === start && !extra) continue;
       const w = idf(end - start + liveDeltaDocs(extra));
-      if (keep) {
+      if (keep || permitted) {
         for (let p = start; p < end; p++) {
           const d = postingDoc[p];
-          if (masked[d] || !keep.built(d)) continue;
+          if (masked[d] || !builtPasses(d)) continue;
           if (acc[d] === 0) touched[touchedCount++] = d;
           acc[d] += bm25(w, postingFreq[p], lengthNorm[d]);
         }
@@ -308,7 +348,7 @@ export class LexicalIndex implements LexicalRanker {
       for (const d of prefixDocs) {
         const f = freqs[d];
         freqs[d] = 0;
-        if (keep && !keep.built(d)) continue;
+        if ((keep || permitted) && !builtPasses(d)) continue;
         if (acc[d] === 0) touched[touchedCount++] = d;
         acc[d] += bm25(w, f, lengthNorm[d]);
       }

@@ -52,7 +52,9 @@ jobs:
     name: ${{ matrix.name }}
     if: ${{ github.event_name != 'workflow_dispatch' || inputs.lane != 'agents' }}
     runs-on: windows-latest
-    timeout-minutes: ${{ matrix.lane == 'focused' && 40 || matrix.lane == 'adapters' && 60 || matrix.lane == 'unit' && 210 || 180 }}
+    # Budget cold native setup, focused suites and final transport independently
+    # of test deadlines.
+    timeout-minutes: ${{ matrix.lane == 'focused' && 60 || matrix.lane == 'adapters' && 60 || matrix.lane == 'unit' && 210 || 180 }}
     # The full E2E suite runs one file at a time on a hosted Windows runner,
     # about 4.8 hours in all. Vitest shards by file count, not duration, so
     # four shards keep the heaviest one well inside the 180-minute job limit.
@@ -89,7 +91,7 @@ jobs:
           if ((git rev-parse HEAD) -ne $env:TARGET_SHA) { throw 'Unexpected checked-out revision' }
 
       - name: Set up Node
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
           cache: npm
@@ -135,6 +137,18 @@ jobs:
       - name: Build and prove Windows vector publication
         id: native_vector
         run: node scripts/ci/build-windows-usearch.mjs
+
+      - name: Record runner resources during the unit lane
+        # A hosted runner that loses its connection takes the job log with it.
+        # Sample memory, disk, DNS answers and the largest processes to a file
+        # reported below, so a completed run shows its headroom.
+        if: ${{ matrix.lane == 'unit' }}
+        run: |
+          $samples = Join-Path $env:RUNNER_TEMP 'omnesis-resources.log'
+          $monitor = Start-Process pwsh -PassThru -WindowStyle Hidden -ArgumentList @(
+            '-NoProfile', '-NonInteractive', '-File', (Join-Path $env:GITHUB_WORKSPACE 'scripts/ci/windows-resource-monitor.ps1'), '-Path', $samples)
+          "OMNESIS_RESOURCE_SAMPLES=$samples" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "OMNESIS_RESOURCE_MONITOR_PID=$($monitor.Id)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Typecheck all TypeScript source and test projects
         if: ${{ matrix.lane == 'unit' }}
@@ -190,6 +204,21 @@ jobs:
         env:
           OMNESIS_INDEXER_BENCH: "1"
         run: node scripts/ci/windows-checks.mjs unit
+
+      - name: Report runner resources during the unit lane
+        if: ${{ always() && matrix.lane == 'unit' && env.OMNESIS_RESOURCE_SAMPLES != '' }}
+        run: |
+          Stop-Process -Id $env:OMNESIS_RESOURCE_MONITOR_PID -ErrorAction SilentlyContinue
+          ./scripts/ci/windows-resource-monitor.ps1 -Summarize -Path $env:OMNESIS_RESOURCE_SAMPLES
+
+      - name: Preserve runner resource samples
+        if: ${{ always() && matrix.lane == 'unit' && env.OMNESIS_RESOURCE_SAMPLES != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: windows-unit-resources-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.OMNESIS_RESOURCE_SAMPLES }}
+          if-no-files-found: ignore
+          retention-days: 14
 
       - name: Build OpenClaw adapter prerequisites
         if: ${{ matrix.lane == 'adapters' }}
@@ -268,14 +297,14 @@ jobs:
         shell: bash
         run: $GITHUB_WORKSPACE/scripts/ci/production-network.sh isolate
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
           cache: npm
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: "3.12"
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
         with:
           version: "0.9.28"
           enable-cache: false

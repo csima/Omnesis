@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, expect, test, vi } from "vitest";
 import { recoveryFixture } from "../test/recovery-fixture.js";
 import { fixtureBrowser, registeredPasskey, signInOnOperation } from "../test/operation-sign-in.js";
-import { tlsFiles, listen } from "../test/support.js";
+import { tlsFiles, listen, oneLoginWindow } from "../test/support.js";
 import { openLaunch } from "../test/browser-launch.js";
 import { createCloudRelay } from "./server.js";
 import { RelayAccounts } from "./accounts.js";
@@ -73,7 +73,8 @@ async function fixture(
     controlOrigin: origin,
     accountSignIn: { enrollmentAuthority: authority, ...(signup ? { signup } : {}) },
     recoveryPolicy,
-    loginLimits,
+    // A test that sets limits counts attempts up to them, inside one window.
+    ...(loginLimits ? { loginLimits, loginClock: oneLoginWindow } : {}),
     ...(google
       ? {
           webLogin: {
@@ -101,10 +102,10 @@ async function fixture(
     gatewayKeyIdentity({ gatewayId, ownerPublicKey }, Math.floor(Date.now() / 1000) + 3600),
   );
   // An account that already exists, however the relay's policy now creates new ones.
-  const required = accounts.identities.invitesRequired;
-  accounts.identities.invitesRequired = false;
+  const policy = accounts.identities.signupPolicy;
+  accounts.identities.signupPolicy = () => "open";
   const accountId = accounts.identities.signInFederated("google", "a".repeat(64));
-  accounts.identities.invitesRequired = required;
+  accounts.identities.signupPolicy = policy;
   const account = await sessions.issueAccountSession({ accountId, version: 1 }, "passkey", origin);
   accounts.identities.registerSession(
     account.accountId,

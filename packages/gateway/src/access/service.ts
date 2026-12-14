@@ -9,7 +9,6 @@ import {
   getAuthorizationRequestById,
   getAuthorizationRequestByUserCode,
   getRefreshTokenAudience,
-  issueAuthorizationCodeById,
   getOAuthClient,
   listAccessAuditEvents,
   listAccessOverview,
@@ -20,11 +19,14 @@ import {
   preflightExecutionTokensReissue,
   preflightOAuthTokenExchange,
   preflightOAuthTokenRevocation,
-  upsertOAuthMetadataClient,
 } from "./store.js";
 import { registeredRedirectMatches } from "./redirect-uri.js";
+import { exceedsCeiling } from "./host-call-authority.js";
 import { getLiveLevelRow } from "./store-level-summaries.js";
+import { getConnectionGrant } from "./store-levels.js";
+import { getGrantCapabilities, getLevelCapabilities } from "./store-rules.js";
 import { levelHasUsableAnswer } from "./store-level-writes.js";
+import type { AccessSummaryReads } from "./summary-reads.js";
 import type { Db } from "../data/types.js";
 import type { WriteGate } from "../write-gate.js";
 import type {
@@ -49,6 +51,7 @@ import type {
   HostAgentGrantCreateInput,
   HostAgentGrantRevokeInput,
   HostIdentityBindingInput,
+  HostIdentityListing,
   HostIdentityUnbindInput,
 } from "./types.js";
 
@@ -70,7 +73,16 @@ export class AccessService {
   constructor(
     private readonly reader: Db,
     private readonly writer: WriteGate,
+    private readonly summaryReads?: Partial<AccessSummaryReads>,
   ) {}
+
+  isNativeAccessEditorDevice(deviceId: string): boolean {
+    return !!this.reader
+      .prepare(
+        "SELECT 1 FROM devices WHERE id=? AND revoked_at IS NULL AND kind IN ('ios','android')",
+      )
+      .get(deviceId);
+  }
 
   registerOAuthClient(input: OAuthClientRegistrationInput) {
     return this.writer.registerOAuthClient(input);
@@ -217,9 +229,35 @@ export class AccessService {
     return this.writer.renameAccessPrincipal(input);
   }
 
-  /** Every connection bound to an agent host, with its live host agent grants. */
-  hostIdentity() {
-    return listHostIdentity(this.reader);
+  /**
+   * Every connection bound to an agent host, with its live host agent grants,
+   * each person's default, and whether each of their levels allows more than
+   * the connection's own level.
+   */
+  hostIdentity(now = Date.now()): HostIdentityListing {
+    const overview = listHostIdentity(this.reader, now);
+    return {
+      bindings: overview.bindings.map((binding) => {
+        const grant = getConnectionGrant(this.reader, binding.connectionId, now);
+        const ceiling = grant ? getGrantCapabilities(this.reader, grant.id) : null;
+        // A retired level gives a call nothing, so it reaches nowhere either.
+        const reach = (levelId: string | null): boolean | null =>
+          ceiling && levelId && getLiveLevelRow(this.reader, levelId)
+            ? exceedsCeiling(getLevelCapabilities(this.reader, levelId), ceiling)
+            : null;
+        return {
+          ...binding,
+          agents: binding.agents.map((agent) => ({
+            ...agent,
+            beyondConnection: reach(agent.levelId),
+          })),
+          defaults: binding.defaults.map((entry) => ({
+            ...entry,
+            beyondConnection: reach(entry.levelId),
+          })),
+        };
+      }),
+    };
   }
 
   bindHostIdentity(input: HostIdentityBindingInput) {
@@ -271,6 +309,12 @@ export class AccessService {
       ...listAccessOverview(this.reader),
       pendingRequests: this.pendingRequests(),
     };
+  }
+
+  /** Filter-enabled owner requests avoid materializing the overview on the event loop. */
+  overviewForRequest() {
+    if (!this.summaryReads?.filterAccessOverview) return Promise.resolve(this.overview());
+    return this.summaryReads.filterAccessOverview();
   }
 
   /** The agent access requests waiting for the owner, without the rest of the overview. */

@@ -1669,6 +1669,42 @@ describe("HttpChatBackend", () => {
     }
   });
 
+  it("fails the turn on an error the provider reports mid-stream, quoting only its identifiers", async () => {
+    // Some servers send an `error` event inside an open stream instead of a
+    // chunk. Its message can echo the prompt, so only the code and type are kept.
+    const logged: string[] = [];
+    for (const method of ["log", "info", "warn", "error"] as const) {
+      vi.spyOn(console, method).mockImplementation((...args: unknown[]) => {
+        logged.push(args.map(String).join(" "));
+      });
+    }
+    globalThis.fetch = vi.fn().mockResolvedValue(
+      mockFetchResponse(
+        sseBody([
+          { choices: [{ delta: { content: "Partial " }, finish_reason: null }] },
+          { object: "status", queued: false },
+          {
+            error: {
+              code: 500,
+              type: "InternalServerError",
+              message: "Unexpected token while parsing: payroll was approved",
+            },
+          },
+        ]),
+      ),
+    );
+
+    const backend = new HttpChatBackend({ baseUrl: "http://localhost:8000", model: "test" });
+    const events: AgentEvent[] = [];
+    for await (const e of backend.runTurn(baseInput())) events.push(e);
+
+    const err = events.find((e) => e.type === "agent.error");
+    expect(err).toBeDefined();
+    if (err && err.type === "agent.error") expect(err.payload.code).toBe("http_stream_error");
+    expect(logged.join("\n")).toContain("provider reported an error (500 · InternalServerError)");
+    expect(JSON.stringify(events) + logged.join("\n")).not.toContain("payroll");
+  });
+
   it("never quotes the unparseable body, whose bytes are the model's own answer", async () => {
     // The runtime's own parse error embeds an excerpt of the offending input.
     // That input is corpus-derived, and this message reaches external callers
@@ -3090,5 +3126,69 @@ describe("model context serialization", () => {
       result,
     );
     expect(JSON.stringify(result)).toBe(canonical);
+  });
+
+  it("disableThinking sends reasoning_effort=none, suppresses thinking blocks, and fails open if rejected", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        mockFetchResponse(
+          JSON.stringify({ error: { message: "unknown field reasoning_effort" } }),
+          400,
+        ),
+      )
+      .mockResolvedValueOnce(mockFetchResponse(sseBody(textOnlySSE(["ok"]))));
+    globalThis.fetch = fetchMock;
+    const backend = new HttpChatBackend({
+      baseUrl: "http://localhost:8000",
+      model: "test-model",
+      disableThinking: true,
+    });
+    const events: AgentEvent[] = [];
+    for await (const event of backend.runTurn(baseInput({ reasoning: { maxTokens: 1024 } }))) {
+      events.push(event);
+    }
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const firstBody = JSON.parse((fetchMock.mock.calls[0]![1] as RequestInit).body as string);
+    expect(firstBody.reasoning_effort).toBe("none");
+    expect(firstBody.thinking).toBeUndefined();
+    expect(firstBody.max_tokens).toBeGreaterThan(0);
+
+    const secondBody = JSON.parse((fetchMock.mock.calls[1]![1] as RequestInit).body as string);
+    expect(secondBody.reasoning_effort).toBeUndefined();
+    expect(events.some((e) => e.type === "agent.text.delta" && e.payload.delta === "ok")).toBe(
+      true,
+    );
+  });
+
+  it("forwards TurnInput.requestHeaders without overriding Content-Type or Authorization", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(mockFetchResponse(sseBody(textOnlySSE(["ok"]))));
+    globalThis.fetch = fetchMock;
+    const backend = new HttpChatBackend({
+      baseUrl: "http://localhost:8000",
+      model: "test-model",
+      apiKey: "real-key",
+    });
+    for await (const _ of backend.runTurn(
+      baseInput({
+        requestHeaders: {
+          "X-Omnesis-Run-Id": "run_9",
+          "X-Omnesis-Parent-Run-Id": "run_8",
+          "X-Omnesis-Rollout-Id": "roll_1",
+          Authorization: "Bearer spoofed",
+          "Content-Type": "text/plain",
+        },
+      }),
+    )) {
+      // drain
+    }
+    const headers = (fetchMock.mock.calls[0]![1] as RequestInit).headers as Record<string, string>;
+    expect(headers["X-Omnesis-Run-Id"]).toBe("run_9");
+    expect(headers["X-Omnesis-Parent-Run-Id"]).toBe("run_8");
+    expect(headers["X-Omnesis-Rollout-Id"]).toBe("roll_1");
+    expect(headers["Authorization"]).toBe("Bearer real-key");
+    expect(headers["Content-Type"]).toBe("application/json");
   });
 });

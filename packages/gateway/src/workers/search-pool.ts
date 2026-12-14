@@ -26,7 +26,9 @@
  * cannot be stopped — neither a SQLite statement nor a usearch call can be
  * interrupted, and a worker is never terminated to stop one — so the caller is
  * rejected at once, the worker is told through a shared flag (it checks it
- * between stages), and the answer, when it comes, is discarded.
+ * between stages and bounded filtered-search batches), and the answer, when it
+ * comes, is discarded. Filtered candidate calls have a wall-clock budget that
+ * includes waiting for initial worker capacity and queue admission.
  *
  * On a worker problem (init failure, crash, exit, rejected call) the pipeline
  * degrades to running the IDENTICAL `runCandidateGen` inline on the main
@@ -110,11 +112,15 @@ export interface SearchWorkerPoolOptions {
   warmTemporalIntent?: boolean;
   /** How long a temporal-intent reading waits for a starting pool's first worker. */
   startWaitMs?: number;
+  /** Wall-clock budget, including queue wait, for filtered candidate generation. */
+  filteredTimeoutMs?: number;
   /**
    * A worker's lexical ranker wants a rebuild (see `LexicalIndexAlert`);
    * `worker` is its slot. Called only once a lexical index has been set.
    */
   onLexicalIndexAlert?: (alert: LexicalIndexAlert, worker: number) => void;
+  /** Each worker's lexical delta cap (see `SearchInit.lexicalDeltaMaxPostings`). */
+  lexicalDeltaMaxPostings?: number;
 }
 
 interface Pending {
@@ -210,11 +216,15 @@ export class SearchWorkerPool {
   /** Set to 1 by `dispose()`; every worker shares it (see `SearchInit.stopping`). */
   private readonly stopping = new Int32Array(new SharedArrayBuffer(4));
   private readonly opts: Required<
-    Omit<SearchWorkerPoolOptions, "indexDbKeyHex" | "cacheSizeBytes" | "onLexicalIndexAlert">
+    Omit<
+      SearchWorkerPoolOptions,
+      "indexDbKeyHex" | "cacheSizeBytes" | "onLexicalIndexAlert" | "lexicalDeltaMaxPostings"
+    >
   > & {
     indexDbKeyHex: string | undefined;
     cacheSizeBytes: number | undefined;
     onLexicalIndexAlert: SearchWorkerPoolOptions["onLexicalIndexAlert"];
+    lexicalDeltaMaxPostings: number | undefined;
   };
 
   constructor(opts: SearchWorkerPoolOptions) {
@@ -241,7 +251,9 @@ export class SearchWorkerPool {
       maxRespawnStreak: opts.maxRespawnStreak ?? 5,
       warmTemporalIntent: opts.warmTemporalIntent ?? false,
       startWaitMs: opts.startWaitMs ?? 5_000,
+      filteredTimeoutMs: opts.filteredTimeoutMs ?? 30_000,
       onLexicalIndexAlert: opts.onLexicalIndexAlert,
+      lexicalDeltaMaxPostings: opts.lexicalDeltaMaxPostings,
     };
     this.readyPromise = new Promise<void>((resolve, reject) => {
       this.resolveReady = resolve;
@@ -321,15 +333,22 @@ export class SearchWorkerPool {
   /**
    * Run candidate generation on the first worker that is free, so a fast query
    * never waits behind a slow one while another worker sits idle, and
-   * correlate the reply by id. Rejects if the pool is disposed, no worker is
-   * ready, or the worker fails — the caller (`SearchPipeline.candidateGen`)
-   * catches and falls back to the identical `runCandidateGen` on main — and
-   * with `signal`'s reason once it aborts.
+   * correlate the reply by id. A starting pool waits for its first ready
+   * worker. Rejects if the pool is disposed, no worker is ready, or the worker
+   * fails, and with `signal`'s reason once it aborts. Unfiltered callers
+   * (`SearchPipeline.candidateGen`) fall back to the identical
+   * `runCandidateGen` on main; filtered callers require worker execution.
    */
   async candidateGen(
     request: CandidateGenRequest,
     signal?: AbortSignal,
   ): Promise<CandidateGenResult> {
+    if (request.scopeAuthorization?.filters.length) {
+      const deadline = AbortSignal.timeout(this.opts.filteredTimeoutMs);
+      signal = signal ? AbortSignal.any([signal, deadline]) : deadline;
+    }
+    if (this.isStarting)
+      await this.firstReady(request.scopeAuthorization?.filters.length ? signal : undefined);
     return (await this.dispatch(
       "search-worker",
       (id, enqueueMs, cancelled) => ({ type: "call", id, request, enqueueMs, cancelled }),
@@ -392,7 +411,15 @@ export class SearchWorkerPool {
    * The first worker's `ready`, waited for at most `startWaitMs`: a worker that
    * never answers its `init` must not hold every search that names a time.
    */
-  private async firstReady(): Promise<void> {
+  private async firstReady(signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
+    let onAbort: (() => void) | undefined;
+    const aborted = signal
+      ? new Promise<never>((_, reject) => {
+          onAbort = () => reject(signal.reason);
+          signal.addEventListener("abort", onAbort, { once: true });
+        })
+      : new Promise<never>(() => {});
     let timer: ReturnType<typeof setTimeout> | undefined;
     const timeout = new Promise<never>((_, reject) => {
       timer = setTimeout(
@@ -403,9 +430,10 @@ export class SearchWorkerPool {
       timer.unref?.();
     });
     try {
-      await Promise.race([this.firstReadyPromise, timeout]);
+      await Promise.race([this.firstReadyPromise, timeout, aborted]);
     } finally {
       clearTimeout(timer);
+      if (onAbort) signal?.removeEventListener("abort", onAbort);
     }
   }
 
@@ -583,6 +611,9 @@ export class SearchWorkerPool {
       stopping: this.stopping.buffer,
       ...(this.opts.indexDbKeyHex ? { indexDbKeyHex: this.opts.indexDbKeyHex } : {}),
       ...(this.opts.cacheSizeBytes != null ? { cacheSizeBytes: this.opts.cacheSizeBytes } : {}),
+      ...(this.opts.lexicalDeltaMaxPostings !== undefined
+        ? { lexicalDeltaMaxPostings: this.opts.lexicalDeltaMaxPostings }
+        : {}),
     };
     worker.postMessage(init);
     if (this.lexicalIndex) {

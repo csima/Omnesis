@@ -26,7 +26,14 @@ import {
   RecordingTranscriptionService,
   type RecordingChunkInput,
 } from "./service.js";
-import { getRecordingChunk, getRecordingVoiceProfile, readRecordingChunkAudio } from "./storage.js";
+import {
+  getRecordingChunk,
+  getRecordingVoiceProfile,
+  listRecordingKnownVoices,
+  readRecordingChunkAudio,
+} from "./storage.js";
+import * as recordingStorage from "./storage.js";
+import { createVoiceSeparatorSource, type VoiceSeparatorSource } from "./voices/loader.js";
 import { ReplayVoiceSeparator } from "./voices/replay-voice-separator.js";
 import type { VoiceSeparator } from "./voices/voices.js";
 import type { CalendarEventCandidate } from "./suggestions.js";
@@ -55,12 +62,20 @@ let failingIngest: Set<string>;
 let calls: { mimeType: string; opts?: TranscribeOptions }[];
 let docs: Map<string, DocumentInput>;
 let held: Promise<void> | null;
+let beforeIngest: (() => Promise<void>) | undefined;
+let beforeAssignVoices: (() => Promise<void>) | undefined;
+let beforeCloseConversations: (() => Promise<void>) | undefined;
 let separator: VoiceSeparator | null;
 let release: () => void;
 /** The operator's `inference.recordings.keepAudioDays`. */
 let keepDays: number;
+let review: boolean | undefined;
+let voiceSelections: number;
+let voiceSource: VoiceSeparatorSource | undefined;
 /** The operator's `inference.recordings.selfVoice`. */
 let selfVoice: "off" | "match";
+/** The operator's `inference.recordings.knownVoices`. */
+let knownVoices: "off" | "match";
 /** The operator's `inference.recordings.conversationGapSeconds`, in ms; 0 never splits. */
 let gapMs: number;
 /** What the owner's calendar holds for any window; a function to see the window asked for. */
@@ -130,24 +145,48 @@ beforeEach(() => {
   docs = new Map();
   failingIngest = new Set();
   held = null;
+  beforeIngest = undefined;
+  beforeAssignVoices = undefined;
+  beforeCloseConversations = undefined;
   separator = null;
   keepDays = 0;
+  review = false;
+  voiceSelections = 0;
+  voiceSource = undefined;
   selfVoice = "off";
+  voiceWrite = null;
+  knownVoices = "off";
   gapMs = 0;
   calendar = () => [];
-  voiceWrite = null;
-  const writeGate = directWriteGate(db);
+  const gate = directWriteGate(db);
+  const assignVoices = gate.assignRecordingVoices;
+  gate.assignRecordingVoices = async (id, chunks, selfSpeakers) => {
+    if (beforeAssignVoices) await beforeAssignVoices();
+    await assignVoices(id, chunks, selfSpeakers);
+  };
+  const closeConversations = gate.closeRecordingConversations;
+  gate.closeRecordingConversations = async (id, spans, closedAt) => {
+    if (beforeCloseConversations) await beforeCloseConversations();
+    return closeConversations(id, spans, closedAt);
+  };
+  const setVoiceProfile = gate.setRecordingVoiceProfile;
+  gate.setRecordingVoiceProfile = async (profile) => {
+    if (voiceWrite) {
+      voiceWrite.reached = true;
+      await voiceWrite.until;
+    }
+    return setVoiceProfile(profile);
+  };
+  const setKnownVoice = gate.setRecordingKnownVoice;
+  gate.setRecordingKnownVoice = async (voice) => {
+    if (voiceWrite) {
+      voiceWrite.reached = true;
+      await voiceWrite.until;
+    }
+    return setKnownVoice(voice);
+  };
   service = new RecordingTranscriptionService({
-    writeGate: {
-      ...writeGate,
-      setRecordingVoiceProfile: async (profile) => {
-        if (voiceWrite) {
-          voiceWrite.reached = true;
-          await voiceWrite.until;
-        }
-        return writeGate.setRecordingVoiceProfile(profile);
-      },
-    },
+    writeGate: gate,
     readDb: db,
     transcribe: async (_audio, mimeType, opts) => {
       calls.push({ mimeType, opts });
@@ -160,6 +199,7 @@ beforeEach(() => {
     },
     readiness: async () => readiness,
     ingest: async (input) => {
+      if (beforeIngest) await beforeIngest();
       for (const doc of input) {
         if (failingIngest.has(doc.externalId)) throw new Error("disk full");
         docs.set(doc.externalId, doc);
@@ -169,9 +209,19 @@ beforeEach(() => {
       docs.delete(externalId);
     },
     buildDocument: buildRecordingDocument,
-    voices: () => separator,
+    voices: () => {
+      voiceSelections += 1;
+      return voiceSource?.current() ?? separator;
+    },
+    voicesReady: () => voiceSource?.settled() ?? Promise.resolve("off"),
+    voicesRevision: () => voiceSource?.revision() ?? 0,
     keepAudioDays: () => keepDays,
+    reviewRequired: () => {
+      if (review === undefined) throw new Error("Unavailable review metadata");
+      return review;
+    },
     selfVoice: () => selfVoice,
+    knownVoices: () => knownVoices,
     conversationGapMs: () => gapMs,
     calendarEvents: async (from, to) => calendar(from, to),
     now: () => now,
@@ -181,6 +231,7 @@ beforeEach(() => {
 afterEach(async () => {
   service.dispose();
   await service.idle();
+  await voiceSource?.dispose();
   db.close();
   for (const suffix of ["", "-wal", "-shm", "-journal"]) {
     if (existsSync(dbPath + suffix)) unlinkSync(dbPath + suffix);
@@ -609,6 +660,9 @@ describe("RecordingTranscriptionService kept audio", () => {
     await service.idle();
     expect(service.chunkAudio(id, 0)).not.toBeNull();
     keepDays = 0;
+    review = false;
+    voiceSelections = 0;
+    voiceSource = undefined;
     await pass();
     expect(service.chunkAudio(id, 0)).toBeNull();
   });
@@ -898,6 +952,252 @@ describe("RecordingTranscriptionService speakers", () => {
   });
 });
 
+test("restored review holds all recording work and preserves pending/completed history and audio", async () => {
+  review = true;
+  const id = await start(undefined, undefined, "ambient");
+  await service.addChunk(chunk(id, 0));
+  db.prepare(
+    "INSERT INTO recording_chunks(session_id,seq,started_at,duration_ms,audio,status,text,voice_vectors,next_attempt_at,received_at,settled_at) VALUES(?,1,?,1000,?,'transcribed','Invented saved transcript',?,?,?,?)",
+  ).run(
+    id,
+    START,
+    Buffer.from("invented audio"),
+    Buffer.from("invented vectors"),
+    START,
+    START,
+    START,
+  );
+  db.prepare(
+    "INSERT INTO recording_speakers(session_id,speaker,name) VALUES(?,1,'Invented speaker')",
+  ).run(id);
+  db.prepare(
+    "INSERT INTO recording_marks(session_id,note_id,marked_at) VALUES(?,'invented-note',?)",
+  ).run(id, START);
+  db.prepare(
+    "INSERT INTO recording_suggestion_dismissals(session_id,key,dismissed_at) VALUES(?,'invented-choice',?)",
+  ).run(id, START);
+  const completed = await start(undefined, undefined, "ambient");
+  db.prepare("UPDATE recording_sessions SET finished_at=?,chunk_count=1,revision=2 WHERE id=?").run(
+    START,
+    completed,
+  );
+  db.prepare(
+    "INSERT INTO recording_chunks(session_id,seq,started_at,duration_ms,audio,status,text,voice_vectors,next_attempt_at,received_at,settled_at) VALUES(?,0,?,1000,?,'transcribed','Invented completed transcript',?,?,?,?)",
+  ).run(
+    completed,
+    START,
+    Buffer.from("invented completed audio"),
+    Buffer.from("invented completed vectors"),
+    START,
+    START,
+    START,
+  );
+  db.prepare(
+    "INSERT INTO recording_participants(session_id,key,name,added_at) VALUES(?,'name:invented observer','Invented observer',?)",
+  ).run(id, START);
+  db.prepare(
+    "INSERT INTO recording_conversations(session_id,n,first_seq,last_seq,started_at,ended_at,title,content_hash,closed_at) VALUES(?,1,0,1,?,?,'Invented reviewed title','saved-content-hash',?)",
+  ).run(id, START, at(120_000), START);
+  db.prepare(
+    "INSERT INTO recording_conversations(session_id,n,first_seq,last_seq,started_at,ended_at,closed_at) VALUES(?,1,0,0,?,?,?)",
+  ).run(completed, START, at(1000), START);
+  gapMs = 90_000;
+  const tables = [
+    "recording_sessions",
+    "recording_chunks",
+    "recording_marks",
+    "recording_speakers",
+    "recording_participants",
+    "recording_conversations",
+    "recording_suggestion_dismissals",
+  ];
+  const before = tables.map((table) => db.prepare(`SELECT * FROM ${table}`).all());
+  advance(20 * 24 * 60 * 60 * 1000);
+  await pass();
+  expect(tables.map((table) => db.prepare(`SELECT * FROM ${table}`).all())).toEqual(before);
+  expect(calls).toEqual([]);
+  expect(voiceSelections).toBe(0);
+  expect(docs.size).toBe(0);
+  expect(service.status(id)?.reviewRequired).toBe(true);
+  expect(service.recent(1)[0]?.reviewRequired).toBe(true);
+  review = undefined;
+  await pass();
+  expect(tables.map((table) => db.prepare(`SELECT * FROM ${table}`).all())).toEqual(before);
+});
+
+test("review raised during transcription prevents settlement, projection and audio deletion", async () => {
+  const id = await start();
+  hold();
+  transcripts.push({ text: "Invented pending transcript" });
+  await service.addChunk(chunk(id, 0));
+  while (calls.length === 0) await new Promise((resolve) => setTimeout(resolve, 1));
+  review = true;
+  release();
+  await service.idle();
+  expect(getRecordingChunk(db, id, 0)?.status).toBe("pending");
+  expect(readRecordingChunkAudio(db, id, 0)).not.toBeNull();
+  expect(docs.size).toBe(0);
+});
+
+async function savedVoiceHistory(): Promise<string> {
+  const id = await start();
+  db.prepare("UPDATE recording_sessions SET finished_at=?,chunk_count=1,revision=2 WHERE id=?").run(
+    START,
+    id,
+  );
+  db.prepare(
+    "INSERT INTO recording_chunks(session_id,seq,started_at,duration_ms,status,text,voices,voice_vectors,next_attempt_at,received_at) VALUES(?,0,?,1000,'transcribed','Invented voice history',?,?,?,?)",
+  ).run(
+    id,
+    START,
+    JSON.stringify([{ startMs: 0, endMs: 1000 }]),
+    Buffer.from(new Float32Array([1, 0]).buffer),
+    START,
+    START,
+  );
+  return id;
+}
+
+test("real loader readiness holds projection and vectors until reviewed local preparation completes", async () => {
+  review = true;
+  let releaseModels!: () => void;
+  const models = new Promise<void>((resolve) => {
+    releaseModels = resolve;
+  });
+  const available = vi.fn(async () => {
+    await models;
+    return true;
+  });
+  const group = vi.fn(async () => [0]);
+  const create = vi.fn(() => ({
+    name: "invented",
+    model: "invented-scripted-model",
+    separate: async () => ({ windows: [], vectors: [] }),
+    group,
+    dispose: async () => {},
+  }));
+  voiceSource = createVoiceSeparatorSource({
+    modelsDir: dbPath + ".models",
+    policy: () => ({ mode: "local", reviewRequired: review !== false }),
+    available,
+    download: async () => {},
+    create,
+  });
+  const id = await savedVoiceHistory();
+  await pass();
+  expect(available).not.toHaveBeenCalled();
+  review = false;
+  const running = pass();
+  try {
+    await vi.waitFor(() => expect(available).toHaveBeenCalledOnce());
+    expect(
+      db.prepare("SELECT voice_vectors FROM recording_chunks WHERE session_id=?").pluck().get(id),
+    ).not.toBeNull();
+    expect(service.status(id)?.projected).toBe(false);
+    expect(docs.has(id)).toBe(false);
+    expect(create).not.toHaveBeenCalled();
+  } finally {
+    releaseModels();
+    await running;
+  }
+  expect(group).toHaveBeenCalledOnce();
+  expect(service.status(id)?.projected).toBe(true);
+  expect(docs.has(id)).toBe(true);
+});
+
+test("unavailable local preparation preserves ungrouped history without same-pass retry or false completion", async () => {
+  review = true;
+  voiceSource = createVoiceSeparatorSource({
+    modelsDir: dbPath + ".models",
+    policy: () => ({ mode: "local", reviewRequired: review !== false }),
+    available: async () => false,
+    download: async () => {
+      throw new Error("Unexpected download");
+    },
+  });
+  const id = await savedVoiceHistory();
+  review = false;
+  await pass();
+  expect(service.status(id)?.projected).toBe(false);
+  expect(docs.has(id)).toBe(false);
+  expect(
+    db.prepare("SELECT voice_vectors FROM recording_chunks WHERE session_id=?").pluck().get(id),
+  ).not.toBeNull();
+});
+
+test("mode generation change while grouping cannot publish or discard stale voice vectors", async () => {
+  review = true;
+  let mode: "local" | "off" = "local";
+  let releaseGroup!: (value: number[]) => void;
+  const labels = new Promise<number[]>((resolve) => {
+    releaseGroup = resolve;
+  });
+  const group = vi.fn(() => labels);
+  voiceSource = createVoiceSeparatorSource({
+    modelsDir: dbPath + ".models",
+    policy: () => ({ mode, reviewRequired: review !== false }),
+    available: async () => true,
+    download: async () => {},
+    create: () => ({
+      name: "invented",
+      model: "invented-scripted-model",
+      separate: async () => ({ windows: [], vectors: [] }),
+      group,
+      dispose: async () => {},
+    }),
+  });
+  const id = await savedVoiceHistory();
+  review = false;
+  const running = pass();
+  try {
+    await vi.waitFor(() => expect(group).toHaveBeenCalledOnce());
+    mode = "off";
+    voiceSource.refresh();
+  } finally {
+    releaseGroup([0]);
+    await running;
+  }
+  expect(service.status(id)?.projected).toBe(false);
+  expect(docs.has(id)).toBe(false);
+  expect(
+    db.prepare("SELECT voice_vectors FROM recording_chunks WHERE session_id=?").pluck().get(id),
+  ).not.toBeNull();
+});
+
+test("choice change at preparation completion is fenced before reading a separator or publishing history", async () => {
+  review = true;
+  let mode: "local" | "off" = "local";
+  const group = vi.fn(async () => [0]);
+  voiceSource = createVoiceSeparatorSource({
+    modelsDir: dbPath + ".models",
+    policy: () => ({ mode, reviewRequired: review !== false }),
+    available: async () => true,
+    download: async () => {},
+    create: () => ({
+      name: "invented",
+      model: "invented-scripted-model",
+      separate: async () => ({ windows: [], vectors: [] }),
+      group,
+      dispose: async () => {},
+    }),
+  });
+  const settled = voiceSource.settled.bind(voiceSource);
+  voiceSource.settled = async () => {
+    const state = await settled();
+    mode = "off";
+    voiceSource!.refresh();
+    return state;
+  };
+  const id = await savedVoiceHistory();
+  review = false;
+  await pass();
+  expect(group).not.toHaveBeenCalled();
+  expect(service.status(id)?.projected).toBe(false);
+  expect(
+    db.prepare("SELECT voice_vectors FROM recording_chunks WHERE session_id=?").pluck().get(id),
+  ).not.toBeNull();
+});
+
 describe("RecordingTranscriptionService conversations of an all-day session", () => {
   type Line = { startMs: number; endMs: number; text: string; voice: string };
   function spoken(sessionId: string, seq: number, lines: Line[]) {
@@ -986,6 +1286,46 @@ describe("RecordingTranscriptionService conversations of an all-day session", ()
     expect(docs.get(id)!.content).not.toContain("projector");
     expect(vectorsOf(id)).toEqual([]);
     expect(service.status(id)!.state).toBe("done");
+  });
+
+  test("finishing after an open projection snapshot still publishes its last conversation", async () => {
+    const id = await morning();
+    const first = docs.get(id);
+    db.prepare("UPDATE recording_sessions SET revision=revision+1 WHERE id=?").run(id);
+    const getSession = recordingStorage.getRecordingSession;
+    let finishing: Promise<unknown> | undefined;
+    const snapshot = vi
+      .spyOn(recordingStorage, "getRecordingSession")
+      .mockImplementation((handle, sessionId) => {
+        const session = getSession(handle, sessionId);
+        if (sessionId === id && session?.finishedAt === null && !finishing) {
+          // The read already holds an open snapshot when the device's finish commits.
+          snapshot.mockRestore();
+          finishing = service.finish(id, 4, at(4 * 60_000));
+        }
+        return session;
+      });
+    try {
+      await pass();
+      expect(finishing).toBeDefined();
+      await finishing;
+      await service.idle();
+      expect(service.status(id)!.state).toBe("done");
+      expect([...docs.keys()]).toEqual([id, `${id}:2`]);
+      expect(docs.get(id)).toBe(first);
+      expect(docs.get(`${id}:2`)).toMatchObject({
+        content: expect.stringContaining("Is the projector free?"),
+      });
+      expect(service.summary(id)!.conversations.map((c) => c.n)).toEqual([1, 2]);
+      expect(
+        db
+          .prepare("SELECT revision = projected_revision FROM recording_sessions WHERE id=?")
+          .pluck()
+          .get(id),
+      ).toBe(1);
+    } finally {
+      snapshot.mockRestore();
+    }
   });
 
   test("a recording the owner started stays one document, however long its silences", async () => {
@@ -1319,31 +1659,383 @@ describe("RecordingTranscriptionService participants without a turn", () => {
   });
 });
 
-describe("RecordingTranscriptionService recognising the owner's voice", () => {
-  type Line = { startMs: number; endMs: number; text: string; voice: string };
-  const encode = (lines: Line[]) => new TextEncoder().encode(JSON.stringify({ segments: lines }));
-  function spoken(sessionId: string, seq: number, lines: Line[]) {
-    transcripts.push({
-      text: lines.map((l) => l.text).join(" "),
-      segments: lines.map(({ startMs, endMs, text }) => ({ startMs, endMs, text })),
+/** Settled restored chunks with two genuine closed ranges; no transcriber/model runs. */
+async function savedSplitVoiceHistory(): Promise<string> {
+  const id = await start(undefined, undefined, "ambient");
+  keepDays = 365;
+  gapMs = 90_000;
+  db.prepare("UPDATE recording_sessions SET finished_at=?,chunk_count=3,revision=3 WHERE id=?").run(
+    at(180_000),
+    id,
+  );
+  for (const seq of [0, 2]) {
+    db.prepare(
+      "INSERT INTO recording_chunks(session_id,seq,started_at,duration_ms,audio,status,text,voices,voice_vectors,next_attempt_at,received_at,settled_at) VALUES(?,?,?,60000,?,'transcribed','Invented restored conversation',?,?,?,?,?)",
+    ).run(
+      id,
+      seq,
+      at(seq * 60_000),
+      Buffer.from("invented retained audio"),
+      JSON.stringify([{ startMs: 0, endMs: 1000 }]),
+      Buffer.from(new Float32Array(seq === 0 ? [1, 0] : [0, 1]).buffer),
+      START,
+      START,
+      START,
+    );
+  }
+  db.prepare(
+    "INSERT INTO recording_chunks(session_id,seq,started_at,duration_ms,silent,status,next_attempt_at,received_at,settled_at) VALUES(?,1,?,60000,1,'silent',?,?,?)",
+  ).run(id, at(60_000), START, START, START);
+  await directWriteGate(db).closeRecordingConversations(
+    id,
+    [
+      { n: 1, firstSeq: 0, lastSeq: 1, startedAt: START, endedAt: at(120_000) },
+      { n: 2, firstSeq: 2, lastSeq: 2, startedAt: at(120_000), endedAt: at(180_000) },
+    ],
+    START,
+  );
+  return id;
+}
+
+function savedVectors(id: string): unknown[] {
+  return db
+    .prepare("SELECT seq, voice_vectors FROM recording_chunks WHERE session_id=? ORDER BY seq")
+    .all(id);
+}
+
+function savedConversationHashes(id: string): unknown[] {
+  return db
+    .prepare("SELECT n, content_hash FROM recording_conversations WHERE session_id=? ORDER BY n")
+    .all(id);
+}
+
+test("restored split ranges stay dirty with their vectors while local preparation is unavailable", async () => {
+  review = true;
+  const create = vi.fn(() => {
+    throw new Error("Unexpected separator construction");
+  });
+  voiceSource = createVoiceSeparatorSource({
+    modelsDir: dbPath + ".models",
+    policy: () => ({ mode: "local", reviewRequired: review !== false }),
+    available: async () => false,
+    download: async () => {
+      throw new Error("Unexpected model download");
+    },
+    create,
+  });
+  const id = await savedSplitVoiceHistory();
+  const vectors = savedVectors(id);
+  const hashes = savedConversationHashes(id);
+  review = false;
+  await pass();
+  expect(savedVectors(id)).toEqual(vectors);
+  expect(savedConversationHashes(id)).toEqual(hashes);
+  expect(docs.size).toBe(0);
+  expect(service.status(id)?.projected).toBe(false);
+  expect(create).not.toHaveBeenCalled();
+});
+
+test.each(["review", "mode"] as const)(
+  "split grouping stops without vector consumption when %s changes while labels are held",
+  async (change) => {
+    review = true;
+    let mode: "local" | "off" = "local";
+    let releaseGroup!: (value: number[]) => void;
+    const labels = new Promise<number[]>((resolve) => {
+      releaseGroup = resolve;
     });
-    return chunk(sessionId, seq, { audio: encode(lines) });
-  }
-  /** A read-aloud clip: `seconds` of one voice, in eight-second windows. */
-  function clip(voice: string, seconds: number, other?: { voice: string; seconds: number }) {
-    const lines: Line[] = [];
-    let t = 0;
-    const add = (v: string, s: number) => {
-      for (let left = s * 1000; left > 0; left -= 8_000) {
-        const len = Math.min(8_000, left);
-        lines.push({ startMs: t, endMs: t + len, text: "", voice: v });
-        t += len;
+    const group = vi.fn(() => labels);
+    voiceSource = createVoiceSeparatorSource({
+      modelsDir: dbPath + ".models",
+      policy: () => ({ mode, reviewRequired: review !== false }),
+      available: async () => true,
+      download: async () => {},
+      create: () => ({
+        name: "invented",
+        model: "invented-scripted-model",
+        separate: async () => ({ windows: [], vectors: [] }),
+        group,
+        dispose: async () => {},
+      }),
+    });
+    const id = await savedSplitVoiceHistory();
+    const vectors = savedVectors(id);
+    review = false;
+    const running = pass();
+    try {
+      await vi.waitFor(() => expect(group).toHaveBeenCalledOnce());
+      if (change === "review") review = true;
+      else {
+        mode = "off";
+        voiceSource.refresh();
       }
-    };
-    add(voice, seconds);
-    if (other) add(other.voice, other.seconds);
-    return encode(lines);
+    } finally {
+      releaseGroup([0]);
+      await running;
+    }
+    expect(savedVectors(id)).toEqual(vectors);
+    expect(docs.size).toBe(0);
+    expect(service.status(id)?.projected).toBe(false);
+    expect(savedConversationHashes(id)).toEqual([
+      { n: 1, content_hash: null },
+      { n: 2, content_hash: null },
+    ]);
+  },
+);
+
+test.each(["review", "mode"] as const)(
+  "%s raised while an admitted range assignment finishes prevents the next range and projection",
+  async (change) => {
+    review = true;
+    let mode: "local" | "off" = "off";
+    voiceSource = createVoiceSeparatorSource({
+      modelsDir: dbPath + ".models",
+      policy: () => ({ mode, reviewRequired: review !== false }),
+      available: async () => false,
+      download: async () => {
+        throw new Error("Unexpected model download");
+      },
+    });
+    const id = await savedSplitVoiceHistory();
+    let releaseAssignment!: () => void;
+    const assignment = new Promise<void>((resolve) => {
+      releaseAssignment = resolve;
+    });
+    beforeAssignVoices = vi.fn(() => assignment);
+    review = false;
+    const running = pass();
+    try {
+      await vi.waitFor(() => expect(beforeAssignVoices).toHaveBeenCalledOnce());
+      if (change === "review") review = true;
+      else {
+        mode = "local";
+        voiceSource.refresh();
+      }
+    } finally {
+      releaseAssignment();
+      await running;
+    }
+    expect(getRecordingChunk(db, id, 0)?.voices).not.toBeNull();
+    expect(
+      db
+        .prepare("SELECT voice_vectors FROM recording_chunks WHERE session_id=? AND seq=0")
+        .pluck()
+        .get(id),
+    ).toBeNull();
+    expect(
+      db
+        .prepare("SELECT voice_vectors FROM recording_chunks WHERE session_id=? AND seq=2")
+        .pluck()
+        .get(id),
+    ).not.toBeNull();
+    expect(beforeAssignVoices).toHaveBeenCalledOnce();
+    expect(docs.size).toBe(0);
+    expect(service.status(id)?.projected).toBe(false);
+  },
+);
+
+test("review raised during the first admitted conversation ingest leaves hashes dirty and resumes after acknowledgement", async () => {
+  review = true;
+  const id = await savedSplitVoiceHistory();
+  let releaseIngest!: () => void;
+  const ingest = new Promise<void>((resolve) => {
+    releaseIngest = resolve;
+  });
+  beforeIngest = vi.fn(() => ingest);
+  review = false;
+  const running = pass();
+  try {
+    await vi.waitFor(() => expect(beforeIngest).toHaveBeenCalledOnce());
+    review = true;
+  } finally {
+    releaseIngest();
+    await running;
   }
+  expect([...docs.keys()]).toEqual([id]); // The admitted first write may finish.
+  expect(beforeIngest).toHaveBeenCalledOnce();
+  expect(savedConversationHashes(id)).toEqual([
+    { n: 1, content_hash: null },
+    { n: 2, content_hash: null },
+  ]);
+  expect(service.status(id)?.projected).toBe(false);
+  review = false;
+  beforeIngest = undefined;
+  await pass();
+  expect([...docs.keys()]).toEqual([id, `${id}:2`]);
+  expect(service.status(id)?.projected).toBe(true);
+});
+
+test.each([false, true])(
+  "explicit delete still removes an admitted late document when review rises (split=%s)",
+  async (split) => {
+    review = true;
+    const id = split ? await savedSplitVoiceHistory() : await savedVoiceHistory();
+    let releaseIngest!: () => void;
+    const ingest = new Promise<void>((resolve) => {
+      releaseIngest = resolve;
+    });
+    beforeIngest = vi.fn(() => ingest);
+    review = false;
+    const running = pass();
+    try {
+      await vi.waitFor(() => expect(beforeIngest).toHaveBeenCalledOnce());
+      expect(await service.delete(id)).toBe(true);
+      review = true;
+    } finally {
+      releaseIngest();
+      await running;
+    }
+    expect(docs.size).toBe(0);
+    expect(service.status(id)).toBeNull();
+    expect(savedConversationHashes(id)).toEqual([]);
+  },
+);
+
+test("review raised while split history awaits real loader readiness prevents grouping and projection", async () => {
+  review = true;
+  let releaseModels!: () => void;
+  const models = new Promise<void>((resolve) => {
+    releaseModels = resolve;
+  });
+  const available = vi.fn(async () => {
+    await models;
+    return true;
+  });
+  const group = vi.fn(async () => [0]);
+  const create = vi.fn(() => ({
+    name: "invented",
+    model: "invented-scripted-model",
+    separate: async () => ({ windows: [], vectors: [] }),
+    group,
+    dispose: async () => {},
+  }));
+  voiceSource = createVoiceSeparatorSource({
+    modelsDir: dbPath + ".models",
+    policy: () => ({ mode: "local", reviewRequired: review !== false }),
+    available,
+    download: async () => {},
+    create,
+  });
+  const id = await savedSplitVoiceHistory();
+  const vectors = savedVectors(id);
+  review = false;
+  const running = pass();
+  try {
+    await vi.waitFor(() => expect(available).toHaveBeenCalledOnce());
+    expect(savedVectors(id)).toEqual(vectors);
+    expect(docs.size).toBe(0);
+    review = true;
+  } finally {
+    releaseModels();
+    await running;
+  }
+  expect(create).not.toHaveBeenCalled();
+  expect(group).not.toHaveBeenCalled();
+  expect(savedVectors(id)).toEqual(vectors);
+  expect(docs.size).toBe(0);
+  expect(service.status(id)?.projected).toBe(false);
+});
+
+async function closableAmbientHistory(finished: boolean): Promise<string> {
+  const id = await start(undefined, undefined, "ambient");
+  keepDays = 365;
+  gapMs = 90_000;
+  for (const seq of [0, 1, 2, 3]) {
+    const silent = seq === 1 || seq === 2;
+    db.prepare(
+      "INSERT INTO recording_chunks(session_id,seq,started_at,duration_ms,silent,audio,status,text,voices,voice_vectors,next_attempt_at,received_at,settled_at) VALUES(?,?,?,60000,?,?,?,?,?,?,?,?,?)",
+    ).run(
+      id,
+      seq,
+      at(seq * 60_000),
+      silent ? 1 : 0,
+      silent ? null : Buffer.from("invented retained audio"),
+      silent ? "silent" : "transcribed",
+      silent ? null : "Invented closable speech",
+      silent ? null : JSON.stringify([{ startMs: 0, endMs: 1000 }]),
+      silent ? null : Buffer.from(new Float32Array([1, 0]).buffer),
+      START,
+      START,
+      START,
+    );
+  }
+  if (finished) {
+    db.prepare(
+      "UPDATE recording_sessions SET finished_at=?,ended_at=?,chunk_count=4,revision=4 WHERE id=?",
+    ).run(at(240_000), at(240_000), id);
+  }
+  return id;
+}
+
+test.each([false, true])(
+  "review after an admitted conversation close prevents later closure/grouping/projection (finished=%s)",
+  async (finished) => {
+    review = true;
+    const first = await closableAmbientHistory(finished);
+    const second = await closableAmbientHistory(finished);
+    const vectors = [savedVectors(first), savedVectors(second)];
+    let releaseClose!: () => void;
+    const closing = new Promise<void>((resolve) => {
+      releaseClose = resolve;
+    });
+    beforeCloseConversations = vi.fn(() => closing);
+    review = false;
+    const running = pass();
+    try {
+      await vi.waitFor(() => expect(beforeCloseConversations).toHaveBeenCalledOnce());
+      review = true;
+    } finally {
+      releaseClose();
+      await running;
+    }
+    expect(beforeCloseConversations).toHaveBeenCalledOnce();
+    const counts = [first, second].map((id) =>
+      Number(
+        db
+          .prepare("SELECT count(*) FROM recording_conversations WHERE session_id=?")
+          .pluck()
+          .get(id),
+      ),
+    );
+    expect(counts.filter((count) => count > 0)).toHaveLength(1); // One admitted close may finish; no next submission.
+    expect(counts.filter((count) => count === 0)).toHaveLength(1);
+    expect([savedVectors(first), savedVectors(second)]).toEqual(vectors);
+    expect(docs.size).toBe(0);
+    expect(voiceSelections).toBe(0);
+    expect([service.status(first)?.projected, service.status(second)?.projected]).toEqual([
+      false,
+      false,
+    ]);
+  },
+);
+
+/** A chunk whose "audio" scripts who says what, for the replay transcriber and separator. */
+type Line = { startMs: number; endMs: number; text: string; voice: string };
+const encode = (lines: Line[]) => new TextEncoder().encode(JSON.stringify({ segments: lines }));
+function spoken(sessionId: string, seq: number, lines: Line[]) {
+  transcripts.push({
+    text: lines.map((l) => l.text).join(" "),
+    segments: lines.map(({ startMs, endMs, text }) => ({ startMs, endMs, text })),
+  });
+  return chunk(sessionId, seq, { audio: encode(lines) });
+}
+/** A read-aloud clip: `seconds` of one voice, in eight-second windows. */
+function clip(voice: string, seconds: number, other?: { voice: string; seconds: number }) {
+  const lines: Line[] = [];
+  let t = 0;
+  const add = (v: string, s: number) => {
+    for (let left = s * 1000; left > 0; left -= 8_000) {
+      const len = Math.min(8_000, left);
+      lines.push({ startMs: t, endMs: t + len, text: "", voice: v });
+      t += len;
+    }
+  };
+  add(voice, seconds);
+  if (other) add(other.voice, other.seconds);
+  return encode(lines);
+}
+
+describe("RecordingTranscriptionService recognising the owner's voice", () => {
   const conversation: Line[] = [
     { startMs: 0, endMs: 3_000, text: "Shall we look at the budget?", voice: "maya" },
     { startMs: 4_000, endMs: 7_000, text: "Yes, travel first.", voice: "owner" },
@@ -1363,7 +2055,7 @@ describe("RecordingTranscriptionService recognising the owner's voice", () => {
   });
 
   test("enrols the owner from a read-aloud clip, keeping one mean vector and no audio", async () => {
-    const outcome = await service.enrollSelfVoice(clip("owner", 24), "audio/webm");
+    const outcome = await service.enrollSelfVoice(clip("owner", 24), "audio/webm", null);
     expect(outcome).toEqual({
       kind: "enrolled",
       status: {
@@ -1371,9 +2063,18 @@ describe("RecordingTranscriptionService recognising the owner's voice", () => {
         ready: true,
         minSpeechMs: MIN_ENROLMENT_SPEECH_MS,
         profile: { enrolledAt: now.toISOString(), speechMs: 24_000, current: true },
+        profiles: [
+          {
+            deviceId: null,
+            deviceName: null,
+            enrolledAt: now.toISOString(),
+            speechMs: 24_000,
+            current: true,
+          },
+        ],
       },
     });
-    const profile = getRecordingVoiceProfile(db)!;
+    const profile = getRecordingVoiceProfile(db, null)!;
     expect(profile.model).toBe("replay");
     expect(Math.hypot(...profile.vector)).toBeCloseTo(1, 6);
     // Nothing of the clip is stored as a recording.
@@ -1381,11 +2082,11 @@ describe("RecordingTranscriptionService recognising the owner's voice", () => {
   });
 
   test("refuses a clip it cannot enrol, and enrols nothing while it cannot", async () => {
-    expect(await service.enrollSelfVoice(clip("owner", 12), "audio/webm")).toEqual({
+    expect(await service.enrollSelfVoice(clip("owner", 12), "audio/webm", null)).toEqual({
       kind: "too-short",
       speechMs: 12_000,
     });
-    expect(await service.enrollSelfVoice(new Uint8Array([1, 2]), "audio/webm")).toEqual({
+    expect(await service.enrollSelfVoice(new Uint8Array([1, 2]), "audio/webm", null)).toEqual({
       kind: "too-short",
       speechMs: 0,
     });
@@ -1393,11 +2094,12 @@ describe("RecordingTranscriptionService recognising the owner's voice", () => {
       await service.enrollSelfVoice(
         clip("owner", 16, { voice: "maya", seconds: 16 }),
         "audio/webm",
+        null,
       ),
     ).toEqual({ kind: "several-voices" });
 
     separator = null;
-    expect(await service.enrollSelfVoice(clip("owner", 24), "audio/webm")).toEqual({
+    expect(await service.enrollSelfVoice(clip("owner", 24), "audio/webm", null)).toEqual({
       kind: "unavailable",
     });
     separator = {
@@ -1407,7 +2109,7 @@ describe("RecordingTranscriptionService recognising the owner's voice", () => {
       group: () => Promise.reject(new Error("unused")),
       dispose: async () => {},
     };
-    expect(await service.enrollSelfVoice(clip("owner", 24), "audio/webm")).toEqual({
+    expect(await service.enrollSelfVoice(clip("owner", 24), "audio/webm", null)).toEqual({
       kind: "unreadable",
     });
     const replay = new ReplayVoiceSeparator();
@@ -1418,19 +2120,22 @@ describe("RecordingTranscriptionService recognising the owner's voice", () => {
       group: () => Promise.reject(new Error("worker died")),
       dispose: async () => {},
     };
-    expect(await service.enrollSelfVoice(clip("owner", 24), "audio/webm")).toEqual({
+    expect(await service.enrollSelfVoice(clip("owner", 24), "audio/webm", null)).toEqual({
       kind: "unavailable",
     });
     selfVoice = "off";
     separator = new ReplayVoiceSeparator();
-    expect(await service.enrollSelfVoice(clip("owner", 24), "audio/webm")).toEqual({ kind: "off" });
-    expect(getRecordingVoiceProfile(db)).toBeNull();
+    expect(await service.enrollSelfVoice(clip("owner", 24), "audio/webm", null)).toEqual({
+      kind: "off",
+    });
+    expect(getRecordingVoiceProfile(db, null)).toBeNull();
   });
 
   test("a stray voice in the clip is left out of the enrolled voice", async () => {
     const outcome = await service.enrollSelfVoice(
       clip("owner", 40, { voice: "maya", seconds: 8 }),
       "audio/webm",
+      null,
     );
     expect(outcome).toMatchObject({ kind: "enrolled", status: { profile: { speechMs: 40_000 } } });
     // Enrolled from the owner alone: Maya is never taken for the owner.
@@ -1442,7 +2147,7 @@ describe("RecordingTranscriptionService recognising the owner's voice", () => {
   });
 
   test("names the owner in a new recording with no tap, marked as recognised", async () => {
-    await service.enrollSelfVoice(clip("owner", 24), "audio/webm");
+    await service.enrollSelfVoice(clip("owner", 24), "audio/webm", null);
     const id = await recorded();
 
     expect(service.speakers(id)!.map((s) => [s.speaker, s.isSelf, s.selfMatched])).toEqual([
@@ -1461,7 +2166,7 @@ describe("RecordingTranscriptionService recognising the owner's voice", () => {
   });
 
   test("a recording without the owner's voice names nobody", async () => {
-    await service.enrollSelfVoice(clip("owner", 24), "audio/webm");
+    await service.enrollSelfVoice(clip("owner", 24), "audio/webm", null);
     const id = await recorded([
       { startMs: 0, endMs: 3_000, text: "Shall we look at the budget?", voice: "maya" },
       { startMs: 4_000, endMs: 7_000, text: "Yes, travel first.", voice: "guest" },
@@ -1486,7 +2191,7 @@ describe("RecordingTranscriptionService recognising the owner's voice", () => {
   }
 
   test("a late chunk's owner is recognised, unless the owner undid it in that session", async () => {
-    await service.enrollSelfVoice(clip("owner", 24), "audio/webm");
+    await service.enrollSelfVoice(clip("owner", 24), "audio/webm", null);
     const kept = await withLateChunk(false);
     // The late voice cannot be compared with deleted vectors, but it is the owner's.
     expect(service.speakers(kept)!.map((s) => [s.speaker, s.isSelf])).toEqual([
@@ -1506,7 +2211,7 @@ describe("RecordingTranscriptionService recognising the owner's voice", () => {
 
   test("in an all-day session the owner is recognised in each conversation, as it closes", async () => {
     gapMs = 90_000;
-    await service.enrollSelfVoice(clip("owner", 24), "audio/webm");
+    await service.enrollSelfVoice(clip("owner", 24), "audio/webm", null);
     const id = await start(undefined, undefined, "ambient");
     await service.addChunk(spoken(id, 0, conversation));
     for (const seq of [1, 2]) {
@@ -1540,26 +2245,26 @@ describe("RecordingTranscriptionService recognising the owner's voice", () => {
   });
 
   test("a voice enrolled with another model is not used, and says so", async () => {
-    await service.enrollSelfVoice(clip("owner", 24), "audio/webm");
+    await service.enrollSelfVoice(clip("owner", 24), "audio/webm", null);
     const other = new ReplayVoiceSeparator();
     Object.defineProperty(other, "model", { value: "replay-v2" });
     separator = other;
-    expect(service.selfVoiceStatus().profile).toMatchObject({ current: false });
+    expect(service.selfVoiceStatus(null).profile).toMatchObject({ current: false });
     const id = await recorded();
     expect(service.speakers(id)!.some((s) => s.isSelf)).toBe(false);
   });
 
   test("with the setting off nobody is recognised and the enrolled voice is deleted", async () => {
-    await service.enrollSelfVoice(clip("owner", 24), "audio/webm");
+    await service.enrollSelfVoice(clip("owner", 24), "audio/webm", null);
     selfVoice = "off";
     const id = await recorded();
     expect(service.speakers(id)!.some((s) => s.isSelf)).toBe(false);
-    expect(getRecordingVoiceProfile(db)).toBeNull();
-    expect(service.selfVoiceStatus()).toMatchObject({ setting: "off", profile: null });
+    expect(getRecordingVoiceProfile(db, null)).toBeNull();
+    expect(service.selfVoiceStatus(null)).toMatchObject({ setting: "off", profile: null });
   });
 
   test("the owner can delete the enrolled voice", async () => {
-    await service.enrollSelfVoice(clip("owner", 24), "audio/webm");
+    await service.enrollSelfVoice(clip("owner", 24), "audio/webm", null);
     expect(await service.deleteSelfVoice()).toBe(true);
     expect(await service.deleteSelfVoice()).toBe(false);
     const id = await recorded();
@@ -1591,51 +2296,51 @@ describe("RecordingTranscriptionService recognising the owner's voice", () => {
   }
 
   test("an enrolment under way when the owner deletes the voice stores nothing", async () => {
-    await service.enrollSelfVoice(clip("owner", 24), "audio/webm");
+    await service.enrollSelfVoice(clip("owner", 24), "audio/webm", null);
     const clips = deferredSeparator();
-    const again = service.enrollSelfVoice(clip("owner", 32), "audio/webm");
+    const again = service.enrollSelfVoice(clip("owner", 32), "audio/webm", null);
     await clips.started(1);
 
     expect(await service.deleteSelfVoice()).toBe(true);
-    expect(getRecordingVoiceProfile(db)).toBeNull();
+    expect(getRecordingVoiceProfile(db, null)).toBeNull();
     clips.read(0);
     expect(await again).toEqual({ kind: "superseded" });
-    expect(getRecordingVoiceProfile(db)).toBeNull();
+    expect(getRecordingVoiceProfile(db, null)).toBeNull();
 
     // Enrolling again after the deletion works.
-    const next = service.enrollSelfVoice(clip("owner", 24), "audio/webm");
+    const next = service.enrollSelfVoice(clip("owner", 24), "audio/webm", null);
     await clips.started(2);
     clips.read(1);
     expect(await next).toMatchObject({ kind: "enrolled" });
-    expect(getRecordingVoiceProfile(db)).toMatchObject({ speechMs: 24_000 });
+    expect(getRecordingVoiceProfile(db, null)).toMatchObject({ speechMs: 24_000 });
   });
 
   test("a deletion asked for while the voice is being stored lands after it", async () => {
     let store!: () => void;
     voiceWrite = { until: new Promise((resolve) => (store = resolve)), reached: false };
-    const enrolment = service.enrollSelfVoice(clip("owner", 24), "audio/webm");
+    const enrolment = service.enrollSelfVoice(clip("owner", 24), "audio/webm", null);
     // Past its last check, at the writer.
     await vi.waitFor(() => expect(voiceWrite!.reached).toBe(true));
     const deletion = service.deleteSelfVoice();
     store();
     expect(await enrolment).toMatchObject({ kind: "enrolled" });
     expect(await deletion).toBe(true);
-    expect(getRecordingVoiceProfile(db)).toBeNull();
+    expect(getRecordingVoiceProfile(db, null)).toBeNull();
   });
 
   test("switching recognition off refuses an enrolment under way, even once on again", async () => {
     const clips = deferredSeparator();
-    const whileOff = service.enrollSelfVoice(clip("owner", 24), "audio/webm");
+    const whileOff = service.enrollSelfVoice(clip("owner", 24), "audio/webm", null);
     await clips.started(1);
     selfVoice = "off";
     await service.selfVoiceSettingChanged(selfVoice);
     clips.read(0);
     expect(await whileOff).toEqual({ kind: "off" });
-    expect(getRecordingVoiceProfile(db)).toBeNull();
+    expect(getRecordingVoiceProfile(db, null)).toBeNull();
 
     selfVoice = "match";
     await service.selfVoiceSettingChanged(selfVoice);
-    const offAndOn = service.enrollSelfVoice(clip("owner", 24), "audio/webm");
+    const offAndOn = service.enrollSelfVoice(clip("owner", 24), "audio/webm", null);
     await clips.started(2);
     selfVoice = "off";
     await service.selfVoiceSettingChanged(selfVoice);
@@ -1643,39 +2348,507 @@ describe("RecordingTranscriptionService recognising the owner's voice", () => {
     await service.selfVoiceSettingChanged(selfVoice);
     clips.read(1);
     expect(await offAndOn).toEqual({ kind: "superseded" });
-    expect(getRecordingVoiceProfile(db)).toBeNull();
+    expect(getRecordingVoiceProfile(db, null)).toBeNull();
 
     // Off with no change heard yet: the write reads the setting itself.
-    const unheard = service.enrollSelfVoice(clip("owner", 24), "audio/webm");
+    const unheard = service.enrollSelfVoice(clip("owner", 24), "audio/webm", null);
     await clips.started(3);
     selfVoice = "off";
     clips.read(2);
     expect(await unheard).toEqual({ kind: "off" });
-    expect(getRecordingVoiceProfile(db)).toBeNull();
+    expect(getRecordingVoiceProfile(db, null)).toBeNull();
   });
 
   test("of two enrolments under way, the one started later is the voice kept", async () => {
     const clips = deferredSeparator();
     // The later one is read first: the earlier, finishing after it, stores nothing.
-    const older = service.enrollSelfVoice(clip("owner", 24), "audio/webm");
+    const older = service.enrollSelfVoice(clip("owner", 24), "audio/webm", null);
     await clips.started(1);
-    const newer = service.enrollSelfVoice(clip("owner", 32), "audio/webm");
+    const newer = service.enrollSelfVoice(clip("owner", 32), "audio/webm", null);
     await clips.started(2);
     clips.read(1);
     expect(await newer).toMatchObject({ kind: "enrolled" });
     clips.read(0);
     expect(await older).toEqual({ kind: "superseded" });
-    expect(getRecordingVoiceProfile(db)).toMatchObject({ speechMs: 32_000 });
+    expect(getRecordingVoiceProfile(db, null)).toMatchObject({ speechMs: 32_000 });
 
     // Read in the order they started, the later one replaces the earlier.
-    const first = service.enrollSelfVoice(clip("owner", 40), "audio/webm");
+    const first = service.enrollSelfVoice(clip("owner", 40), "audio/webm", null);
     await clips.started(3);
-    const last = service.enrollSelfVoice(clip("owner", 24), "audio/webm");
+    const last = service.enrollSelfVoice(clip("owner", 24), "audio/webm", null);
     await clips.started(4);
     clips.read(2);
     expect(await first).toMatchObject({ kind: "enrolled" });
     clips.read(3);
     expect(await last).toMatchObject({ kind: "enrolled" });
-    expect(getRecordingVoiceProfile(db)).toMatchObject({ speechMs: 24_000 });
+    expect(getRecordingVoiceProfile(db, null)).toMatchObject({ speechMs: 24_000 });
+  });
+
+  /** A recording made on `deviceId`, finished and grouped. */
+  async function recordedOn(deviceId: string, lines: Line[] = conversation): Promise<string> {
+    const id = randomUUID();
+    await service.startSession({
+      id,
+      deviceId,
+      startedAt: START,
+      language: "en",
+      allowVocabulary: false,
+    });
+    await service.addChunk(spoken(id, 0, lines));
+    await service.finish(id, 1, at(60_000));
+    await service.idle();
+    return id;
+  }
+
+  test("keeps one voice per device, each replaced only by an enrolment on that device", async () => {
+    await service.enrollSelfVoice(clip("owner", 24), "audio/webm", "phone-1");
+    now = new Date(at(11 * 60_000));
+    await service.enrollSelfVoice(clip("owner", 32), "audio/webm", null);
+    now = new Date(at(12 * 60_000));
+    await service.enrollSelfVoice(clip("owner", 40), "audio/webm", "phone-1");
+
+    expect(getRecordingVoiceProfile(db, "phone-1")).toMatchObject({ speechMs: 40_000 });
+    expect(getRecordingVoiceProfile(db, null)).toMatchObject({ speechMs: 32_000 });
+    const status = service.selfVoiceStatus("phone-1");
+    expect(status.profile).toMatchObject({ speechMs: 40_000 });
+    expect(status.profiles.map((p) => [p.deviceId, p.speechMs])).toEqual([
+      [null, 32_000],
+      ["phone-1", 40_000],
+    ]);
+    // A device with nothing enrolled sees every voice, and none as its own.
+    expect(service.selfVoiceStatus("watch-2")).toMatchObject({ profile: null });
+  });
+
+  test("a recording is compared with the voice enrolled on its own device first", async () => {
+    // The voice enrolled with no device is somebody else's: the phone's own wins.
+    await service.enrollSelfVoice(clip("maya", 24), "audio/webm", null);
+    await service.enrollSelfVoice(clip("owner", 24), "audio/webm", "phone-1");
+
+    const onPhone = await recordedOn("phone-1");
+    expect(service.speakers(onPhone)!.map((s) => [s.speaker, s.isSelf])).toEqual([
+      [1, false],
+      [2, true],
+    ]);
+  });
+
+  test("a device with no voice of its own is compared with every other enrolled voice, naming at most one speaker as the owner", async () => {
+    await service.enrollSelfVoice(clip("owner", 24), "audio/webm", "phone-1");
+
+    const onWatch = await recordedOn("watch-2");
+    expect(service.speakers(onWatch)!.map((s) => [s.speaker, s.isSelf, s.selfMatched])).toEqual([
+      [1, false, false],
+      [2, true, true],
+    ]);
+    // Several enrolled device profiles for the owner still name at most one speaker.
+    await service.enrollSelfVoice(clip("maya", 24), "audio/webm", null);
+    const twoProfiles = await recordedOn("watch-2");
+    expect(service.speakers(twoProfiles)!.filter((s) => s.isSelf)).toHaveLength(1);
+    // Nobody alike among them: nobody is named.
+    const strangers = await recordedOn("watch-2", [
+      { startMs: 0, endMs: 3_000, text: "Shall we look at the budget?", voice: "jamie" },
+      { startMs: 4_000, endMs: 7_000, text: "Yes, travel first.", voice: "guest" },
+    ]);
+    expect(service.speakers(strangers)!.every((s) => !s.isSelf)).toBe(true);
+  });
+
+  test("a device's own voice from another model gives way to the other enrolled voices", async () => {
+    const old = new ReplayVoiceSeparator();
+    Object.defineProperty(old, "model", { value: "replay-v0" });
+    separator = old;
+    await service.enrollSelfVoice(clip("maya", 24), "audio/webm", "phone-1");
+    separator = new ReplayVoiceSeparator();
+    await service.enrollSelfVoice(clip("owner", 24), "audio/webm", null);
+
+    const onPhone = await recordedOn("phone-1");
+    expect(service.speakers(onPhone)!.map((s) => [s.speaker, s.isSelf])).toEqual([
+      [1, false],
+      [2, true],
+    ]);
+  });
+
+  test("deleting one device's voice keeps the others, and refuses only that device's enrolments", async () => {
+    await service.enrollSelfVoice(clip("owner", 24), "audio/webm", "phone-1");
+    await service.enrollSelfVoice(clip("owner", 24), "audio/webm", null);
+    const clips = deferredSeparator();
+    const onPhone = service.enrollSelfVoice(clip("owner", 32), "audio/webm", "phone-1");
+    const onPortal = service.enrollSelfVoice(clip("owner", 40), "audio/webm", null);
+    await clips.started(2);
+
+    expect(await service.deleteSelfVoice({ deviceId: "phone-1" })).toBe(true);
+    expect(await service.deleteSelfVoice({ deviceId: "phone-1" })).toBe(false);
+    clips.read(0);
+    clips.read(1);
+    expect(await onPhone).toEqual({ kind: "superseded" });
+    expect(await onPortal).toMatchObject({ kind: "enrolled" });
+    expect(getRecordingVoiceProfile(db, "phone-1")).toBeNull();
+    expect(getRecordingVoiceProfile(db, null)).toMatchObject({ speechMs: 40_000 });
+  });
+
+  test("enrolments under way on two devices are both kept, whichever is read first", async () => {
+    const clips = deferredSeparator();
+    const onPhone = service.enrollSelfVoice(clip("owner", 24), "audio/webm", "phone-1");
+    await clips.started(1);
+    const onPortal = service.enrollSelfVoice(clip("owner", 32), "audio/webm", null);
+    await clips.started(2);
+    clips.read(1);
+    expect(await onPortal).toMatchObject({ kind: "enrolled" });
+    clips.read(0);
+    expect(await onPhone).toMatchObject({ kind: "enrolled" });
+    expect(getRecordingVoiceProfile(db, "phone-1")).toMatchObject({ speechMs: 24_000 });
+    expect(getRecordingVoiceProfile(db, null)).toMatchObject({ speechMs: 32_000 });
+  });
+
+  test("switching recognition off deletes the voice of every device", async () => {
+    await service.enrollSelfVoice(clip("owner", 24), "audio/webm", "phone-1");
+    await service.enrollSelfVoice(clip("owner", 24), "audio/webm", null);
+    selfVoice = "off";
+    await service.selfVoiceSettingChanged(selfVoice);
+    expect(service.selfVoiceStatus("phone-1")).toMatchObject({ profile: null, profiles: [] });
+  });
+
+  test("restore review pauses enrolment and automatic off cleanup without revoking explicit deletion", async () => {
+    await service.enrollSelfVoice(clip("owner", 24), "audio/webm", null);
+    const profile = getRecordingVoiceProfile(db, null);
+    const separate = vi.spyOn(separator!, "separate");
+    review = true;
+    expect(await service.enrollSelfVoice(clip("owner", 32), "audio/webm", null)).toEqual({
+      kind: "unavailable",
+    });
+    expect(separate).not.toHaveBeenCalled();
+    selfVoice = "off";
+    await pass();
+    expect(getRecordingVoiceProfile(db, null)).toEqual(profile);
+    expect(await service.deleteSelfVoice()).toBe(true);
+    expect(getRecordingVoiceProfile(db, null)).toBeNull();
+  });
+
+  test("an automatic off sweep queued behind an admitted enrolment rechecks pending restore review", async () => {
+    await service.enrollSelfVoice(clip("owner", 24), "audio/webm", null);
+    let releaseWrite!: () => void;
+    voiceWrite = {
+      until: new Promise<void>((resolve) => (releaseWrite = resolve)),
+      reached: false,
+    };
+    const admitted = service.enrollSelfVoice(clip("owner", 32), "audio/webm", null);
+    let sweeping: Promise<void> | undefined;
+    try {
+      await vi.waitFor(() => expect(voiceWrite!.reached).toBe(true));
+      selfVoice = "off";
+      // kick enters the pass synchronously, queuing its sweep behind the held writer.
+      sweeping = pass();
+      review = true;
+      releaseWrite();
+      expect(await admitted).toMatchObject({ kind: "enrolled" });
+      await sweeping;
+      expect(getRecordingVoiceProfile(db, null)).toMatchObject({ speechMs: 32_000 });
+    } finally {
+      releaseWrite();
+      await admitted;
+      await sweeping;
+    }
+  });
+
+  test("review raised while a clip is read prevents grouping and profile publication", async () => {
+    const clips = deferredSeparator();
+    const group = vi.spyOn(separator!, "group");
+    const enrolment = service.enrollSelfVoice(clip("owner", 24), "audio/webm", null);
+    try {
+      await clips.started(1);
+      review = true;
+      clips.read(0);
+      expect(await enrolment).toEqual({ kind: "unavailable" });
+      expect(group).not.toHaveBeenCalled();
+      expect(getRecordingVoiceProfile(db, null)).toBeNull();
+    } finally {
+      clips.read(0);
+      await enrolment;
+    }
+  });
+
+  test("a queued enrolment rechecks restore review but preserves a profile write already admitted", async () => {
+    let releaseWrite!: () => void;
+    voiceWrite = {
+      until: new Promise<void>((resolve) => (releaseWrite = resolve)),
+      reached: false,
+    };
+    const group = vi.spyOn(separator!, "group");
+    const admitted = service.enrollSelfVoice(clip("owner", 24), "audio/webm", null);
+    let queued: ReturnType<typeof service.enrollSelfVoice> | undefined;
+    try {
+      await vi.waitFor(() => expect(voiceWrite!.reached).toBe(true));
+      queued = service.enrollSelfVoice(clip("owner", 32), "audio/webm", null);
+      await vi.waitFor(() => expect(group).toHaveBeenCalledTimes(2));
+      review = true;
+      releaseWrite();
+      expect(await admitted).toMatchObject({ kind: "enrolled" });
+      expect(await queued).toEqual({ kind: "unavailable" });
+      expect(getRecordingVoiceProfile(db, null)).toMatchObject({ speechMs: 24_000 });
+    } finally {
+      releaseWrite();
+      await admitted;
+      await queued;
+    }
+  });
+
+  test("an old clip cannot publish after the restore-review voice generation changes back", async () => {
+    voiceSource = createVoiceSeparatorSource({
+      modelsDir: join(tmpdir(), "invented-unused-voice-models"),
+      policy: () => ({ mode: "replay", reviewRequired: review !== false }),
+    });
+    expect(await voiceSource.settled()).toBe("ready");
+    const original = voiceSource.current()!;
+    const replay = new ReplayVoiceSeparator();
+    let releaseClip!: () => void;
+    const heldClip = new Promise<void>((resolve) => (releaseClip = resolve));
+    const read = vi.spyOn(original, "separate").mockImplementation(async (audio) => {
+      await heldClip;
+      return replay.separate(audio);
+    });
+    const group = vi.spyOn(original, "group");
+    const enrolment = service.enrollSelfVoice(clip("owner", 24), "audio/webm", null);
+    try {
+      await vi.waitFor(() => expect(read).toHaveBeenCalledOnce());
+      review = true;
+      voiceSource.refresh();
+      review = false;
+      voiceSource.refresh();
+      expect(await voiceSource.settled()).toBe("ready");
+      releaseClip();
+      expect(await enrolment).toEqual({ kind: "unavailable" });
+      expect(group).not.toHaveBeenCalled();
+      expect(getRecordingVoiceProfile(db, null)).toBeNull();
+    } finally {
+      releaseClip();
+      await enrolment;
+      await replay.dispose();
+    }
+  });
+});
+
+describe("RecordingTranscriptionService recognising other people's voices", () => {
+  const family: Line[] = [
+    { startMs: 0, endMs: 3_000, text: "Dinner is at eight.", voice: "sister" },
+    { startMs: 4_000, endMs: 7_000, text: "I will bring dessert.", voice: "owner" },
+    { startMs: 8_000, endMs: 11_000, text: "And I will bring the kids.", voice: "cousin" },
+    { startMs: 12_000, endMs: 15_000, text: "Who is driving?", voice: "guest" },
+  ];
+
+  async function recorded(lines: Line[] = family): Promise<string> {
+    const id = await start();
+    await service.addChunk(spoken(id, 0, lines));
+    await service.finish(id, 1, at(60_000));
+    await service.idle();
+    return id;
+  }
+
+  function person(name: string): string {
+    return findOrCreatePerson(
+      db,
+      { role: "sender", name, emails: [`${name.toLowerCase()}@example.com`] },
+      "gmail:test",
+      "2026-01-01",
+    )!;
+  }
+
+  async function enrol(voice: string, who: { personId: string } | { name: string }) {
+    const outcome = await service.enrollKnownVoice(clip(voice, 24), "audio/webm", who);
+    if (outcome.kind !== "enrolled") throw new Error(`not enrolled: ${outcome.kind}`);
+    return outcome.voice;
+  }
+
+  beforeEach(() => {
+    separator = new ReplayVoiceSeparator();
+    knownVoices = "match";
+  });
+
+  test("a pending restore review refuses a known-voice enrolment and stores nothing", async () => {
+    review = true;
+    const outcome = await service.enrollKnownVoice(clip("sister", 24), "audio/webm", {
+      name: "Maya",
+    });
+    expect(outcome.kind).toBe("unavailable");
+    expect(listRecordingKnownVoices(db)).toEqual([]);
+  });
+
+  test("the switched-off sweep waits for a pending restore review", async () => {
+    await enrol("sister", { name: "Maya" });
+    knownVoices = "off";
+    review = true;
+    await pass();
+    expect(listRecordingKnownVoices(db)).toHaveLength(1);
+    review = false;
+    await pass();
+    expect(listRecordingKnownVoices(db)).toEqual([]);
+  });
+
+  test("enrols a person's voice from a clip they read, keeping one mean vector and no audio", async () => {
+    const maya = person("Maya");
+    const outcome = await service.enrollKnownVoice(clip("sister", 24), "audio/webm", {
+      personId: maya,
+    });
+    expect(outcome).toEqual({
+      kind: "enrolled",
+      voice: {
+        id: expect.any(String),
+        personId: maya,
+        name: "Maya",
+        enrolledAt: now.toISOString(),
+        speechMs: 24_000,
+        current: true,
+      },
+    });
+    const [stored] = listRecordingKnownVoices(db);
+    expect(stored).toMatchObject({ personId: maya, name: null, model: "replay" });
+    expect(Math.hypot(...stored!.vector)).toBeCloseTo(1, 6);
+    expect(service.recent(10)).toEqual([]);
+    expect(service.knownVoicesStatus()).toEqual({
+      setting: "match",
+      ready: true,
+      minSpeechMs: MIN_ENROLMENT_SPEECH_MS,
+      voices: [expect.objectContaining({ personId: maya, name: "Maya" })],
+    });
+  });
+
+  test("refuses what it cannot enrol, and enrols nothing while off", async () => {
+    expect(
+      await service.enrollKnownVoice(clip("sister", 12), "audio/webm", { name: "grandma" }),
+    ).toEqual({ kind: "too-short", speechMs: 12_000 });
+    expect(
+      await service.enrollKnownVoice(
+        clip("sister", 16, { voice: "cousin", seconds: 16 }),
+        "audio/webm",
+        { name: "grandma" },
+      ),
+    ).toEqual({ kind: "several-voices" });
+    expect(
+      await service.enrollKnownVoice(clip("sister", 24), "audio/webm", { personId: "nobody" }),
+    ).toEqual({ kind: "no-such-person" });
+    expect(
+      await service.enrollKnownVoice(
+        clip("sister", 24),
+        "audio/webm",
+        { name: "grandma" },
+        randomUUID(),
+      ),
+    ).toEqual({ kind: "missing" });
+    separator = null;
+    expect(
+      await service.enrollKnownVoice(clip("sister", 24), "audio/webm", { name: "grandma" }),
+    ).toEqual({ kind: "unavailable" });
+    separator = new ReplayVoiceSeparator();
+    knownVoices = "off";
+    expect(
+      await service.enrollKnownVoice(clip("sister", 24), "audio/webm", { name: "grandma" }),
+    ).toEqual({ kind: "off" });
+    expect(listRecordingKnownVoices(db)).toEqual([]);
+  });
+
+  test("names the owner and each enrolled person in a new recording, with no tap", async () => {
+    selfVoice = "match";
+    await service.enrollSelfVoice(clip("owner", 24), "audio/webm", null);
+    const maya = person("Maya");
+    await enrol("sister", { personId: maya });
+    await enrol("cousin", { name: "grandma" });
+    const id = await recorded();
+
+    expect(
+      service
+        .speakers(id)!
+        .map((s) => [s.speaker, s.isSelf, s.personId, s.name, s.selfMatched, s.voiceMatched]),
+    ).toEqual([
+      [1, false, maya, "Maya", false, true],
+      [2, true, null, null, true, false],
+      [3, false, null, "grandma", false, true],
+      [4, false, null, null, false, false],
+    ]);
+    const doc = docs.get(id)!;
+    expect(doc.content).toContain("Maya: Dinner is at eight.");
+    expect(doc.content).toContain("You: I will bring dessert.");
+    expect(doc.content).toContain("grandma: And I will bring the kids.");
+    expect(doc.content).toContain("Speaker 4: Who is driving?");
+    expect(doc.metadata.people).toEqual(
+      expect.arrayContaining([{ role: "participant", personId: maya, name: "Maya" }]),
+    );
+  });
+
+  test("a voice the owner names otherwise names nobody else in that recording", async () => {
+    await enrol("sister", { name: "aunt" });
+    const id = await start();
+    await service.addChunk(spoken(id, 0, family));
+    advance(ABANDONED_AFTER_MS);
+    await pass();
+    expect(service.speakers(id)![0]).toMatchObject({ name: "aunt", voiceMatched: true });
+    expect(await service.setSpeaker(id, 1, { kind: "name", name: "neighbour" })).toBe("set");
+    expect(service.speakers(id)![0]).toMatchObject({ name: "neighbour", voiceMatched: false });
+
+    // A late chunk of the same voice is a new speaker, left unnamed.
+    await service.addChunk(
+      spoken(id, 1, [{ startMs: 0, endMs: 4_000, text: "See you then.", voice: "sister" }]),
+    );
+    await service.finish(id, 2, at(120_000));
+    await service.idle();
+    const late = service.speakers(id)!.at(-1)!;
+    expect(late).toMatchObject({ name: null, voiceMatched: false });
+
+    // A new recording still recognises the voice.
+    const next = await recorded();
+    expect(service.speakers(next)![0]).toMatchObject({ name: "aunt", voiceMatched: true });
+  });
+
+  test("enrolling again replaces the voice; deleting it, or switching off, stops recognising it", async () => {
+    const first = await enrol("guest", { name: "grandma" });
+    const again = await service.enrollKnownVoice(
+      clip("cousin", 30),
+      "audio/webm",
+      { name: "grandma" },
+      first.id,
+    );
+    expect(again).toMatchObject({ kind: "enrolled", voice: { id: first.id, speechMs: 30_000 } });
+    expect(listRecordingKnownVoices(db)).toHaveLength(1);
+    expect(service.speakers(await recorded())![2]).toMatchObject({ name: "grandma" });
+
+    expect(await service.deleteKnownVoice(first.id)).toBe(true);
+    expect(await service.deleteKnownVoice(first.id)).toBe(false);
+    expect(service.speakers(await recorded())![2]).toMatchObject({ name: null });
+
+    await enrol("cousin", { name: "grandma" });
+    knownVoices = "off";
+    await pass();
+    expect(listRecordingKnownVoices(db)).toEqual([]);
+  });
+
+  test("a voice linked to a person no longer in Omnesis names nobody", async () => {
+    const maya = person("Maya");
+    await enrol("sister", { personId: maya });
+    db.prepare("DELETE FROM people WHERE id = ?").run(maya);
+    expect(service.knownVoicesStatus().voices[0]).toMatchObject({ personId: maya, name: null });
+    expect(service.speakers(await recorded())![0]).toMatchObject({
+      personId: null,
+      voiceMatched: false,
+    });
+  });
+
+  test("a clip read while its voice is deleted or switched off is not stored", async () => {
+    const voice = await enrol("sister", { name: "aunt" });
+    let open!: () => void;
+    voiceWrite = { until: new Promise((resolve) => (open = resolve)), reached: false };
+    const pending = service.enrollKnownVoice(
+      clip("cousin", 24),
+      "audio/webm",
+      { name: "aunt" },
+      voice.id,
+    );
+    const deleted = service.deleteKnownVoice(voice.id);
+    open();
+    expect(await pending).toEqual({ kind: "superseded" });
+    expect(await deleted).toBe(true);
+
+    voiceWrite = { until: new Promise((resolve) => (open = resolve)), reached: false };
+    const fresh = service.enrollKnownVoice(clip("cousin", 24), "audio/webm", { name: "uncle" });
+    await service.knownVoicesSettingChanged("off");
+    await service.knownVoicesSettingChanged("match");
+    open();
+    expect(await fresh).toEqual({ kind: "superseded" });
+    expect(listRecordingKnownVoices(db)).toEqual([]);
   });
 });

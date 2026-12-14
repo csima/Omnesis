@@ -2,20 +2,23 @@
 // Copyright (c) 2026 Adrien Conrath
 
 import { createInterface, type Interface } from "node:readline";
+import { z } from "zod";
 import { isAuthErrorCode, type AuthErrorCode } from "@omnesis/core";
 import { CliError, EXIT_USER_ERROR } from "@omnesis/cli-shared";
 import { parseAuthCodeInput } from "./auth-code-input.js";
 import { c, gatewayFetch, gatewayJson, buildCliFx, linkify, withSpinner } from "./utils.js";
 
 /**
- * Outcome of a runAuthFlow call. `accountId` set on success.
+ * Outcome of a runAuthFlowDetailed call. On success `accountIds` lists every account
+ * the sign-in resolved (one sign-in can cover several, such as several Slack
+ * workspaces).
  * `missingCredentials` carries the provider's fileKey/name when the auth
  * subprocess refused for lack of user-supplied OAuth credentials — callers
  * can then run the credentials wizard and retry without polluting the CLI
  * with raw error text.
  */
 export interface AuthFlowOutcome {
-  accountId?: string;
+  accountIds?: string[];
   missingCredentials?: { fileKey: string; providerName: string };
   errorMessage?: string;
 }
@@ -191,16 +194,6 @@ export function describeWait(ms: number): string {
 }
 
 /**
- * Drive an auth flow via the gateway. Starts the flow, then consumes the SSE
- * event stream until the terminal `complete` event arrives. Renders the
- * provider's URL / QR / device-code prompts to the user as they come in.
- *
- * Shared between `cli add <source>` (first-time pairing) and
- * `cli reauth <provider>` (token rotation only). Returns the resolved
- * accountId or `undefined` on error. For richer outcome introspection
- * (missing-credentials routing, etc.) call `runAuthFlowDetailed`.
- */
-/**
  * Put one typed challenge to the operator, and send back what they say.
  *
  * Every branch renders a *kind*. The title and the instructions come from the
@@ -341,17 +334,40 @@ async function refuseTypedAnswer(flowId: string, title: string): Promise<never> 
   throw new CliError(typedAnswerRefusal(title), EXIT_USER_ERROR);
 }
 
+/**
+ * Every account a completed flow resolved. `accountIds` is the full list; a
+ * flow record or event without it (or with an empty one) falls back to the
+ * single `accountId`. `undefined` when neither names an account.
+ */
+export function completedAccountIds(payload: {
+  accountId?: unknown;
+  accountIds?: unknown;
+}): string[] | undefined {
+  const listed = Array.isArray(payload.accountIds)
+    ? payload.accountIds.filter((id): id is string => typeof id === "string" && id.length > 0)
+    : [];
+  if (listed.length > 0) return [...new Set(listed)];
+  return typeof payload.accountId === "string" && payload.accountId.length > 0
+    ? [payload.accountId]
+    : undefined;
+}
+
 /** How long, and how often, to read a flow's record once its stream is gone. */
 const RECORD_POLL_DEADLINE_MS = 120_000;
 const RECORD_POLL_INTERVAL_MS = 2_000;
 
-interface FlowRecord {
-  state?: string;
-  resolvedAccountId?: string;
-  resolvedNotices?: Array<{ title: string; detail?: string }>;
-  errorMessage?: string;
-  errorDetail?: Record<string, unknown>;
-}
+/** The fields of `GET /admin/auth-flows/:id` this reads; the rest are ignored. */
+const flowRecordSchema = z.object({
+  state: z.string(),
+  resolvedAccountId: z.string().optional(),
+  resolvedAccountIds: z.array(z.string()).optional(),
+  resolvedNotices: z
+    .array(z.object({ title: z.string(), detail: z.string().optional() }))
+    .optional(),
+  errorMessage: z.string().optional(),
+  errorDetail: z.record(z.string(), z.unknown()).optional(),
+});
+type FlowRecord = z.infer<typeof flowRecordSchema>;
 
 /**
  * Read how a flow ended from the gateway's record of it, for when its event
@@ -360,12 +376,13 @@ interface FlowRecord {
  * Polls until the record is `completed` or `error`, riding out a gateway that
  * is briefly unreachable or failing, and reports the result the way the live
  * event would have. Gives up quietly at the deadline, or at once when the
- * gateway no longer knows the flow, leaving the caller's own "finished
- * without an account" outcome.
+ * gateway no longer knows the flow, serves a record this cannot read, or
+ * reads it completed without an account (it will not gain one later),
+ * leaving the caller's own "finished without an account" outcome.
  */
 async function settleFromFlowRecord(flowId: string): Promise<
   | {
-      accountId?: string;
+      accountIds?: string[];
       errorMessage?: string;
       missingCredentials?: { fileKey: string; providerName: string };
     }
@@ -383,12 +400,18 @@ async function settleFromFlowRecord(flowId: string): Promise<
     // A flow the gateway no longer knows, or will not show, will not settle.
     if (res && res.status >= 400 && res.status < 500) return undefined;
     if (res?.ok) {
-      record = (await res.json().catch(() => undefined)) as FlowRecord | undefined;
-      if (typeof record?.state !== "string") return undefined;
+      const parsed = flowRecordSchema.safeParse(await res.json().catch(() => undefined));
+      if (!parsed.success) return undefined;
+      record = parsed.data;
     }
-    if (record?.state === "completed" && typeof record.resolvedAccountId === "string") {
+    if (record?.state === "completed") {
+      const accountIds = completedAccountIds({
+        accountId: record.resolvedAccountId,
+        accountIds: record.resolvedAccountIds,
+      });
+      if (!accountIds) return undefined;
       printNotices({ notices: record.resolvedNotices ?? [] });
-      return { accountId: record.resolvedAccountId };
+      return { accountIds };
     }
     if (record?.state === "error") {
       const errorMessage = record.errorMessage ?? "Unknown";
@@ -403,16 +426,16 @@ async function settleFromFlowRecord(flowId: string): Promise<
   }
 }
 
-export async function runAuthFlow(
-  ctx: { deviceId: string },
-  sourceType: string,
-  params: Record<string, string>,
-  options: AuthFlowOptions = {},
-): Promise<string | undefined> {
-  const out = await runAuthFlowDetailed(ctx, sourceType, params, options);
-  return out.accountId;
-}
-
+/**
+ * Drive an auth flow via the gateway. Starts the flow, then consumes the SSE
+ * event stream until the terminal `complete` event arrives. Renders the
+ * provider's URL / QR / device-code prompts to the user as they come in.
+ *
+ * Shared between `cli add <source>` (first-time pairing) and
+ * `cli reauth <provider>` (token rotation only). The outcome lists every
+ * account the sign-in resolved, or says why it resolved none (including the
+ * missing-credentials routing the add command recovers from).
+ */
 export async function runAuthFlowDetailed(
   ctx: { deviceId: string },
   sourceType: string,
@@ -459,7 +482,7 @@ export async function runAuthFlowDetailed(
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
-  let resolvedAccountId: string | undefined;
+  let resolvedAccountIds: string[] | undefined;
   let errorMessage: string | undefined;
   let missingCredentials: { fileKey: string; providerName: string } | undefined;
 
@@ -563,21 +586,23 @@ export async function runAuthFlowDetailed(
     );
   };
 
+  // Whether the stream delivered the flow's terminal event, as opposed to
+  // ending or breaking before it.
+  let terminalEventSeen = false;
   const onTerminal = (): void => {
+    terminalEventSeen = true;
     terminalSeen = true;
-    if (promptShown && !codeDelivered && resolvedAccountId) {
+    if (promptShown && !codeDelivered && resolvedAccountIds) {
       console.log(`${c.dim}Completed in browser.${c.reset}`);
     }
     closePrompt();
   };
 
-  let streamLost = false;
   while (true) {
     let chunk: ReadableStreamReadResult<Uint8Array>;
     try {
       chunk = await reader.read();
     } catch {
-      streamLost = true;
       break;
     }
     const { done, value } = chunk;
@@ -652,9 +677,9 @@ export async function runAuthFlowDetailed(
         if (payload.ok === false) {
           errorMessage = String(payload.error ?? "Unknown");
           missingCredentials = reportFailure(payload, errorMessage);
-        } else if (typeof payload.accountId === "string") {
-          resolvedAccountId = payload.accountId;
-          printNotices(payload);
+        } else {
+          resolvedAccountIds = completedAccountIds(payload);
+          if (resolvedAccountIds) printNotices(payload);
         }
         onTerminal();
       } else if (evType === "error") {
@@ -662,6 +687,13 @@ export async function runAuthFlowDetailed(
         missingCredentials = reportFailure(payload, errorMessage);
         onTerminal();
       }
+    }
+    // The flow has ended. A gateway that replayed the ending of a flow that
+    // finished before this stream opened may keep the stream open, so stop
+    // reading here rather than wait for it to close.
+    if (terminalEventSeen) {
+      void reader.cancel().catch(() => {});
+      break;
     }
   }
 
@@ -674,18 +706,19 @@ export async function runAuthFlowDetailed(
   // stream that broke or ended before its terminal event (a gateway stalled
   // long enough to drop the connection, or restarted) is not a failed flow:
   // the gateway's record of it says how it ended.
-  if (!resolvedAccountId && !errorMessage && !missingCredentials) {
-    if (streamLost)
-      console.log(`${c.dim}Lost the gateway's event stream; checking the flow…${c.reset}`);
+  if (!terminalEventSeen) {
+    console.log(`${c.dim}Lost the gateway's event stream; checking the flow…${c.reset}`);
     const settled = await settleFromFlowRecord(flowId);
     if (settled) {
-      resolvedAccountId = settled.accountId;
+      resolvedAccountIds = settled.accountIds;
       errorMessage = settled.errorMessage;
       missingCredentials = settled.missingCredentials;
     }
   }
 
-  if (resolvedAccountId) return { accountId: resolvedAccountId };
+  if (resolvedAccountIds) {
+    return { accountIds: resolvedAccountIds };
+  }
   if (missingCredentials) return { missingCredentials, errorMessage };
   if (errorMessage) return { errorMessage };
   console.error(`${c.red}Auth flow finished without an account ID${c.reset}`);

@@ -8,7 +8,7 @@
 #
 # What it does, in order:
 #   1. Detect OS/arch (macOS + Linux; everything else gets an honest refusal).
-#   2. Ensure Node >= 24; source builds need >=24.16 <25 or >=26.1.
+#   2. Ensure Node >=24.22.1 <25 or >=26.12.1.
 #      Uses Homebrew on macOS, NodeSource via apt/dnf on Linux, or the
 #      distro's own Node 24 LTS package via pacman on Arch Linux.
 #   3. Install the `omnesis` CLI from the newest stable source tag. `--method
@@ -898,25 +898,17 @@ find_brew() {
   return 1
 }
 
-# Source installs resolve development dependencies with a narrower Node range
-# than the compiled runtime. Keep this aligned with the root package engines.
+# Both the published runtime and source tooling must satisfy mandatory
+# production dependencies. Keep this aligned with the root package engines.
 node_install_compatible() {
   CHECK_NODE="${1:-node}"
   command -v "$CHECK_NODE" >/dev/null 2>&1 || return 1
-  if [ "${NODE_INSTALL_REQUIREMENT:-runtime}" = source ]; then
-    "$CHECK_NODE" -e 'const version = process.versions.node; const [major, minor] = version.split(".").map(Number); process.exit(/^\d+\.\d+\.\d+$/.test(version) && ((major === 24 && minor >= 16) || (major === 26 && minor >= 1) || major > 26) ? 0 : 1)' 2>/dev/null
-  else
-    [ "$("$CHECK_NODE" -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)" -ge 24 ]
-  fi
+  "$CHECK_NODE" -e 'const version = process.versions.node; const [major, minor, patch] = version.split(".").map(Number); process.exit(/^\d+\.\d+\.\d+$/.test(version) && ((major === 24 && (minor > 22 || (minor === 22 && patch >= 1))) || (major === 26 && (minor > 12 || (minor === 12 && patch >= 1))) || major > 26) ? 0 : 1)' 2>/dev/null
 }
 
 ensure_node() {
   NODE_INSTALL_REQUIREMENT="${1:-runtime}"
-  if [ "$NODE_INSTALL_REQUIREMENT" = source ]; then
-    NODE_INSTALL_RANGE=">=24.16.0 <25 || >=26.1.0 (source development dependencies)"
-  else
-    NODE_INSTALL_RANGE=">=24"
-  fi
+  NODE_INSTALL_RANGE=">=24.22.1 <25 || >=26.12.1"
   if node_install_compatible; then
     # A source install checks twice, for the runtime and then for the build;
     # the same Node is reported once.
@@ -938,11 +930,13 @@ ensure_node() {
       info "Using Homebrew's node@24 at $NODE_PREFIX"
     elif [ -x "$NODE_PREFIX/bin/node" ]; then
       info "Upgrading Node 24 via Homebrew..."
-      "$BREW" upgrade node@24
+      "$BREW" upgrade node@24 || \
+        fail "Homebrew could not upgrade Node 24 on this Mac. Install Node $NODE_INSTALL_RANGE from https://nodejs.org, ensure node and npm select it on PATH, and re-run. Homebrew may not provide a compatible bottle for this Mac."
       NODE_PREFIX="$("$BREW" --prefix node@24)"
     else
       info "Installing Node 24 via Homebrew..."
-      "$BREW" install node@24
+      "$BREW" install node@24 || \
+        fail "Homebrew could not install Node 24 on this Mac. Install Node $NODE_INSTALL_RANGE from https://nodejs.org, ensure node and npm select it on PATH, and re-run. Homebrew may not provide a compatible bottle for this Mac."
       NODE_PREFIX="$("$BREW" --prefix node@24)"
     fi
     # node@24 is keg-only. This script puts it on PATH for itself; the omnesis
@@ -1403,6 +1397,71 @@ warn_if_ffmpeg_missing() {
   warn "ffmpeg's download failed during this install, so voice notes can't be transcribed on this machine yet. Everything else works. To fetch it, run the installer again: curl -fsSL https://omnesis.dev/install.sh | sh"
 }
 
+# For a few minutes after a version is published, npm's registry can list it
+# in the package's metadata while the version's tarball still answers 404, and
+# a dependency's metadata can lag behind a release that requires its new
+# version (ETARGET). A global install resolves the newest dependency in each
+# caret range, so it meets this whenever one of them was published moments
+# earlier, and the same install succeeds once the registry catches up. npm
+# retries a dropped connection or a timeout on its own, but never a 404.
+#
+# The registry usually catches up within seconds, but npm's CDN keeps a 404
+# for a tarball for up to five minutes (it sends `cache-control: public,
+# max-age=300`). Once a 404 is in that cache, every attempt in the next five
+# minutes gets it again, even after the tarball arrives. The pauses below, one
+# after each failed attempt, start short for the common case and add up to
+# five and a half minutes, so the last attempt asks after any cached 404 has
+# expired. A version that really is missing still fails within about six
+# minutes, with npm's own error. packages/cli/src/update/npm-publish-lag.ts
+# waits the same pauses for `omnesis update`.
+NPM_PUBLISH_LAG_WAITS="30 60 120 120"
+# One attempt more than there are pauses.
+NPM_PUBLISH_LAG_ATTEMPTS=5
+
+# The pause in seconds after failed attempt $1, or nothing after the last.
+npm_publish_lag_wait() {
+  printf '%s\n' "$NPM_PUBLISH_LAG_WAITS" | awk -v attempt="$1" '{ print $attempt }'
+}
+
+# Whether the npm logs in directory $1 show a version the registry lists but
+# does not serve yet. packages/cli/src/update/npm-publish-lag.ts matches the
+# same lines for `omnesis update`.
+npm_publish_lag() {
+  cat "$1"/*.log 2>/dev/null | grep -Eq '404 Not Found - GET [^ ]+\.tgz|code ETARGET'
+}
+
+# `npm install -g` with its arguments in "$@", tried again while npm reports a
+# version it lists but does not serve yet. Any other failure returns npm's
+# exit code at once. The cause is read from the debug log npm writes into a
+# private directory, so the terminal keeps npm's output as it is. The logs are
+# kept after a failure that wrote them, where npm's error says they are.
+npm_install_global() {
+  NPM_LOG_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/omnesis-npm-logs.XXXXXX")" ||
+    fail "Could not create a private temporary directory for npm's logs."
+  NPM_INSTALL_ATTEMPT=1
+  while :; do
+    NPM_LOG_DIR="$NPM_LOG_ROOT/attempt-$NPM_INSTALL_ATTEMPT"
+    NPM_INSTALL_STATUS=0
+    npm install -g "$@" --logs-dir "$NPM_LOG_DIR" || NPM_INSTALL_STATUS=$?
+    if [ "$NPM_INSTALL_STATUS" = 0 ]; then
+      rm -rf "$NPM_LOG_ROOT"
+      return 0
+    fi
+    if ! npm_publish_lag "$NPM_LOG_DIR"; then
+      rmdir "$NPM_LOG_ROOT" 2>/dev/null || true
+      return "$NPM_INSTALL_STATUS"
+    fi
+    NPM_RETRY_WAIT="$(npm_publish_lag_wait "$NPM_INSTALL_ATTEMPT")"
+    if [ -z "$NPM_RETRY_WAIT" ]; then
+      warn "npm still could not download a version it lists after $NPM_PUBLISH_LAG_ATTEMPTS attempts. A version published in the last few minutes can do this; wait a few minutes and run the installer again."
+      return "$NPM_INSTALL_STATUS"
+    fi
+    warn "npm lists a version it does not serve yet, which happens for a few minutes after one is published (attempt $NPM_INSTALL_ATTEMPT of $NPM_PUBLISH_LAG_ATTEMPTS); retrying in ${NPM_RETRY_WAIT}s."
+    sleep "$NPM_RETRY_WAIT"
+    NPM_INSTALL_ATTEMPT=$((NPM_INSTALL_ATTEMPT + 1))
+  done
+}
+
 install_package() {
   ensure_writable_prefix
   PACKAGE_PREFIX="$(npm prefix -g)"
@@ -1457,7 +1516,7 @@ install_package() {
   fi
   info "Installing $SPEC globally (native modules fetch their own prebuilds here)..."
   # shellcheck disable=SC2046
-  npm install -g "$SPEC" $(npm_flags)
+  npm_install_global "$SPEC" $(npm_flags)
   OMNESIS_BIN="$PACKAGE_BIN_DIR/omnesis"
   [ -x "$OMNESIS_BIN" ] || fail "npm install succeeded but its direct omnesis binary is missing at $OMNESIS_BIN."
   package_entry_owned_by_prefix "$OMNESIS_BIN" "$PACKAGE_PREFIX" || \
@@ -1563,7 +1622,9 @@ try {
   ) {
     const candidate = state.phase === "complete"
       ? state.commit
-      : ["applying", "rolling-back"].includes(state.phase)
+      : state.phase === "runtime-starting"
+        ? state.targetCommit
+        : ["applying", "rolling-back"].includes(state.phase)
         ? state.lastCompletedCommit
         : null;
     if (/^[0-9a-f]{40}$/.test(candidate)) commit = candidate;
@@ -1755,16 +1816,36 @@ function discardStaleClaim(candidate) {
   } catch {}
 }
 function releaseGuard(claim) { try { fs.unlinkSync(claim); } catch {} }
-function retire(expectedId, requireStale = false, observedUpdated = Number.POSITIVE_INFINITY) {
+function lockGeneration() {
+  try {
+    const stat = fs.lstatSync(lockDir);
+    return stat.isDirectory()
+      ? { dev: stat.dev, ino: stat.ino, birthtimeMs: stat.birthtimeMs, mtimeMs: stat.mtimeMs }
+      : null;
+  } catch { return null; }
+}
+function sameGeneration(a, b) {
+  return !!a && !!b && a.dev === b.dev && a.ino === b.ino && a.birthtimeMs === b.birthtimeMs;
+}
+// Retire the lock directory under the claim guard. A caller that judged the
+// lock stale passes what it observed: the directory, its owner and its age.
+// The guard then retires only that same directory with that same owner, still
+// stale, so a successor that replaced it in between, even one that has not
+// written its owner file yet, is never retired on an older observation.
+function retire(expectedId, stale = null, generation = stale?.generation) {
   const claim = claimGuard();
   if (!claim) return expectedId && readOwner()?.id !== expectedId ? "not-owner" : "busy";
   const owner = readOwner();
   if (expectedId && owner?.id !== expectedId) { releaseGuard(claim); return "not-owner"; }
-  const updated = owner ? Date.parse(owner.updatedAt) : observedUpdated;
-  const age = Date.now() - updated;
-  if (requireStale && ((Number.isFinite(updated) && age < staleMs) || (owner && (alive(owner) || groupAlive(owner))))) {
-    releaseGuard(claim);
-    return "busy";
+  if (generation && !sameGeneration(lockGeneration(), generation)) { releaseGuard(claim); return "busy"; }
+  if (stale) {
+    const updated = owner ? Date.parse(owner.updatedAt) : stale.updated;
+    const age = Date.now() - updated;
+    if ((owner?.id ?? null) !== stale.ownerId || (Number.isFinite(updated) && age < staleMs) ||
+        (owner && (alive(owner) || groupAlive(owner)))) {
+      releaseGuard(claim);
+      return "busy";
+    }
   }
   const retired = lockDir + ".retired-" + process.pid + "-" + crypto.randomUUID();
   try {
@@ -1777,7 +1858,8 @@ function retire(expectedId, requireStale = false, observedUpdated = Number.POSIT
     releaseGuard(claim);
     return expectedId && readOwner()?.id !== expectedId ? "not-owner" : "busy";
   }
-  fs.rmSync(retired, { recursive: true, force: true });
+  // The lock is free once renamed; a leftover retired directory is only litter.
+  try { fs.rmSync(retired, { recursive: true, force: true }); } catch {}
   return "retired";
 }
 if (command === "adopt") {
@@ -1837,10 +1919,12 @@ if (command !== "acquire" || !configDir || !value || !/^\d+$/.test(pidArg || "")
 fs.mkdirSync(configDir, { recursive: true, mode: 0o700 });
 function tryAcquire() {
   for (let attempt = 0; attempt < 3; attempt += 1) {
-    let created = false;
+    let made = false;
+    let created = null;
     try {
       fs.mkdirSync(lockDir, { mode: 0o700 });
-      created = true;
+      made = true;
+      created = lockGeneration();
       const now = new Date().toISOString();
       const pid = Number(pidArg);
       const owner = { version: 1, id: crypto.randomUUID(), owner: value, pid,
@@ -1849,18 +1933,25 @@ function tryAcquire() {
       process.stdout.write(owner.id);
       process.exit(0);
     } catch (error) {
-      if (error?.code !== "EEXIST") {
-        if (created) retire();
+      if (made) {
+        // A directory that vanished before it held its owner was retired by
+        // another process: contend again instead of failing.
+        if (error?.code === "ENOENT") continue;
+        if (created) retire(undefined, null, created);
         throw error;
       }
+      if (error?.code !== "EEXIST") throw error;
+      const generation = lockGeneration();
       const owner = readOwner();
-      let updated = Number.POSITIVE_INFINITY;
-      try { updated = owner ? Date.parse(owner.updatedAt) : fs.lstatSync(lockDir).mtimeMs; } catch {}
+      // Another process retired the lock between the two steps above: contend
+      // again rather than judge a directory that is no longer there.
+      if (!generation) continue;
+      const updated = owner ? Date.parse(owner.updatedAt) : generation.mtimeMs;
       const age = Date.now() - updated;
       if ((Number.isFinite(updated) && age < staleMs) || (owner && (alive(owner) || groupAlive(owner)))) {
         return { owner, exhausted: false };
       }
-      if (retire(owner?.id, true, updated) !== "retired") continue;
+      if (retire(owner?.id, { ownerId: owner?.id ?? null, updated, generation }) !== "retired") continue;
     }
   }
   return { owner: null, exhausted: true };
@@ -1960,6 +2051,47 @@ daemon_recovery() {
 EOF
 }
 
+render_source_current_node_selection() {
+  cat <<'EOF'
+# Prefer a supported Node, including Homebrew's keg-only Node 24.
+omnesis_node_supported() {
+  "$1" -e 'const v=process.versions.node; const [a,b,c]=v.split(".").map(Number); process.exit(/^\d+\.\d+\.\d+$/.test(v) && ((a===24 && (b>22 || (b===22 && c>=1))) || (a===26 && (b>12 || (b===12 && c>=1))) || a>26) ? 0 : 1)' >/dev/null 2>&1
+}
+if ! omnesis_node_supported node; then
+  for HOMEBREW_NODE_PREFIX in "${HOMEBREW_PREFIX:-}" /opt/homebrew /usr/local /home/linuxbrew/.linuxbrew; do
+    if [ -n "$HOMEBREW_NODE_PREFIX" ] && omnesis_node_supported "$HOMEBREW_NODE_PREFIX/opt/node@24/bin/node"; then
+      PATH="$HOMEBREW_NODE_PREFIX/opt/node@24/bin:$PATH"
+      export PATH
+      break
+    fi
+  done
+fi
+if ! omnesis_node_supported node; then
+  printf '%s\n' "Omnesis requires Node >=24.22.1 <25 or >=26.12.1. Upgrade Node, select it on PATH, and retry. No update has been started." >&2
+  exit 1
+fi
+EOF
+}
+
+render_source_legacy_node_selection() {
+  cat <<'EOF'
+# Homebrew installs node@24 keg-only. When the caller's PATH has no Node 24 or
+# newer, run that keg instead.
+case "$(node --version 2>/dev/null)" in
+  v2[4-9].*|v[3-9][0-9].*|v[1-9][0-9][0-9].*) ;;
+  *)
+    for HOMEBREW_NODE_PREFIX in "${HOMEBREW_PREFIX:-}" /opt/homebrew /usr/local /home/linuxbrew/.linuxbrew; do
+      if [ -n "$HOMEBREW_NODE_PREFIX" ] && [ -x "$HOMEBREW_NODE_PREFIX/opt/node@24/bin/node" ]; then
+        PATH="$HOMEBREW_NODE_PREFIX/opt/node@24/bin:$PATH"
+        export PATH
+        break
+      fi
+    done
+    ;;
+esac
+EOF
+}
+
 render_source_wrapper() {
   SOURCE_ROOT="$1"
   SOURCE_DEPENDENCY_KIND=f
@@ -1978,9 +2110,27 @@ render_source_wrapper() {
 OMNESIS_RUNTIME_MODE="${OMNESIS_RUNTIME_MODE-production}"
 export OMNESIS_RUNTIME_MODE
 '
+  # The legacy bootstrap must remain byte-identical to its released owner.
+  # Installation selects a supported Node before either renderer is used.
+  SOURCE_NODE_SELECTION="$(render_source_current_node_selection)"
+  SOURCE_FORWARD_PHASE_PARSER='  else if (state.phase === "runtime-starting" && exactCommit.test(state.targetCommit) && exactCommit.test(state.lastCompletedCommit)) {
+    process.stdout.write(state.phase + String.fromCharCode(10) + state.targetCommit);
+  }
+'
+  SOURCE_FORWARD_PHASE_GUARD="$(cat <<'SOURCE_FORWARD_GUARD_EOF'
+  elif [ "$UPDATE_PHASE" = "runtime-starting" ]; then
+    CURRENT_COMMIT="$(git -C "$SOURCE_ROOT" rev-parse HEAD 2>/dev/null || true)"
+    if [ "$CURRENT_COMMIT" != "$UPDATE_LAST_COMPLETED" ]; then
+      printf '%s\n' "The target may have written forward-only state. Restore the target checkout and repair forward; automatic rollback is refused." >&2
+      exit 1
+    fi
+SOURCE_FORWARD_GUARD_EOF
+)
+"
   case "${2:-current}" in
     current) ;;
     legacy)
+      SOURCE_NODE_SELECTION="$(render_source_legacy_node_selection)"
       SOURCE_DEPENDENCY_KIND=x
       SOURCE_DEPENDENCY_PATH=node_modules/.bin/tsx
       SOURCE_CLI_COMMAND='"$SOURCE_ROOT/node_modules/.bin/tsx"'
@@ -1989,6 +2139,8 @@ export OMNESIS_RUNTIME_MODE
       UPDATE_REFUSAL_GUARD='[ "${1:-}" != "update" ]'
       DAEMON_RECOVERY_FUNCTION=""
       SOURCE_RUNTIME_AUTHORITY=""
+      SOURCE_FORWARD_PHASE_PARSER=""
+      SOURCE_FORWARD_PHASE_GUARD=""
       ;;
     *) return 1 ;;
   esac
@@ -2000,20 +2152,7 @@ export OMNESIS_RUNTIME_MODE
 SOURCE_ROOT=$SOURCE_ROOT_LITERAL
 DEFAULT_CONFIG_DIR=$CONFIG_DIR_LITERAL
 UPDATE_LOCK_HELPER=$UPDATE_LOCK_HELPER_LITERAL
-# Homebrew installs node@24 keg-only. When the caller's PATH has no Node 24 or
-# newer, run that keg instead.
-case "\$(node --version 2>/dev/null)" in
-  v2[4-9].*|v[3-9][0-9].*|v[1-9][0-9][0-9].*) ;;
-  *)
-    for HOMEBREW_NODE_PREFIX in "\${HOMEBREW_PREFIX:-}" /opt/homebrew /usr/local /home/linuxbrew/.linuxbrew; do
-      if [ -n "\$HOMEBREW_NODE_PREFIX" ] && [ -x "\$HOMEBREW_NODE_PREFIX/opt/node@24/bin/node" ]; then
-        PATH="\$HOMEBREW_NODE_PREFIX/opt/node@24/bin:\$PATH"
-        export PATH
-        break
-      fi
-    done
-    ;;
-esac
+${SOURCE_NODE_SELECTION}
 ${SOURCE_RUNTIME_AUTHORITY}RUNTIME_CONFIG_DIR="\${OMNESIS_CONFIG_DIR:-\$DEFAULT_CONFIG_DIR}"
 UPDATE_LOCK_ACQUIRED=0
 UPDATE_LOCK_HANDOFF=0
@@ -2086,7 +2225,7 @@ try {
   const exactCommit = /^[0-9a-f]{40}$/;
   if (state?.version !== 1 || state?.method !== "source" || state?.rootDir !== rootDir) throw new Error();
   if (state.phase === "complete" && exactCommit.test(state.commit)) process.stdout.write("complete" + String.fromCharCode(10) + state.commit);
-  else if (["applying", "rolling-back"].includes(state.phase) && exactCommit.test(state.targetCommit) && exactCommit.test(state.lastCompletedCommit)) {
+${SOURCE_FORWARD_PHASE_PARSER}  else if (["applying", "rolling-back"].includes(state.phase) && exactCommit.test(state.targetCommit) && exactCommit.test(state.lastCompletedCommit)) {
     process.stdout.write(state.phase + String.fromCharCode(10) + state.lastCompletedCommit);
   } else throw new Error();
 } catch { process.stdout.write("invalid"); }
@@ -2101,7 +2240,7 @@ try {
   if [ "\$UPDATE_PHASE" = "complete" ]; then
     CURRENT_COMMIT="\$(git -C "\$SOURCE_ROOT" rev-parse HEAD 2>/dev/null || true)"
     if [ "\$CURRENT_COMMIT" != "\$UPDATE_LAST_COMPLETED" ]; then UPDATE_PHASE="mismatch"; fi
-  fi
+${SOURCE_FORWARD_PHASE_GUARD}  fi
 }
 update_unfinished() {
   [ "\$UPDATE_PHASE" = "applying" ] || [ "\$UPDATE_PHASE" = "rolling-back" ] || [ "\$UPDATE_PHASE" = "mismatch" ]
@@ -5251,8 +5390,10 @@ validate_access_flags() {
 # there is one.
 collector_save_access_token() {
   [ -n "$ACCESS_CLIENT_ID" ] || return 0
+  # The CLI installed is the latest release, which may predate the command;
+  # without it there is no way to send the token, so stop before pairing.
   "$OMNESIS_BIN" gateway --help 2>/dev/null | grep -q -- 'access-token' || \
-    fail "This Omnesis release cannot save a Cloudflare Access service token (it has no \`omnesis gateway access-token\`); install a newer one."
+    fail "The Omnesis release installed here cannot save a Cloudflare Access service token; nothing was paired. Install a release that has \`omnesis gateway access-token\`, or run the collector without --access-client-id."
   info "Saving the Cloudflare Access service token $ACCESS_CLIENT_ID..."
   "$OMNESIS_BIN" gateway access-token set --gateway-url "$PAIR_GATEWAY_URL" \
     --id "$ACCESS_CLIENT_ID" --secret-file "$ACCESS_CLIENT_SECRET_FILE" </dev/null || \
@@ -5266,13 +5407,12 @@ collector_pair() {
   # wait for the daemon below on its first poll; the redeem writes a fresh one
   # (naming the device and its gateway) and the daemon completes it.
   rm -f "$CONFIG_DIR/collector-pairing-state.json"
-  # The CLI this installed may be a release from before `pair --code-file`;
-  # that one takes the code as its argument.
+  set -- pair "$PAIR_CODE" --gateway-url "$PAIR_GATEWAY_URL"
+  # This installer is the newest, the CLI it installed may be an older release:
+  # one without `pair --code-file` takes the code as its argument.
   if "$OMNESIS_BIN" pair --help 2>/dev/null | grep -q -- '--code-file'; then
     write_pairing_code_tmp "$CONFIG_DIR"
     set -- pair --code-file "$PAIR_CODE_TMP" --gateway-url "$PAIR_GATEWAY_URL"
-  else
-    set -- pair "$PAIR_CODE" --gateway-url "$PAIR_GATEWAY_URL"
   fi
   if [ -n "$PAIR_FINGERPRINT" ]; then
     set -- "$@" --trust-fingerprint "$PAIR_FINGERPRINT"
@@ -6556,6 +6696,7 @@ docker_compose_gateway_service() {
   [ "$DOCKER_COMBINED" = 1 ] || printf '    init: true\n'
   printf '    cap_drop: [ALL]\n    security_opt: ["no-new-privileges:true"]\n'
   printf '    user: "%s:%s"\n' "$DOCKER_DAEMON_UID" "$DOCKER_DAEMON_GID"
+  docker_compose_writable_home
   if [ "$DOCKER_NETWORK" = host ]; then
     printf '    network_mode: host\n'
   else
@@ -6636,6 +6777,14 @@ docker_compose_shared_folders() {
   printf '      # shared-folders:end\n'
 }
 
+# Dependencies such as smart-whisper create caches under HOME on import. The
+# host uid need not own the image's home; keep these disposable caches private
+# to each daemon while models and credentials stay in the config mount.
+docker_compose_writable_home() {
+  printf '    tmpfs:\n'
+  printf '      - /home/omnesis:uid=%s,gid=%s,mode=0700,size=16m\n' "$DOCKER_DAEMON_UID" "$DOCKER_DAEMON_GID"
+}
+
 # The home of this account on this host, for the CLI and the collector in the
 # containers: a path the operator types with `~` means this home, not the
 # container's. Left out for a home the compose file cannot carry plainly.
@@ -6688,6 +6837,7 @@ docker_compose_collector_service() {
   fi
   printf '    init: true\n    cap_drop: [ALL]\n    security_opt: ["no-new-privileges:true"]\n'
   printf '    user: "%s:%s"\n' "$DOCKER_DAEMON_UID" "$DOCKER_DAEMON_GID"
+  docker_compose_writable_home
   if [ "$DOCKER_NETWORK" = host ]; then
     printf '    network_mode: host\n'
   else
@@ -8505,16 +8655,14 @@ docker_up() {
 # token lands in the collector's own config directory — the one the daemon
 # reads when it starts.
 docker_collector_pair() {
-  # The container reads the private copy as the daemon's user, which is not
-  # this one under root; the copy is then handed to that user alone.
-  # The collector image may be a release from before `pair --code-file`; that
-  # one takes the code as its argument.
+  set -- pair "$PAIR_CODE" --gateway-url "$PAIR_GATEWAY_URL"
+  # An image older than `pair --code-file` takes the code as its argument.
   if "$OMNESIS_BIN" pair --help 2>/dev/null | grep -q -- '--code-file'; then
+    # The container reads the private copy as the daemon's user, which is not
+    # this one under root; the copy is then handed to that user alone.
     write_pairing_code_tmp "$CONFIG_DIR/collector"
     docker_own_path "$PAIR_CODE_TMP"
     set -- pair --code-file "$PAIR_CODE_TMP" --gateway-url "$PAIR_GATEWAY_URL"
-  else
-    set -- pair "$PAIR_CODE" --gateway-url "$PAIR_GATEWAY_URL"
   fi
   if [ -n "$PAIR_FINGERPRINT" ]; then
     set -- "$@" --trust-fingerprint "$PAIR_FINGERPRINT"
@@ -8629,6 +8777,7 @@ print_docker_banner() {
     print_docker_collector_banner
     return 0
   fi
+  print_mac_server_guidance
   echo ""
   printf ''"$C_BOLD"''"$C_GREEN"'Omnesis is running in Docker.'"$C_RESET"'\n'
   echo ""
@@ -9213,6 +9362,23 @@ print_hardened_banner() {
   echo ""
 }
 
+print_mac_server_guidance() {
+  [ "$PLATFORM" = darwin ] || return 0
+  echo ""
+  echo "  Keep this Mac available for your other devices:"
+  echo "    Required gateway setup: prevent automatic system sleep while connected to power."
+  echo "    A desktop Mac left powered on is a good library host."
+  echo "    Desktop: System Settings > Energy (Energy Saver on Sonoma) >"
+  echo "      Prevent automatic sleeping when the display is off."
+  echo "    MacBook: connect power, then Battery > Options >"
+  echo "      Prevent automatic sleeping on power adapter when the display is off."
+  echo "      Keep the lid open unless using Apple's supported external-display setup."
+  echo "    The display can turn off and the screen can stay locked."
+  echo "    Wake for network access alone does not keep this library connected."
+  echo "    https://omnesis.dev/docs/install#mac-server"
+  echo ""
+}
+
 print_banner() {
   PORTAL_URL="https://$PORTAL_HOST:$GATEWAY_PORT/portal/"
   echo ""
@@ -9233,6 +9399,7 @@ print_banner() {
   echo "    omnesis sources add gmail"
   echo ""
   print_full_disk_access_hint
+  print_mac_server_guidance
   print_phone_lines
   print_browser_lines
   print_second_machine_lines

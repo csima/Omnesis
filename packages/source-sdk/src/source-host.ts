@@ -39,6 +39,7 @@
 
 import type { AttachmentExtractFn, AudioTranscribeFn, Logger } from "@omnesis/core";
 import type { DocumentIngestionContext } from "@omnesis/types";
+import type { DocumentVersionExpectation } from "./gateway-client.js";
 
 /**
  * Read access to the analytics tables *this source declares*.
@@ -141,6 +142,27 @@ export interface ProviderHost {
  * operation.
  */
 export interface SourceHost extends ProviderHost {
+  /**
+   * Read this device's last committed opaque source state before initialization.
+   * The value may be a state envelope. Never advances a checkpoint; optional on
+   * older hosts. May include state retained before an in-place reset. Use it
+   * only for durable identities, never to resume a sync checkpoint.
+   */
+  readonly readSyncState?: () => Promise<Record<string, unknown> | null>;
+  /** Captured before construction. Null means unlimited; absence means an older/unknown host. */
+  readonly importPolicy?: Readonly<{ maxAge: string | null }>;
+  /**
+   * Read only which of at most 500 supplied IDs this source already stores.
+   * The host binds provider/source scope; no enumeration or content is exposed.
+   * Optional on older hosts. Missing access cannot confirm an identity migration.
+   */
+  readonly checkExistingExternalIds?: (
+    externalIds: readonly string[],
+  ) => Promise<readonly string[]>;
+  /** Exact stored versions of at most 500 supplied IDs; no hashes/content are returned. */
+  readonly checkExistingDocumentVersions?: (
+    expectedContentHashes: readonly DocumentVersionExpectation[],
+  ) => Promise<readonly string[] | undefined>;
   /** Live opt-in gate for source-owned transcription vocabulary evidence. */
   readonly isTranscriptionVocabularyEnabled?: () => boolean;
 

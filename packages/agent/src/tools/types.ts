@@ -38,6 +38,12 @@ import type { ToolCaller } from "../backend.js";
 
 export interface SearchPortInput {
   query: string;
+  /**
+   * The query is prose supplied by code (a claim, a sentence from a page), not
+   * something a person typed into a search box: nothing in it is read as
+   * filter syntax. No tool argument exposes it to the model.
+   */
+  literal?: boolean;
   filters?: SearchPortFilters;
   limit?: number;
   /**
@@ -968,7 +974,24 @@ export interface EntityContextPort {
 
 // ─── Bundled ports ────────────────────────────────────────────────────────
 
+export interface SourceBrowseInput {
+  sourceId?: string;
+  field?: string;
+  deviceId?: string;
+  containerId?: string;
+  query?: string;
+  after?: string;
+  includeDescendants: boolean;
+  limit: number;
+}
+
+export interface SourceBrowsePort {
+  browse(input: SourceBrowseInput, signal?: AbortSignal): Promise<unknown>;
+}
+
 export interface ToolPorts {
+  /** Source-owned folder/container discovery and membership, independent of document search. */
+  sourceBrowse?: SourceBrowsePort;
   search: SearchPort;
   document: DocumentPort;
   /**

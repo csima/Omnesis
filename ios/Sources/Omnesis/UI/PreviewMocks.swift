@@ -14,7 +14,7 @@ import SwiftUI
 enum PreviewMocks {
     /// The gateway catalog copied for offline visual previews.
     static let lab: LabSnapshot = try! JSONDecoder().decode(LabSnapshot.self, from: Data(#"""
-    {"experimental": true, "features": [{"id": "brain", "name": "Brain", "description": "Processes your data in the background to connect information, keep knowledge up to date, and surface useful insights.", "iconSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M12 5a3 3 0 0 0-5.8-1A3.5 3.5 0 0 0 3 8a4 4 0 0 0-1 7 3.5 3.5 0 0 0 4 5 3 3 0 0 0 6-1V5Zm0 0a3 3 0 0 1 5.8-1A3.5 3.5 0 0 1 21 8a4 4 0 0 1 1 7 3.5 3.5 0 0 1-4 5 3 3 0 0 1-6-1\"/><path d=\"M6 8c2 0 3 1 3 3m-6 4c2-1 4 0 4 2m11-9c-2 0-3 1-3 3m6 4c-2-1-4 0-4 2\"/></svg>", "enabled": false}, {"id": "tasks", "name": "Tasks", "description": "Keep a personal task journal. Add, schedule, and complete tasks yourself or ask Omnesis to help. Enable the Brain as well for background suggestions and updates.", "iconSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><rect x=\"4\" y=\"3\" width=\"16\" height=\"18\" rx=\"3\"/><path d=\"m7 8 1.5 1.5L11 7m2 2h4m-10 6 1.5 1.5L11 14m2 2h4\"/></svg>", "enabled": true}, {"id": "watches", "name": "Watches", "description": "Watch for changes in your data and receive a notification when your conditions are met.", "iconSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z\"/><circle cx=\"12\" cy=\"12\" r=\"3\"/><path d=\"M12 1v2m0 18v2\"/></svg>", "enabled": false}]}
+    {"experimental": true, "features": [{"id": "brain", "name": "Brain", "description": "Processes your data in the background to connect information, keep knowledge up to date, and surface useful insights.", "iconSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M12 5a3 3 0 0 0-5.8-1A3.5 3.5 0 0 0 3 8a4 4 0 0 0-1 7 3.5 3.5 0 0 0 4 5 3 3 0 0 0 6-1V5Zm0 0a3 3 0 0 1 5.8-1A3.5 3.5 0 0 1 21 8a4 4 0 0 1 1 7 3.5 3.5 0 0 1-4 5 3 3 0 0 1-6-1\"/><path d=\"M6 8c2 0 3 1 3 3m-6 4c2-1 4 0 4 2m11-9c-2 0-3 1-3 3m6 4c-2-1-4 0-4 2\"/></svg>", "enabled": false}, {"id": "tasks", "name": "Tasks", "description": "Keep a personal task journal. Add, schedule, and complete tasks yourself or ask Omnesis to help. Enable the Brain as well for background suggestions and updates.", "iconSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><rect x=\"4\" y=\"3\" width=\"16\" height=\"18\" rx=\"3\"/><path d=\"m7 8 1.5 1.5L11 7m2 2h4m-10 6 1.5 1.5L11 14m2 2h4\"/></svg>", "enabled": true}, {"id": "watches", "name": "Watches", "description": "Watch for changes in your data and receive a notification when your conditions are met.", "iconSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z\"/><circle cx=\"12\" cy=\"12\" r=\"3\"/><path d=\"M12 1v2m0 18v2\"/></svg>", "enabled": false}, {"id": "realtimeCalling", "name": "Real-time calling", "description": "Have a live spoken conversation with Omnesis. Enable this experiment, then choose a speech-to-speech model in Settings → Models.", "iconSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M5 3h4l2 5-3 2a15 15 0 0 0 6 6l2-3 5 2v4a2 2 0 0 1-2 2A18 18 0 0 1 3 5a2 2 0 0 1 2-2Z\"/></svg>", "enabled": false}]}
     """#.utf8))
 
     static func labFeatures(enabled: Bool) -> LabSnapshot {
@@ -134,6 +134,13 @@ enum PreviewMocks {
     static let independentlySignedAppId = "com.example.myomnesis"
     static let relayPushConsentError =
         "The gateway could not save this permission. Check the connection and try again."
+
+    /// The marks of the three sources the access gallery shows, so its renders need no network.
+    static let accessGalleryIcons: [String: String] = [
+        "gmail": "data:image/png;base64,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",
+        "google-drive": "data:image/png;base64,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",
+        "whatsapp-messages": "data:image/png;base64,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",
+    ]
 
     static let accessAuthorizationRequest = AccessAuthorizationRequest(
         id: "authorization-preview",
@@ -568,6 +575,20 @@ enum PreviewMocks {
         multiDeviceMode: "replicated",
         resyncModes: resyncModesBoth
     )
+    /// This phone's Photos source, as the sources list shows it.
+    static let sourceLocalPhotos = SourceRecord(
+        id: "photos:local",
+        type: "photos",
+        accountId: "local",
+        deviceId: "dev_iphone",
+        config: [:],
+        enabled: true,
+        createdAt: 0,
+        updatedAt: 0,
+        members: ["dev_iphone"],
+        multiDeviceMode: "partitioned",
+        resyncModes: resyncModesBoth
+    )
     static let sourceWhatsApp = SourceRecord(
         id: "whatsapp-messages:+15550100000",
         type: "whatsapp-messages",
@@ -639,6 +660,41 @@ enum PreviewMocks {
         sourceWhatsApp, sourceStrava, sourceExpiring, sourceStale, sourceSharedVault,
     ]
 
+    // MARK: - Search source chips
+
+    /// A second invented Gmail account, so the chip row shows two accounts
+    /// folding into one "Gmail" chip.
+    static let sourceGmailSecond = SourceRecord(
+        id: "gmail:second@example.com",
+        type: "gmail",
+        accountId: "second@example.com",
+        deviceId: "dev_mac_mini"
+    )
+    static let searchChipSources: [SourceRecord] = sources + [sourceGmailSecond]
+    /// Display names as the fixture sources' descriptors would declare them;
+    /// `apple-notes` is left out to show the title-cased fallback.
+    static let searchChipLabelByType: [String: String] = [
+        "gmail": "Gmail",
+        "apple-health": "Apple Health",
+        "whatsapp-messages": "WhatsApp",
+        "strava-activities": "Strava",
+        "plaid": "Plaid",
+        "obsidian": "Obsidian",
+    ]
+    /// Invented counts: the second Gmail account lifts Gmail past Strava.
+    static let searchChipStatusSnapshot = StatusSnapshot(
+        documents: StatusSnapshot.Documents(
+            total: statusSnapshot.documents.total + 2400,
+            bySource: statusSnapshot.documents.bySource.merging(
+                [sourceGmailSecond.id: 2400], uniquingKeysWith: +
+            ),
+            unitCountBySource: nil
+        ),
+        dbSizeBytes: statusSnapshot.dbSizeBytes,
+        latestActivityBySource: statusSnapshot.latestActivityBySource,
+        experimental: false
+    )
+
     static let deviceNames: [String: String] = [
         "dev_mac_mini": "mac-mini",
         "dev_iphone": "iPhone",
@@ -705,25 +761,6 @@ enum PreviewMocks {
     )
 
     static let devices: [DeviceRecord] = [deviceCollector, devicePhone, deviceAgent]
-
-    /// Invented HealthKit sample identities for the developer sample probe.
-    static let healthSampleProbeRows: [HealthSampleProbe.Row] = {
-        let base = Date(timeIntervalSince1970: 1_756_000_000)
-        func row(_ uuid: String, _ type: String, minutesAgo: Double) -> HealthSampleProbe.Row {
-            HealthSampleProbe.Row(uuid: uuid, typeIdentifier: type, endDate: base.addingTimeInterval(-60 * minutesAgo))
-        }
-        let heartRate = "HKQuantityTypeIdentifierHeartRate"
-        let steps = "HKQuantityTypeIdentifierStepCount"
-        let sleep = "HKCategoryTypeIdentifierSleepAnalysis"
-        return [
-            row("7C0E5F1A-2B3D-4E5F-8A9B-0C1D2E3F4A5B", heartRate, minutesAgo: 4),
-            row("1F2E3D4C-5B6A-4798-8877-665544332211", heartRate, minutesAgo: 9),
-            row("A1B2C3D4-E5F6-4A7B-8C9D-0E1F2A3B4C5D", heartRate, minutesAgo: 14),
-            row("0F1E2D3C-4B5A-4697-8899-AABBCCDDEEFF", steps, minutesAgo: 31),
-            row("9E8D7C6B-5A49-4382-9170-6F5E4D3C2B1A", steps, minutesAgo: 91),
-            row("5D4C3B2A-1908-4F7E-A6D5-C4B3A2918070", sleep, minutesAgo: 480),
-        ]
-    }()
 
     static let deviceForgetImpact = DeviceForgetImpact(
         sources: [
@@ -866,6 +903,53 @@ enum PreviewMocks {
         progress: nil,
         startedAt: nil,
         lastSyncAt: ISO8601DateFormatter().string(from: Date().addingTimeInterval(-300)),
+        errorMessage: nil,
+        erroredAt: nil,
+        lastUpdated: Int64(Date().timeIntervalSince1970 * 1000)
+    )
+    /// A phone source walking a library it mostly sent already: every
+    /// photo it checks counts, against the library's size.
+    static let syncProgressDeterminate = SourceSyncStatus.Progress(
+        phase: "Checking your library", total: 5787, processed: 2340,
+        percentComplete: nil, message: nil
+    )
+    /// A list whose length the source cannot know: a running count.
+    static let syncProgressIndeterminate = SourceSyncStatus.Progress(
+        phase: "Reading motion activity", total: nil, processed: 1284,
+        percentComplete: nil, message: nil
+    )
+    /// A phase that has started and counted nothing yet.
+    static let syncProgressStarting = SourceSyncStatus.Progress(
+        phase: "Analysing new photos", total: 46, processed: 0,
+        percentComplete: nil, message: nil
+    )
+    /// The last item of a phase, just before the pass moves on or ends.
+    static let syncProgressFinishedPhase = SourceSyncStatus.Progress(
+        phase: "Reading health history", total: 84, processed: 84,
+        percentComplete: nil, message: nil
+    )
+    /// This phone's Photos source mid-walk.
+    static let syncStatusLocalPhotosWalking = SourceSyncStatus(
+        sourceId: "photos:local",
+        deviceId: "dev_iphone",
+        state: "syncing",
+        unitName: nil,
+        progress: syncProgressDeterminate,
+        startedAt: Int64(Date().addingTimeInterval(-90).timeIntervalSince1970 * 1000),
+        lastSyncAt: ISO8601DateFormatter().string(from: Date().addingTimeInterval(-600)),
+        errorMessage: nil,
+        erroredAt: nil,
+        lastUpdated: Int64(Date().timeIntervalSince1970 * 1000)
+    )
+    /// A phone motion-activity source with a running count only.
+    static let syncStatusLocalActivityCounting = SourceSyncStatus(
+        sourceId: "activity-segments:local",
+        deviceId: "dev_iphone",
+        state: "syncing",
+        unitName: nil,
+        progress: syncProgressIndeterminate,
+        startedAt: Int64(Date().addingTimeInterval(-5).timeIntervalSince1970 * 1000),
+        lastSyncAt: ISO8601DateFormatter().string(from: Date().addingTimeInterval(-3600)),
         errorMessage: nil,
         erroredAt: nil,
         lastUpdated: Int64(Date().timeIntervalSince1970 * 1000)
@@ -1233,8 +1317,7 @@ enum PreviewMocks {
     )
 
     /// A `/status` snapshot from a gateway running in experimental mode —
-    /// exercises experimental-gated UI such as the Watches menu entry and
-    /// its "Experimental" tag.
+    /// exercises experimental-gated UI such as the Watches menu entry.
     static let statusSnapshotExperimental = StatusSnapshot(
         documents: StatusSnapshot.Documents(
             total: 165_135,
@@ -2613,6 +2696,91 @@ enum PreviewMocks {
             disclosure: watchDisclosureSummary
         ),
     ]
+
+    /// A change an agent asked for to what its watch does when it fires,
+    /// waiting for the owner. Invented wording.
+    static let watchInstructionChange = WatchInstructionChangePresentation(
+        agentName: "Fictional OpenClaw integration",
+        state: WatchInstructionsState(
+            current: PrivacyWatchInstructions(
+                instructions: "Remind me in this conversation two days before the invoice is due.",
+                prefer: .sameConversation
+            ),
+            change: WatchInstructionsChange(
+                id: "change-example",
+                proposed: PrivacyWatchInstructions(
+                    instructions: "File the invoice under Bills, then draft a payment reminder for me to review.",
+                    prefer: .freshRun
+                ),
+                requestedAt: Date(timeIntervalSinceNow: -3600)
+            )
+        )
+    )
+
+    /// An agent asking to drop its instructions altogether.
+    static let watchInstructionRemoval = WatchInstructionChangePresentation(
+        agentName: "Fictional OpenClaw integration",
+        state: WatchInstructionsState(
+            current: PrivacyWatchInstructions(instructions: "Summarise the invoice for me.", prefer: nil),
+            change: WatchInstructionsChange(id: "change-removal", proposed: nil, requestedAt: nil)
+        )
+    )
+
+    /// The owner tapped Approve and the gateway has not answered yet.
+    static var watchInstructionChangeDeciding: WatchInstructionChangePresentation {
+        var presentation = watchInstructionChange
+        presentation.deciding = .approve
+        return presentation
+    }
+
+    /// The decision did not go through; the change still waits.
+    static var watchInstructionChangeFailed: WatchInstructionChangePresentation {
+        var presentation = watchInstructionChange
+        presentation.message = watchInstructionsFailure(URLError(.notConnectedToInternet))
+        return presentation
+    }
+
+    /// The agent asked for another change while the owner read the first one.
+    static var watchInstructionChangeSuperseded: WatchInstructionChangePresentation {
+        var presentation = watchInstructionChange
+        presentation.state = WatchInstructionsState(
+            current: presentation.state.current,
+            change: WatchInstructionsChange(
+                id: "change-newer",
+                proposed: PrivacyWatchInstructions(
+                    instructions: "Draft a payment reminder for me to review; do not file anything.",
+                    prefer: .sameConversation
+                ),
+                requestedAt: Date(timeIntervalSinceNow: -120)
+            )
+        )
+        presentation.message = watchInstructionsSuperseded
+        return presentation
+    }
+
+    /// The change was decided elsewhere (the portal, another phone) meanwhile.
+    static var watchInstructionChangeAlreadyDecided: WatchInstructionChangePresentation {
+        var presentation = watchInstructionChange
+        presentation.state = WatchInstructionsState(current: presentation.state.current, change: nil)
+        presentation.message = watchInstructionsAlreadyDecided
+        return presentation
+    }
+
+    /// The invoice watch with an instruction change waiting, as the listing marks it.
+    static let watchWithInstructionChange = WatchRecord(
+        id: "w-invoice",
+        name: "invoice-due",
+        status: "active",
+        firings: 5,
+        note: nil,
+        request: "Tell me when an invoice I have not paid reaches its due date.",
+        delivery: "agent-wake",
+        disclosure: watchDisclosureSummary,
+        instructionsChange: WatchInstructionsChangeRef(
+            id: "change-example",
+            requestedAt: Date(timeIntervalSinceNow: -3600).ISO8601Format()
+        )
+    )
 
     /// What the listing carries about a watch that wakes an agent: who asked,
     /// which record authorises it, where that record stands, and whom it wakes.
@@ -5634,6 +5802,25 @@ extension PreviewMocks {
         resolvedAt: nil
     )
 
+    /// A request the privacy policy reviewed and brought to the owner, as the
+    /// list carries it.
+    static let subscriptionApprovalReviewed = PrivacySubscriptionApprovalSummary(
+        id: "subscription-approval-clinic",
+        subscriptionId: "subscription-clinic",
+        workflowHandle: "workflow-clinic",
+        integration: privacyExternalAgent,
+        status: "pending",
+        interpretedCondition: PrivacyInterpretedCondition(
+            summary: "A clinic appointment reminder arrives"
+        ),
+        revisionId: "subscription-revision-clinic-001",
+        revision: 1,
+        createdAt: 1_790_000_000_000,
+        expiresAt: 1_901_209_600_000,
+        resolvedAt: nil,
+        reviewed: true
+    )
+
     static let subscriptionApprovalDetail = PrivacySubscriptionApprovalDetail(
         id: subscriptionApproval.id,
         subscriptionId: subscriptionApproval.subscriptionId,
@@ -5668,6 +5855,40 @@ extension PreviewMocks {
         policyRevision: "policy-revision-example-001"
     )
 
+    static let subscriptionApprovalHighRateDetail = subscriptionApprovalReplayDetail(
+        PrivacyWatchFiringEstimate(
+            watchId: "watch-example", perDay: 24, basis: "firings",
+            samples: [.init(seq: 7, docId: "doc-example", title: "Fictional depot update")],
+            requiresOwnerApproval: true
+        )
+    )
+
+    static let subscriptionApprovalIncompleteReplayDetail = subscriptionApprovalReplayDetail(
+        PrivacyWatchFiringEstimate(
+            watchId: "watch-example", perDay: nil, basis: "nominations",
+            unavailableRevisions: 2, shortWindowDays: 0.2, requiresOwnerApproval: true
+        )
+    )
+
+    private static func subscriptionApprovalReplayDetail(
+        _ estimate: PrivacyWatchFiringEstimate
+    )
+        -> PrivacySubscriptionApprovalDetail {
+        let base = subscriptionApprovalDetail
+        return PrivacySubscriptionApprovalDetail(
+            id: base.id, subscriptionId: base.subscriptionId, workflowHandle: base.workflowHandle,
+            integration: base.integration, status: base.status,
+            interpretedCondition: base.interpretedCondition, interpretation: base.interpretation,
+            workflowId: base.workflowId, integrationDeviceId: base.integrationDeviceId,
+            integrationDevice: base.integrationDevice, workflow: base.workflow,
+            revisionId: base.revisionId, revision: base.revision,
+            createdAt: base.createdAt, expiresAt: base.expiresAt, resolvedAt: base.resolvedAt,
+            condition: base.condition, reaction: base.reaction,
+            categories: base.categories, policyRevision: base.policyRevision,
+            firingEstimate: estimate
+        )
+    }
+
     static let subscriptionApprovalRevisionDetail = PrivacySubscriptionApprovalDetail(
         id: "subscription-approval-northstar-revision-2",
         subscriptionId: subscriptionApprovalDetail.subscriptionId,
@@ -5689,6 +5910,262 @@ extension PreviewMocks {
         reaction: subscriptionApprovalDetail.reaction,
         categories: subscriptionApprovalDetail.categories,
         policyRevision: subscriptionApprovalDetail.policyRevision
+    )
+
+    /// A watch request owned by a connected app — an MCP connection whose
+    /// access level holds Watches — rather than by a paired agent device, so
+    /// the approval names the connection instead of an owner device.
+    static let subscriptionApprovalConnectionDetail = PrivacySubscriptionApprovalDetail(
+        id: "subscription-approval-juniper",
+        subscriptionId: "subscription-juniper",
+        workflowHandle: "workflow-juniper",
+        integration: PrivacyExternalAgent(
+            displayName: "Juniper Notes",
+            narrativeName: "Juniper Notes",
+            connectionName: "Juniper Notes on the studio laptop",
+            source: .principal
+        ),
+        status: "pending",
+        interpretedCondition: PrivacyInterpretedCondition(
+            summary: "A Riverside Estate invoice arrives with a due date"
+        ),
+        interpretation: PrivacyInterpretedCondition(
+            summary: "A Riverside Estate invoice arrives with a due date"
+        ),
+        workflowId: "workflow-juniper",
+        integrationDeviceId: nil,
+        integrationDevice: nil,
+        connection: PrivacySubscriptionConnection(
+            grantId: "grant-juniper-example",
+            name: "Juniper Notes on the studio laptop"
+        ),
+        workflow: PrivacySubscriptionWorkflow(
+            id: "workflow-juniper",
+            name: "Invoice reminders",
+            purpose: "Remind the owner about fictional invoices before they fall due"
+        ),
+        revisionId: "subscription-revision-juniper-001",
+        revision: 1,
+        createdAt: 1_900_000_000_000,
+        expiresAt: 0,
+        resolvedAt: nil,
+        condition: PrivacySubscriptionCondition(
+            description: "an invoice from Riverside Estate that names a due date"
+        ),
+        reaction: PrivacySubscriptionReaction(
+            instruction: "Tell the owner the amount and the due date in one sentence."
+        ),
+        categories: ["finance"],
+        policyRevision: "policy-revision-example-002"
+    )
+
+    /// A connected app's watch whose agent supplied a Claude scheduled task as
+    /// its destination, waiting for the owner to approve both.
+    static let subscriptionApprovalClaudeTaskDetail = claudeTaskApproval(status: "pending", resolvedAt: nil)
+
+    /// The same watch once approved without its task, which still waits for
+    /// the owner to confirm or remove it.
+    static let subscriptionApprovalClaudeTaskApprovedDetail = claudeTaskApproval(
+        status: "approved",
+        resolvedAt: subscriptionApprovalConnectionDetail.createdAt + 60000
+    )
+
+    /// A Claude task waiting for the owner, as a watch request shows it.
+    static let watchTaskAwaiting = PrivacyWatchTaskDestination(
+        watchId: "watch-juniper-invoices",
+        triggerId: "trig_01ExampleInvoices",
+        awaitingOwner: true,
+        askGrantId: "grant-juniper-example",
+        askConnectionName: "Juniper Notes on the studio laptop"
+    )
+
+    /// The same task once the owner confirmed it.
+    static let watchTaskConfirmed = PrivacyWatchTaskDestination(
+        watchId: watchTaskAwaiting.watchId,
+        triggerId: watchTaskAwaiting.triggerId,
+        awaitingOwner: false,
+        askGrantId: watchTaskAwaiting.askGrantId,
+        askConnectionName: watchTaskAwaiting.askConnectionName
+    )
+
+    /// A confirmation the gateway could not save.
+    static let watchTaskActionFailed = PrivacyWatchTaskActionsState(
+        message: watchTaskActionFailure(URLError(.networkConnectionLost))
+    )
+
+    /// A gateway that takes this app's answers on a watch's Claude task.
+    static let statusSnapshotWatchTaskConfirm = StatusSnapshot(
+        documents: statusSnapshot.documents,
+        dbSizeBytes: statusSnapshot.dbSizeBytes,
+        latestActivityBySource: statusSnapshot.latestActivityBySource,
+        capabilities: GatewayCapabilities(watchTaskConfirm: GatewayCapabilityRange(min: 1, max: 1))
+    )
+
+    private static func claudeTaskApproval(status: String, resolvedAt: Int64?) -> PrivacySubscriptionApprovalDetail {
+        let base = subscriptionApprovalConnectionDetail
+        return PrivacySubscriptionApprovalDetail(
+            id: "subscription-approval-juniper-task",
+            subscriptionId: base.subscriptionId,
+            workflowHandle: base.workflowHandle,
+            integration: base.integration,
+            status: status,
+            interpretedCondition: base.interpretedCondition,
+            interpretation: base.interpretation,
+            workflowId: base.workflowId,
+            integrationDeviceId: nil,
+            integrationDevice: nil,
+            connection: base.connection,
+            workflow: base.workflow,
+            revisionId: base.revisionId,
+            revision: base.revision,
+            createdAt: base.createdAt,
+            expiresAt: base.expiresAt,
+            resolvedAt: resolvedAt,
+            condition: base.condition,
+            reaction: base.reaction,
+            categories: base.categories,
+            policyRevision: base.policyRevision,
+            deliverTo: watchTaskAwaiting,
+            instructions: PrivacyWatchInstructions(
+                instructions: "Add the invoice's amount and due date to the fictional budget sheet, "
+                    + "then file the invoice under Bills.",
+                prefer: .freshRun
+            )
+        )
+    }
+
+    /// The privacy policy's review of a watch request: whether the bare signal
+    /// that an invented condition occurred may leave Omnesis.
+    static let subscriptionWatchReview = PrivacyReviewRecord(
+        recipeVersion: "privacy-review-v1",
+        provider: "anthropic",
+        model: "claude-example-reviewer",
+        confidence: 0.88,
+        policyRevision: "policy-revision-example-001",
+        policyFamilyId: "policy-work-safe",
+        policyFamilyName: "Work safe",
+        findings: [
+            PrivacyFinding(
+                category: "private communication",
+                detailLevel: .existence,
+                subject: .user,
+                disposition: .allow,
+                description: "Only that a project update arrived would leave Omnesis."
+            ),
+        ],
+        rationale: "The watch reveals only that a project update arrived, which the policy allows."
+    )
+
+    /// The same kind of review, where the policy brings the request to the owner.
+    static let subscriptionWatchReviewNeedsApproval = PrivacyReviewRecord(
+        recipeVersion: "privacy-review-v1",
+        provider: "anthropic",
+        model: "claude-example-reviewer",
+        confidence: 0.82,
+        policyRevision: "policy-revision-example-001",
+        policyFamilyId: "policy-work-safe",
+        policyFamilyName: "Work safe",
+        findings: [
+            PrivacyFinding(
+                category: "health",
+                detailLevel: .existence,
+                subject: .user,
+                disposition: .approval,
+                description: "Knowing a clinic reminder arrived says something about the owner's health."
+            ),
+        ],
+        rationale: "A signal that a clinic reminder arrived touches health, which the policy asks the owner about."
+    )
+
+    /// The same kind of review, refused outright.
+    static let subscriptionWatchReviewRefused = PrivacyReviewRecord(
+        recipeVersion: "privacy-review-v1",
+        provider: "anthropic",
+        model: "claude-example-reviewer",
+        confidence: 0.94,
+        policyRevision: "policy-revision-example-001",
+        policyFamilyId: "policy-work-safe",
+        policyFamilyName: "Work safe",
+        findings: [
+            PrivacyFinding(
+                category: "private communication",
+                detailLevel: .existence,
+                subject: .otherPerson,
+                disposition: .deny,
+                description: "The signal would reveal when another person writes to the owner."
+            ),
+        ],
+        rationale: "Watching for messages from one named person would reveal that person's activity."
+    )
+
+    /// A watch request as a gateway reports it once it reached `status`, with
+    /// the privacy check and the decider it records.
+    static func watchApprovalDetail(
+        id: String,
+        status: String,
+        condition: String,
+        purpose: String,
+        categories: [String],
+        review: PrivacyReviewRecord?,
+        resolvedBy: PrivacySubscriptionResolver?
+    )
+        -> PrivacySubscriptionApprovalDetail {
+        let base = subscriptionApprovalConnectionDetail
+        return PrivacySubscriptionApprovalDetail(
+            id: id,
+            subscriptionId: "subscription-\(id)",
+            workflowHandle: base.workflowHandle,
+            integration: base.integration,
+            status: status,
+            interpretedCondition: PrivacyInterpretedCondition(summary: condition),
+            interpretation: PrivacyInterpretedCondition(summary: condition),
+            workflowId: base.workflowId,
+            integrationDeviceId: nil,
+            integrationDevice: nil,
+            connection: base.connection,
+            workflow: PrivacySubscriptionWorkflow(id: base.workflowId, name: "Watch reminders", purpose: purpose),
+            revisionId: "subscription-revision-\(id)",
+            revision: 1,
+            createdAt: 1_790_000_000_000,
+            expiresAt: base.expiresAt,
+            resolvedAt: status == "pending" ? nil : 1_790_000_002_000,
+            condition: PrivacySubscriptionCondition(description: condition),
+            reaction: PrivacySubscriptionReaction(instruction: "Tell the owner in one sentence that it happened."),
+            categories: categories,
+            policyRevision: base.policyRevision,
+            privacyReview: review,
+            resolvedBy: resolvedBy
+        )
+    }
+
+    static let subscriptionApprovalPolicyAllowedDetail = watchApprovalDetail(
+        id: "watch-policy-allowed",
+        status: "approved",
+        condition: "a Studio Northstar project update arrives",
+        purpose: "Remind the owner to read new project updates",
+        categories: ["work"],
+        review: subscriptionWatchReview,
+        resolvedBy: .policy
+    )
+
+    static let subscriptionApprovalPolicyAskedDetail = watchApprovalDetail(
+        id: "watch-policy-asked",
+        status: "pending",
+        condition: "a clinic appointment reminder arrives",
+        purpose: "Add clinic appointments to the owner's planner",
+        categories: ["health"],
+        review: subscriptionWatchReviewNeedsApproval,
+        resolvedBy: nil
+    )
+
+    static let subscriptionApprovalPolicyRefusedDetail = watchApprovalDetail(
+        id: "watch-policy-refused",
+        status: "denied",
+        condition: "Jamie Lopez sends the owner a message",
+        purpose: "Tell the owner when Jamie writes",
+        categories: ["private communication"],
+        review: subscriptionWatchReviewRefused,
+        resolvedBy: .policy
     )
 
     /// What a watch's record actually sent. The first names the journal event a
@@ -5729,7 +6206,7 @@ extension PreviewMocks {
             deliveryDiagnostics: PendingNoteDeliveryDiagnostics(
                 attemptCount: 2,
                 lastAttemptAt: Date(timeIntervalSinceNow: -120),
-                lastFailure: PendingNoteDeliveryFailure(kind: .unreachable, code: -1004),
+                lastFailure: PendingNoteDeliveryFailure(kind: .ownerUnknown),
                 redeliveryFailed: true
             )
         ),
@@ -6014,6 +6491,19 @@ extension PreviewMocks {
         candidateCitations: privacyPendingCitations,
         review: privacyReview
     )
+
+    static let privacyLongApprovalDetail: PrivacyApprovalDetail = {
+        let detail = privacyApprovalDetail
+        return PrivacyApprovalDetail(
+            id: detail.id, taskId: detail.taskId, workflowId: detail.workflowId,
+            conversationId: detail.conversationId, workflowName: detail.workflowName,
+            externalAgent: detail.externalAgent, status: detail.status,
+            createdAt: detail.createdAt, expiresAt: detail.expiresAt, resolvedAt: detail.resolvedAt,
+            workflowPurpose: detail.workflowPurpose, question: detail.question,
+            candidateAnswer: String(repeating: "An invented project update is awaiting review. ", count: 100),
+            candidateCitations: detail.candidateCitations, review: detail.review
+        )
+    }()
 
     /// The same approval after the operator decided it. A link minted while it
     /// was pending still resolves here, and must say so instead of offering the
@@ -8394,6 +8884,25 @@ enum PreviewPageArt {
             .foregroundColor: color,
         ]
         NSAttributedString(string: string, attributes: attributes).draw(at: point)
+    }
+}
+
+#endif
+
+#if DEBUG && canImport(SwiftUI) && canImport(UIKit)
+@available(iOS 17.0, *)
+extension PreviewMocks {
+    @MainActor
+    static func settingsSourcesStore() -> AppStore {
+        AppStore.preview(
+            statusesBySource: syncStatuses,
+            pairedDeviceId: "dev_iphone",
+            statusSnapshot: statusSnapshot,
+            indexStats: indexStats,
+            activitySegmentsEnabled: true,
+            coreLocationVisitsEnabled: true,
+            photosEnabled: true
+        )
     }
 }
 #endif

@@ -54,6 +54,39 @@ describe("daily Slack normalizer", () => {
       isGroup: true,
     });
   });
+  it("records someone who both posted and was mentioned under each role, once", () => {
+    const at = (time: string) => slackTs(Date.parse(`2026-05-19T${time}Z`));
+    const doc = normalizeDay(
+      CHANNEL,
+      "2026-05-19",
+      [
+        { ts: at("09:00:00"), text: "Morning", user: "USELF00" },
+        { ts: at("09:05:00"), text: "Could <@USELF00> and <@UOTHER0> look?", user: "UOTHER0" },
+        { ts: at("09:10:00"), text: "Again <@USELF00>, <!channel>", user: "UOTHER0" },
+      ],
+      [
+        { id: "USELF00", name: "alex" },
+        { id: "UOTHER0", name: "river" },
+      ],
+      IDENTITY,
+      ids,
+    )!;
+    expect(doc.metadata.people?.map((p) => [p.lids?.[0], p.role, p.isSelf ?? false])).toEqual([
+      ["slack:TEXAMPLE-USELF00", "participant", true],
+      ["slack:TEXAMPLE-UOTHER0", "participant", false],
+      ["slack:TEXAMPLE-USELF00", "mentioned", true],
+      ["slack:TEXAMPLE-UOTHER0", "mentioned", false],
+    ]);
+    expect(doc.metadata.extra).toMatchObject({ participants: ["alex", "river"] });
+    expect(doc.content).toBe(
+      [
+        "# Example Workshop · workshop — 2026-05-19",
+        "**2026-05-19T09:00:00.000Z** alex: Morning",
+        "**2026-05-19T09:05:00.000Z** river: Could @alex and @river look?",
+        "**2026-05-19T09:10:00.000Z** river: Again @alex, <!channel>",
+      ].join("\n\n"),
+    );
+  });
   it("bounds large previews while preserving the full message count", () => {
     const doc = normalizeDay(
       CHANNEL,
@@ -153,5 +186,37 @@ describe("daily Slack normalizer", () => {
       ids,
     )!.metadata.extra!;
     expect(extra).toMatchObject({ threadTs: [parent], unansweredThreadTs: [] });
+  });
+
+  it("names a DM after the other person, and by id only when they are unknown", () => {
+    const dm = { id: "DEXAMPLE", is_im: true, user: "UOTHER0" };
+    const messages = [{ ts: "1779184800.000000", user: "UOTHER0", text: "Hi" }];
+    const named = normalizeDay(
+      dm,
+      "2026-05-19",
+      messages,
+      [{ id: "UOTHER0", name: "river", profile: { display_name: "River Example" } }],
+      IDENTITY,
+      ids,
+    )!;
+    expect(named.title).toBe("Example Workshop · River Example — 2026-05-19");
+    expect(named.metadata.extra).toMatchObject({ conversationName: "River Example" });
+    const unknown = normalizeDay(dm, "2026-05-19", messages, [], IDENTITY, ids)!;
+    expect(unknown.title).toBe("Example Workshop · UOTHER0 — 2026-05-19");
+    expect(unknown.metadata.extra).toMatchObject({ conversationName: "UOTHER0" });
+  });
+
+  it("leaves the name out of an unknown person's mention", () => {
+    const doc = normalizeDay(
+      CHANNEL,
+      "2026-05-19",
+      [{ ts: "1779184800.000000", user: "UOTHER0", text: "Hi <@UNKNOWN>" }],
+      [],
+      IDENTITY,
+      ids,
+    )!;
+    expect(doc.metadata.people).toHaveLength(2);
+    for (const person of doc.metadata.people!) expect(person).not.toHaveProperty("name");
+    expect(doc.metadata.extra).toMatchObject({ participants: [] });
   });
 });

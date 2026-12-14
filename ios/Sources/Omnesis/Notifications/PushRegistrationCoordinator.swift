@@ -45,7 +45,7 @@ public actor PushRegistrationCoordinator {
     public init(
         store: PairingStore = Keychain(service: "dev.omnesis.ios.push-registration"),
         gatewayRequest: @escaping GatewayRequest = { _, request in
-            try await OmnesisURLSession.shared.data(for: request)
+            try await OmnesisURLSession.client.data(for: request)
         },
         relayRequest: @escaping RelayRequest = { request in
             try await URLSession.shared.data(for: request)
@@ -461,9 +461,9 @@ extension PushRegistrationCoordinator {
         switch selectedPlan {
         case .direct: return .direct
         case .relay: return .relay
-        case .unavailable(let reasonCode, let reason):
+        case .unavailable(let reasonCode, let reason, let installation):
             switch reasonCode {
-            case "no-direct-credential": return .noDirectCredential
+            case "no-direct-credential": return .noDirectCredential(installation)
             case "relay-disabled": return .relayConsentRequired
             default: return .unavailable(reason)
             }
@@ -591,7 +591,8 @@ extension PushRegistrationCoordinator {
         case "unavailable":
             return .unavailable(
                 reasonCode: response.reasonCode,
-                reason: response.reason ?? "push is unavailable"
+                reason: response.reason ?? "push is unavailable",
+                installation: PushGatewayInstallation(wire: response.installation)
             )
         default: return .legacy
         }
@@ -650,8 +651,12 @@ extension PushRegistrationCoordinator {
                 try ensureCurrent(generation)
                 try store.delete(challengeNonceKey)
             }
-        case .unavailable(let reasonCode, let reason):
-            throw PushRegistrationError.unavailable(reasonCode: reasonCode, reason: reason)
+        case .unavailable(let reasonCode, let reason, let installation):
+            throw PushRegistrationError.unavailable(
+                reasonCode: reasonCode,
+                reason: reason,
+                installation: installation
+            )
         case .legacy:
             try ensureCurrent(generation)
             try await storeLegacyRegistration(pairing, identity)

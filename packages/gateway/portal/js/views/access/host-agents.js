@@ -11,7 +11,13 @@
 // that person, or no access at all. Removing an agent while its person has a
 // default would hand it that default, so the page asks which is meant: the
 // default, or denying the agent. A default for a person no agent is listed for
-// yet is set from the form below the people.
+// yet is set from the form below the people, and an agent the host has not
+// called with yet is named, with a level or No access, from the form above it.
+//
+// A level that allows more than the connection's own level is marked: a call
+// gets only what both allow, so the rest of it never applies. A person's
+// default says, where it is chosen, that the host decides which agents act
+// for that person.
 //
 // An expired connection is listed as Expired: nothing calls through it, but
 // its grants and defaults stand until it is removed, so it can still be
@@ -21,6 +27,7 @@
 // which levels only agent hosts use; `onChanged` asks it to load again.
 
 import { html } from "htm/preact";
+import { t } from "../../lib/i18n.js";
 import { useRef, useState } from "preact/hooks";
 
 import {
@@ -30,14 +37,27 @@ import {
   setHostAgentLevel,
 } from "../../api.js";
 import { ConfirmModal } from "../../components/confirm-modal.js";
+import { ConnectionHook } from "./connection-hook.js";
 import { compareNames, errorMessage } from "./shared.js";
 
 const NO_ACCESS = "";
-const EMAIL_PATTERN = /^[^\s@]+@[^\s@.]+(?:\.[^\s@.]+)+$/u;
+const DENY = "deny";
+// The gateway's own rule for a person a default is set for, after lower-casing.
+const EMAIL_PATTERN = /^[a-z0-9.!#$%&'+/=?^_`{|}~-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+$/u;
+// The gateway's own rule for an agent a grant names: `instance:` and a letter,
+// then letters, digits and hyphens, 2 to 41 characters, in lower case.
+const AGENT_PATTERN = /^instance:[a-z][a-z0-9-]{1,40}$/u;
 
 /** Whether the owner typed an email address, the only person a default is set for. */
 export function isPersonEmail(value) {
-  return EMAIL_PATTERN.test(value.trim());
+  return EMAIL_PATTERN.test(value.trim().toLowerCase());
+}
+
+/** The agent name as a grant saves it, or null when the gateway would refuse it. */
+export function hostAgentName(value) {
+  const trimmed = value.trim().toLowerCase();
+  const agent = trimmed.startsWith("instance:") ? trimmed : `instance:${trimmed}`;
+  return AGENT_PATTERN.test(agent) ? agent : null;
 }
 
 /** Each person a binding names, with the agents granted for them and their default. */
@@ -66,19 +86,19 @@ export function hostLevelUses(hostIdentity) {
 function refusalMessage(error, fallback) {
   switch (error?.serverMessage) {
     case "inactive-grant":
-      return "That access level no longer exists.";
+      return t("access.hostAgents.err.inactiveGrant");
     case "host-not-bound":
-      return "This connection is no longer bound to an agent host.";
+      return t("access.hostAgents.err.notBound");
     case "invalid-selection":
-      return "Enter the person as an email address.";
+      return t("access.hostAgents.err.invalidSelection");
     case "not-found":
-      return "This connection or its entry no longer exists. The list has been refreshed.";
+      return t("access.hostAgents.err.notFound");
     default:
       return errorMessage(error, fallback);
   }
 }
 
-function LevelSelect({ id, value, levels, disabled, onChange, label, placeholder = "No access" }) {
+function LevelSelect({ id, value, levels, disabled, onChange, label, placeholder = t("access.hostAgents.noAccess") }) {
   return html`<select
     id=${id}
     class="access-host-select"
@@ -92,50 +112,142 @@ function LevelSelect({ id, value, levels, disabled, onChange, label, placeholder
   </select>`;
 }
 
-function AgentRow({ agent, levels, busy, onLevel, onRemove }) {
+/**
+ * The levels a select may offer. An expired connection only narrows: it keeps
+ * the level already chosen, so the select can show it, and offers no other.
+ */
+function offeredLevels(levels, expired, current) {
+  return expired ? levels.filter((level) => level.id === current) : levels;
+}
+
+/** A note under a level that allows more than the connection's own. */
+function ReachNote({ entry, ceiling }) {
+  if (!entry.beyondConnection) return null;
+  return html`<small class="access-host-reach">
+    ${t("access.hostAgents.beyondConnection", { ceilingPart: ceiling ? ` “${ceiling}”` : "" })}
+  </small>`;
+}
+
+function AgentRow({ agent, levels, expired, ceiling, busy, onLevel, onRemove }) {
   return html`<li class="access-host-agent">
-    <code>${agent.agent}</code>
+    <span class="access-host-agent-name">
+      <code>${agent.agent}</code>
+      <${ReachNote} entry=${agent} ceiling=${ceiling} />
+    </span>
     <span class="access-host-agent-actions">
       <${LevelSelect}
-        label=${`Access level of ${agent.agent} acting for ${agent.person}`}
+        label=${t("access.hostAgents.agentLevelAria", { agent: agent.agent, person: agent.person })}
         value=${agent.levelId ?? NO_ACCESS}
-        levels=${levels}
+        levels=${offeredLevels(levels, expired, agent.levelId)}
         disabled=${busy}
         onChange=${(levelId) => onLevel(agent, levelId)}
       />
-      <button type="button" class="btn-secondary access-host-remove" disabled=${busy} onClick=${() => onRemove(agent)}>Remove</button>
+      <button type="button" class="btn-secondary access-host-remove" disabled=${busy} onClick=${() => onRemove(agent)}>${t("access.hostAgents.remove")}</button>
     </span>
   </li>`;
 }
 
-function PersonGroup({ binding, entry, levels, busy, onDefault, onLevel, onRemove }) {
+function PersonGroup({ binding, entry, levels, expired, ceiling, busy, onDefault, onLevel, onRemove }) {
   const selectId = `access-host-default-${binding.connectionId}-${entry.person}`;
   return html`<div class="access-level-section access-host-person">
     <h4 class="access-level-subhead">${entry.person} <span class="access-level-count">(${entry.agents.length})</span></h4>
     ${entry.agents.length > 0
-      ? html`<ul class="access-host-agents" aria-label=${`Agents acting for ${entry.person}`}>
+      ? html`<ul class="access-host-agents" aria-label=${t("access.hostAgents.agentsForAria", { person: entry.person })}>
           ${entry.agents.map((agent) => html`<${AgentRow}
             key=${agent.id}
             agent=${agent}
             levels=${levels}
+            expired=${expired}
+            ceiling=${ceiling}
             busy=${busy}
             onLevel=${onLevel}
             onRemove=${onRemove}
           />`)}
         </ul>`
       : null}
-    <div class="access-host-default">
-      <label for=${selectId}>Default for other agents</label>
+    ${isPersonEmail(entry.person) || entry.default
+      ? html`<div class="access-host-default">
+      <label for=${selectId}>${t("access.hostAgents.defaultLabel")}</label>
       <${LevelSelect}
         id=${selectId}
-        label=${`Default for other agents acting for ${entry.person}`}
+        label=${t("access.hostAgents.defaultAria", { person: entry.person })}
         value=${entry.default?.levelId ?? NO_ACCESS}
-        levels=${levels}
+        levels=${offeredLevels(levels, expired, entry.default?.levelId)}
         disabled=${busy}
         onChange=${(levelId) => onDefault(entry.person, levelId)}
       />
-    </div>
+      <small class="access-host-default-note">
+        ${t("access.hostAgents.defaultNote", { person: entry.person })}
+      </small>
+      ${entry.default ? html`<${ReachNote} entry=${entry.default} ceiling=${ceiling} />` : null}
+    </div>`
+      : null}
   </div>`;
+}
+
+/**
+ * Name an agent before it calls: a level for it, or No access. The agent is
+ * the id the host gives it, with or without its `instance:` prefix.
+ */
+function NewAgent({ binding, levels, busy, onSave }) {
+  const [person, setPerson] = useState("");
+  const [agent, setAgent] = useState("");
+  const [choice, setChoice] = useState(NO_ACCESS);
+  const prefix = `access-host-new-agent-${binding.connectionId}`;
+  const name = hostAgentName(agent);
+  const ready = person.trim().length > 0 && name !== null && choice !== NO_ACCESS;
+  return html`<form
+    class="access-host-new-agent"
+    onSubmit=${async (event) => {
+      event.preventDefault();
+      if (!ready) return;
+      if (await onSave(person.trim(), name, choice === DENY ? null : choice)) {
+        setAgent("");
+        setChoice(NO_ACCESS);
+      }
+    }}
+  >
+    <span class="access-host-new-label">${t("access.hostAgents.nameAgent")}</span>
+    <input
+      id=${`${prefix}-person`}
+      type="text"
+      autocomplete="off"
+      spellcheck=${false}
+      aria-label=${t("access.hostAgents.personAria")}
+      placeholder=${t("access.hostAgents.personPlaceholder")}
+      value=${person}
+      disabled=${busy}
+      onInput=${(event) => setPerson(event.currentTarget.value)}
+    />
+    <input
+      id=${`${prefix}-agent`}
+      type="text"
+      aria-label=${t("access.hostAgents.agentAria")}
+      autocomplete="off"
+      spellcheck=${false}
+      placeholder="instance:researcher-1"
+      value=${agent}
+      disabled=${busy}
+      aria-invalid=${agent.trim().length > 0 && name === null ? "true" : "false"}
+      onInput=${(event) => setAgent(event.currentTarget.value)}
+    />
+    <select
+      id=${`${prefix}-level`}
+      class="access-host-select"
+      aria-label=${t("access.hostAgents.agentLevelNewAria")}
+      value=${choice}
+      disabled=${busy}
+      onChange=${(event) => setChoice(event.currentTarget.value)}
+    >
+      <option value=${NO_ACCESS}>${t("access.hostAgents.chooseLevel")}</option>
+      <option value=${DENY}>${t("access.hostAgents.noAccess")}</option>
+      ${levels.map((level) => html`<option key=${level.id} value=${level.id}>${level.name}</option>`)}
+    </select>
+    <button type="submit" class="btn-secondary" disabled=${busy || !ready}>${t("access.hostAgents.save")}</button>
+    ${agent.trim().length > 0 && name === null
+      ? html`<small class="access-field-error">${t("access.hostAgents.invalidAgent")}</small>`
+      : null}
+  </form>`;
 }
 
 function NewPersonDefault({ binding, levels, busy, onDefault }) {
@@ -154,33 +266,42 @@ function NewPersonDefault({ binding, levels, busy, onDefault }) {
       }
     }}
   >
-    <label for=${personId}>Default for another person</label>
+    <label for=${personId}>${t("access.hostAgents.defaultForAnother")}</label>
     <input
       id=${personId}
       type="email"
-      placeholder="person@example.com"
+      placeholder=${t("access.hostAgents.personPlaceholder")}
       value=${person}
       disabled=${busy}
       onInput=${(event) => setPerson(event.currentTarget.value)}
     />
     <${LevelSelect}
-      label="Access level for that person's other agents"
+      label=${t("access.hostAgents.defaultNewAria")}
       value=${levelId}
       levels=${levels}
       disabled=${busy}
-      placeholder="Choose a level"
+      placeholder=${t("access.hostAgents.chooseLevel")}
       onChange=${setLevelId}
     />
-    <button type="submit" class="btn-secondary" disabled=${busy || !ready}>Set default</button>
+    <button type="submit" class="btn-secondary" disabled=${busy || !ready}>${t("access.hostAgents.setDefault")}</button>
   </form>`;
 }
 
 /**
  * The connections bound to an agent host, their agents and each person's
- * default. Renders nothing until a connection is bound; the binding itself is
- * made over the API, as the Connect docs describe.
+ * default. Renders nothing until a connection is bound; a connection is bound
+ * from its menu, and `onEditBinding(connectionId)` reopens that binding.
+ * `offerWatches` says the Watches Lab feature is on, which is what offers each
+ * binding's watch hook.
  */
-export function HostAgents({ hostIdentity, levels, entries, onChanged = async () => {} }) {
+export function HostAgents({
+  hostIdentity,
+  levels,
+  entries,
+  onChanged = async () => {},
+  onEditBinding = () => {},
+  offerWatches = false,
+}) {
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
@@ -217,26 +338,34 @@ export function HostAgents({ hostIdentity, levels, entries, onChanged = async ()
     change(async () => {
       if (levelId === NO_ACCESS) {
         await clearHostAgentDefault(binding.connectionId, person);
-        return `Other agents acting for ${person} now get no access.`;
+        return t("access.hostAgents.defaultCleared", { person });
       }
       const saved = await setHostAgentDefault(binding.connectionId, person, levelId);
-      return `Other agents acting for ${saved?.default?.person ?? person} now get “${saved?.default?.levelName ?? levelName(levelId)}”.`;
-    }, "The default could not be saved.");
+      return t("access.hostAgents.defaultSaved", { person: saved?.default?.person ?? person, level: saved?.default?.levelName ?? levelName(levelId) });
+    }, t("access.hostAgents.defaultSaveError"));
 
   const changeLevel = (binding, agent, levelId) =>
     change(async () => {
       await setHostAgentLevel(binding.connectionId, agent.person, agent.agent, levelId || null);
       return levelId === NO_ACCESS
-        ? `${agent.agent} is denied any access for ${agent.person}.`
-        : `${agent.agent} now gets “${levelName(levelId)}” for ${agent.person}.`;
-    }, "The agent's access could not be saved.");
+        ? t("access.hostAgents.agentDenied", { agent: agent.agent, person: agent.person })
+        : t("access.hostAgents.agentLevelSaved", { agent: agent.agent, level: levelName(levelId), person: agent.person });
+    }, t("access.hostAgents.agentSaveError"));
+
+  const nameAgent = (binding, person, agent, levelId) =>
+    change(async () => {
+      await setHostAgentLevel(binding.connectionId, person, agent, levelId);
+      return levelId === null
+        ? t("access.hostAgents.agentDenied", { agent, person })
+        : t("access.hostAgents.agentLevelSaved", { agent, level: levelName(levelId), person });
+    }, t("access.hostAgents.agentSaveError"));
 
   async function remove(binding, agent) {
     try {
       await change(async () => {
         await revokeHostAgent(agent.id);
-        return `${agent.agent} removed. It now gets no access for ${agent.person}.`;
-      }, "The agent could not be removed.");
+        return t("access.hostAgents.agentRemovedNoAccess", { agent: agent.agent, person: agent.person });
+      }, t("access.hostAgents.agentRemoveError"));
     } catch {
       setFallbackChoice({ binding, agent });
     }
@@ -250,8 +379,8 @@ export function HostAgents({ hostIdentity, levels, entries, onChanged = async ()
     if (useDefault) {
       await change(async () => {
         await revokeHostAgent(agent.id, { fallback: "default" });
-        return `${agent.agent} removed. It now gets the default for ${agent.person}.`;
-      }, "The agent could not be removed.");
+        return t("access.hostAgents.agentRemovedDefault", { agent: agent.agent, person: agent.person });
+      }, t("access.hostAgents.agentRemoveError"));
     } else {
       await changeLevel(binding, agent, NO_ACCESS);
     }
@@ -261,28 +390,31 @@ export function HostAgents({ hostIdentity, levels, entries, onChanged = async ()
   if (bindings.length === 0) return null;
   return html`<section class="access-host-agents-panel" aria-labelledby="access-host-title">
     <header class="access-host-header">
-      <h3 id="access-host-title">Agent hosts</h3>
-      <p>Each agent of a host gets the level given to it for the person it acts for, or no access. Other agents get that person’s default, never more than the connection’s own level.</p>
+      <h3 id="access-host-title">${t("access.hostAgents.title")}</h3>
+      <p>${t("access.hostAgents.subtitle")}</p>
     </header>
     ${notice && html`<p class="access-notice" role="status">${notice}</p>`}
     ${error && html`<p class="access-error" role="alert">${error}</p>`}
     ${bindings.map((binding) => {
       const connection = entries.find((entry) => entry.id === binding.connectionId);
+      const ceiling = levels.find((level) => level.id === connection?.levelId)?.name ?? "";
       const titleId = `access-host-binding-${binding.connectionId}`;
       const expired = binding.state === "expired";
       return html`<section key=${binding.connectionId} class="access-level-group" aria-labelledby=${titleId}>
         <div class="access-level-head">
           <div class="access-level-title">
-            <span class="access-level-kicker" aria-hidden="true">Agent host</span>
+            <span class="access-level-kicker" aria-hidden="true">${t("access.hostAgents.kicker")}</span>
             <h3 id=${titleId} class="access-level-name">
-              ${connection?.name ?? "Connection"}
-              ${expired ? html` <span class="access-revoked">Expired</span>` : null}
+              ${connection?.name ?? t("access.hostAgents.connectionFallback")}
+              ${expired ? html` <span class="access-revoked">${t("access.hostAgents.expired")}</span>` : null}
             </h3>
             <span class="access-host-issuer">${binding.issuer}</span>
+            ${ceiling ? html`<span class="access-host-ceiling">${t("access.hostAgents.ceilingNote", { ceiling })}</span>` : null}
             ${expired
-              ? html`<span class="access-host-expired-note">Nothing calls through this connection while it is expired. Its agents and defaults stand until it is removed; you can still deny or remove agents and clear defaults.</span>`
+              ? html`<span class="access-host-expired-note">${t("access.hostAgents.expiredNote")}</span>`
               : null}
           </div>
+          <button type="button" class="btn-secondary access-host-edit" disabled=${busy} onClick=${() => onEditBinding(binding.connectionId)}>${t("access.hostAgents.editHostBtn")}</button>
         </div>
         <div class="access-level-body">
           ${hostPeople(binding).map((entry) => html`<${PersonGroup}
@@ -290,11 +422,21 @@ export function HostAgents({ hostIdentity, levels, entries, onChanged = async ()
             binding=${binding}
             entry=${entry}
             levels=${levels}
+            expired=${expired}
+            ceiling=${ceiling}
             busy=${busy}
             onDefault=${(person, levelId) => changeDefault(binding, person, levelId)}
             onLevel=${(agent, levelId) => changeLevel(binding, agent, levelId)}
             onRemove=${(agent) => remove(binding, agent)}
           />`)}
+          ${!expired
+            ? html`<${NewAgent}
+                binding=${binding}
+                levels=${levels}
+                busy=${busy}
+                onSave=${(person, agent, levelId) => nameAgent(binding, person, agent, levelId)}
+              />`
+            : null}
           ${levels.length > 0 && !expired
             ? html`<${NewPersonDefault}
                 binding=${binding}
@@ -303,18 +445,19 @@ export function HostAgents({ hostIdentity, levels, entries, onChanged = async ()
                 onDefault=${(person, levelId) => changeDefault(binding, person, levelId)}
               />`
             : null}
+          <${ConnectionHook} connectionId=${binding.connectionId} offered=${offerWatches} disabled=${expired} />
         </div>
       </section>`;
     })}
     <${ConfirmModal}
       open=${Boolean(fallbackChoice)}
-      title="Use the default, or deny this agent?"
+      title=${t("access.hostAgents.fallbackTitle")}
       body=${fallbackChoice
-        ? html`<p>${`${fallbackChoice.agent.person} has a default for other agents. Removing ${fallbackChoice.agent.agent} would give it that default.`}</p>`
+        ? html`<p>${t("access.hostAgents.fallbackBody", { person: fallbackChoice.agent.person, agent: fallbackChoice.agent.agent })}</p>`
         : ""}
-      confirmLabel="Deny this agent"
+      confirmLabel=${fallbackChoice?.agent.levelId === null ? t("access.hostAgents.keepDenied") : t("access.hostAgents.denyAgent")}
       destructive
-      secondaryLabel="Use the default"
+      secondaryLabel=${t("access.hostAgents.useDefault")}
       onConfirm=${() => chooseFallback(false)}
       onSecondary=${() => chooseFallback(true)}
       onCancel=${() => setFallbackChoice(null)}

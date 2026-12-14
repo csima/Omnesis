@@ -18,7 +18,20 @@
 
 import type { ValueType } from "../dsl/value-type.js";
 
+/**
+ * Authoring-only diagnostics. Stored plans must remain valid, so validateWatch
+ * never emits these; compiler/judge-contract.test.ts proves their reachability.
+ */
+export const COMPILER_ONLY_DIAGNOSTIC_CODES = [
+  /** New compilations cannot shadow the judge provider's control verdict. */
+  "JUDGE_OUTPUT_RESERVED",
+  /** New compilations cannot rely on investigation tools the runtime does not execute. */
+  "LLM_INVESTIGATION_UNSUPPORTED",
+] as const;
+
+/** Shared vocabulary used by validation and compiler feedback. */
 export const WATCH_DIAGNOSTIC_CODES = [
+  ...COMPILER_ONLY_DIAGNOSTIC_CODES,
   // --- Shape -------------------------------------------------------------
   /** The JSON is not a watch: a zod schema failure, reported verbatim. */
   "DSL_SCHEMA_INVALID",
@@ -111,7 +124,18 @@ export const WATCH_DIAGNOSTIC_CODES = [
   "LEXICAL_TERM_EMPTY",
   "LEXICAL_TERM_NOT_A_TOKEN",
   "LEXICAL_TERM_FLOOD_PRONE",
+  "EXACT_LEXICAL_WITH_JUDGEMENT",
   "LEXICAL_TERM_COMMON",
+  /** A deletion's lexical terms can only meet its title: the body went with it. */
+  "LEXICAL_DELETED_TITLE_ONLY",
+  /** A `match: "regex"` term that does not parse. */
+  "REGEX_INVALID",
+  /** A pattern using a construct the linear matcher refuses: backreferences, lookaround, anchors. */
+  "REGEX_UNSUPPORTED",
+  /** A pattern, or an arm of patterns, past the matcher's size bounds. */
+  "REGEX_TOO_COMPLEX",
+  /** A pattern that matches the empty string, and so every document. */
+  "REGEX_MATCHES_EMPTY",
 
   // --- Lints (warnings) --------------------------------------------------
   "LINT_LLM_BEHIND_FAST_TIMER",

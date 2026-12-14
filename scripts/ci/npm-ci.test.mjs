@@ -11,10 +11,10 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
-  rmSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, test, vi } from "vitest";
@@ -31,8 +31,8 @@ function scratch() {
   return dir;
 }
 
-afterEach(() => {
-  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+afterEach(async () => {
+  for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true });
 });
 
 /**
@@ -106,7 +106,9 @@ const runtimes = [
         scratch(),
         installs.map((kind) => ({ dropped: "drop", uncompiled: "whisper" })[kind] ?? kind),
       );
-      const outcome = await f.start(args, env).result;
+      const running = f.start(args, env);
+      // Output completion can precede physical process/IPC closure on Windows.
+      const [outcome] = await Promise.all([running.result, once(running.child, "close")]);
       const calls = readFileSync(f.events, "utf8")
         .trim()
         .split("\n")

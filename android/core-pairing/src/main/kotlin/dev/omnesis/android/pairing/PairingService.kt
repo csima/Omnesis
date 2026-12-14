@@ -79,9 +79,11 @@ class PairingService(
                 tlsMode = PairingTlsMode.PINNED_LEAF_STRICT,
             )
         }
-        is PairingPayload.V1 -> mutations.withLock {
-            checkOperation(operation)
-            persistV1(p)
+        is PairingPayload.V1 -> pairingOperation(PairingStage.SAVE_CREDENTIALS) {
+            mutations.withLock {
+                checkOperation(operation)
+                persistV1(p)
+            }
         }
         is PairingPayload.V2 -> exchangeAndPersist(
                 operation,
@@ -107,7 +109,7 @@ class PairingService(
      */
     suspend fun pairEnrolled(raw: String, now: Long = System.currentTimeMillis()): Pairing {
         pair(raw)
-        return markDeviceKeyRecorded(now)
+        return pairingOperation(PairingStage.SAVE_CREDENTIALS) { markDeviceKeyRecorded(now) }
     }
 
     internal fun markDeviceKeyRecorded(now: Long): Pairing = mutations.withLock {
@@ -131,6 +133,22 @@ class PairingService(
             pairingGeneration = tokenId?.takeIf(String::isNotBlank) ?: bundle.pairingGeneration,
             tokenRotatedAt = now,
         ))
+        true
+    }
+
+    /**
+     * The device-key binder's last attempt, kept beside the credential rather than inside it so
+     * the stored pairing keeps its shape. Unpairing clears it with everything else but the install id.
+     */
+    internal fun deviceKeyBindingAttempt(): String? = mutations.withLock { store.get(Keys.DEVICE_KEY_BINDING) }
+
+    /** Saves [attempt] only while [expected] is still the current pairing. */
+    internal fun recordDeviceKeyBindingAttempt(expected: Pairing, attempt: String): Boolean = mutations.withLock {
+        val saved = current() ?: return false
+        if (saved.url != expected.url || saved.deviceId != expected.deviceId ||
+            saved.pairingGeneration != expected.pairingGeneration
+        ) return false
+        store.set(Keys.DEVICE_KEY_BINDING, attempt)
         true
     }
 
@@ -389,14 +407,16 @@ class PairingService(
         tlsMode: PairingTlsMode,
         spkiFingerprint: String? = null,
     ): Pairing {
-        val client = if (tlsMode == PairingTlsMode.PINNED_KEY_STRICT) keyClientFactory(requireNotNull(spkiFingerprint), java.net.URI(gatewayUrl).host)
-            else if (tlsMode == PairingTlsMode.PINNED_LEAF_STRICT) strictClientFactory(requireNotNull(fingerprint))
-            else clientFactory(fingerprint)
-        val http = GatewayHttp(client, gatewayUrl, token = null)
-        val response: DevicePairResponse = http.postJson(
-            "devices/pair",
-            PairExchangeBody(pairingCode = pairingCode, capabilities = capabilities()),
-        )
+        val (http, body) = pairingOperation(PairingStage.PREPARE_DEVICE) {
+            val client = if (tlsMode == PairingTlsMode.PINNED_KEY_STRICT) keyClientFactory(requireNotNull(spkiFingerprint), java.net.URI(gatewayUrl).host)
+                else if (tlsMode == PairingTlsMode.PINNED_LEAF_STRICT) strictClientFactory(requireNotNull(fingerprint))
+                else clientFactory(fingerprint)
+            GatewayHttp(client, gatewayUrl, token = null) to
+                PairExchangeBody(pairingCode = pairingCode, capabilities = capabilities())
+        }
+        val response: DevicePairResponse = pairingOperation(PairingStage.EXCHANGE) {
+            http.postJson("devices/pair", body)
+        }
         val directCandidates = if (tlsMode == PairingTlsMode.PINNED_KEY_STRICT) {
             optionalDirectCandidates {
                 val candidates = fetchDirectCandidates(gatewayUrl, response.token, requireNotNull(spkiFingerprint))
@@ -405,25 +425,27 @@ class PairingService(
             }
         } else emptyList()
         currentCoroutineContext().ensureActive()
-        return mutations.withLock {
-            checkOperation(operation)
-            clearPushClaimCredential()
-            persistBundle(
-                PairingCredentialBundle(
-                    url = gatewayUrl,
-                    token = response.token,
-                    pairingGeneration = response.tokenId.takeIf(String::isNotBlank),
-                    accountId = "local",
-                    deviceId = response.device.id,
-                    name = response.device.name,
-                    scopes = response.scopes,
-                    tlsMode = tlsMode.persistedValue,
-                    fingerprint = fingerprint,
-                    spkiFingerprint = spkiFingerprint,
-                    directCandidates = directCandidates,
-                ),
-            )
-            current() ?: error("pairing persisted but could not be read back")
+        return pairingOperation(PairingStage.SAVE_CREDENTIALS) {
+            mutations.withLock {
+                checkOperation(operation)
+                clearPushClaimCredential()
+                persistBundle(
+                    PairingCredentialBundle(
+                        url = gatewayUrl,
+                        token = response.token,
+                        pairingGeneration = response.tokenId.takeIf(String::isNotBlank),
+                        accountId = "local",
+                        deviceId = response.device.id,
+                        name = response.device.name,
+                        scopes = response.scopes,
+                        tlsMode = tlsMode.persistedValue,
+                        fingerprint = fingerprint,
+                        spkiFingerprint = spkiFingerprint,
+                        directCandidates = directCandidates,
+                    ),
+                )
+                current() ?: error("pairing persisted but could not be read back")
+            }
         }
     }
 
@@ -519,6 +541,7 @@ class PairingService(
         const val INSTALL_ID = "install.id"
         const val CREDENTIAL = "gateway.credential.v1"
         const val PENDING_REVOCATION = "gateway.pendingRevocation.v1"
+        const val DEVICE_KEY_BINDING = "gateway.deviceKeyBinding.v1"
         const val URL = "gateway.url"
         const val TOKEN = "gateway.token"
         const val ACCOUNT_ID = "gateway.accountId"

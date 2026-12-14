@@ -1,6 +1,6 @@
 {
   "name": "@omnesis/provider-telegram",
-  "version": "0.8.1",
+  "version": "0.9.0",
   "license": "AGPL-3.0-or-later",
   "type": "module",
   "main": "src/index.ts",
@@ -9,8 +9,8 @@
     "./testing": "./src/testing/simulated-telegram.ts"
   },
   "dependencies": {
-    "@mtcute/core": "0.32.8",
-    "@mtcute/node": "0.32.8",
+    "@mtcute/core": "0.32.9",
+    "@mtcute/node": "0.32.9",
     "@omnesis/core": "*",
     "@omnesis/source-sdk": "*",
     "@omnesis/types": "*",

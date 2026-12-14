@@ -17,7 +17,9 @@ import { createRequire } from "node:module";
 import { afterEach, describe, expect, test } from "vitest";
 
 const require = createRequire(new URL("../../packages/cli/package.json", import.meta.url));
-const { satisfies } = require("semver");
+const { satisfies, subset } = require("semver");
+import { SUPPORTED_NODE_RANGE } from "../native-runtime-preflight.mjs";
+import { transformManifest } from "./transform-manifest.mjs";
 const installer = readFileSync(new URL("../install.sh", import.meta.url), "utf8");
 const root = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8"));
 const roots = [];
@@ -56,12 +58,13 @@ function run(
     method = "source",
     resolved = method,
     platform = "darwin",
-    upgrade = "24.16.0",
+    upgrade = "24.22.1",
     keg = version,
     command = "prepare_node_for_install",
     manager = "apt",
     forceColor,
     nodesourceCleans = false,
+    brewFails = false,
   } = {},
 ) {
   const dir = mkdtempSync(join(tmpdir(), "omnesis-source-node-"));
@@ -85,7 +88,7 @@ function run(
   fakeNode(join(prefix, "bin", "node"), kegFile);
   executable(
     join(bin, "brew"),
-    `#!/bin/sh\nprintf '%s\\n' "$*" >> '${calls}'\ncase "$1" in --prefix) printf '%s\\n' '${prefix}' ;; upgrade|install) printf '%s' '${upgrade}' > '${kegFile}' ;; esac\n`,
+    `#!/bin/sh\nprintf '%s\\n' "$*" >> '${calls}'\ncase "$1" in --prefix) printf '%s\\n' '${prefix}' ;; upgrade|install) if [ "${brewFails}" = true ]; then echo 'no bottle available' >&2; exit 1; fi; printf '%s' '${upgrade}' > '${kegFile}' ;; esac\n`,
   );
   if (manager === "apt") executable(join(bin, "apt-get"), "#!/bin/sh\nexit 99\n");
   if (nodesourceCleans) {
@@ -130,12 +133,32 @@ function run(
 }
 
 describe("installer source Node requirements", () => {
+  test("source and published ranges stay within mandatory SDK support", () => {
+    const lock = JSON.parse(
+      readFileSync(new URL("../../package-lock.json", import.meta.url), "utf8"),
+    );
+    const published = transformManifest({ name: "@omnesis/core" }, "0.9.0").engines.node;
+    expect(root.engines.node).toBe(SUPPORTED_NODE_RANGE);
+    expect(published).toBe(SUPPORTED_NODE_RANGE);
+    for (const packageName of ["tinfoil", "@tinfoilsh/verifier"]) {
+      const dependencyRange = lock.packages[`node_modules/${packageName}`].engines.node;
+      expect(subset(root.engines.node, dependencyRange)).toBe(true);
+      expect(subset(published, dependencyRange)).toBe(true);
+    }
+  });
+
   test.each([
     "24.15.0",
     "24.16.0",
+    "24.22.0",
+    "24.22.1",
+    "24.23.0",
     "25.0.0",
     "26.0.0",
     "26.1.0",
+    "26.12.0",
+    "26.12.1",
+    "26.13.0",
     "27.0.0",
     "24.16.0-rc.1",
     "26.1.0-rc.1",
@@ -147,7 +170,7 @@ describe("installer source Node requirements", () => {
     expect(result.status === 0).toBe(satisfies(version, root.engines.node));
   });
   test("source compatibility uses exit status even when terminal colors are forced", () => {
-    const result = run("24.16.0", { forceColor: "1" });
+    const result = run("24.22.1", { forceColor: "1" });
     expect(result.status, result.stderr).toBe(0);
     expect(result.calls).toBe("");
   });
@@ -166,36 +189,45 @@ describe("installer source Node requirements", () => {
       expect(result.calls).not.toContain("install node@24");
     },
   );
-  test.each(["24.16.0", "26.1.0"])("leaves supported source Node %s untouched", (version) => {
+  test.each(["24.22.1", "26.12.1"])("leaves supported source Node %s untouched", (version) => {
     const result = run(version);
     expect(result.status, result.stderr).toBe(0);
     expect(result.calls).toBe("");
   });
   // A source install checks Node for the runtime and then for the build.
   test("reports a Node it finds once, though a source install checks it twice", () => {
-    const result = run("24.16.0", {
+    const result = run("24.22.1", {
       command: "info() { printf 'info %s\\n' \"$*\"; }; prepare_node_for_install",
     });
     expect(result.status, result.stderr).toBe(0);
-    expect(result.stdout.split("Node v24.16.0 found")).toHaveLength(2);
+    expect(result.stdout.split("Node v24.22.1 found")).toHaveLength(2);
   });
   test("selects an existing supported keg before attempting an upgrade", () => {
-    const result = run("24.15.0", { keg: "24.16.0" });
+    const result = run("24.15.0", { keg: "24.22.1" });
     expect(result.status, result.stderr).toBe(0);
     expect(result.calls).toContain("--prefix node@24");
     expect(result.calls).not.toMatch(/upgrade|install/);
   });
+  test("a failed Homebrew upgrade names the supported manual prerequisite", () => {
+    const result = run("24.19.0", { brewFails: true });
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("Homebrew could not upgrade Node 24");
+    expect(result.stderr).toContain("https://nodejs.org");
+    expect(result.stderr).toContain("24.22.1");
+    expect(result.stderr).toContain("node and npm select it on PATH");
+    expect(result.calls).toContain("upgrade node@24");
+  });
   test("refuses to build when a Homebrew upgrade still selects an unsupported Node", () => {
     const result = run("24.15.0", { upgrade: "24.15.0" });
     expect(result.status).toBe(1);
-    expect(result.stderr).toContain("Node install did not produce Node >=24.16.0 <25 || >=26.1.0");
+    expect(result.stderr).toContain("Node install did not produce Node >=24.22.1 <25 || >=26.12.1");
   });
   test.each(["package", "auto"])(
-    "keeps runtime Node 24.15 for resolved package method %s",
+    "upgrades unsupported runtime Node for resolved package method %s",
     (method) => {
       const result = run("24.15.0", { method, resolved: "package" });
       expect(result.status, result.stderr).toBe(0);
-      expect(result.calls).toBe("");
+      expect(result.calls).toContain("upgrade node@24");
     },
   );
   test("installs Node 24 LTS with pacman, without NodeSource or a database refresh", () => {

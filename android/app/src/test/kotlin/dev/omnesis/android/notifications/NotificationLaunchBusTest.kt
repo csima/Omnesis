@@ -43,6 +43,11 @@ class NotificationLaunchBusTest {
         val bus = NotificationLaunchBus()
         bus.postPrivacyApproval("approval_example-123")
         assertEquals("approval_example-123", bus.privacyApproval.value?.approvalId)
+        assertEquals(NotificationApprovalKind.ANSWER, bus.privacyApproval.value?.approvalKind)
+        bus.consumePrivacyApproval()
+        assertNull(bus.privacyApproval.value)
+        bus.postPrivacyApproval("approval-watch", NotificationApprovalKind.WATCH)
+        assertEquals(NotificationApprovalKind.WATCH, bus.privacyApproval.value?.approvalKind)
         bus.consumePrivacyApproval()
         assertNull(bus.privacyApproval.value)
     }
@@ -64,6 +69,17 @@ class NotificationLaunchBusTest {
         assertEquals("watch_example:17", bus.watchFiring.value?.firingKey)
         bus.consumeWatchFiring()
         assertNull(bus.watchFiring.value)
+    }
+
+    @Test
+    fun preserves_a_watch_launch_that_names_no_firing() {
+        val bus = NotificationLaunchBus()
+        bus.postWatchFiring("watch_example", null)
+        assertEquals("watch_example", bus.watchFiring.value?.watchId)
+        assertNull(bus.watchFiring.value?.firingKey)
+        bus.postWatchFiring("watch_example", "bad\nkey")
+        assertEquals("watch_example", bus.watchFiring.value?.watchId)
+        assertNull(bus.watchFiring.value?.firingKey)
     }
 
     @Test fun source_permission_accepts_bounded_source_identity_and_consumes_it() {

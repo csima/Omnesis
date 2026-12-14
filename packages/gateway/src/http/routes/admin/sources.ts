@@ -1,15 +1,20 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 Adrien Conrath
 
+import { sourcePermissionsRequestSchema } from "@omnesis/core";
+import { z } from "zod";
 import {
   buildPage,
   SourceId,
   tryAccountId,
   tryDeviceId,
+  trySourceId,
   trySourceType,
   type DeviceId,
   type DeviceRecord,
 } from "@omnesis/types";
+import { frameworkSettingsFor, type FrameworkSettingsSubject } from "@omnesis/source-sdk";
+import { SourcePermissionsService } from "../../services/SourcePermissionsService.js";
 import { enforceWriteScopeForSourceType, scope } from "../../scope.js";
 import { validateJson } from "../../validate.js";
 import { PairingService } from "../../services/PairingService.js";
@@ -17,9 +22,11 @@ import {
   BadGatewayError,
   BadRequestError,
   ForbiddenError,
+  HttpError,
   NotFoundError,
   ServiceUnavailableError,
 } from "../../errors.js";
+import { getDevice } from "../../../data/repositories/DeviceRepository.js";
 import {
   bulkUpsertSourcesBody,
   bulkUpsertLegacySourcesBody,
@@ -36,19 +43,14 @@ import {
   sourceMemberConfigBody,
   sourceLegacyRowsBody,
   sourceResyncBody,
+  sourceSettingsChangeBody,
   syncNowBody,
 } from "../../schemas/index.js";
 import { normalizeIcon } from "../../../icon-normalizer.js";
 import { gatewayHostedDescriptors } from "../../../internal-source-descriptors.js";
 import { assertMutableSource, listInternalSources } from "../../../internal-sources.js";
 import { labFeatureEnabled } from "../../../lab/store.js";
-import {
-  SyncNowBadRequestError,
-  SyncNowCoordinator,
-  SyncNowUnknownSourceError,
-  type SyncNowDispatchResult,
-} from "../../../sync-now.js";
-import { getSourceStatsBulk } from "../../../data/repositories/SourceStatsRepository.js";
+import { SyncNowBadRequestError, SyncNowUnknownSourceError } from "../../../sync-now.js";
 import { log, wsProxy, type AdminRoutesDeps } from "./internals.js";
 import type { Context } from "hono";
 import type { AppEnv, RouteApp } from "../types.js";
@@ -88,6 +90,7 @@ export function mountSourceRoutes(app: RouteApp, deps: AdminRoutesDeps): void {
     deviceService,
     wsServer,
     collectorDescriptors,
+    sourceSettings,
     resolveCollectorDeviceId,
     resolveCollectorDeviceIdForType,
     resolveCollectorDeviceIdForReauth,
@@ -212,6 +215,12 @@ export function mountSourceRoutes(app: RouteApp, deps: AdminRoutesDeps): void {
         const entry = byDescriptorId.get(id);
         if (entry) {
           entry.devices.push({ id: dev.id, name: dev.name });
+          // Collectors on different versions can describe one source
+          // differently. The one that declares its settings says strictly
+          // more, so it is the one clients see.
+          if (!Array.isArray(entry.descriptor.settings) && Array.isArray(raw.settings)) {
+            entry.descriptor = raw;
+          }
         } else {
           byDescriptorId.set(id, {
             descriptor: raw,
@@ -224,7 +233,17 @@ export function mountSourceRoutes(app: RouteApp, deps: AdminRoutesDeps): void {
     // url inside normalizeIcon, so re-rasterising across collectors that
     // advertise the same icon is free).
     const items = await Promise.all(
-      Array.from(byDescriptorId.values()).map(async ({ descriptor, devices }) => {
+      Array.from(byDescriptorId.values()).map(async ({ descriptor: declared, devices }) => {
+        // Omnesis's own settings for the source, beside the ones it declares,
+        // so an add form can offer both without knowing either. Only for a
+        // collector that declares its settings: that one applies them before
+        // the first sync.
+        const descriptor = Array.isArray(declared.settings)
+          ? {
+              ...declared,
+              frameworkSettings: frameworkSettingsFor(declared as FrameworkSettingsSubject),
+            }
+          : declared;
         const icon = (descriptor.icon ?? {}) as Record<string, unknown>;
         const url = typeof icon.url === "string" ? icon.url : undefined;
         const embedded = typeof icon.imageDataUri === "string" ? icon.imageDataUri : undefined;
@@ -285,6 +304,22 @@ export function mountSourceRoutes(app: RouteApp, deps: AdminRoutesDeps): void {
   // Per http-conventions.md "Param placement and naming": POST is
   // action-bearing → params (including descriptorId) live in the body,
   // path is the bare verb at the collection level.
+  const permissions = new SourcePermissionsService(sourceService, deviceService, wsServer);
+  app.post(
+    "/admin/sources/permissions",
+    scope.admin(),
+    validateJson(
+      sourcePermissionsRequestSchema
+        .omit({ expectedScopeDigest: true })
+        .extend({ deviceId: z.uuid() })
+        .strict(),
+    ),
+    async (c) => {
+      const { deviceId, ...input } = c.req.valid("json");
+      return c.json(await permissions.check(deviceId, input));
+    },
+  );
+
   app.post(
     "/admin/sources/discover",
     scope.admin(),
@@ -358,17 +393,35 @@ export function mountSourceRoutes(app: RouteApp, deps: AdminRoutesDeps): void {
       body.deviceId,
       (requested) => resolveCollectorDeviceIdForType(requested, body.descriptorId),
       wsServer,
-      (deviceId) =>
-        wsServer!.sendCommand(
+      (deviceId) => {
+        const settings =
+          body.settings && Object.keys(body.settings).length > 0 ? body.settings : undefined;
+        if (settings) {
+          // An older collector drops a field it does not know and adds the
+          // source with its defaults, which is the one thing choosing settings
+          // while adding exists to prevent. Say so instead.
+          const device = getDevice(deps.db, deviceId);
+          if (device?.capabilities?.sourceSettings !== true) {
+            throw new HttpError(
+              409,
+              "COLLECTOR_SETTINGS_UNSUPPORTED",
+              `${device?.name ?? deviceId} runs a collector too old to apply settings before its first sync. Update it, or add the source without them and change its settings afterwards.`,
+              { deviceId },
+            );
+          }
+        }
+        return wsServer!.sendCommand(
           deviceId,
           "source.add",
           {
             descriptorId: body.descriptorId,
             accountIds: body.accountIds,
             params: body.params,
+            ...(settings ? { settings } : {}),
           },
           60_000,
-        ),
+        );
+      },
     );
   });
 
@@ -403,7 +456,11 @@ export function mountSourceRoutes(app: RouteApp, deps: AdminRoutesDeps): void {
     const raw = c.req.query("deviceId");
     const deviceId = raw === undefined ? undefined : tryDeviceId(raw);
     if (raw !== undefined && !deviceId) return c.json({ sources: [] });
-    const enriched = sourceService.listSourcesForAdmin({ deviceId: deviceId ?? undefined });
+    // `hasSettings` says whether an editor has anything to offer for the
+    // source; a client reading a gateway without it offers Settings anyway.
+    const enriched = sourceService
+      .listSourcesForAdmin({ deviceId: deviceId ?? undefined })
+      .map((source) => ({ ...source, hasSettings: sourceSettings?.hasSettings(source) ?? true }));
     // Sources being removed have no row left to enrich, so they ride alongside
     // the page rather than in it — a client that ignores the field sees exactly
     // what it saw before, and one that reads it can keep the source on screen
@@ -424,9 +481,10 @@ export function mountSourceRoutes(app: RouteApp, deps: AdminRoutesDeps): void {
   app.get("/admin/sources/:id", scope.admin(), (c) => {
     const id = SourceId(c.req.param("id"));
     assertMutableSource(id);
-    const source = sourceService.getById(id);
-    if (!source) throw new NotFoundError("source not found");
-    return c.json({ source });
+    const settings = sourceService.settingsForAdmin(id);
+    if (!settings) throw new NotFoundError("source not found");
+    c.header("Cache-Control", "no-store");
+    return c.json(settings);
   });
 
   app.post("/admin/sources", scope.admin(), validateJson(createSourceBody), async (c) => {
@@ -513,6 +571,8 @@ export function mountSourceRoutes(app: RouteApp, deps: AdminRoutesDeps): void {
     const updated = await runGenerationFenced(() =>
       sourceService.updateSource(id, {
         config: body.config,
+        memberConfig: body.memberConfig,
+        expectedRevision: body.expectedRevision,
         enabled: body.enabled,
         deviceId: did,
         multiDeviceMode: body.multiDeviceMode,
@@ -523,6 +583,37 @@ export function mountSourceRoutes(app: RouteApp, deps: AdminRoutesDeps): void {
     if (!updated) throw new NotFoundError("source not found");
     return c.json({ source: updated });
   });
+
+  /**
+   * One source's settings: every setting it has — Omnesis's own and the
+   * source's — with its value, where that value comes from, and what changing
+   * it does. See `SourceSettingsService`.
+   */
+  app.get("/admin/sources/:id/settings", scope.admin(), async (c) => {
+    if (!sourceSettings) throw new ServiceUnavailableError("source settings are unavailable");
+    const id = SourceId(c.req.param("id"));
+    assertMutableSource(id);
+    return c.json(await sourceSettings.read(id));
+  });
+
+  /**
+   * Change some of a source's settings. Only the named settings change; a
+   * `fixed` one is refused, a value a device must check is checked on that
+   * device first, and `resync: true` reads the source again in place once the
+   * change is saved.
+   */
+  app.patch(
+    "/admin/sources/:id/settings",
+    scope.admin(),
+    validateJson(sourceSettingsChangeBody),
+    async (c) => {
+      if (!sourceSettings) throw new ServiceUnavailableError("source settings are unavailable");
+      const id = SourceId(c.req.param("id"));
+      assertMutableSource(id);
+      const body = c.req.valid("json");
+      return c.json(await runGenerationFenced(() => sourceSettings.change(id, body)));
+    },
+  );
 
   app.post(
     "/admin/sources/:id/members",
@@ -542,6 +633,17 @@ export function mountSourceRoutes(app: RouteApp, deps: AdminRoutesDeps): void {
     },
   );
 
+  app.get("/admin/sources/:id/members/:deviceId", scope.admin(), (c) => {
+    const id = SourceId(c.req.param("id"));
+    assertMutableSource(id);
+    const deviceId = tryDeviceId(c.req.param("deviceId"));
+    if (!deviceId) throw new BadRequestError("invalid device id");
+    const settings = sourceService.settingsForAdmin(id, deviceId);
+    if (!settings) throw new NotFoundError("source member not found");
+    c.header("Cache-Control", "no-store");
+    return c.json(settings);
+  });
+
   app.patch(
     "/admin/sources/:id/members/:deviceId",
     scope.admin(),
@@ -553,7 +655,13 @@ export function mountSourceRoutes(app: RouteApp, deps: AdminRoutesDeps): void {
       const did = tryDeviceId(c.req.param("deviceId"));
       if (!did) throw new BadRequestError("invalid device id");
       const source = await runGenerationFenced(() =>
-        sourceService.updateMemberConfig(id, did, c.req.valid("json").configOverride, pairingFence),
+        sourceService.updateMemberConfig(
+          id,
+          did,
+          c.req.valid("json").configOverride,
+          pairingFence,
+          c.req.valid("json").expectedRevision,
+        ),
       );
       return c.json({ source });
     },
@@ -576,7 +684,13 @@ export function mountSourceRoutes(app: RouteApp, deps: AdminRoutesDeps): void {
     const pairingFence = pairingGenerationFence(c);
     const id = SourceId(c.req.param("id"));
     assertMutableSource(id);
-    const result = await runGenerationFenced(() => sourceService.deleteSource(id, pairingFence));
+    const match = c.req.header("If-Match");
+    const expectedRevision = match?.replace(/^"([a-f0-9]{64})"$/u, "$1");
+    if (expectedRevision !== undefined && !/^[a-f0-9]{64}$/u.test(expectedRevision))
+      throw new BadRequestError("Invalid source removal precondition.");
+    const result = await runGenerationFenced(() =>
+      sourceService.deleteSource(id, pairingFence, expectedRevision),
+    );
     if (!result) throw new NotFoundError("source not found");
     // The source is gone — stopped syncing, stopped accepting pushes — but
     // purging what it ingested continues after this returns. `removing` is the
@@ -588,103 +702,35 @@ export function mountSourceRoutes(app: RouteApp, deps: AdminRoutesDeps): void {
   app.post("/admin/sources/:id/sync", scope.admin(), async (c) => {
     const id = SourceId(c.req.param("id"));
     assertMutableSource(id);
-    if (!wsServer) throw new ServiceUnavailableError("no WS server");
-    // A source every member syncs on its own cursor is triggered on every
-    // member; a shared-cursor source on the device that syncs it.
-    const targets = sourceService.syncTargets(id);
-    if (targets.length > 1) {
-      const online = targets.filter((d) => wsServer.isConnected(d));
-      log.info(`Sync triggered: ${id} → ${online.length}/${targets.length} member device(s)`);
-      const results = await Promise.all(
-        online.map(async (deviceId) => {
-          try {
-            const result = await wsServer.sendCommand(deviceId, "source.sync", { sourceId: id });
-            return { deviceId, ...result };
-          } catch (err) {
-            return { deviceId, ok: false, error: err instanceof Error ? err.message : String(err) };
-          }
-        }),
-      );
-      if (!results.some((r) => r.ok)) {
+    const { fanOut, replies } = await sourceService.dispatchSync(id);
+    if (fanOut) {
+      if (!replies.some((r) => r.ok)) {
         throw new BadGatewayError(
-          results
+          replies
             .map((r) => r.error)
             .filter(Boolean)
             .join("; ") || "no member is online",
         );
       }
-      return c.json({ ok: true, results });
+      return c.json({ ok: true, results: replies });
     }
-    const deviceId = targets[0] ?? deviceForSource(id);
-    if (!deviceId) throw new NotFoundError("source not found");
-    log.info(`Sync triggered: ${id} → device ${deviceId}`);
-    try {
-      const result = await wsServer.sendCommand(deviceId, "source.sync", { sourceId: id });
-      if (!result.ok) {
-        throw new Error(result.error ?? "collector rejected source sync");
-      }
-      return c.json({ ok: true, result, deviceId });
-    } catch (err) {
-      log.warn(
-        `Sync dispatch failed for ${id}: ${err instanceof Error ? err.message : String(err)}`,
-      );
-      throw new BadGatewayError(err instanceof Error ? err.message : String(err));
+    const { deviceId, ...result } = replies[0]!;
+    if (!result.ok) {
+      const message = result.error ?? "collector rejected source sync";
+      log.warn(`Sync dispatch failed for ${id}: ${message}`);
+      throw new BadGatewayError(message);
     }
-  });
-
-  const syncNow = new SyncNowCoordinator({
-    listSources: () =>
-      sourceService
-        .listSourcesForAdmin()
-        .map((s) => ({ id: s.id, type: s.type, enabled: s.enabled })),
-    status: (id) => {
-      const st = sourceService.syncStatusFor(SourceId(id));
-      if (!st) return null;
-      return {
-        state: st.state,
-        lastSyncAt: st.lastSyncAt ?? null,
-        erroredAt: st.erroredAt,
-        errorMessage: st.errorMessage,
-      };
-    },
-    documentCount: (id) => getSourceStatsBulk(deps.db, [id])[id]?.documentCount ?? 0,
-    dispatch: async (id): Promise<SyncNowDispatchResult> => {
-      if (!wsServer) return { ok: false, error: "no WS server" };
-      const sourceId = SourceId(id);
-      const targets = sourceService.syncTargets(sourceId);
-      const devices = targets.length > 0 ? targets : [deviceForSource(sourceId)].filter(Boolean);
-      const online = devices.filter((d): d is DeviceId => !!d && wsServer.isConnected(d));
-      if (online.length === 0)
-        return { ok: false, error: "no device hosting the source is online" };
-      const results = await Promise.all(
-        online.map(async (deviceId) => {
-          try {
-            return await wsServer.sendCommand(deviceId, "source.sync", { sourceId });
-          } catch (err) {
-            return { ok: false, error: err instanceof Error ? err.message : String(err) };
-          }
-        }),
-      );
-      const ok = results.some((r) => r.ok);
-      return {
-        ok,
-        triggered: results.reduce((n, r) => n + (r.ok ? (r.triggered ?? 0) : 0), 0),
-        skipped: results.reduce((n, r) => n + (r.ok ? (r.skipped ?? 0) : 0), 0),
-        error: ok
-          ? undefined
-          : results
-              .map((r) => r.error)
-              .filter(Boolean)
-              .join("; "),
-      };
-    },
+    return c.json({ ok: true, result, deviceId });
   });
 
   app.post("/admin/sync-now", scope.admin(), validateJson(syncNowBody), async (c) => {
     const body = c.req.valid("json");
+    for (const raw of body.sourceIds ?? []) {
+      const id = trySourceId(raw);
+      if (id) assertMutableSource(id);
+    }
     try {
-      const result = await syncNow.syncNow(body);
-      return c.json(result);
+      return c.json(await sourceService.syncNow(body));
     } catch (err) {
       if (err instanceof SyncNowUnknownSourceError) throw new NotFoundError(err.message);
       if (err instanceof SyncNowBadRequestError) throw new BadRequestError(err.message);

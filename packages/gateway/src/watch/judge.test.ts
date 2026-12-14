@@ -98,6 +98,14 @@ describe("what the judge decides", () => {
     expect((await judge.judge(ask())).fired).toBe(true);
   });
 
+  it("asks for the verdict once when a stored watch declares a decision output", async () => {
+    const completer = capturing('{"decision":"matched","category":"quote"}');
+    const judge = new LiveJudge({ completer: () => completer });
+    await judge.judge({ ...ask(), outputSchema: { decision: "bool", category: "string" } });
+    expect(completer.prompts[0]?.match(/^ {2}"decision":/gm)).toHaveLength(1);
+    expect(completer.prompts[0]).toContain('  "category": a short string');
+  });
+
   it("declines on a clear non-match", async () => {
     const judge = new LiveJudge({
       completer: () => replying('{"decision":"not_matched","because":"an invoice, not a quote"}'),
@@ -663,6 +671,39 @@ describe("what the judge writes down", () => {
     // Keyed like the judgement row, so the two join on the same subject.
     expect(kept[0]?.subject).toBe("d-1");
     expect(kept[0]?.ms).toBeGreaterThan(0);
+  });
+
+  it("allows a body to prove the proposition while retaining no copied body diagnostics", async () => {
+    const body = "Fictional body evidence: the delivery was accepted at the depot.";
+    const completer = capturing(
+      JSON.stringify({
+        decision: "matched",
+        because: body,
+        category: "accepted",
+        unsolicited: body,
+      }),
+    );
+    const kept: { prompt: string; reply: string }[] = [];
+    const judge = new LiveJudge({
+      completer: () => completer,
+      recordExchange: async (entry) => {
+        kept.push(entry);
+      },
+    });
+    const verdict = await judge.judge({
+      ...ask(),
+      evidence: { docId: "d-1", title: "An ordinary update", body, bodyIsExcerpt: true },
+      outputSchema: { category: "string" },
+    });
+    expect(verdict).toEqual({ fired: true, output: { category: "accepted" } });
+    expect(completer.prompts).toHaveLength(1);
+    expect(completer.prompts[0]).toContain(body);
+    expect(completer.prompts[0]).toContain(
+      "Never infer document-wide absence or completeness from an excerpt",
+    );
+    expect(kept).toHaveLength(1);
+    expect(kept[0]!.prompt).not.toContain(body);
+    expect(kept[0]!.reply).not.toContain(body);
   });
 
   it("omits body-backed evidence and rationale from the durable exchange", async () => {

@@ -10,6 +10,7 @@ import {
   readdirSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { execFileSync } from "node:child_process";
@@ -54,6 +55,7 @@ function stoppedGateway(): string {
   writeFileSync(join(configDir, "analytics.db"), "analytics-store");
   writeFileSync(join(configDir, "analytics.db.wal"), "analytics-wal");
   writeFileSync(join(configDir, "omnesis.json"), '{"gateway":{"port":17600}}\n');
+  writeFileSync(join(configDir, "privacy-approval-hook.json"), "null\n");
   writeFileSync(join(configDir, "token"), "token-envelope");
   mkdirSync(join(configDir, "keyring", "storage-keys"), { recursive: true });
   writeFileSync(join(configDir, "keyring", "storage-keys", "main-db.json"), "wrapped-key");
@@ -68,6 +70,18 @@ function stoppedGateway(): string {
 }
 
 describe("writeOfflineBackup", () => {
+  test.skipIf(process.platform === "win32")(
+    "refuses a conversation directory link before reading external history",
+    () => {
+      const configDir = tmp();
+      const external = tmp();
+      writeFileSync(join(external, "example-chat.json"), "Invented external conversation");
+      symlinkSync(external, join(configDir, "conversations"), "dir");
+      expect(() => backupConfigCopyNames(configDir)).toThrow("owned directory");
+      expect(readdirSync(external)).toEqual(["example-chat.json"]);
+    },
+  );
+
   test("copies the stores with their companions and the same config material as an online backup", () => {
     const configDir = stoppedGateway();
     const { path, files } = writeOfflineBackup({
@@ -91,6 +105,7 @@ describe("writeOfflineBackup", () => {
         "omnesis.db-shm",
         "omnesis.db-wal",
         "omnesis.json",
+        "privacy-approval-hook.json",
         "provider-example/account-one/credentials.json",
         "token",
         "watch.db",
@@ -100,6 +115,7 @@ describe("writeOfflineBackup", () => {
     expect(existsSync(join(path, "index.db"))).toBe(false);
     expect(existsSync(join(path, "models"))).toBe(false);
     expect(readFileSync(join(path, "omnesis.db-wal"), "utf8")).toBe("uncheckpointed-pages");
+    expect(readFileSync(join(path, "privacy-approval-hook.json"), "utf8")).toBe("null\n");
     expect(readFileSync(join(path, "keyring", "storage-keys", "main-db.json"), "utf8")).toBe(
       "wrapped-key",
     );
@@ -265,6 +281,10 @@ describe("what a backup owns", () => {
       expect(backupScopeEntryFor(name)).toEqual({ name, kind: "derived" });
     }
     expect(backupScopeEntryFor("omnesis.json")).toEqual({ name: "omnesis.json", kind: "config" });
+    expect(backupScopeEntryFor("privacy-approval-hook.json")).toEqual({
+      name: "privacy-approval-hook.json",
+      kind: "config",
+    });
     expect(backupScopeEntryFor(".env")).toEqual({ name: ".env", kind: "config" });
     expect(backupScopeEntryFor("tls/cert.pem")).toEqual({ name: "tls", kind: "config" });
     expect(backupScopeEntryFor("sweeps/weekly/review.md")).toEqual({
@@ -354,5 +374,26 @@ describe("what a backup owns", () => {
     expect(restoredDotEnv(null, null)).toBeNull();
     // A machine key only the backup has does not come back.
     expect(restoredDotEnv("OMNESIS_SECRET_STORE=passphrase\n", null)).toBeNull();
+    expect(restoredDotEnv("OMNESIS_SECRET_SERVICE=dev.omnesis.desktop.old\n", null)).toBeNull();
+    expect(
+      restoredDotEnv(
+        "OMNESIS_SECRET_SERVICE=dev.omnesis.desktop.old\n",
+        "OMNESIS_SECRET_SERVICE=dev.omnesis.desktop.current\n",
+      ),
+    ).toBe("OMNESIS_SECRET_SERVICE=dev.omnesis.desktop.current\n");
   });
+});
+
+test("backs up conversation records individually while excluding derived summaries and partial publications", () => {
+  const configDir = tmp();
+  mkdirSync(join(configDir, "conversations"));
+  for (const name of ["s_fixture.json", ".summary-index.v4", "s_fixture.json.tmp-123", "notes.txt"])
+    writeFileSync(join(configDir, "conversations", name), "invented history content");
+  expect(backupConfigCopyNames(configDir)).toEqual(["conversations/s_fixture.json"]);
+  expect(backupScopeEntryFor("conversations/s_fixture.json")).toEqual({
+    name: "conversations/s_fixture.json",
+    kind: "config",
+  });
+  expect(backupScopeEntryFor("conversations/.summary-index.v4")).toBeNull();
+  expect(backupScopeEntryFor("conversations/../token")).toBeNull();
 });

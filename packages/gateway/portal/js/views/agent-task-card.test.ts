@@ -20,8 +20,8 @@ const SNAPSHOT = {
 describe("TaskContextCard", () => {
   let host: HTMLElement | null = null;
 
-  afterEach(() => {
-    if (host) render(null, host);
+  afterEach(async () => {
+    if (host) await act(() => render(null, host));
     host = null;
     vi.unstubAllGlobals();
   });
@@ -68,7 +68,7 @@ describe("TaskContextCard", () => {
     act(() => {
       host.querySelector("a")?.click();
     });
-    expect(pushState).toHaveBeenCalledWith(null, "", "/portal/tasks?task=loop_lease");
+    expect(pushState).toHaveBeenCalledWith({ __omnesisRouteIndex: 1 }, "", "/portal/tasks?task=loop_lease");
     expect(dispatchEvent.mock.calls[0]?.[0]).toMatchObject({ type: "route-change" });
   });
 

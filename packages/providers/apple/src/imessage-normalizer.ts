@@ -91,7 +91,7 @@ export function isTapbackRemoval(type: number): boolean {
  * A handle as a conversation shows it: `+14155550123 (Maya Reeves)` when the
  * Mac's Contacts name it, the bare handle otherwise.
  */
-function formatHandle(handle: string, name: string | undefined): string {
+export function formatHandle(handle: string, name: string | undefined): string {
   return name ? `${handle} (${name})` : handle;
 }
 

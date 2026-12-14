@@ -112,6 +112,23 @@ function deps(overrides: Partial<AuthorWatchDeps> = {}): {
 }
 
 describe("a sentence becomes a running watch", () => {
+  it("reports an unknown firing estimate before storing or arming the watch", async () => {
+    const d = deps();
+    const reported: unknown[] = [];
+    await authorWatch(d.deps, {
+      request: "Tell me when a parcel ships",
+      authoredBy: "integration",
+      watchId: "watch-unknown-replay",
+      onFiringEstimate: async (id, estimate) => {
+        d.order.push("estimate");
+        reported.push({ id, estimate });
+        expect(d.stored).toHaveLength(0);
+      },
+    });
+    expect(reported).toEqual([{ id: "watch-unknown-replay", estimate: null }]);
+    expect(d.order).toEqual(["estimate", "definition", "anchor"]);
+  });
+
   it("installs the definition before it mints the anchor", async () => {
     // The recoverable order. Reversed, a crash between the two stores leaves an
     // approved record naming a watch that does not exist — and nothing sweeps
@@ -249,6 +266,36 @@ describe("a watch that wakes says so in its own definition", () => {
       integration: "openclaw",
       instruction: "post it to the channel",
     });
+  });
+
+  it("carries a connected app's event block, and arms it for that connection", async () => {
+    const askers: unknown[] = [];
+    const d = deps({
+      setWakeAnchor: (_watchId, asker) => {
+        askers.push(asker);
+        return Promise.resolve("sub_minted");
+      },
+    });
+
+    const result = await authorWatch(d.deps, {
+      request: "tell me when a parcel ships",
+      delivery: {
+        kind: "mcp-event",
+        wake: { kind: "connection", grantId: "grant-example" },
+        label: "Parcels",
+      },
+      authoredBy: "integration",
+    });
+
+    expect(result.status).toBe("installed");
+    expect(deliveryOf(d.stored[0]!)).toEqual({
+      kind: "mcp-event",
+      connection: "grant-example",
+      label: "Parcels",
+    });
+    expect(askers).toEqual([
+      { target: { kind: "connection", grantId: "grant-example" }, authoredBy: "integration" },
+    ]);
   });
 
   it("records the harness, not the device that happens to hold it today", async () => {

@@ -44,12 +44,19 @@ import {
   MEDIA_ATTEMPTS_PER_PAGE,
   MEDIA_CONTINUATION_MARGIN_MS,
 } from "./limits.js";
-import { MediaPass, mediaScopeOf, newMediaBudget, type MediaBudget } from "./media.js";
+import { listTelegramChats } from "./chat-list.js";
+import { MediaPass, mediaScopeOf, newMediaBudget, spentLane, type MediaBudget } from "./media.js";
 import { dayExternalId, normalizeDayChat } from "./normalizer.js";
 import { telegramStateSpec } from "./state.js";
 import type { DrainedDay, MediaScope, TelegramArchive } from "./message-store.js";
 import type { HistoryCoverage, SyncOptions, SyncResult, Unsubscribe } from "@omnesis/source-sdk";
-import type { DocumentInput, ProviderId, SourceId, SyncIssue } from "@omnesis/types";
+import type {
+  DocumentInput,
+  FilterListItem,
+  ProviderId,
+  SourceId,
+  SyncIssue,
+} from "@omnesis/types";
 import type { TelegramProvider } from "./provider.js";
 import type { StoredMessage, TelegramSyncCursor } from "./types.js";
 
@@ -254,6 +261,11 @@ export class TelegramMessagesSource {
     return { documents: [doc, ...attachments], retired };
   }
 
+  /** The chats a filter can select, from the archive's chats table. */
+  listChats(): FilterListItem[] {
+    return listTelegramChats(this.provider.getArchive().listChats());
+  }
+
   async sync(
     cursor: TelegramSyncCursor | null,
     opts?: SyncOptions,
@@ -283,8 +295,10 @@ export class TelegramMessagesSource {
     }
 
     // The retry sweep: re-arm the days of media whose backoff ended, only as
-    // many as this page can attempt.
-    archive.markDueMediaDirty(this.mediaScope, this.mediaAttempts);
+    // many as this page can attempt, for each lane on its own so the most
+    // recent photos never displace a voice note.
+    archive.markDueMediaDirty({ ...this.mediaScope, attachments: false }, this.mediaAttempts);
+    archive.markDueMediaDirty({ ...this.mediaScope, voiceNotes: false }, this.mediaAttempts);
 
     const { days, emitSeq, morePending } = archive.drain({
       committedSeq,
@@ -342,11 +356,11 @@ export class TelegramMessagesSource {
           ? "partial"
           : "unknown";
     const deadline = opts?.run?.deadline;
-    // A media backlog keeps the run going while this page spent its budget,
+    // A media backlog keeps the run going while this page spent a lane's budget,
     // other media is due, and the run has time for it; otherwise the wake
     // timer or the next scheduled sync picks it up.
     const mediaContinues =
-      budget.remaining === 0 &&
+      spentLane(budget) &&
       !budget.halted &&
       (deadline === undefined || deadline - Date.now() > MEDIA_CONTINUATION_MARGIN_MS) &&
       archive.hasDueMedia(this.mediaScope, budget.attempted);

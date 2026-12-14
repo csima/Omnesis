@@ -22,6 +22,7 @@ import {
   createDevice,
   createPairing,
   getDevice,
+  listDevices,
   peekPairing,
 } from "../../data/repositories/DeviceRepository.js";
 import { createToken, listTokens, lookupToken } from "../../data/repositories/TokenRepository.js";
@@ -72,12 +73,60 @@ function makeService(overrides: Partial<PairingServiceDeps> = {}): PairingServic
     db,
     writeGate: directWriteGate(db),
     statusCache: { bump: vi.fn() },
-    sourceService: { clearRemovedForDeviceTypes: vi.fn().mockResolvedValue(undefined) },
+    sourceService: { clearRemovedForPairedDevice: vi.fn().mockResolvedValue(undefined) },
     ...overrides,
   });
 }
 
 describe("PairingService", () => {
+  test("refuses an unprotected desktop join without consuming its pairing code", async () => {
+    const pairing = createPairing(db, {
+      name: "Protected desktop",
+      kind: "collector",
+      scopes: [SCOPE_READ],
+    });
+    const request = {
+      pairingCode: pairing.pairingCode,
+      capabilities: { requiresEncryptedStorage: true as const },
+    };
+    await expect(makeService().redeem(request)).rejects.toMatchObject({
+      status: 503,
+      code: "STORAGE_PROTECTION_REQUIRED",
+    });
+    expect(peekPairing(db, pairing.pairingCode)).not.toBeNull();
+    const admitted = await makeService({ isStorageProtected: () => true }).redeem(request);
+    expect(admitted.outcome).toBe("paired-device");
+  });
+
+  test("refuses a code made for another kind before creating a device, and keeps the code", async () => {
+    const pairing = createPairing(db, { kind: "portal", scopes: [SCOPE_READ] });
+    const before = listDevices(db).length;
+
+    const refused = await makeService().redeem({
+      pairingCode: pairing.pairingCode,
+      deviceKind: "browser",
+      capabilities: { platform: "web", suggestedName: "invented browser profile" },
+    });
+
+    expect(refused).toMatchObject({ outcome: "conflict", code: "PAIRING_KIND_MISMATCH" });
+    expect(listDevices(db)).toHaveLength(before);
+    expect(peekPairing(db, pairing.pairingCode)).not.toBeNull();
+
+    const matching = await makeService().redeem({
+      pairingCode: pairing.pairingCode,
+      deviceKind: "portal",
+    });
+    expect(matching.outcome).toBe("paired-device");
+    if (matching.outcome !== "paired-device") throw new Error("expected paired-device");
+    expect(matching.device.kind).toBe("portal");
+  });
+
+  test("a client that does not name its kind redeems any code, as before", async () => {
+    const pairing = createPairing(db, { kind: "browser", scopes: [writeScope(SourceType("web"))] });
+    const result = await makeService().redeem({ pairingCode: pairing.pairingCode });
+    expect(result.outcome).toBe("paired-device");
+  });
+
   test("returns a regular device credential when source cleanup fails", async () => {
     const pairing = createPairing(db, {
       name: "fictional-cli",
@@ -88,7 +137,7 @@ describe("PairingService", () => {
     const cleanup = vi.fn().mockRejectedValue(new Error("fictional cleanup failure"));
     const service = makeService({
       writeGate,
-      sourceService: { clearRemovedForDeviceTypes: cleanup },
+      sourceService: { clearRemovedForPairedDevice: cleanup },
     });
 
     const result = await service.redeem({ pairingCode: pairing.pairingCode });
@@ -101,7 +150,7 @@ describe("PairingService", () => {
       scopes: [SCOPE_READ],
     });
     expect(peekPairing(db, pairing.pairingCode)).toBeNull();
-    expect(cleanup).toHaveBeenCalledWith([]);
+    expect(cleanup).toHaveBeenCalledWith(result.device.id, []);
   });
 
   test("returns committed credentials when post-pair source cleanup fails", async () => {
@@ -112,7 +161,7 @@ describe("PairingService", () => {
     });
     const cleanup = vi.fn().mockRejectedValue(new Error("fictional cleanup failure"));
     const service = makeService({
-      sourceService: { clearRemovedForDeviceTypes: cleanup },
+      sourceService: { clearRemovedForPairedDevice: cleanup },
     });
 
     const result = await service.redeem({
@@ -130,7 +179,7 @@ describe("PairingService", () => {
     expect(result.credentials.management.scopes).toEqual([SCOPE_SUBSCRIPTIONS_MANAGE]);
     expect(listTokens(db, result.device.id)).toHaveLength(3);
     expect(peekPairing(db, pairing.pairingCode)).toBeNull();
-    expect(cleanup).toHaveBeenCalledWith(["openclaw"]);
+    expect(cleanup).toHaveBeenCalledWith(result.device.id, ["openclaw"]);
   });
 
   test("recovers the same committed agent credentials after the pairing code is consumed", async () => {
@@ -143,7 +192,7 @@ describe("PairingService", () => {
     const bump = vi.fn();
     const service = makeService({
       statusCache: { bump },
-      sourceService: { clearRemovedForDeviceTypes: cleanup },
+      sourceService: { clearRemovedForPairedDevice: cleanup },
     });
     const request = {
       pairingCode: pairing.pairingCode,
@@ -171,7 +220,7 @@ describe("PairingService", () => {
     const bump = vi.fn();
     const service = makeService({
       statusCache: { bump },
-      sourceService: { clearRemovedForDeviceTypes: cleanup },
+      sourceService: { clearRemovedForPairedDevice: cleanup },
     });
     const request = {
       pairingCode: pairing.pairingCode,
@@ -219,7 +268,7 @@ describe("PairingService", () => {
       id: "sub_fictional_repair",
       approvalId: "sapp_fictional_repair",
       workflowId: "wf_fictional_repair",
-      integrationDeviceId: first.device.id,
+      owner: { kind: "device", deviceId: first.device.id },
       ownerId: `device:${first.device.id}`,
       clientRequestId: "request-fictional-repair",
       requestFingerprint: "fingerprint-fictional-repair",
@@ -477,7 +526,7 @@ describe("PairingService", () => {
         id: "sub_fictional_reconnect",
         approvalId: "sapp_fictional_reconnect",
         workflowId: "wf_fictional_reconnect",
-        integrationDeviceId: deviceId,
+        owner: { kind: "device", deviceId },
         ownerId: `device:${deviceId}`,
         clientRequestId: "request-fictional-reconnect",
         requestFingerprint: "fingerprint-fictional-reconnect",

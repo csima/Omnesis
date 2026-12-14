@@ -17,7 +17,9 @@ import picomatch from "picomatch";
 import { createLogger, computeContentHash } from "@omnesis/core";
 import {
   defineSource,
+  isReadAccessDenied,
   probeTreeReadAccess,
+  probeRootReadAccess,
   syncPage,
   SnapshotEnumeration,
   config as configSchema,
@@ -75,6 +77,23 @@ export default defineSource({
   description: "Notes from your Obsidian vault",
   provider: { id: "obsidian", name: "Obsidian" },
   authType: "local",
+  permissionRequirements: [
+    {
+      id: "selected-vault",
+      kind: "selected-folder",
+      summary: "Allow access to the selected notes folder",
+      scope: "Selected notes source root",
+      blocking: true,
+      actions: [{ kind: "choose-folder" }, { kind: "retry-access" }],
+    },
+  ],
+  async probePermissionAccess({ params, signal }) {
+    if (!params.vaultPath) return { status: "unavailable" };
+    return probeRootReadAccess({
+      roots: [{ path: expandHostPath(params.vaultPath) }],
+      signal,
+    });
+  },
   resolveAccountId(params, existing) {
     const vaultPath = params.vaultPath;
     if (!vaultPath) throw new Error("Vault path is required to resolve its identity");
@@ -100,6 +119,7 @@ export default defineSource({
   },
   unitName: "notes",
   contract: {
+    outputRevision: 1,
     // The host resolves the stored bookmark against this before `sync` runs,
     // so the sync below only ever receives the current shape.
     state: obsidianStateSpec,
@@ -111,6 +131,7 @@ export default defineSource({
   icon: { sfSymbol: "doc.text", color: "#7C3AED", bgColor: "#1F1734", url: obsidianIconUrl },
   config: configSchema.object({
     vaultPath: configSchema.path({
+      change: "next-sync",
       label: "Vault path",
       // Member-scoped: it names a folder on one machine. A second machine
       // hosting this vault — a laptop syncing the same notes through iCloud or
@@ -128,6 +149,7 @@ export default defineSource({
       containsHint: "Not an Obsidian vault: that folder has no .obsidian directory",
     }),
     exclude: configSchema.list(configSchema.string({ label: "Glob pattern" }), {
+      change: "next-sync",
       label: "Exclude",
       help: "Vault-relative glob patterns to skip, one per line",
       // Vault-relative, so it describes the notes rather than the machine and
@@ -209,6 +231,7 @@ export default defineSource({
      * downstream from the vault having gone empty. Only the root call sets
      * `isRoot`, and it throws rather than returning a gap, because there is
      * no partial answer to give. */
+    let readPermissionDenied = false;
     function walkDir(
       dir: string,
       files: FileEntry[],
@@ -221,6 +244,7 @@ export default defineSource({
       try {
         entries = readdirSync(dir, { withFileTypes: true });
       } catch (err) {
+        if (isReadAccessDenied(err)) readPermissionDenied = true;
         if (isRoot) throw vaultReadError(err, dir);
         unreadable.push(relative(vaultPath, dir) || dir);
         return;
@@ -252,6 +276,7 @@ export default defineSource({
               continue;
             }
           } catch (err) {
+            if (isReadAccessDenied(err)) readPermissionDenied = true;
             log.debug(
               `Skipping unresolvable symlink ${relPath}: ${err instanceof Error ? err.message : String(err)}`,
             );
@@ -275,7 +300,8 @@ export default defineSource({
           let resolved: string;
           try {
             resolved = realpathSync(fullPath);
-          } catch {
+          } catch (error) {
+            if (isReadAccessDenied(error)) readPermissionDenied = true;
             resolved = fullPath;
           }
           if (visited.has(resolved)) {
@@ -313,7 +339,8 @@ export default defineSource({
               device: stat.dev,
               fileIdentity: exactNoteIdentity(exactStat),
             });
-          } catch {
+          } catch (error) {
+            if (isReadAccessDenied(error)) readPermissionDenied = true;
             // A note that will not stat is missing from the walk for the same
             // reason a folder that will not open is, and costs the same thing:
             // it would be read as deleted. One file rather than a subtree, and
@@ -340,6 +367,7 @@ export default defineSource({
       try {
         currentRoot = realpathSync(vaultPath);
       } catch (error) {
+        if (isReadAccessDenied(error)) readPermissionDenied = true;
         throw vaultReadError(error, vaultPath);
       }
       if (!sameCanonicalPath(canonicalVaultPath, currentRoot, "directory"))
@@ -492,6 +520,8 @@ export default defineSource({
     }
 
     return {
+      probePermissionAccess: ({ signal }) =>
+        probeRootReadAccess({ signal, roots: [{ path: canonicalVaultPath }] }),
       probeReadAccess: ({ signal }) =>
         probeTreeReadAccess({
           signal,
@@ -505,6 +535,7 @@ export default defineSource({
       watchFileExtensions: [".md"],
 
       async sync(cursor) {
+        readPermissionDenied = false;
         // Always the current shape: the state declaration resolved and, where
         // needed, migrated the stored value before this ran.
         const previousFileMap: Record<string, ObsidianFileState> = cursor?.fileMap ?? {};
@@ -704,6 +735,7 @@ export default defineSource({
             documents.push(doc);
             newFileMap[file.relativePath] = fileState;
           } catch (err) {
+            if (isReadAccessDenied(err)) readPermissionDenied = true;
             // A legacy path ID must survive until its replacement was read.
             // Discovery alone does not establish that the re-key completed.
             withholding = true;
@@ -746,16 +778,27 @@ export default defineSource({
         // Per-cycle progress: `total` is the queue size for THIS sync
         // (files needing processing right now), not the whole vault.
         // Pinned in the cursor on the first page of a cycle and carried
-        // through subsequent pages so the bar's `total` stays stable. The
-        // collector overwrites `processed`/`percentComplete` with its
-        // cumulative-this-cycle counters; we still fill them in for any
-        // direct consumer.
+        // through subsequent pages so the bar's `total` stays stable.
+        // `processed` is the cycle's position in files: the pinned total
+        // less what this page leaves queued, which the walk above already
+        // computed. A note edited mid-cycle joins the queue again, so the
+        // position is held at the furthest one reported.
         const cycleTotal = cursor?.cycleQueueTotal ?? filesToProcess.length;
+        const stillQueued = filesToProcess.length - batch.length;
+        const reportedBefore =
+          cursor?.cycleQueueTotal !== undefined && typeof cursor.cycleProcessed === "number"
+            ? cursor.cycleProcessed
+            : 0;
+        const cycleProcessed = Math.min(
+          cycleTotal,
+          Math.max(0, reportedBefore, cycleTotal - stillQueued),
+        );
 
         const updatedCursor: ObsidianSyncCursor = {
           version: OBSIDIAN_STATE_VERSION,
           fileMap: newFileMap,
           cycleQueueTotal: hasMore ? cycleTotal : undefined,
+          cycleProcessed: hasMore ? cycleProcessed : undefined,
           supersededStableIds:
             hasMore && supersededStableIds.length > 0 ? supersededStableIds : undefined,
           // Carried while the cycle continues, and also when the walk was
@@ -773,8 +816,7 @@ export default defineSource({
             ? {
                 phase: isBootstrap ? "bootstrap" : "incremental",
                 total: cycleTotal,
-                processed: documents.length,
-                percentComplete: Math.round((documents.length / cycleTotal) * 100),
+                processed: cycleProcessed,
               }
             : undefined;
 
@@ -790,10 +832,11 @@ export default defineSource({
           : [...(withholding ? [] : accumulatedMigrationDeletes), ...realDeletions];
 
         log.info(
-          `Sync page: ${documents.length} docs, -${finalDeletions.length}, ${documents.length}/${cycleTotal} queue (vault: ${totalFiles}, hasMore: ${hasMore})`,
+          `Sync page: ${documents.length} docs, -${finalDeletions.length}, ${cycleProcessed}/${cycleTotal} queue (vault: ${totalFiles}, hasMore: ${hasMore})`,
         );
 
         return syncPage(documents, updatedCursor, {
+          ...(readPermissionDenied ? { permissionDenied: true as const } : {}),
           hasMore,
           deletedExternalIds: finalDeletions,
           progress,

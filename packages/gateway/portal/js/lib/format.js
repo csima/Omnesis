@@ -3,23 +3,20 @@
 
 import { html } from "htm/preact";
 import { sourceTypeOf } from "./source-id.js";
+import { formatDate, formatElapsed } from "./locale-format.js";
+
+export { formatDate, formatElapsed, formatNumber, formatTime } from "./locale-format.js";
 
 export function timeAgo(isoString) {
   if (!isoString) return "";
   const date = new Date(isoString);
-  const now = Date.now();
-  const diffMs = now - date.getTime();
-  const diffSec = Math.floor(diffMs / 1000);
-  const diffMin = Math.floor(diffSec / 60);
-  const diffHr = Math.floor(diffMin / 60);
-  const diffDay = Math.floor(diffHr / 24);
-
-  if (diffSec < 60) return "just now";
-  if (diffMin < 60) return `${diffMin}m ago`;
-  if (diffHr < 24) return `${diffHr}h ago`;
-  if (diffDay < 7) return `${diffDay}d ago`;
-
-  return date.toLocaleDateString("en-US", { month: "short", day: "numeric", year: date.getFullYear() !== new Date().getFullYear() ? "numeric" : undefined });
+  const diffMs = Date.now() - date.getTime();
+  if (diffMs < 7 * 86_400_000) return formatElapsed(diffMs);
+  return formatDate(date, {
+    month: "short",
+    day: "numeric",
+    year: date.getFullYear() !== new Date().getFullYear() ? "numeric" : undefined,
+  });
 }
 
 /**
@@ -241,7 +238,7 @@ async function fetchDescriptorMeta(signal) {
       // declared source of truth — see `SourceDescriptor.unitName`. This
       // keeps source-specific labels owned by the provider package and
       // out of the agent UI code.
-      if (!iconStr && !d.name && !d.unitName) continue;
+      if (!iconStr && !d.name && !d.unitName && !d.experimental) continue;
       // Descriptor entries are keyed by sourceType, which `lookupMeta`
       // already uses as its second-chance lookup. Single-account synced
       // sources will have a sync_state entry under the same sourceType
@@ -250,6 +247,7 @@ async function fetchDescriptorMeta(signal) {
       if (iconStr) out[d.id].icon = iconStr;
       if (d.name) out[d.id].label = d.name;
       if (d.unitName) out[d.id].unitName = d.unitName;
+      if (d.experimental === true) out[d.id].experimental = true;
     }
     return out;
   } catch {
@@ -356,6 +354,17 @@ export function sourceUnitName(sourceType) {
   const meta = _metaCache?.[sourceType];
   if (meta && typeof meta === "object" && meta.unitName) return meta.unitName;
   return null;
+}
+
+/**
+ * Whether a source type's descriptor marks it experimental. Read from the
+ * descriptors of the collectors online when the cache was loaded, so a type
+ * no online collector describes reads as not experimental.
+ */
+export function sourceIsExperimental(sourceType) {
+  if (!sourceType) return false;
+  const meta = _metaCache?.[sourceType];
+  return !!(meta && typeof meta === "object" && meta.experimental === true);
 }
 
 export function docTypeLabel(type) {

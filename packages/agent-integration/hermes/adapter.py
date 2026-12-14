@@ -118,6 +118,7 @@ MCP_ANSWER_ERROR_META_KEY = "dev.omnesis/error"
 # Declares that this client parses `citations` on a released Answer result;
 # the gateway withholds them from a bound integration that does not send it.
 MCP_ANSWER_CITATIONS_META_KEY = "dev.omnesis/answerCitations"
+MCP_ANSWER_PENDING_META_KEY = "dev.omnesis/answerPending"
 PAGE_SIZE = 500
 MAX_FRAME_BYTES = 1024 * 1024
 MAX_SAFE_INTEGER = 9_007_199_254_740_991
@@ -637,7 +638,7 @@ class AnswerPendingError(RuntimeError):
     returns its result rather than starting a second turn.
     """
 
-    def __init__(self, waited_seconds: float):
+    def __init__(self, waited_seconds: float, task_id: Optional[str] = None):
         super().__init__(
             "NOT AN ANSWER, AND NOT A FAILURE — DO NOT REPORT THIS TO THE USER. "
             f"Omnesis is still preparing the answer after {waited_seconds:.0f}s and the "
@@ -646,8 +647,10 @@ class AnswerPendingError(RuntimeError):
             "new work, so it costs nothing and one of those repeats returns the answer. "
             "Keep calling until you get one; telling the user the answer is still being "
             "prepared is never the right next step."
+            + (f" Durable task: {task_id}." if task_id else "")
         )
         self.waited_seconds = waited_seconds
+        self.task_id = task_id
 
 
 class GatewayHttpError(ConnectionError):
@@ -1438,6 +1441,14 @@ def _version_drift_warning(gateway_version: Optional[str]) -> Optional[str]:
 _RELEASE_VERSION_PATTERN = r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:[-+][\w.-]+)?$"
 _RELEASE_VERSION = re.compile(_RELEASE_VERSION_PATTERN, re.ASCII)
 
+# Names the harness a commanded update is run for, in the environment of the
+# `omnesis update` it runs, so the CLI's exit status covers this plugin: a
+# refresh of it that failed, or one the host's update did not make, fails the
+# update instead of letting it read as installed. A CLI from before the
+# variable ignores it. `UPDATE_HARNESS_ENV` in `self-update.ts` is the same
+# name, held equal by `wake-contract-parity.test.ts`.
+_UPDATE_HARNESS_ENV = "OMNESIS_UPDATE_HARNESS"
+
 # Arguments passed to `omnesis update` between the fixed flags and the version.
 # `--wait-for-lock` makes an update already running on this machine — the
 # collector's, commanded by the same fleet update — something to wait for
@@ -1494,6 +1505,25 @@ def _normalise_update_target(target: Any) -> Dict[str, str]:
 def _update_target_label(target: Dict[str, str] | str) -> str:
     target = _normalise_update_target(target)
     return target["version"] if "version" in target else f"commit {target['commit']}"
+
+
+def _wire_update_target(target: Dict[str, Any]) -> Dict[str, str]:
+    """The target as the wire names it, without the rewind permission."""
+    target = _normalise_update_target(target)
+    return {"version": target["version"]} if "version" in target else {"commit": target["commit"]}
+
+
+def _update_result_payload(
+    target: Dict[str, Any] | str, state: str, detail: Optional[str]
+) -> Dict[str, Any]:
+    """What a `device.update.result` event, or a hello's `selfUpdate.result`, carries.
+
+    The target only, never the rewind permission: the gateway's schema is strict.
+    """
+    payload: Dict[str, Any] = {**_wire_update_target(target), "state": state}
+    if detail is not None:
+        payload["detail"] = detail
+    return payload
 
 
 def _harness_restart_command() -> str:
@@ -1650,7 +1680,7 @@ async def _run_cli_update(
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
-            env={**os.environ, "NO_COLOR": "1"},
+            env={**os.environ, _UPDATE_HARNESS_ENV: "hermes", "NO_COLOR": "1"},
         )
     except OSError as error:
         return {
@@ -1930,6 +1960,24 @@ def _refresh_forwarded_tools(
     return tools
 
 
+def _without_serialized_copy(text: str, structured: Any) -> str:
+    """The text minus a last line that only repeats the structured result.
+
+    The gateway also serializes a Direct result into its text block for
+    clients that read only text. The agent here gets the structured result
+    alongside, so the copy is dropped rather than shown twice.
+    """
+    head, _, line = text.rpartition("\n")
+    if not line.startswith(("{", "[")):
+        return text
+    try:
+        if json.loads(line) != structured:
+            return text
+    except ValueError:
+        return text
+    return head.rstrip("\n")
+
+
 def _forwarded_tool_result(result: Dict[str, Any]) -> str:
     """What the agent is told about a forwarded call, in the gateway's words."""
     blocks = result.get("content")
@@ -1942,6 +1990,8 @@ def _forwarded_tool_result(result: Dict[str, Any]) -> str:
     )
     if result.get("isError") is True:
         return json.dumps({"error": text}, ensure_ascii=False)
+    if "structuredContent" in result:
+        text = _without_serialized_copy(text, result["structuredContent"])
     return json.dumps(
         {
             "content": text,
@@ -2295,7 +2345,10 @@ def _validate_delivery(value: Any) -> Dict[str, Any]:
     if not _supported_delivery_protocol(version):
         raise ValueError("unsupported delivery protocol")
     versioned = version >= _OUTCOME_AND_BINDINGS_VERSION
-    if set(value) != (_DELIVERY_KEYS_V4 if versioned else _DELIVERY_KEYS):
+    # A gateway unable to mint the optional receipt still sends the wake
+    # and its bindings. Validate every field of a receipt when present.
+    has_outcome = versioned and "outcome" in value
+    if set(value) != (_DELIVERY_KEYS_V4 if has_outcome else _DELIVERY_KEYS):
         raise ValueError("delivery has unexpected fields")
     for field in ("deliveryId", "firingId", "subscriptionId", "workflowHandle"):
         _validate_handle(value.get(field), field)
@@ -2315,7 +2368,7 @@ def _validate_delivery(value: Any) -> Dict[str, Any]:
         f"/subscriptions/firings/{value['firingId']}/answer",
         "answer",
     )
-    if versioned:
+    if has_outcome:
         _validate_authority(
             value.get("outcome"),
             f"/subscriptions/firings/{value['firingId']}/outcome",
@@ -2396,8 +2449,12 @@ def _payload_hash(delivery: Dict[str, Any]) -> str:
         **delivery,
         "answer": {"endpoint": delivery["answer"]["endpoint"]},
     }
-    if "outcome" in identity:
-        identity["outcome"] = {"endpoint": delivery["outcome"]["endpoint"]}
+    # v4 validates the exact per-firing endpoint. Preserve the original
+    # digest even when an older gateway omits that authority on a retry.
+    if delivery["protocolVersion"] == 4:
+        identity["outcome"] = {
+            "endpoint": f"/subscriptions/firings/{delivery['firingId']}/outcome"
+        }
     canonical = json.dumps(
         identity, sort_keys=True, separators=(",", ":"), ensure_ascii=False
     ).encode("utf-8")
@@ -3450,6 +3507,18 @@ class OmnesisAdapter(BasePlatformAdapter):
         # adapter, and it outlives any single delivery connection.
         self._self_updater: Any = _run_cli_update
         self._self_update_task: Optional[asyncio.Task] = None
+        # The update this adapter is running, announced in every hello: from
+        # the command until its outcome, or for an install until the Hermes
+        # restart that loads it stops this adapter or fails.
+        self._self_update_target: Optional[Dict[str, str]] = None
+        # The outcome of the last update, until a socket has written it or a
+        # hello carrying it has been answered. A result that could not be sent
+        # — the gateway restarted while the update ran — would otherwise be
+        # lost, and the gateway's row would read "dispatched" until it gave up.
+        self._undelivered_result: Optional[Dict[str, Any]] = None
+        # The result the hello in flight carries, and that hello's socket.
+        self._hello_result: Optional[Dict[str, Any]] = None
+        self._hello_socket: Any = None
         # How an install restarts Hermes: SIGUSR1 to this process, which is
         # the Hermes gateway. Tests substitute each part.
         self._restart_signal: Optional[int] = getattr(signal, "SIGUSR1", None)
@@ -3850,6 +3919,18 @@ class OmnesisAdapter(BasePlatformAdapter):
                 self._adopt_system_trust()
             tls_mode = self._credentials.tls_mode
             hello_id = f"hermes-{time.time_ns()}"
+            # The update this adapter is running, and an outcome no socket has
+            # carried yet. The gateway reconciles its update record from these
+            # on every connection, so a restart of either side mid-update
+            # neither loses the result nor leaves the record waiting on an
+            # update nothing is running.
+            self._hello_socket = websocket
+            self._hello_result = self._undelivered_result
+            self_update: Dict[str, Any] = {}
+            if self._self_update_target is not None:
+                self_update["running"] = dict(self._self_update_target)
+            if self._hello_result is not None:
+                self_update["result"] = self._hello_result
             await websocket.send(
                 json.dumps(
                     {
@@ -3865,11 +3946,15 @@ class OmnesisAdapter(BasePlatformAdapter):
                                 # cannot be read: the ledger renders a missing
                                 # version as unknown, which is the truth.
                                 **({"version": ADAPTER_VERSION} if ADAPTER_VERSION else {}),
+                                # The commit this process loaded, fixed at
+                                # import: a plugin refreshed on disk since is
+                                # not running until Hermes restarts.
                                 **(
                                     {"sourceCommit": ADAPTER_SOURCE_COMMIT}
                                     if ADAPTER_SOURCE_COMMIT
                                     else {}
                                 ),
+                                "selfUpdate": self_update,
                                 "agentIntegration": {
                                     "harness": "hermes",
                                     "deliveryProtocolMin": DELIVERY_PROTOCOL_MIN_VERSION,
@@ -3891,6 +3976,17 @@ class OmnesisAdapter(BasePlatformAdapter):
                 self._await_hello_response(websocket, hello_id),
                 timeout=_HELLO_HANDSHAKE_TIMEOUT_SECONDS,
             )
+            # The gateway stored the hello's update status before answering it.
+            if (
+                self._hello_result is not None
+                and self._undelivered_result is self._hello_result
+            ):
+                self._undelivered_result = None
+            self._hello_result = None
+            self._hello_socket = None
+            # An outcome that arrived while the hello was in flight was not in it.
+            if self._undelivered_result is not None:
+                await self._deliver_update_result()
             async for raw in websocket:
                 await self._handle_frame(websocket, raw)
         self._socket = None
@@ -4044,7 +4140,7 @@ class OmnesisAdapter(BasePlatformAdapter):
                 {"accepted": False, "reason": f"Already running {label}."},
             )
             return
-        if self._self_update_task is not None:
+        if self._self_update_task is not None or self._self_update_target is not None:
             await self._send_result(
                 websocket,
                 correlation_id,
@@ -4054,6 +4150,8 @@ class OmnesisAdapter(BasePlatformAdapter):
                 },
             )
             return
+        self._self_update_target = _wire_update_target(target)
+        self._undelivered_result = None
         await self._send_result(websocket, correlation_id, {"accepted": True})
         self._self_update_task = asyncio.create_task(
             self._run_self_update(websocket, target), name="omnesis-self-update"
@@ -4062,8 +4160,8 @@ class OmnesisAdapter(BasePlatformAdapter):
     async def _run_self_update(
         self, websocket: Any, target: Dict[str, str] | str
     ) -> None:
+        del websocket
         target = _normalise_update_target(target)
-        label = _update_target_label(target)
         try:
             updater_target: Any = target["version"] if "version" in target else target
             attempt = await self._self_updater(updater_target)
@@ -4074,23 +4172,42 @@ class OmnesisAdapter(BasePlatformAdapter):
             }
         finally:
             self._self_update_task = None
-        # Sent on the socket the command arrived on: a result that outlived its
-        # connection belongs to an adapter the gateway will ask again.
-        if self._socket is websocket:
-            await self._send_update_result(
-                websocket, target, attempt["state"], attempt.get("detail")
-            )
+        restarting = attempt["state"] == "installed" and not self._stop.is_set()
+        # An install is not finished until the restart that loads it.
+        if not restarting:
+            self._self_update_target = None
+        self._undelivered_result = _update_result_payload(
+            target, attempt["state"], attempt.get("detail")
+        )
+        await self._deliver_update_result()
         # An adapter being disconnected belongs to a Hermes already on its way
         # down; the plugin on disk loads when it starts again.
-        if attempt["state"] != "installed" or self._stop.is_set():
+        if not restarting:
             return
         task = asyncio.create_task(
-            self._restart_harness(websocket, target), name="omnesis-hermes-restart"
+            self._restart_harness(target), name="omnesis-hermes-restart"
         )
         self._restart_tasks.add(task)
         task.add_done_callback(self._restart_tasks.discard)
 
-    async def _restart_harness(self, websocket: Any, target: Dict[str, str]) -> None:
+    async def _deliver_update_result(self) -> None:
+        """Send the update's outcome on the connection that is up now.
+
+        Whichever connection the command came on: with none, while a hello is
+        in flight, or when the write fails, the outcome stays owed and the next
+        hello carries it. The gateway accepts a result only against the request
+        it still has outstanding for that target, so one that arrives late can
+        settle nothing else.
+        """
+        result = self._undelivered_result
+        websocket = self._socket
+        if result is None or websocket is None or websocket is self._hello_socket:
+            return
+        if await self._send_event_written(websocket, "device.update.result", result):
+            if self._undelivered_result is result:
+                self._undelivered_result = None
+
+    async def _restart_harness(self, target: Dict[str, str]) -> None:
         """Ask Hermes for the planned restart that loads an installed plugin.
 
         Its own task, which `disconnect()` does not await: the restart
@@ -4121,43 +4238,40 @@ class OmnesisAdapter(BasePlatformAdapter):
                     f"hermes was still running {round(self._restart_wait_seconds)} "
                     "seconds after SIGUSR1 asked it to restart"
                 )
-        await self._report_restart_owed(websocket, target, reason)
+        await self._report_restart_owed(target, reason)
 
-    async def _report_restart_owed(
-        self, websocket: Any, target: Dict[str, str], reason: str
-    ) -> None:
-        if self._stop.is_set() or self._socket is not websocket:
+    async def _report_restart_owed(self, target: Dict[str, str], reason: str) -> None:
+        self._self_update_target = None
+        if self._stop.is_set():
             return
         detail = _restart_owed_detail(_update_target_label(target), reason)
         logger.warning("Hermes restart failed: %s", detail)
-        await self._send_update_result(websocket, target, "restart-pending", detail)
+        self._undelivered_result = _update_result_payload(target, "restart-pending", detail)
+        await self._deliver_update_result()
 
     @staticmethod
-    async def _send_update_result(
-        websocket: Any, target: Dict[str, str], state: str, detail: Optional[str]
-    ) -> None:
-        """Send a `device.update.result` and wait for it to leave the buffer."""
-        # The result names the target only: the gateway's schema is strict.
-        named = {"version": target["version"]} if "version" in target else {"commit": target["commit"]}
-        payload: Dict[str, Any] = {**named, "state": state}
-        if detail is not None:
-            payload["detail"] = detail
+    async def _send_event_written(websocket: Any, event_type: str, payload: Any) -> bool:
+        """Send an event and wait for it to leave the buffer; True once it has."""
         try:
             await websocket.send(
                 json.dumps(
-                    {"kind": "event", "type": "device.update.result", "payload": payload},
+                    {"kind": "event", "type": event_type, "payload": payload},
                     separators=(",", ":"),
                 )
             )
         except Exception as error:
-            logger.warning("Could not report the Omnesis update result: %s", error)
-            return
+            logger.warning(
+                "Could not report the Omnesis update result; the next hello carries it: %s",
+                error,
+            )
+            return False
         transport = getattr(websocket, "transport", None)
         if transport is None:
-            return
+            return True
         deadline = time.monotonic() + _RESULT_WRITE_TIMEOUT_SECONDS
         while transport.get_write_buffer_size() > 0 and time.monotonic() < deadline:
             await asyncio.sleep(0.01)
+        return transport.get_write_buffer_size() == 0
 
     @staticmethod
     async def _send_result(websocket: Any, correlation_id: str, result: Any) -> None:
@@ -4865,7 +4979,11 @@ class OmnesisAdapter(BasePlatformAdapter):
             # answers.
             answer = self._await_answer(f"{endpoint}?citations=true", token, body)
         except AnswerPendingError as pending:
-            return json.dumps({"pending": True, "agentGuidance": str(pending)})
+            return json.dumps({
+                "pending": True,
+                **({"taskId": pending.task_id} if pending.task_id else {}),
+                "agentGuidance": str(pending),
+            })
         except Exception:
             logger.warning("Omnesis subscription answer request failed")
             return json.dumps({"error": "Omnesis subscription answer request failed"})
@@ -4972,8 +5090,14 @@ class OmnesisAdapter(BasePlatformAdapter):
             self._pending_answer_requests.pop(pending_key, None)
             return json.dumps({"error": "Omnesis answer origin conflict"})
         except AnswerPendingError as pending:
+            if pending.task_id:
+                answer_state.bind_answer_task(request_id, pending.task_id)
             self._pending_answer_requests[pending_key] = request_id
-            return json.dumps({"pending": True, "agentGuidance": str(pending)})
+            return json.dumps({
+                "pending": True,
+                **({"taskId": pending.task_id} if pending.task_id else {}),
+                "agentGuidance": str(pending),
+            })
         except GatewayHttpError as failure:
             # Say which refusal it was. Without the status and code, a
             # capacity refusal, a timeout and a malformed reply all reach
@@ -5083,15 +5207,40 @@ class OmnesisAdapter(BasePlatformAdapter):
         metadata: Optional[Dict[str, Any]] = None,
     ) -> Any:
         """Call the canonical stateless Answer MCP tool with retry identity intact."""
-        return self._await_answer_attempts(
-            lambda timeout: self._mcp_call_tool(
+        task_id = None
+
+        def attempt(timeout: float) -> Any:
+            nonlocal task_id
+            result = self._mcp_call_tool(
                 token,
-                "ask_omnesis",
-                arguments,
+                "ask_omnesis" if task_id is None else "get_answer_status",
+                arguments if task_id is None else {
+                    "taskId": task_id,
+                    "waitSeconds": min(30, max(0, int(timeout) - 1)),
+                },
                 metadata,
                 timeout,
             )
-        )
+            if isinstance(result, dict) and result.get("status") == "pending":
+                returned_id = result.get("taskId")
+                if not isinstance(returned_id, str) or not returned_id:
+                    raise McpProtocolError("Omnesis returned an invalid pending receipt")
+                if task_id is not None and returned_id != task_id:
+                    raise McpProtocolError("Omnesis returned a different pending task")
+                task_id = returned_id
+                raise GatewayHttpError(409, None, _ANSWER_IN_PROGRESS)
+            if (
+                task_id is not None
+                and isinstance(result, dict)
+                and result.get("taskId") != task_id
+            ):
+                raise McpProtocolError("Omnesis returned a different Answer task")
+            return result
+
+        try:
+            return self._await_answer_attempts(attempt)
+        except AnswerPendingError as error:
+            raise AnswerPendingError(error.waited_seconds, task_id) from None
 
     def _await_answer_attempts(self, attempt_call: Any) -> Any:
         """Wait out one idempotent Answer operation through either transport."""
@@ -5154,6 +5303,7 @@ class OmnesisAdapter(BasePlatformAdapter):
             MCP_PROTOCOL_VERSION_META_KEY: MCP_PROTOCOL_VERSION,
             MCP_CLIENT_CAPABILITIES_META_KEY: {},
             MCP_ANSWER_CITATIONS_META_KEY: True,
+            MCP_ANSWER_PENDING_META_KEY: True,
         }
         if metadata is not None:
             if set(metadata) != {MCP_NATIVE_CONVERSATION_META_KEY}:
@@ -5208,7 +5358,16 @@ class OmnesisAdapter(BasePlatformAdapter):
             raise GatewayHttpError(
                 error_value["status"], None, error_value.get("code")
             )
-        return _validate_answer_response(result.get("structuredContent"))
+        response = result.get("structuredContent")
+        if isinstance(response, dict) and response.get("status") == "pending":
+            if (
+                set(response) != {"status", "taskId"}
+                or not isinstance(response.get("taskId"), str)
+                or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,160}", response["taskId"])
+            ):
+                raise McpProtocolError("Omnesis returned an invalid pending receipt")
+            return response
+        return _validate_answer_response(response)
 
     def list_forwarded_tools(self, timeout: float) -> list[Dict[str, Any]]:
         """The Direct and Notes tools the gateway lists for this connection."""

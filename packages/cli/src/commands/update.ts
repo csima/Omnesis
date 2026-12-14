@@ -20,9 +20,10 @@
  * installed plugin and asks before restarting the harness, because that
  * interrupts a running agent.
  *
- * If the build fails, or the gateway never comes back, the installation is
- * returned to the ref it was running and restarted there: a half-applied
- * update is the failure mode this command exists to remove.
+ * Before the target is started, a failed apply restores the previous build.
+ * Once any target role may have written durable state, a failed restart or
+ * health check keeps the target installed for forward repair: restoring code
+ * alone cannot undo file-format changes or migrations.
  *
  * Only the first half runs in the build already installed: resolving the
  * target and putting its code in place. Once that apply succeeds and the
@@ -60,7 +61,7 @@ import { homedir } from "node:os";
 import { basename, delimiter, dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { defineCommand, parseArgs } from "citty";
-import { resolveHarnessBinary } from "@omnesis/agent-integration";
+import { resolveHarnessBinary, UPDATE_HARNESS_ENV } from "@omnesis/agent-integration";
 import {
   acquireUpdateLock,
   beginUpdateLockChildJoin,
@@ -86,13 +87,21 @@ import {
   type ServiceComponent,
 } from "@omnesis/core";
 import { upsertDotEnv } from "@omnesis/config";
+import { refuseManagedRuntime } from "../managed-refusal.js";
 import { dockerReleaseImages, newestCommonDockerTag } from "../update/docker-registry.js";
+import {
+  planDockerDaemonHomes,
+  applyDockerDaemonHomes,
+  type DockerHomePlan,
+} from "../update/docker-home.js";
 import { IMAGE_CLEANUP_FILE, removePreviousDockerImages } from "../update/docker-images.js";
 import {
   explainDeniedSocket,
   probeDockerSocket,
   type DockerSocketAccess,
 } from "../update/docker-socket.js";
+import { managedServiceNodeCheck } from "../update/service-node.js";
+import { assertPublishedTargetNode } from "../update/package-node.js";
 import { assertSourceTargetNode } from "../update/source-node.js";
 import { approveInteractive } from "../approve.js";
 import { restartHarness } from "../harness-restart.js";
@@ -226,6 +235,7 @@ import {
 } from "../update/interruption.js";
 import { nativeLauncherPath, prepareSourceRecoveryLauncher } from "../update/source-launcher.js";
 import { prepareNodeGypHeaders } from "../update/node-gyp-headers.js";
+import { abortableSleep, runThroughNpmPublishLag } from "../update/npm-publish-lag.js";
 import { buildHeapEnv, buildMemoryTight } from "../update/build-heap.js";
 import {
   buildToolsInstallCommand,
@@ -503,6 +513,8 @@ export interface UpdateFlowDeps {
   run: CommandRunner;
   /** Refuse unsupported target source tooling before the checkout or services change. */
   checkSourceNode(rootDir: string, targetCommit: string): Promise<void>;
+  /** Refuse an unsupported exact published target before host changes. */
+  checkPackageNode(target: string, registry?: string): Promise<void>;
   /** Completion proof for installer-managed source and container applies. */
   applyState: UpdateApplyStateStore;
   /** Signal ownership transferred while an apply and what follows it are mutable. */
@@ -515,11 +527,21 @@ export interface UpdateFlowDeps {
    * update: what it could not do, it says.
    */
   refreshDockerLauncher?(install: { composeFile: string; projectDir: string }): Promise<void>;
+  /** Compatible repairs of an installer-managed compose project, also run by the target continuation. */
+  dockerHomes?: {
+    plan(signal?: AbortSignal): Promise<DockerHomePlan | null>;
+    apply(plan: DockerHomePlan): string | Promise<string>;
+  };
   /**
    * Make node-gyp's Node headers whole before a source checkout's `npm ci`
    * (`prepareNodeGypHeaders`). Best effort: it never fails the update.
    */
   prepareNodeGypHeaders?(rootDir: string): Promise<void>;
+  /**
+   * The pause before a global install runs again while npm catches up with a
+   * publish (npm-publish-lag.ts); omitted = a real timer that `signal` ends.
+   */
+  sleep?(ms: number, signal?: AbortSignal): Promise<void>;
   /**
    * Whether the tree just installed lacks ffmpeg-static, which npm drops without
    * an error when its binary download fails. Absent where the install is not
@@ -659,6 +681,13 @@ export interface UpdateFlowDeps {
    * SSH command or a service.
    */
   cliCommand(): CommandSpec;
+  /**
+   * The harness whose plugin ran this update on a fleet update's command,
+   * named by {@link UPDATE_HARNESS_ENV}. The run then fails unless it
+   * refreshed that harness's plugin: the plugin reports the exit status to
+   * the gateway as its own outcome, and restarts its harness only on success.
+   */
+  commandedHarness?: Harness;
   /** Host-wide update transaction, when this is an apply rather than a preview. */
   updateLock?: Pick<UpdateLock, "setProcessGroup" | "setStep" | "reclaim">;
   beginChildJoin?(): { joined(): void };
@@ -698,7 +727,9 @@ async function runStep(deps: UpdateFlowDeps, spec: CommandSpec): Promise<RunOutc
  * Run one command, turning a spawn failure into a non-zero outcome. A command
  * that names a `retry` gets its reset and one more run when it fails on its
  * own — not when it was killed, since a second run meets the same memory
- * shortage, and not once the update was interrupted. When the reset itself
+ * shortage, and not once the update was interrupted. A global npm install
+ * also runs again, after a pause, while npm reports a version it lists but
+ * does not serve yet (runThroughNpmPublishLag). When the reset itself
  * fails, the command's own failure is what the caller reports. Each run of
  * `npm ci` is preceded by the node-gyp header check, so a retry never builds
  * against the broken header cache that may have failed the first run.
@@ -739,7 +770,11 @@ async function attempt(
     }
   };
   await prepareHeaders();
-  const first = await once(spec);
+  const first = await runThroughNpmPublishLag(spec, once, {
+    ...(control?.signal ? { signal: control.signal } : {}),
+    ...(deps.sleep ? { sleep: deps.sleep } : {}),
+    notice: (message) => console.log(`${c.yellow}! ${message}${c.reset}`),
+  });
   const { retry } = spec;
   if (
     first.code === 0 ||
@@ -919,15 +954,14 @@ function describeStep(step: UpdateStep, targetLabel: string): string {
 }
 
 /**
- * Return the installation to what it was running, then fail. Called when the
- * apply sequence failed or the gateway never came back: leaving new code on
- * disk with nothing serving it is worse than either outcome on its own.
+ * Recover a failed update without placing an older reader against newer data.
+ * An apply failure before a target launch can restore the previous code. A
+ * possible target launch keeps the installed target for forward repair.
  *
- * `booted` says whether the new gateway got as far as opening the store. If
- * it did, its forward-only migrations may already have run, and the restored
- * build meets a schema ahead of it — which it survives by clearing the sync
- * cursors that schema wrote, so those sources resync. The operator is told
- * that, and told how an existing backup can restore the exact prior state.
+ * `booted` is conservative: a target start was attempted, even if its restart
+ * rejected before readiness was observed. Such a target may have written a
+ * format the previous build cannot read, so this path refuses code-only
+ * rollback and preserves the target and its durable recovery boundary.
  */
 async function rollBackAndFail(
   applyPlan: ApplyPlan,
@@ -938,6 +972,16 @@ async function rollBackAndFail(
   memory: RollbackMemory = {},
 ): Promise<never> {
   const { daemons, killed = false } = memory;
+  if (booted) {
+    daemons?.hold();
+    deps.updateLock?.setStep("forward repair required");
+    throw new CliError(
+      `${reason} The target may have written forward-only state. Kept ${applyPlan.target} installed; ` +
+        `repair forward before starting an older build. A code-only rollback cannot restore a coherent library. ` +
+        `Check service status and logs; stopped roles remain stopped.`,
+      exitCode,
+    );
+  }
   deps.updateLock?.setStep("rolling back");
   console.log();
   console.log(`${c.red}${reason}${c.reset}`);
@@ -1091,15 +1135,6 @@ async function rollBackAndFail(
     }
   }
   daemons?.forget("gateway");
-  if (booted) {
-    console.log(
-      `${c.yellow}! The new build had already opened the store, so its forward-only migrations ` +
-        `may have run. The restored build clears the sync cursors that newer schema wrote and ` +
-        `those sources resync; if you have a pre-update backup, restore it for ` +
-        `the exact prior state (${c.bold}omnesis backup --list${c.reset}${c.yellow}, then ` +
-        `${c.bold}omnesis restore <backup-dir> --force${c.reset}${c.yellow}).${c.reset}`,
-    );
-  }
 
   if (rollbackStateError) {
     throw new CliError(
@@ -1310,6 +1345,18 @@ interface HostPlanPhase {
   downgrade?: boolean;
 }
 
+async function repairDockerHomes(deps: UpdateFlowDeps, signal?: AbortSignal): Promise<void> {
+  const plan = await deps.dockerHomes?.plan(signal);
+  signal?.throwIfAborted();
+  if (!plan || !deps.dockerHomes) return;
+  const backup = await deps.dockerHomes.apply(plan);
+  console.log(
+    `Prepared private writable homes for ${plan.services.join(" and ")}; compose backup: ${backup}`,
+  );
+  if (deps.restart === false)
+    console.log("The home repair takes effect when those containers are recreated.");
+}
+
 /**
  * Run the ordered plan. Everything before the apply step is reversible on its
  * own; from the apply step on, a failure — a backup deferred behind the apply
@@ -1340,20 +1387,40 @@ async function executeHostPlan(
     (step) => step.kind === "pause-collector" || step.kind === "pause-gateway",
   );
   let dependencyInstallIncomplete = false;
+  let runtimeStarting = false;
+  const markRuntimeStarting = (): void => {
+    if (runtimeStarting) return;
+    try {
+      if (applyState) {
+        const prepared = applyState.applying;
+        if (prepared.phase === "complete") throw new Error("Missing target recovery state");
+        deps.applyState.write({ ...prepared, phase: "runtime-starting" });
+      }
+      runtimeStarting = true;
+    } catch {
+      daemons.hold();
+      throw new CliError(
+        "The target was installed, but its forward-only recovery boundary could not be recorded. No target role was started; keep roles stopped and repair the update state before continuing.",
+        EXIT_FAILURE,
+      );
+    }
+  };
   const rollBack = (
     reason: string,
     booted = false,
     exitCode: number = EXIT_FAILURE,
     killed = false,
     nothingChanged = false,
-  ): Promise<never> =>
-    rollBackAndFail(applyPlan, deps, reason, booted, exitCode, {
+  ): Promise<never> => {
+    if (booted) markRuntimeStarting();
+    return rollBackAndFail(applyPlan, deps, reason, runtimeStarting, exitCode, {
       daemons,
       killed,
       pausedForBuild,
       resetDependencies: dependencyInstallIncomplete,
       nothingChanged,
     });
+  };
 
   // The transaction: from the first thing that moves the host to the point
   // of no return, which is the gateway serving the target — the health wait
@@ -1396,10 +1463,12 @@ async function executeHostPlan(
         step.kind === "await-health" || (step.kind === "restart" && step.component === "gateway"),
     ) &&
     steps.some((step) => step.kind === "restart" && step.component === "collector");
+  let completionRecorded = false;
   const recordComplete = (): void => {
-    if (!applyState) return;
+    if (!applyState || completionRecorded) return;
     try {
       deps.applyState.write(applyState.complete);
+      completionRecorded = true;
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
       console.log(
@@ -1414,7 +1483,10 @@ async function executeHostPlan(
     // that restarts nothing leaves the record unfinished for the next run to
     // verify.
     const point = steps[commitIndex!]?.kind;
-    if (applyState?.completeAt === "end" && (point === "await-health" || point === "restart")) {
+    if (
+      (applyState?.completeAt === "end" || runtimeStarting) &&
+      (point === "await-health" || point === "restart")
+    ) {
       // The gateway answered on the new image: only now does the recorded
       // tag mean an update that finished.
       recordComplete();
@@ -1424,6 +1496,21 @@ async function executeHostPlan(
   };
 
   try {
+    if (deps.dockerHomes) {
+      if (phase.applied) release = deps.interruptions.claim(onSignal);
+      try {
+        await repairDockerHomes(deps, controller.signal);
+      } catch (error) {
+        if (error instanceof UpdateProcessCleanupUncertainError) throw error;
+        await rollBackIfInterrupted(false);
+        if (phase.applied) {
+          const detail = error instanceof Error ? error.message : String(error);
+          await rollBack(`Could not repair managed Docker homes: ${detail}`);
+        }
+        throw error;
+      }
+      await rollBackIfInterrupted(false);
+    }
     for (const [index, step] of steps.entries()) {
       deps.updateLock?.setStep(describeStep(step, targetLabel));
       switch (step.kind) {
@@ -1505,7 +1592,7 @@ async function executeHostPlan(
           break;
         }
         case "apply": {
-          release = deps.interruptions.claim(onSignal);
+          release ??= deps.interruptions.claim(onSignal);
           if (phase.applied) {
             // The offering process put the target in place and recorded it;
             // from here its way back is this process's to take.
@@ -1581,6 +1668,16 @@ async function executeHostPlan(
           );
           // A daemon no later step restarts comes back once the build is in
           // place; one that a later step restarts waits for that step.
+          if (
+            daemons.components.some(
+              (component) =>
+                !steps.some(
+                  (later, at) =>
+                    at > index && later.kind === "restart" && later.component === component,
+                ),
+            )
+          )
+            markRuntimeStarting();
           await daemons.startAll(
             (component) =>
               !steps.some(
@@ -1636,6 +1733,7 @@ async function executeHostPlan(
           break;
         }
         case "restart": {
+          markRuntimeStarting();
           await rollBackIfInterrupted(true);
           console.log(`Restarting the ${step.component}…`);
           try {
@@ -1662,9 +1760,10 @@ async function executeHostPlan(
           await rollBackIfInterrupted(true);
           if (index === commitIndex) commit();
           if (
-            collectorFinishes &&
-            step.component === "collector" &&
-            !notRestarted.has("collector")
+            (collectorFinishes ||
+              (runtimeStarting &&
+                !steps.some((later, at) => at > index && later.kind === "await-health"))) &&
+            !notRestarted.has(step.component)
           ) {
             recordComplete();
           }
@@ -1769,6 +1868,9 @@ async function executeHostPlan(
           assertNever(step);
       }
     }
+    if (deps.commandedHarness) {
+      assertCommandedHarnessRefreshed(deps.commandedHarness, steps, unrefreshed, targetLabel);
+    }
     // The one line that says the update is done, after every step that could
     // still have undone it or left something on the previous build.
     const owed =
@@ -1787,12 +1889,40 @@ async function executeHostPlan(
       );
     }
   } catch (error) {
-    if (error instanceof UpdateProcessCleanupUncertainError) daemons.hold();
+    if (runtimeStarting || error instanceof UpdateProcessCleanupUncertainError) daemons.hold();
     throw error;
   } finally {
     release?.();
     await daemons.startAll();
   }
+}
+
+/**
+ * Fail an update a harness plugin ran for itself when it left that plugin as
+ * it was. Everything else the run did stands; only its exit status changes,
+ * because the plugin reports a clean exit as its plugin installed and
+ * restarts its harness onto whatever is on disk. Run in whichever process
+ * executed the harness steps, so a continuation's exit status carries it.
+ */
+function assertCommandedHarnessRefreshed(
+  harness: Harness,
+  steps: readonly UpdateStep[],
+  unrefreshed: ReadonlySet<Harness>,
+  targetLabel: string,
+): void {
+  const planned = steps.some((step) => step.kind === "harness-refresh" && step.harness === harness);
+  if (planned && !unrefreshed.has(harness)) return;
+  const why = !planned
+    ? steps.some((step) => step.kind === "harness-authorize" && step.harness === harness)
+      ? `its connection needs a browser to re-authorize, so its plugin was not reinstalled`
+      : `this host's update found no ${harness} integration to refresh`
+    : `the ${harness} plugin refresh failed`;
+  throw new CliError(
+    `${c.red}The ${harness} plugin is still the previous one: ${why}. ` +
+      `The rest of this host is on ${targetLabel}. Run ` +
+      `${manualAuthorizeCommand(harness)} on this machine, then restart ${harness}.${c.reset}`,
+    EXIT_FAILURE,
+  );
 }
 
 /**
@@ -1915,6 +2045,8 @@ export async function runWithUpdateLock<T>(
     continuation?: boolean;
   } = {},
 ): Promise<T> {
+  // An installation another program manages is updated by that program.
+  refuseManagedRuntime(configDir, "runtime.update", { preview: dryRun });
   if (dryRun) return action(undefined, { waitedMs: 0 });
   const handedOffId = env[UPDATE_LOCK_ENV]?.trim();
   if (opts.continuation && !handedOffId) {
@@ -2023,7 +2155,8 @@ export async function updateNpmGlobal(
      * This run waited for another update on the host. An install that is
      * already on the target then still gets the rest of its host plan — the
      * harness plugin refreshed, the daemons reported — because that other
-     * update was not necessarily run for this host's roles.
+     * update was not necessarily run for this host's roles. A run a harness
+     * plugin commanded gets it too, for the plugin it was run for.
      */
     afterConcurrentUpdate?: boolean;
   },
@@ -2078,10 +2211,13 @@ export async function updateNpmGlobal(
     );
   }
   if (isUpToDate(deps.currentVersion, target)) {
-    if (!opts.afterConcurrentUpdate) {
+    // A harness plugin updating itself still needs its plugin refreshed: the
+    // package being current says nothing about the plugin packed from it.
+    if (!opts.afterConcurrentUpdate && !deps.commandedHarness) {
       console.log(`Already up to date (${normalizeVersion(deps.currentVersion)}).`);
       return target;
     }
+    await deps.checkPackageNode(target, opts.registry);
     const steps = planHostUpdate(deps.roles, {
       backup: false,
       restart: deps.restart,
@@ -2089,8 +2225,10 @@ export async function updateNpmGlobal(
       serviceDefinitions: deps.serviceDefinitions !== undefined,
     });
     console.log(
-      `Another update on this host already installed ${target} — nothing to install, ` +
-        `and no backup taken since nothing irreversible follows.`,
+      opts.afterConcurrentUpdate
+        ? `Another update on this host already installed ${target} — nothing to install, ` +
+            `and no backup taken since nothing irreversible follows.`
+        : `Already on ${target} — nothing to install; refreshing the ${deps.commandedHarness} plugin.`,
     );
     printPlan(steps, target);
     await executeHostPlan(
@@ -2102,6 +2240,8 @@ export async function updateNpmGlobal(
     );
     return target;
   }
+
+  await deps.checkPackageNode(target, opts.registry);
 
   // Installed by exact version, not by dist-tag: everything the user was shown
   // and confirmed — the target, the upgrade/downgrade verdict, the --force
@@ -2582,6 +2722,11 @@ export async function updateSourceCheckout(
       `${c.yellow}! The previous source update did not finish. Reapplying ${targetLabel} from ` +
         `the last completed build (${previousRef}).${c.reset}`,
     );
+  } else if (evidence.recovery === "forward-repair") {
+    console.log(
+      `${c.yellow}! The previous target may have changed durable state before readiness was confirmed. ` +
+        `Keeping ${previousRef} as the source repair baseline and updating forward to ${targetLabel}.${c.reset}`,
+    );
   } else if (evidence.recovery === "unrecorded") {
     console.log(
       `${c.yellow}! The checkout is on ${targetLabel}, but no completed apply is recorded. ` +
@@ -2853,6 +2998,11 @@ export async function updateDocker(
       `${c.yellow}! The previous container update did not finish: ${previous} is recorded but ` +
         `${baseline} is what these containers last served. Reapplying ${target}.${c.reset}`,
     );
+  } else if (evidence.recovery === "forward-repair") {
+    console.log(
+      `${c.yellow}! The previous target may have changed durable state before readiness was confirmed. ` +
+        `Keeping ${baseline} as the container repair baseline and updating forward to ${target}.${c.reset}`,
+    );
   } else if (evidence.recovery === "unrecorded") {
     console.log(
       `${c.yellow}! ${previous} is the recorded tag, but nothing proves the containers were ` +
@@ -2872,6 +3022,49 @@ export async function updateDocker(
   }
 
   if (evidence.complete && !opts.force) {
+    const repair = await deps.dockerHomes?.plan();
+    if (repair) {
+      const repairRoles = {
+        ...roles,
+        harnesses: [],
+        gateway: {
+          ...roles.gateway,
+          present: roles.gateway.present && repair.services.includes("gateway"),
+        },
+        collector: {
+          ...roles.collector,
+          present: roles.collector.present && repair.services.includes("collector"),
+        },
+      };
+      const repairSteps = planHostUpdate(repairRoles, {
+        restart: flowDeps.restart,
+        backup: opts.backup === true,
+      });
+      console.log(
+        `Images are already current; repair private writable homes for ${repair.services.join(" and ")}.`,
+      );
+      printPlan(repairSteps, target);
+      if (opts.dryRun) {
+        console.log(`${c.dim}Dry run — nothing executed.${c.reset}`);
+        return null;
+      }
+      if (flowDeps.restart !== false)
+        await assertDockerUpdateSocket(opts, composeText, baseline, deps);
+      await flowDeps.confirm(
+        `Repair the managed container home configuration in ${opts.composeFile}?`,
+      );
+      const repairApply: ApplyPlan = {
+        apply: [],
+        rollback: [],
+        target,
+        previous: baseline,
+        installs: "images",
+        applyChangesNothingRunning: true,
+      };
+      await executeHostPlan(repairSteps, repairApply, target, target, flowDeps);
+      await refreshLauncherIfOwnRelease(target, opts, deps);
+      return target;
+    }
     if (evidence.attested) {
       // The gateway's own answer stood in for a record written before
       // completion tracking; leave the record so the next run need not ask.
@@ -2941,6 +3134,23 @@ export async function updateDocker(
 
   // A daemon the update cannot reach fails the pull, and then the pull back,
   // with nothing changed either time; found here, it is said that way.
+  await assertDockerUpdateSocket(opts, composeText, baseline, deps);
+
+  await flowDeps.confirm(`Update the containers in ${opts.composeFile} to ${target}?`);
+  await executeHostPlan(steps, applyPlan, target, target, flowDeps, {
+    ...(offer ? { offer } : {}),
+    downgrade: assessment.direction === "downgrade",
+  });
+  await refreshLauncherIfOwnRelease(target, opts, deps);
+  return target;
+}
+
+async function assertDockerUpdateSocket(
+  opts: { composeFile: string },
+  composeText: string,
+  baseline: string,
+  deps: UpdateFlowDeps,
+): Promise<void> {
   const socket = await deps.dockerSocket?.();
   if (socket?.kind === "denied") {
     throw new CliError(
@@ -2952,14 +3162,6 @@ export async function updateDocker(
       EXIT_FAILURE,
     );
   }
-
-  await flowDeps.confirm(`Update the containers in ${opts.composeFile} to ${target}?`);
-  await executeHostPlan(steps, applyPlan, target, target, flowDeps, {
-    ...(offer ? { offer } : {}),
-    downgrade: assessment.direction === "downgrade",
-  });
-  await refreshLauncherIfOwnRelease(target, opts, deps);
-  return target;
 }
 
 /**
@@ -3412,7 +3614,7 @@ export const migrateToPackageCommand = defineCommand({
             ),
           canWrite: canWritePrefix,
           now: () => Date.now(),
-          sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+          sleep: abortableSleep,
           log: (message) => console.log(message),
           interruptions: updateInterruptionRouter,
           updateLock: lock,
@@ -3456,9 +3658,17 @@ function hostUpdateDeps(ctx: HostUpdateContext): {
     trusted = true;
   };
 
+  const commandedHarness = process.env[UPDATE_HARNESS_ENV]?.trim();
+  const checkServiceNodes = managedServiceNodeCheck(spawnRunner, roles, () => createSupervisor());
   const deps: UpdateFlowDeps = {
     run: spawnRunner,
-    checkSourceNode: (rootDir, commit) => assertSourceTargetNode(spawnRunner, rootDir, commit),
+    ...((HARNESSES as readonly string[]).includes(commandedHarness ?? "")
+      ? { commandedHarness: commandedHarness as Harness }
+      : {}),
+    checkSourceNode: (rootDir, commit) =>
+      assertSourceTargetNode(spawnRunner, rootDir, commit, checkServiceNodes),
+    checkPackageNode: (target, registry) =>
+      assertPublishedTargetNode(spawnRunner, target, registry, checkServiceNodes),
     applyState: updateApplyStateStore(configDir),
     interruptions: updateInterruptionRouter,
     prepareSourceLauncher: (rootDir) => {
@@ -3615,6 +3825,16 @@ function hostUpdateDeps(ctx: HostUpdateContext): {
           })
         : undefined,
     select: plan.kind === "docker" ? (tag) => selectImageTag(plan.projectDir, tag) : undefined,
+    dockerHomes:
+      plan.kind === "docker"
+        ? {
+            plan: (signal) =>
+              planDockerDaemonHomes(plan.composeFile, {
+                run: (spec) => spawnRunner(spec, "capture", signal ? { signal } : undefined),
+              }),
+            apply: applyDockerDaemonHomes,
+          }
+        : undefined,
     latestDockerVersion,
     dockerSocket: plan.kind === "docker" ? () => probeDockerSocket() : undefined,
     awaitHealth: async (expectVersion, signal) => {
@@ -4010,7 +4230,7 @@ export const updateCommand = defineCommand({
       }
       const doc: UpdateContinuation = {
         ...offer,
-        version: 1,
+        version: 2,
         id: randomUUID(),
         lockId,
         state: "offered",

@@ -9858,6 +9858,14 @@ ${a.join("\n")}
 
   // ../packages/providers/web/src/redact-secrets.ts
   var REDACTED_SECRET = "[redacted]";
+  var MAX_CAPTURED_TEXT_CHARS = 2e5;
+  var MAX_CAPTURED_TITLE_CHARS = 1e4;
+  function capCapturedText(text) {
+    if (text.length <= MAX_CAPTURED_TEXT_CHARS) return text;
+    const slice = text.slice(0, MAX_CAPTURED_TEXT_CHARS);
+    const lastBreak = slice.lastIndexOf("\n");
+    return (lastBreak > MAX_CAPTURED_TEXT_CHARS * 0.8 ? slice.slice(0, lastBreak) : slice).trimEnd();
+  }
   var tok = (chars) => String.raw`(?:\\?[${chars}])`;
   var from = (chars) => String.raw`(?<![\\${chars}])`;
   var US = String.raw`\\?_`;
@@ -9868,12 +9876,15 @@ ${a.join("\n")}
   var WINDOW_OVERLAP = 512;
   var WINDOW_CONTEXT = 64;
   var MAX_KEY_CHARS = 64 * 1024;
-  var HIDDEN_CHARACTERS = /[\u00AD\u200B-\u200D\u2060-\u2064\uFEFF]/g;
+  var HIDDEN_CHARACTER = /[\u00AD\u200B-\u200D\u2060-\u2064\uFEFF]/;
+  function isHiddenCharacter(code) {
+    return code === 173 || code >= 8203 && code <= 8205 || code >= 8288 && code <= 8292 || code === 65279;
+  }
   var CODE_SPAN_CHAIN = /(?<!`)`(?=([^`\s][^`\n]*))\1``(?:(?=([^`\n]+))\2``)*(?=([^`\n]+))\3`(?!`)/g;
   var PRIVATE_KEY_BEGIN = String.raw`\\?-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----`;
   var PRIVATE_KEY_END = String.raw`\\?-----END [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----`;
   var KEY_SEPARATOR = String.raw`(?:[ \t]*(?:\r?\n[ \t>]*){1,2}|[ \t]+)`;
-  var KEY_CHUNK = String.raw`(?:[A-Za-z0-9+/=]{16,}|[A-Za-z0-9+/=]{1,15}(?=${KEY_SEPARATOR}(?:\\?=[A-Za-z0-9+/]{4}${KEY_SEPARATOR})?${PRIVATE_KEY_END})|\\?=[A-Za-z0-9+/]{4}(?=${KEY_SEPARATOR}${PRIVATE_KEY_END})|(?:Proc-Type|DEK-Info|Version|Comment|Hash|Charset):[^\n]{0,200})`;
+  var KEY_CHUNK = String.raw`(?:[A-Za-z0-9+/=]{16,}|[A-Za-z0-9+/=]{1,15}(?=${KEY_SEPARATOR}(?:\\?=[A-Za-z0-9+/]{4}${KEY_SEPARATOR})?${PRIVATE_KEY_END})|\\=[A-Za-z0-9+/]{4}(?=${KEY_SEPARATOR}${PRIVATE_KEY_END})|(?:Proc-Type|DEK-Info|Version|Comment|Hash|Charset):[^\n]{0,200})`;
   var PRIVATE_KEY = new RegExp(
     String.raw`${PRIVATE_KEY_BEGIN}(?:${KEY_SEPARATOR}${KEY_CHUNK}){0,1000}(?:${KEY_SEPARATOR}${PRIVATE_KEY_END})?`,
     "y"
@@ -10030,21 +10041,22 @@ ${a.join("\n")}
   var ASSIGNED_VALUE = /"[^"\n]{0,512}"|'[^'\n]{0,512}'|\S{1,512}(?!\S)/y;
   var DEFINE_CALL = /define\(\s*(["'])([A-Za-z_][A-Za-z0-9_]{0,63})\1\s*,\s*(["'][^"'\n]{1,512}["'])/dgi;
   var XML_ELEMENT = /<([A-Za-z][A-Za-z0-9_-]{0,63})>([^<\n]{1,512})<\/\1>/dg;
-  function assignedValueSpan(text, valueStart) {
+  function assignedValueSpan(text, valueStart, cut) {
     ASSIGNED_VALUE.lastIndex = valueStart;
     const value = ASSIGNED_VALUE.exec(text)?.[0];
     if (!value || value.startsWith(REDACTED_SECRET) || !looksLikeCredential(value)) return null;
+    if (cut && valueStart + value.length === text.length && !/^(["']).*\1$/.test(value)) return null;
     const trailing = /^["']/.test(value) ? "" : /[;,)\]}`*]+$/.exec(value)?.[0] ?? "";
     return [valueStart, valueStart + value.length - trailing.length];
   }
-  function assignmentSpans(text, atLineStart) {
+  function assignmentSpans(text, atLineStart, cut) {
     const spans = [];
     ASSIGNMENT.lastIndex = 0;
     for (let match = ASSIGNMENT.exec(text); match; match = ASSIGNMENT.exec(text)) {
       const valueStart = match.index + match[0].length;
       ASSIGNMENT.lastIndex = valueStart;
       if (!namesCredential(match[1])) continue;
-      const span = assignedValueSpan(text, valueStart);
+      const span = assignedValueSpan(text, valueStart, cut);
       if (span) {
         spans.push(span);
         ASSIGNMENT.lastIndex = span[1];
@@ -10053,7 +10065,7 @@ ${a.join("\n")}
     if (atLineStart) {
       const key = PROPERTIES_KEY.exec(text);
       if (key && namesCredential(key[1])) {
-        const span = assignedValueSpan(text, key[0].length);
+        const span = assignedValueSpan(text, key[0].length, cut);
         if (span) spans.push(span);
       }
     }
@@ -10114,7 +10126,8 @@ ${a.join("\n")}
       const from2 = Math.max(0, start - WINDOW_CONTEXT);
       const window2 = line.slice(from2, start + WINDOW_CHARS);
       const found = shapedSpans(window2);
-      if (withAssignments) found.push(...assignmentSpans(window2, start === 0));
+      const cut = start + WINDOW_CHARS < line.length;
+      if (withAssignments) found.push(...assignmentSpans(window2, start === 0, cut));
       for (const [a, b] of found) {
         if (from2 + a >= start || start === 0) spans.push([from2 + a, from2 + b]);
       }
@@ -10145,9 +10158,9 @@ ${a.join("\n")}
     }
     return out + text.slice(last);
   }
-  function redactPrivateKeys(text) {
-    if (!text.includes("-----BEGIN")) return text;
-    let out = "";
+  function privateKeySpans(text) {
+    const spans = [];
+    if (!text.includes("-----BEGIN")) return spans;
     let last = 0;
     for (let at = text.indexOf("-----BEGIN"); at >= 0; at = text.indexOf("-----BEGIN", at + 1)) {
       if (at < last) continue;
@@ -10156,25 +10169,58 @@ ${a.join("\n")}
       PRIVATE_KEY.lastIndex = 0;
       const match = PRIVATE_KEY.exec(piece);
       if (!match) continue;
-      out += text.slice(last, start) + REDACTED_SECRET;
       last = start + match[0].length;
+      spans.push([start, last]);
     }
-    return last === 0 ? text : out + text.slice(last);
-  }
-  function mergeAdjacentCodeSpans(text) {
-    if (!text.includes("``")) return text;
-    return text.replace(CODE_SPAN_CHAIN, (chain) => `\`${chain.slice(1, -1).replace(/``/g, "")}\``);
+    return spans;
   }
   function visibleText(text) {
-    return mergeAdjacentCodeSpans(text.replace(HIDDEN_CHARACTERS, ""));
+    if (!HIDDEN_CHARACTER.test(text) && !text.includes("``")) return { visible: text, origin: null };
+    let hiddenFree = "";
+    const kept = [];
+    for (let i = 0; i < text.length; i++) {
+      if (isHiddenCharacter(text.charCodeAt(i))) continue;
+      hiddenFree += text[i];
+      kept.push(i);
+    }
+    if (!hiddenFree.includes("``")) return { visible: hiddenFree, origin: kept };
+    const dropped = /* @__PURE__ */ new Set();
+    CODE_SPAN_CHAIN.lastIndex = 0;
+    for (let match = CODE_SPAN_CHAIN.exec(hiddenFree); match; match = CODE_SPAN_CHAIN.exec(hiddenFree)) {
+      const inner = match.index + 1;
+      const body = match[0].slice(1, -1);
+      for (let at = body.indexOf("``"); at >= 0; at = body.indexOf("``", at + 2)) {
+        dropped.add(inner + at);
+        dropped.add(inner + at + 1);
+      }
+    }
+    let visible = "";
+    const origin = [];
+    for (let i = 0; i < hiddenFree.length; i++) {
+      if (dropped.has(i)) continue;
+      visible += hiddenFree[i];
+      origin.push(kept[i]);
+    }
+    return { visible, origin };
   }
   function redact(text, withAssignments) {
-    const lines = redactPrivateKeys(visibleText(text)).split("\n");
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i];
-      if (line.length > 0) lines[i] = replaceSpans(line, lineSpans(line, withAssignments));
+    const { visible, origin } = visibleText(text);
+    const spans = privateKeySpans(visible);
+    let lineStart = 0;
+    for (const line of visible.split("\n")) {
+      if (line.length > 0) {
+        for (const [a, b] of lineSpans(line, withAssignments)) {
+          spans.push([lineStart + a, lineStart + b]);
+        }
+      }
+      lineStart += line.length + 1;
     }
-    return lines.join("\n");
+    if (spans.length === 0) return text;
+    if (!origin) return replaceSpans(text, spans);
+    return replaceSpans(
+      text,
+      spans.map(([a, b]) => [origin[a], origin[b - 1] + 1])
+    );
   }
   function redactSecrets(text) {
     if (!text) return text;
@@ -10211,8 +10257,6 @@ ${code}
     return match ? match[1].toLowerCase() : "";
   }
   var MIN_EXTRACTED_CHARS = 25;
-  var MAX_EXTRACTED_CHARS = 2e5;
-  var MAX_EXTRACTED_TITLE_CHARS = 1e4;
   function extractReadableText(doc, url) {
     const fallbackTitle = (doc.title ?? "").trim();
     const clone = doc.cloneNode(true);
@@ -10241,15 +10285,9 @@ ${code}
       text = toMarkdown(bodyHtml(doc));
     }
     return {
-      title: redactSecrets((parsedTitle || fallbackTitle).slice(0, MAX_EXTRACTED_TITLE_CHARS)),
-      text: redactSecrets(capLength(text))
+      title: redactSecrets((parsedTitle || fallbackTitle).slice(0, MAX_CAPTURED_TITLE_CHARS)),
+      text: redactSecrets(capCapturedText(text))
     };
-  }
-  function capLength(text) {
-    if (text.length <= MAX_EXTRACTED_CHARS) return text;
-    const slice = text.slice(0, MAX_EXTRACTED_CHARS);
-    const lastBreak = slice.lastIndexOf("\n");
-    return (lastBreak > MAX_EXTRACTED_CHARS * 0.8 ? slice.slice(0, lastBreak) : slice).trimEnd();
   }
   function bodyHtml(doc) {
     if (!doc.body) return "";
@@ -10689,19 +10727,12 @@ ${code}
 
   // src/chrome/screenshot-check.ts
   var SCREENSHOT_CHECK_TYPE = "screenshot-check";
+  var SCREENSHOT_IN_VIEW_TYPE = "screenshot-in-view";
   function isScreenshotCheckMessage(value) {
     if (typeof value !== "object" || value === null) return false;
     const message = value;
     return message.type === SCREENSHOT_CHECK_TYPE && typeof message.url === "string" && typeof message.contentHash === "string";
   }
-  var SENSITIVE_FIELDS = [
-    'input[type="password"]',
-    '[autocomplete~="one-time-code"]',
-    '[autocomplete*="cc-"]',
-    'input[name*="card" i][name*="number" i]',
-    'input[name*="cvc" i]',
-    'input[name*="cvv" i]'
-  ].join(",");
   var UNTYPED_INPUTS = /* @__PURE__ */ new Set([
     "button",
     "submit",
@@ -10721,11 +10752,21 @@ ${code}
     if (tag === "input") {
       return !UNTYPED_INPUTS.has((element.type || "text").toLowerCase());
     }
-    const editable = element.getAttribute("contenteditable");
-    return editable !== null && editable.toLowerCase() !== "false";
+    for (let ancestor = element; ancestor; ancestor = ancestor.parentElement) {
+      const editable = ancestor.getAttribute("contenteditable")?.toLowerCase();
+      if (editable === "false") return false;
+      if (editable === "" || editable === "true" || editable === "plaintext-only") return true;
+    }
+    return element.isContentEditable === true;
   }
-  function holdsTypedValue(document2) {
-    for (const element of document2.querySelectorAll("input, textarea")) {
+  function* openRoots(root2) {
+    yield root2;
+    for (const element of root2.querySelectorAll("*")) {
+      if (element.shadowRoot) yield* openRoots(element.shadowRoot);
+    }
+  }
+  function holdsTypedValue(root2) {
+    for (const element of root2.querySelectorAll("input, textarea")) {
       const control = element;
       if (element.tagName.toLowerCase() === "input" && UNTYPED_INPUTS.has(control.type)) continue;
       if ((control.value ?? "") !== (control.defaultValue ?? "")) return true;
@@ -10739,12 +10780,16 @@ ${code}
     if (document2.visibilityState !== "visible" || !document2.hasFocus()) {
       return { ok: false, reason: "not-focused" };
     }
-    if (document2.querySelector(SENSITIVE_FIELDS) !== null) {
+    if (hasSensitiveField(document2)) {
       return { ok: false, reason: "sensitive-field" };
     }
-    const active = document2.activeElement;
-    if (active && active !== document2.body && isEditable(active) || holdsTypedValue(document2)) {
-      return { ok: false, reason: "typing" };
+    for (const root2 of openRoots(document2)) {
+      for (const control of root2.querySelectorAll("select, textarea")) {
+        if (isSensitiveInput(control)) return { ok: false, reason: "sensitive-field" };
+      }
+      if (isEditable(root2.activeElement) || holdsTypedValue(root2)) {
+        return { ok: false, reason: "typing" };
+      }
     }
     return { ok: true };
   }
@@ -10979,9 +11024,15 @@ ${code}
       const link = document2.querySelector('link[rel="canonical"]');
       return link?.href ?? null;
     }
+    let wasInView = false;
     const syncFocus = () => {
-      if (document2.visibilityState === "visible" && document2.hasFocus()) lifecycle.onFocus();
+      const inView = document2.visibilityState === "visible" && document2.hasFocus();
+      if (inView) lifecycle.onFocus();
       else lifecycle.onBlur();
+      if (inView && !wasInView && lastEmittedHash !== null && !torndown && contextAlive()) {
+        void Promise.resolve().then(() => chrome2.runtime.sendMessage({ type: SCREENSHOT_IN_VIEW_TYPE })).catch(() => void 0);
+      }
+      wasInView = inView;
     };
     document2.addEventListener("visibilitychange", syncFocus);
     window2.addEventListener("focus", syncFocus);

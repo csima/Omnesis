@@ -4,7 +4,7 @@ Omnesis itself is licensed under **AGPL-3.0-or-later** (see `LICENSE`). This fil
 is separate from that license: it aggregates the attribution and license notices
 for **third-party** code and assets that Omnesis **distributes** — either bundled
 directly in this repository, baked into a published `@omnesis/*` npm package, or
-included in the Docker image. It exists so that anyone redistributing Omnesis can
+included in the Docker image or native desktop application. It exists so that anyone redistributing Omnesis can
 satisfy the notice-retention requirements of the permissive licenses (MIT, BSD,
 ISC, Apache-2.0, OFL) and the weak-copyleft licenses (MPL-2.0, LGPL-3.0) those
 components carry.
@@ -77,6 +77,29 @@ Omnesis's AGPL. The dependency distributions retain their upstream notices.
 
 ---
 
+## Codex runtime
+
+The desktop runtime includes **OpenAI Codex 0.171.0**, under **Apache-2.0**.
+Its audited source is commit
+[`ccf9be8cc458bd6b8336fe84d68d8893f2691a5e`](https://github.com/openai/codex/tree/ccf9be8cc458bd6b8336fe84d68d8893f2691a5e).
+The unmodified upstream [license](https://github.com/openai/codex/blob/ccf9be8cc458bd6b8336fe84d68d8893f2691a5e/LICENSE)
+and [notice](https://github.com/openai/codex/blob/ccf9be8cc458bd6b8336fe84d68d8893f2691a5e/NOTICE)
+are retained under `scripts/desktop/licenses/codex/` and copied to the bundled
+runtime's `licenses/codex/`. The notice includes the upstream Ratatui attribution.
+These third-party texts are not relicensed under Omnesis's AGPL.
+
+The selected native package also contains separately licensed voice libraries.
+Their original `codex-resources/voice/NOTICE.md`, `manifest.json`, `sources.json`
+and accompanying license texts remain in that package and are also copied to
+`licenses/codex/resources/voice/` in the desktop runtime. These record the
+GStreamer, GLib, PCRE2, libffi, Opus, libintl and zlib notices, upstream source
+archives, versions, build references and hashes. The LGPL components remain
+separate dynamic libraries under their upstream terms. The packaging helper
+refuses a different SDK version or missing resource notices instead of silently
+omitting them.
+
+---
+
 ## Models.dev catalog snapshot
 
 `packages/gateway/models-dev/api.json` is a committed snapshot of the
@@ -105,6 +128,20 @@ unmodified; its version and per-platform checksums are pinned in
 ([duckdb/duckdb-httpfs](https://github.com/duckdb/duckdb-httpfs)) is licensed under
 MIT, copyright the DuckDB Foundation, and statically links OpenSSL, licensed under
 Apache-2.0 (<https://www.openssl.org/source/license.html>).
+
+The macOS desktop runtime instead builds DuckDB with `httpfs` and `json` linked into
+`libduckdb.dylib`, including static OpenSSL and curl, so its encryption module
+can be signed as ordinary native library code. The reviewed source revisions
+and checksums are recorded in `scripts/desktop/analytics-build.json`.
+[DuckDB](https://github.com/duckdb/duckdb) and `httpfs` retain their MIT licenses;
+[OpenSSL](https://github.com/openssl/openssl) retains Apache-2.0;
+[curl](https://curl.se/docs/copyright.html) retains its curl license, copyright
+Daniel Stenberg and the credited contributors. Original source and vendored
+dependency notices are copied without relicensing into the runtime's
+`packages/gateway/desktop-analytics-notices/` directory. The original Node
+binding's license is also retained. Build provenance records each notice's
+checksum and the native library's pre-distribution checksum; code signing
+subsequently changes the library bytes covered by the final runtime inventory.
 
 ---
 
@@ -141,8 +178,8 @@ license for each is listed below.
 | `style-mod.js`               | `style-mod`                | 4.1.4   | MIT                   | Copyright (C) 2018 by Marijn Haverbeke and others                                                                                                      |
 | `w3c-keyname.js`             | `w3c-keyname`              | 2.2.8   | MIT                   | Copyright (C) 2016 by Marijn Haverbeke and others                                                                                                      |
 | `marked.js`                  | `marked`                   | 18.0.14 | MIT                   | Copyright (c) 2018+ MarkedJS (https://github.com/markedjs/); Copyright (c) 2011-2018 Christopher Jeffrey (https://github.com/chjj/)                    |
-| `preact.js`                  | `preact`                   | 10.29.8 | MIT                   | Copyright (c) 2015-present Jason Miller                                                                                                                |
-| `preact-hooks.js`            | `preact` (`preact/hooks`)  | 10.29.8 | MIT                   | Copyright (c) 2015-present Jason Miller                                                                                                                |
+| `preact.js`                  | `preact`                   | 11.2.0  | MIT                   | Copyright (c) 2015-present Jason Miller                                                                                                                |
+| `preact-hooks.js`            | `preact` (`preact/hooks`)  | 11.2.0  | MIT                   | Copyright (c) 2015-present Jason Miller                                                                                                                |
 | `htm-preact.js`              | `htm` (`htm/preact`)       | 3.1.1   | Apache-2.0            | Copyright (c) Jason Miller and htm contributors                                                                                                        |
 | `qrcode.js`                  | `qrcode` (node-qrcode)     | 1.5.4   | MIT                   | Copyright (c) 2012 Ryan Day                                                                                                                            |
 | `sql-formatter.js`           | `sql-formatter`            | 15.9.0  | MIT                   | Copyright (c) 2016-2020 ZeroTurnaround LLC; 2020-2021 George Leslie-Waksman and other contributors; 2021-Present inferrinizzard and other contributors |
@@ -394,26 +431,6 @@ rasterize the gateway's shared Omnesis Lab icons. It is licensed under
 [license](https://github.com/BigBadaboom/androidsvg/blob/master/LICENSE)
 is available with the source.
 
-The Omnesis Demo iPhone app also uses **WebRTC M155**, distributed as the standalone
-**shiguredo-webrtc-build m155.8059.4.1** XCFramework. It contains WebRTC and
-its linked third-party libraries, whose respective licenses and copyright
-notices are reproduced verbatim in
-[`ios/Resources/ThirdParty/WebRTC-LICENSE.md`](ios/Resources/ThirdParty/WebRTC-LICENSE.md)
-and bundled with the Omnesis Demo app. The production Omnesis app does not include
-WebRTC. The pinned build distribution's
-[license](ios/Resources/ThirdParty/WebRTC-Build-LICENSE.txt) and
-[notices](ios/Resources/ThirdParty/WebRTC-Build-NOTICE.md) are retained alongside it.
-This is the aggregate generated for the upstream binary, not a replacement license
-for its components. Omnesis does not modify the framework's code. Its device and
-simulator frameworks include the upstream privacy manifest.
-
-The local Swift package wrapper pins the
-[release archive](https://github.com/shiguredo-webrtc-build/webrtc-build/releases/tag/m155.8059.4.1)
-and its SHA-256 checksum. The
-[pinned build source](https://github.com/shiguredo-webrtc-build/webrtc-build/tree/2c8c64dec452ffd05057ae1463d78670619ff81a)
-identifies WebRTC commit `5bd86a2f17a35dfc986b87d058f511e45805bd1d` and
-uses WebRTC's dependency-based license generator for the iOS SDK build.
-
 ## 7. Runtime npm production dependencies
 
 The published `@omnesis/*` packages (and the Docker image, which bakes in their
@@ -476,6 +493,19 @@ dictionaries `opencc-js` ships are built from `opencc-data` and licensed under
 Apache-2.0; the package carries that notice in its `THIRD_PARTY_LICENSES.md`
 and the license text in `LICENSES/Apache-2.0.txt`.
 
+Confidential inference through Tinfoil adds the Tinfoil SDK `tinfoil` and its
+verifier `@tinfoilsh/verifier` (both Apache-2.0, authored by Tinfoil), which
+check an enclave's attestation and encrypt requests to it. Their dependencies
+are the encrypted HTTP body protocol `ehbp`, `hpke` and `@panva/hpke-noble`
+(MIT), the `@noble/*` cryptography libraries (`ciphers`, `curves`, `hashes`,
+`post-quantum`, MIT), the Sigstore and TUF verifiers
+`@freedomofpress/sigstore-browser` and `@freedomofpress/tuf-browser` (MIT) with
+`@freedomofpress/crypto-browser` (Apache-2.0), and, because the SDK also offers
+OpenAI and AI SDK clients, `openai`, `@ai-sdk/openai-compatible`,
+`@ai-sdk/provider`, `@ai-sdk/provider-utils` and `@workflow/serde` (Apache-2.0)
+with `@standard-schema/spec`, `eventsource-parser` and `@types/ws` (MIT) and
+`json-schema` (AFL-2.1 OR BSD-3-Clause).
+
 Notes on the non-normalized rows: the two `Apache 2.0` entries (`usearch`,
 `qrcode-terminal`) are Apache-2.0; the three bare `BSD` entries (`duck`,
 `parse-cache-control`, `url-template`) declare only "BSD" without a variant. The
@@ -513,6 +543,16 @@ The patch also modifies the bundled NumKong ARM64 capability header to include
 capability detection to x86 targets. NumKong is Apache-2.0;
 its original copyright and license notices remain in the distribution.
 
+The WhatsApp provider installs `@whiskeysockets/baileys@7.2.0`
+(MIT, Rajeh Taher) modified by
+`patches/@whiskeysockets+baileys+7.2.0.patch`, applied by `patch-package`
+on install. The patch advertises the native macOS platform for full-history
+desktop pairing. The package retains its upstream MIT license notice. Its
+Signal-protocol dependency `libsignal@7` (MIT) and the WebAssembly core it
+runs on, `baileys-core` / `@whiskeysockets/baileys-core` (MIT, with the
+notices of its compiled Rust crates in `THIRD_PARTY_LICENSES.md`), are
+installed unmodified.
+
 ### Copyleft and weak-copyleft dependencies (individual callout)
 
 The following distributed dependencies carry copyleft or weak-copyleft licenses
@@ -527,12 +567,6 @@ own source-availability / notice obligations.
   media/audio handling). Distributed as a standalone native binary; corresponding
   source is available from the FFmpeg project. GPL-3.0 is compatible with
   AGPL-3.0-or-later.
-- **`libsignal@6.0.0`** — **GPL-3.0**. Production dependency of
-  `@omnesis/provider-whatsapp` (Signal-protocol implementation used by the
-  WhatsApp integration). Strong copyleft; compatible with AGPL-3.0-or-later.
-  Omnesis installs it modified by `patches/libsignal+6.0.0.patch` (applied by
-  `patch-package` on install), which removes the library's console diagnostics
-  so session state and key material never reach a service log.
 - **`jszip@3.10.1`** — dual-licensed **MIT OR GPL-3.0-or-later**. Production
   dependency of `@omnesis/collector`. A redistributor may elect the MIT terms.
 

@@ -20,6 +20,8 @@
  *   GET    /admin/models/doctor/:id                          → integrity check
  *   POST   /admin/inference/backends/:key/probe              → re-probe an HTTP backend
  *   POST   /admin/inference/backends/:key/verify            → behavioral capability check
+ *   GET    /admin/inference/backends/:key/attestation       → a confidential backend's enclave evidence
+ *   POST   /admin/inference/backends/:key/attestation       → verify its enclave again, then the evidence
  *   POST   /admin/inference/anthropic/refresh               → refresh Anthropic's model catalog
  *   POST   /admin/inference/codex/refresh                   → refresh Codex login/model status
  *   POST   /admin/inference/codex/agent                     → assign Codex if Agent is unassigned
@@ -61,13 +63,14 @@ import {
   InsufficientStorageError,
   BadRequestError,
   ConflictError,
-  ValidationError,
+  configChangeRefused,
 } from "../http/errors.js";
 import { CodexRuntimeUpdateConflictError } from "./codex-runtime-updater.js";
 import { CodexRuntimeLifecycleConflictError } from "./codex-runtime-lifecycle.js";
 import { AgentSetupConflictError, AgentSetupUnavailableError } from "./agent-assignment-setup.js";
 import type { AgentSetupResult } from "./agent-assignment-setup.js";
 import type { RecentModelsResult } from "./recent-models.js";
+import type { LocalModelSetupStatus } from "./local-model-setup.js";
 import type { ConfigStore } from "../config-store.js";
 import type { ModelManager } from "./manager.js";
 import type { SystemInfo } from "../system-info.js";
@@ -86,6 +89,7 @@ export const CAPABILITY_TO_CATALOG: Partial<Record<CapabilityRole, ModelRole>> =
   "privacy-reviewer": "agent",
   transcriber: "transcribe",
   "background-agent": "agent",
+  "watch-compiler": "agent",
   "watch-judge": "agent",
   // The entailment verifier takes the same agent-class models as every other
   // chat role (the portal already offers them there) — without a mapping the
@@ -110,6 +114,11 @@ interface RegisterOptions {
     role: CapabilityRole,
     opts?: { force?: boolean },
   ) => Promise<import("@omnesis/core").CapabilityVerdict>;
+  /** A confidential backend's verification evidence; undefined when it is not confidential. */
+  backendAttestation?: (
+    key: string,
+    opts?: { fresh?: boolean },
+  ) => Promise<import("@omnesis/core").ConfidentialAttestationReport | undefined>;
   getCodexStatus?: () => CodexBackendStatus;
   refreshCodexStatus?: () => Promise<CodexBackendStatus>;
   setupCodexAgent?: (model: string) => Promise<AgentSetupResult>;
@@ -130,6 +139,12 @@ interface RegisterOptions {
    * answers with no entries and clients hide the section.
    */
   getRecentModels?: (capability: CapabilityRole) => RecentModelsResult;
+  /**
+   * Private models this computer is setting up on its own, by role (see
+   * `local-model-setup.ts`). Served as `localSetup` so every client shows
+   * the same progress or reason.
+   */
+  getLocalModelSetup?: () => Partial<Record<CapabilityRole, LocalModelSetupStatus>>;
 }
 
 const VERIFIABLE_ROLES = new Set<CapabilityRole>([
@@ -137,6 +152,7 @@ const VERIFIABLE_ROLES = new Set<CapabilityRole>([
   "agent",
   "privacy-reviewer",
   "background-agent",
+  "watch-compiler",
   "watch-judge",
   "entailment-verifier",
   "transcriber",
@@ -146,6 +162,7 @@ const reasoningRoleSchema = z.enum([
   "agent",
   "privacy-reviewer",
   "background-agent",
+  "watch-compiler",
   "watch-judge",
   "entailment-verifier",
 ]);
@@ -240,7 +257,8 @@ export function registerModelRoutes(app: RouteApp, opts: RegisterOptions): void 
     if (c.req.header("User-Agent") === PRE_CLAUDE_CODE_CLI_USER_AGENT) {
       overview.inference = inferenceForPreClaudeCodeCli(overview.inference);
     }
-    return c.json({ ...overview, ...behavior, recentModels });
+    const localSetup = opts.getLocalModelSetup?.() ?? {};
+    return c.json({ ...overview, ...behavior, recentModels, localSetup });
   });
 
   app.get("/model-logos/:providerId", scope.public(), async (c) => {
@@ -308,7 +326,7 @@ export function registerModelRoutes(app: RouteApp, opts: RegisterOptions): void 
         },
       };
     });
-    if (!result.ok) throw new ValidationError("config patch failed", result.errors);
+    if (!result.ok) throw configChangeRefused(result, "config patch failed");
     return c.json({ ok: true, role, assignment, values });
   });
 
@@ -423,7 +441,7 @@ export function registerModelRoutes(app: RouteApp, opts: RegisterOptions): void 
 
     const res = await configStore.patch(patch);
     if (!res.ok) {
-      throw new ValidationError("config patch failed", res.errors);
+      throw configChangeRefused(res, "config patch failed");
     }
 
     return c.json({
@@ -483,6 +501,23 @@ export function registerModelRoutes(app: RouteApp, opts: RegisterOptions): void 
       ...(result.reason ? { reason: result.reason } : {}),
     });
   });
+
+  // A confidential backend's enclave evidence: what was verified, and the
+  // provider's own verification document, for the operator to read or keep.
+  // GET reads the current verification; POST verifies the enclave again first.
+  const attestation = async (key: string, fresh: boolean) => {
+    if (!modelInferenceOverview().backends[key])
+      throw new BadRequestError(`unknown backend: ${key}`);
+    const report = await opts.backendAttestation?.(key, { fresh });
+    if (!report) throw new BadRequestError(`backend "${key}" is not a confidential backend`);
+    return report;
+  };
+  app.get("/admin/inference/backends/:key/attestation", scope.admin(), async (c) =>
+    c.json(await attestation(c.req.param("key"), false)),
+  );
+  app.post("/admin/inference/backends/:key/attestation", scope.admin(), async (c) =>
+    c.json(await attestation(c.req.param("key"), true)),
+  );
 
   // Behavioral capability confirm for one (backend, model, role). On-demand
   // only — never auto-probed per model on page load.
@@ -668,7 +703,7 @@ async function clearAssignmentsFor(configStore: ConfigStore, backend: "codex"): 
   }
   if (clearedAssignments.length > 0) {
     const res = await configStore.patch({ inference: { assignments: patch } });
-    if (!res.ok) throw new ValidationError("config patch failed", res.errors);
+    if (!res.ok) throw configChangeRefused(res, "config patch failed");
   }
   return clearedAssignments;
 }

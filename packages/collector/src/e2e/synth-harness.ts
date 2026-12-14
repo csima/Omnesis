@@ -18,7 +18,7 @@
  */
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { createServer, type AddressInfo } from "node:net";
 import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
 import { ownedProcessCleanupReceipt } from "@omnesis/core";
@@ -38,6 +38,7 @@ import {
   SourceId,
   SourceType,
   defaultScopesForDeviceKind,
+  safePathSegment,
   type DeviceCapability,
   type ProviderType,
   type DocumentIngestionContext,
@@ -48,6 +49,7 @@ import {
   hostingDeviceKinds,
   loadUniverse,
   sourceHostAssignments,
+  SYNTHETIC_INPUTS_DIR_ENV,
   type UniverseDeviceEntry,
   type UniverseMultiDeviceMode,
 } from "@omnesis/providers-synth-common";
@@ -83,9 +85,16 @@ import { e2eGatewayEnv, e2eTsxCommand, gatewayBootBudgetMs } from "./gateway-env
 import {
   gatewayFetch,
   gatewayJson,
+  gatewayLogTail,
   reindexMissing,
   type GatewayEndpoint,
 } from "./gateway-request.js";
+import {
+  gatewayProcessExit,
+  observeCollectorSocket,
+  waitForCollectorSocket,
+  type CollectorSocketObserver,
+} from "./collector-socket-wait.js";
 import type { ChildProcess } from "node:child_process";
 
 async function getFreePort(): Promise<number> {
@@ -183,6 +192,25 @@ export function syntheticGatewayEnv(
 ): NodeJS.ProcessEnv {
   const mode = requireSyntheticGatewayMode(gatewayMode);
   return { ...base, ...GATEWAY_ENV_BY_MODE[mode] };
+}
+
+/**
+ * Whether the harness's collector offers a descriptor under a gateway mode.
+ * The collector runs with the gateway's flags, as a gateway-hosted one does,
+ * so an experimental source is offered only where experimental surfaces are
+ * visible (the collector's own `experimentalDescriptorHidden` rule) — a
+ * stable gateway never hosts one, whatever the universe seeds.
+ */
+export function syntheticModeOffersDescriptor(
+  descriptor: Pick<SourceDescriptor, "experimental">,
+  gatewayMode: SyntheticGatewayMode,
+): boolean {
+  const selected = GATEWAY_ENV_BY_MODE[requireSyntheticGatewayMode(gatewayMode)];
+  return (
+    !descriptor.experimental ||
+    selected.OMNESIS_SYNTHETIC === "1" ||
+    selected.OMNESIS_EXPERIMENTAL === "1"
+  );
 }
 
 /** Verify the public health signal before a suite exercises the selected surface. */
@@ -505,7 +533,13 @@ export class SyntheticE2EHarness {
       }
     }
     process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
-    this.tempDir = mkdtempSync(join(tmpdir(), "omnesis-synth-e2e-"));
+    // Synthetic file sources materialize their inputs under the config dir.
+    // Windows keeps its temporary folder under LOCALAPPDATA, which local-files
+    // refuses as a protected location, so the harness lives in the home folder
+    // there.
+    this.tempDir = mkdtempSync(
+      join(process.platform === "win32" ? homedir() : tmpdir(), "omnesis-synth-e2e-"),
+    );
     this.configDir = join(this.tempDir, "config");
     mkdirSync(this.configDir, { recursive: true });
     this.dbPath = join(this.tempDir, "omnesis-synth-e2e.db");
@@ -528,6 +562,9 @@ export class SyntheticE2EHarness {
     // packages cache the active universe on first call, so this needs to
     // happen before the harness's dynamic source-descriptors import.
     process.env.OMNESIS_SYNTH_UNIVERSE = this.universe;
+    // Collectors hosting one account read the same invented input files, at
+    // the same paths, while each keeps its own state under `collectors/<id>`.
+    process.env[SYNTHETIC_INPUTS_DIR_ENV] = join(this.configDir, "synthetic-inputs");
   }
 
   async start(): Promise<void> {
@@ -576,6 +613,7 @@ export class SyntheticE2EHarness {
     // (default / e2e-minimal) ship every fixture, so nothing is skipped there.
     const sourceConfigs: Record<string, SourceConfig> = {};
     for (const desc of allDescriptors) {
+      if (!syntheticModeOffersDescriptor(desc, this.gatewayMode)) continue;
       let accounts: DiscoveredAccount[];
       try {
         accounts = (await desc.discover?.()) ?? [];
@@ -662,12 +700,15 @@ export class SyntheticE2EHarness {
       for (const host of hosts) {
         sourcesByDevice.get(host.id)![sourceId] = {
           ...sourceConfig,
-          params: {
-            ...sourceConfig.params,
-            // Synth twins may use this generic, test-only context to model
-            // distinct local stores while preserving cross-host identities.
-            __syntheticDeviceId: host.id,
-          },
+          ...(host.kind === "collector"
+            ? {
+                params: {
+                  ...sourceConfig.params,
+                  // Collector twins can model distinct member-local stores.
+                  __syntheticDeviceId: host.id,
+                },
+              }
+            : {}),
         };
       }
       ownedByDevice.get(hosts[0]!.id)!.push(sourceId);
@@ -688,11 +729,11 @@ export class SyntheticE2EHarness {
       if (d.multiDevice?.replicaVersionPolicy) {
         announcedReplicaVersionPolicies[String(d.id)] = d.multiDevice.replicaVersionPolicy;
       }
-      // The formula a real collector uses, not a re-derivation of it. A
-      // harness that computes this differently agrees with production only
-      // while no source declares an advanced member-scoped setting, and then
-      // stops covering the contract it exists to cover — silently.
-      announcedMemberScopedParams[String(d.id)] = d.memberScopedParamNames ?? [];
+      // Preserve the descriptor's production contract and declare the
+      // collector twin's fixture-store selector as member-local too.
+      announcedMemberScopedParams[String(d.id)] = [
+        ...new Set([...(d.memberScopedParamNames ?? []), "__syntheticDeviceId"]),
+      ];
     }
 
     let primaryDevice: HarnessDevice | null = null;
@@ -765,6 +806,8 @@ export class SyntheticE2EHarness {
       if (!created?.device?.id || !created.token) {
         throw new Error(`Pairing roster device "${entry.id}" failed: ${JSON.stringify(created)}`);
       }
+      const collectorConfigDir = join(this.configDir, "collectors", safePathSegment(entry.id));
+      mkdirSync(collectorConfigDir, { recursive: true, mode: 0o700 });
       const gateway = new HttpGatewayClient(this.gatewayUrl, created.token);
       const engine = new SyncEngine(gateway, { ingestionContext: this.ingestionContext });
       const setupFailures = await setupSources(
@@ -775,10 +818,10 @@ export class SyntheticE2EHarness {
           config: { sources: deviceSources, defaultSyncInterval },
           gateway,
           engine,
-          // Give every source a writable home isolated to this harness's temp
-          // dir — the wraps-real WhatsApp twin roots the real provider's
-          // store.db + Baileys auth state under `<configDir>/whatsapp/<account>`.
-          configDir: this.configDir,
+          // Each simulated collector owns its configuration home. Hosts of
+          // one account must not share credentials or journals; their invented
+          // input files are shared through the synthetic inputs directory.
+          configDir: collectorConfigDir,
           ingestionContext: this.ingestionContext,
           ...(this.sourceMediaProcessing
             ? collectorMediaSeams(gateway, this.ocrBackend === "replay")
@@ -791,13 +834,17 @@ export class SyntheticE2EHarness {
       reportSetupFailures(setupFailures, hostAssignments, this.universe, log);
       let ws: GatewayWsClient | undefined;
       if (entry.kind === "collector") {
-        ws = new GatewayWsClient(this.gatewayUrl, created.token, { capabilities });
+        const observer = observeCollectorSocket();
+        ws = new GatewayWsClient(this.gatewayUrl, created.token, {
+          capabilities,
+          ...observer.clientOptions,
+        });
         ws.onCommand(async (command) => {
           if (command.type === "sources.snapshot") return { ok: true, applied: true };
           throw new Error(`Unsupported synthetic harness command: ${command.type}`);
         });
         ws.connect();
-        await this.waitForDeviceOnline(created.device.id);
+        await this.waitForCollectorOnline(created.device.id, ws, observer);
       }
       const device: HarnessDevice = {
         rosterId: entry.id,
@@ -827,9 +874,24 @@ export class SyntheticE2EHarness {
       const registered = await device.gateway.bulkUpsertSources(
         ids.map((id) => {
           const sep = id.indexOf(":");
+          const type = id.slice(0, sep);
+          const config = device.sourceConfigs[id]!;
+          const memberNames = new Set(
+            device.kind === "collector" ? announcedMemberScopedParams[type] : [],
+          );
+          const sharedParams: Record<string, string> = {};
+          const memberParams: Record<string, string> = {};
+          for (const [key, value] of Object.entries(config.params ?? {})) {
+            (memberNames.has(key) ? memberParams : sharedParams)[key] = value;
+          }
           return {
-            type: SourceType(id.slice(0, sep)),
+            type: SourceType(type),
             accountId: AccountId(id.slice(sep + 1)),
+            config: {
+              ...config,
+              params: Object.keys(sharedParams).length ? sharedParams : undefined,
+            },
+            ...(memberNames.size ? { memberConfig: { params: memberParams } } : {}),
             enabled: true,
           };
         }),
@@ -1009,6 +1071,25 @@ export class SyntheticE2EHarness {
       this.triggerSync(sourceId);
     }
     await this.waitForSyncComplete(sourceId, timeout, device);
+  }
+
+  /**
+   * Change the version `sourceId`'s host sends with its sync pages, from the
+   * next page on: on every host of the source, or on `device` only.
+   *
+   * A source's version is fixed by its definition, so a real host changes it
+   * only by being upgraded. This stands in for that upgrade between two syncs
+   * of one running harness, which is how a test obtains an account whose
+   * documents were written at different versions, or two hosts of one source
+   * on different builds. `undefined` makes the host send no version at all,
+   * as a build that predates versions does; the gateway stores those
+   * documents at 0.
+   */
+  setSourceVersion(sourceId: string, version: number | undefined, device?: HarnessDevice): void {
+    const hosts = device ? [device] : this.devicesForSource(sourceId);
+    const registered = hosts.flatMap((host) => host.engine.getSourcesById(sourceId));
+    if (registered.length === 0) throw new Error(`No roster device syncs ${sourceId}`);
+    for (const source of registered) source.sourceVersion = version;
   }
 
   /**
@@ -1625,22 +1706,44 @@ export class SyntheticE2EHarness {
     return this.gateway.getSyncState(SourceId(sourceId));
   }
 
-  private async waitForDeviceOnline(deviceId: string): Promise<void> {
-    const deadline = Date.now() + 10_000;
-    while (Date.now() < deadline) {
-      const { items } = await this.gatewayJson<{ items: Array<{ id: string; online: boolean }> }>(
-        "/admin/devices",
-      );
-      if (items.some((device) => device.id === deviceId && device.online)) return;
-      await new Promise((resolve) => setTimeout(resolve, 50));
+  /**
+   * Wait for a collector's command socket to complete its handshake; see
+   * `collector-socket-wait.ts`. A socket that never gets there is closed, so
+   * its reconnect loop does not outlive the failed start.
+   */
+  private async waitForCollectorOnline(
+    deviceId: string,
+    ws: GatewayWsClient,
+    observer: CollectorSocketObserver,
+  ): Promise<void> {
+    try {
+      await waitForCollectorSocket({
+        label: deviceId,
+        authenticated: () => ws.isAuthenticated(),
+        online: async () => {
+          const { items } = await this.gatewayJson<{
+            items: Array<{ id: string; online: boolean }>;
+          }>("/admin/devices");
+          return items.some((device) => device.id === deviceId && device.online);
+        },
+        observer,
+        gatewayExit: () => gatewayProcessExit(this.gatewayProcess),
+        budgetMs: gatewayBootBudgetMs(),
+        diagnostics: () => gatewayLogTail(join(this.tempDir, "gateway.log")),
+      });
+    } catch (error) {
+      ws.disconnect();
+      throw error;
     }
-    throw new Error(`Synthetic collector ${deviceId} did not become ready within 10000ms`);
   }
 
   async destroy(): Promise<void> {
     for (const device of this.devices) {
       device.ws?.disconnect();
       device.engine.stopSyncLoop();
+    }
+    if (process.env[SYNTHETIC_INPUTS_DIR_ENV] === join(this.configDir, "synthetic-inputs")) {
+      delete process.env[SYNTHETIC_INPUTS_DIR_ENV];
     }
     let failed = false,
       failure: unknown;

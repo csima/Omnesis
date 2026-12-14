@@ -80,6 +80,13 @@ export interface SearchNotice {
 
 export interface SearchQuery {
   text: string;
+  /**
+   * When true the text is prose handed over by code, not a query a person
+   * typed, and none of it is read as filter syntax: a `#word` or `from:name`
+   * inside a sentence stays text to match instead of becoming a tag or person
+   * filter. In-process callers only; the public route never sets it.
+   */
+  literal?: boolean;
   filters?: SearchFilters;
   limit?: number;
   /** Per-request override of `SearchConfig.vector` (e.g. `hnswOverFetch`). */
@@ -274,6 +281,10 @@ export interface SearchStageReport {
  * `omnesis.json` (see `search-config.ts` for defaults).
  */
 export interface SearchVectorConfig {
+  /** Largest filtered ANN head before cancellable exact streaming takes over. */
+  filteredAnnMaxCandidates?: number;
+  /** Minimum raw cosine of a vector-only candidate under source filters. */
+  filteredMinSimilarity?: number;
   hnswOverFetch?: number;
   /**
    * Apply the `hnswOverFetch` multiplier to every query, not just filtered

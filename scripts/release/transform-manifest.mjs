@@ -103,8 +103,9 @@ export function transformManifest(pkg, version, opts = {}) {
   }
 
   // FIXME: No published manifest applies patches/ (only the root postinstall and the Dockerfile
-  // do), so an npm package install leaves those dependencies unpatched: libsignal logs private
-  // keys, and re2-wasm leaks its fixed WASM heap on every pattern compile.
+  // do), so an npm package install leaves those dependencies unpatched: Baileys advertises a
+  // platform WhatsApp refuses for full-history pairing, and re2-wasm leaks its fixed WASM heap
+  // on every pattern compile.
   // Published packages carry no dev tooling and no workspace scripts.
   delete out.devDependencies;
   delete out.scripts;
@@ -129,7 +130,7 @@ export function transformManifest(pkg, version, opts = {}) {
   // LICENSE (AGPL-3.0-or-later), which every dev package.json also declares.
   out.license = "AGPL-3.0-or-later";
   out.repository = { type: "git", url: "git+https://github.com/omnesis-dev/Omnesis.git" };
-  out.engines = { node: ">=24.0.0" };
+  out.engines = { node: ">=24.22.1 <25 || >=26.12.1" };
   out.publishConfig = { access: opts.access ?? "restricted" };
 
   return out;

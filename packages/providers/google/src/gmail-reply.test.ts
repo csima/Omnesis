@@ -69,7 +69,7 @@ describe("gmailTriage", () => {
 });
 
 describe("gmailHeaderFields", () => {
-  const none = { from: "", to: "", cc: "", bcc: "", replyTo: "", xChiefOperationId: "" };
+  const none = { from: "", to: "", cc: "", bcc: "", replyTo: "" };
 
   test("keeps from, to, cc and bcc apart as bare addresses", () => {
     expect(
@@ -90,15 +90,13 @@ describe("gmailHeaderFields", () => {
     });
   });
 
-  test("carries reply-to and the operation id when present, trimmed", () => {
+  test("carries reply-to when present, trimmed", () => {
     const fields = gmailHeaderFields({
       ...none,
       replyTo: " alice+r@example.com ",
-      xChiefOperationId: " op-42 ",
       labelIds: [],
     });
     expect(fields.replyTo).toBe("alice+r@example.com");
-    expect(fields.xChiefOperationId).toBe("op-42");
   });
 
   test("omits absent scalars and returns empty arrays for absent recipients", () => {
@@ -145,6 +143,42 @@ describe("gmailTriageHeaderFields", () => {
       "X-Autoreply: yes",
       "X-Autorespond: true",
     ]);
+  });
+
+  test("matches transport headers whatever their case, and skips every X-Gm- header", () => {
+    expect(
+      gmailTriageHeaderFields([
+        { name: "received", value: "from relay.example.com" },
+        { name: "ARC-Seal", value: "i=1; blob" },
+        { name: "x-gm-thrid", value: "123" },
+        { name: "X-Mailer", value: "mailer-2.0" },
+      ]).rawHeaders,
+    ).toEqual(["X-Mailer: mailer-2.0"]);
+  });
+
+  test("skips headers without a name or value, and trims both", () => {
+    expect(
+      gmailTriageHeaderFields([
+        { name: "  Subject ", value: "  Q4 budget review  " },
+        { name: "", value: "orphan" },
+        { name: "X-Empty", value: "   " },
+        { name: null, value: null },
+        {},
+      ]).rawHeaders,
+    ).toEqual(["Subject: Q4 budget review"]);
+  });
+
+  test("bounds a long value to 2,000 characters", () => {
+    const [header] = gmailTriageHeaderFields([
+      { name: "X-Long", value: "a".repeat(5_000) },
+    ]).rawHeaders!;
+    expect(header).toBe(`X-Long: ${"a".repeat(2_000)}`);
+  });
+
+  test("returns an empty list when every header is transport", () => {
+    expect(gmailTriageHeaderFields([{ name: "Received", value: "x" }])).toEqual({
+      rawHeaders: [],
+    });
   });
 
   test("returns empty object when payload headers are missing", () => {

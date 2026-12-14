@@ -7,8 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { runSchemaSetup } from "../data/schema.js";
-import { runMigrations } from "../data/migrations.js";
+import { createFreshTestDatabase } from "../testing/fresh-database.js";
 import { advanceOccWatermark, captureOccVersion } from "../data/occ-materialized.js";
 import { markNearDupDfDirty } from "../data/DirtyMarks.js";
 import { writerYieldableHandlers } from "../scheduler/writer-handlers.js";
@@ -43,11 +42,9 @@ let db: Db;
 
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), "omnesis-near-dup-writer-ops-"));
-  db = new Database(join(dir, "omnesis.db")) as unknown as Db;
+  db = createFreshTestDatabase(join(dir, "omnesis.db"));
   // Match the gateway journal while retaining fully synchronized commits.
   db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL");
-  runSchemaSetup(db);
-  runMigrations(db);
 });
 
 afterEach(() => {
@@ -1145,11 +1142,11 @@ describe("applyNearDupDfFromStaging", () => {
  */
 describe("algoSweepStep — retiring a stale algo", () => {
   /**
-   * The pass skips its table read when a primary-key seek shows no rows for
-   * another algo. The seek has to look both ways: `algo_version` is a
-   * string, and a stale version can sort either side of the active one, so
-   * a guard that checked one direction would leave the other's rows on disk
-   * forever while reporting nothing to do.
+   * The pass finds stale rows by seeking the version on each side of the
+   * active one. It has to look both ways: `algo_version` is a string, and a
+   * stale version can sort either side of the active one, so a pass that
+   * checked one direction would leave the other's rows on disk forever while
+   * reporting nothing to do.
    */
   for (const [label, staleAlgo] of [
     ["sorting before the active version", "aaa-older-algo"],

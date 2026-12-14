@@ -73,6 +73,7 @@ const ANALYTICS_ABSENCE_WRITER_CHUNK = 200;
 const ARCHIVE_PREFIX = "_archived__";
 
 export interface AnalyticsIngestPage {
+  negativeParamsValid?: () => boolean;
   receipt?: AnalyticsPageReceipt;
   tableName: string;
   records: Record<string, unknown>[];
@@ -136,6 +137,10 @@ export interface AnalyticsReplicaHooks {
 }
 
 export interface AnalyticsIngestPageResult {
+  /** Only a new commit appends a page. A receipt replay returns the old counts. */
+  watchPageAppended?: boolean;
+  rejected?: true;
+  reason?: "parameters";
   ingested: number;
   deleted: number;
   /** What the page's snapshot changed about this table's pending absences. */
@@ -208,6 +213,30 @@ function reconstructsKey(
   if (!bound) return false;
   const named = [...bound.externalIdColumns, ...(bound.sourceKeyColumns ?? [])];
   return named.length === primaryKey.length && primaryKey.every((column) => named.includes(column));
+}
+
+/**
+ * A write that would delete from an analytics table another account of the
+ * same source type also writes, refused because the table's schema declares
+ * no account column (`sharedDiscriminatorColumn`) to keep the accounts' rows
+ * apart. Deleting without one could remove the other account's rows, so the
+ * page is refused whole. The fix is on the producer's side: a schema that
+ * declares the account column, or removing the other account.
+ */
+export class AnalyticsTableNotShareableError extends Error {
+  constructor(
+    readonly tableName: string,
+    readonly sourceId: string,
+  ) {
+    const type = sourceTypeOf(sourceId);
+    super(
+      `Analytics table ${tableName} also holds rows of another ${type} account, and its schema ` +
+        `declares no account column (sharedDiscriminatorColumn) to keep the two apart, so ${sourceId} cannot delete from it. ` +
+        `Update the app or collector that sends ${sourceId} to a version whose schema declares one, ` +
+        `or remove the other ${type} account.`,
+    );
+    this.name = "AnalyticsTableNotShareableError";
+  }
 }
 
 export class AnalyticsTableManager {
@@ -805,6 +834,16 @@ export class AnalyticsTableManager {
               return committed;
             }
           }
+          if (page.negativeParamsValid && !page.negativeParamsValid()) {
+            await p.conn.run("ROLLBACK");
+            return {
+              ingested: 0,
+              deleted: 0,
+              streamRekeyed: false,
+              rejected: true as const,
+              reason: "parameters" as const,
+            };
+          }
           let receiptAllowed = true;
           const previousSchema = incomingSchema
             ? await this.readPersistedSchema(p.conn, page.tableName)
@@ -994,8 +1033,23 @@ export class AnalyticsTableManager {
               ingested,
               deleted,
             });
+          if (page.negativeParamsValid && !page.negativeParamsValid()) {
+            await p.conn.run("ROLLBACK");
+            return {
+              ingested: 0,
+              deleted: 0,
+              streamRekeyed: false,
+              rejected: true as const,
+              reason: "parameters" as const,
+            };
+          }
           await p.conn.run("COMMIT");
-          return { ingested, deleted, streamRekeyed };
+          return {
+            ingested,
+            deleted,
+            streamRekeyed,
+            watchPageAppended: !!page.watchCapture && records.length > 0,
+          };
         } catch (error) {
           try {
             await p.conn.run("ROLLBACK");
@@ -1435,10 +1489,7 @@ export class AnalyticsTableManager {
 
     const discriminator = schema.sharedDiscriminatorColumn;
     if (!discriminator || !schema.columns.some((column) => column.name === discriminator)) {
-      throw new Error(
-        `Cannot mutate shared analytics table ${tableName} for ${sourceId}; ` +
-          "schema must declare a valid sharedDiscriminatorColumn",
-      );
+      throw new AnalyticsTableNotShareableError(tableName, sourceId);
     }
     const accountId = sourceAccountOf(sourceId);
     return `${quoteIdent(discriminator)} = '${escapeStr(accountId)}'`;
@@ -1534,6 +1585,7 @@ export class AnalyticsTableManager {
    */
   async reconcileSnapshot(args: {
     sourceId: string;
+    snapshotParamsValid?: () => boolean;
     tableName: string;
     /** What the page vouches for, as canonical keys or their older spelling. */
     presentIds?: string[];
@@ -1546,6 +1598,16 @@ export class AnalyticsTableManager {
     /** The member whose snapshot this is, recorded on the absences it marks or corroborates. */
     observedBy?: string;
   }): Promise<AnalyticsAbsenceOutcome> {
+    const empty: AnalyticsAbsenceOutcome = {
+      marked: 0,
+      cleared: 0,
+      absent: 0,
+      deferred: 0,
+      missing: 0,
+      stored: 0,
+      snapshot: 0,
+    };
+    if (args.snapshotParamsValid && !args.snapshotParamsValid()) return empty;
     const sourceId = args.sourceId;
     const tableName = args.tableName;
     const policy = args.absencePolicy;
@@ -1556,6 +1618,7 @@ export class AnalyticsTableManager {
     // table, but they do so on a reader. The serialized writer below receives
     // only one bounded mark chunk and one bounded recovery chunk.
     const plan = await this.pool.withConn(async ({ conn }) => {
+      if (args.snapshotParamsValid && !args.snapshotParamsValid()) return null;
       await conn.run("BEGIN TRANSACTION");
       try {
         const expectedScope = await this.absences.scope(conn, sourceId, tableName, streamId);
@@ -1708,10 +1771,15 @@ export class AnalyticsTableManager {
       }
     });
 
+    if (!plan) return empty;
     return this.pool.serializeWrite(() =>
       this.pool.withConn(async ({ conn }) => {
         await conn.run("BEGIN TRANSACTION");
         try {
+          if (args.snapshotParamsValid && !args.snapshotParamsValid()) {
+            await conn.run("ROLLBACK");
+            return empty;
+          }
           const outcome = await this.absences.reconcile(conn, {
             sourceId,
             tableName,
@@ -1729,6 +1797,10 @@ export class AnalyticsTableManager {
             observationSpacingMs: observationSpacingMs(policy),
             now: Date.now(),
           });
+          if (args.snapshotParamsValid && !args.snapshotParamsValid()) {
+            await conn.run("ROLLBACK");
+            return empty;
+          }
           await conn.run("COMMIT");
           return outcome;
         } catch (error) {

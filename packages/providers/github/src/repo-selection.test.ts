@@ -4,7 +4,10 @@
 import { describe, expect, it } from "vitest";
 import { GithubClient } from "./client.js";
 import { FakeGithub } from "./fake-github.js";
-import { parseRepoFilter, reconcileMissingRepos, resolveRepoList } from "./repo-selection.js";
+import { parseRepoFilter, reconcileMissingRepos, resolveRepos } from "./repo-selection.js";
+
+const resolveRepoList = async (...args: Parameters<typeof resolveRepos>) =>
+  (await resolveRepos(...args)).map((repo) => repo.full_name);
 
 function clientFor(fake: FakeGithub) {
   return new GithubClient("github_pat_test", { fetchImpl: fake.fetchImpl, sleep: async () => {} });
@@ -25,7 +28,7 @@ describe("parseRepoFilter", () => {
   });
 });
 
-describe("resolveRepoList", () => {
+describe("resolveRepos", () => {
   it("defaults to every accessible repo", async () => {
     const fake = new FakeGithub();
     fake.addRepo("acme/widgets");
@@ -63,6 +66,24 @@ describe("resolveRepoList", () => {
     fake.addRepo("acme/scratch");
     const repos = await resolveRepoList(clientFor(fake), { excludeRepos: "acme/scratch" });
     expect(repos).toEqual(["acme/widgets"]);
+  });
+
+  it("skips forks when asked, except a fork the repository list names", async () => {
+    const fake = new FakeGithub();
+    fake.addRepo("acme/widgets");
+    fake.addRepo("acme/upstream-tool", { fork: true });
+    fake.addRepo("acme/other-fork", { fork: true });
+    expect(await resolveRepoList(clientFor(fake), { params: { forks: "exclude" } })).toEqual([
+      "acme/widgets",
+    ]);
+    expect(await resolveRepoList(clientFor(fake), { params: { forks: "include" } })).toHaveLength(
+      3,
+    );
+    expect(
+      await resolveRepoList(clientFor(fake), {
+        params: { forks: "exclude", repos: "acme/upstream-tool, acme/widgets" },
+      }),
+    ).toEqual(["acme/upstream-tool", "acme/widgets"]);
   });
 });
 

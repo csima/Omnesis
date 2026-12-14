@@ -22,6 +22,7 @@
  */
 
 import { randomUUID } from "node:crypto";
+import { isSupportedLocale, negotiateLocale, parseAcceptLanguage } from "@omnesis/core/i18n";
 
 import {
   createLogger,
@@ -57,6 +58,7 @@ import {
   AnswerCandidateLimitError,
   AnswerCapacityError,
   AnswerTaskInProgressError,
+  AnswerTaskFailedError,
 } from "../../privacy/answer-service.js";
 import { AnswerStoreError } from "../../privacy/store.js";
 import { tokenAnswerOwnerId } from "../../privacy/token-answer-owner.js";
@@ -165,6 +167,7 @@ const sessionCreateBody = z
     // resolve is dropped by `normalizeTimeZone` and falls back to the host's
     // zone — an unknown zone is no reason to refuse someone a conversation.
     timeZone: z.string().min(1).max(MAX_TIME_ZONE_LENGTH).optional(),
+    locale: z.string().min(1).max(32).optional(),
   })
   .strict();
 
@@ -549,10 +552,18 @@ export function mountAgentRoutes(app: RouteApp, deps: AgentRoutesDeps): void {
     // anything. A malformed pagination request must be side-effect free.
     const transcriptLimit = parseTranscriptLimit(c.req.query("transcriptLimit"), 0);
     try {
+      const headerLocales = parseAcceptLanguage(c.req.header("accept-language"));
+      const requestedLocale =
+        body.locale && isSupportedLocale(body.locale)
+          ? body.locale
+          : headerLocales.length > 0
+            ? negotiateLocale(headerLocales)
+            : undefined;
       const result = await service.createSession(callerOf(c), {
         resumeFromId: body.resumeFromId,
         profile: body.profile,
         timeZone: normalizeTimeZone(body.timeZone),
+        ...(requestedLocale ? { locale: requestedLocale } : {}),
         caller: toolCallerOf(c),
       });
       log.info(
@@ -1002,8 +1013,10 @@ export function mountAgentRoutes(app: RouteApp, deps: AgentRoutesDeps): void {
         // `subscribe` replays any buffered events past `sinceSeq` through
         // `send` synchronously before attaching the live listener, so a
         // reconnect with `Last-Event-ID` loses nothing.
-        unsubscribe = service.subscribe(callerId, send, sinceSeq);
-        hbTimer = setInterval(heartbeat, deps.heartbeatMs ?? SSE_HEARTBEAT_MS);
+        // A service disposed by a model change ends the stream, so the client
+        // reconnects to the service that answers from then on.
+        unsubscribe = service.subscribe(callerId, send, sinceSeq, () => teardown());
+        if (!closed) hbTimer = setInterval(heartbeat, deps.heartbeatMs ?? SSE_HEARTBEAT_MS);
 
         // Race: a client can disconnect before the ReadableStream's
         // `start()` callback runs. If the signal is already aborted, fire
@@ -1114,7 +1127,22 @@ function mapAgentError(err: unknown): Error {
   return err instanceof Error ? err : new Error(String(err));
 }
 
+/** A model-provider server failure, never the provider's own error prose. */
+export function answerProviderUnavailable(err: unknown): boolean {
+  return (
+    err instanceof AgentError &&
+    (err.code === "http_api_error" || err.code === "anthropic_api_error") &&
+    typeof err.provider?.status === "number" &&
+    Number.isInteger(err.provider.status) &&
+    err.provider.status >= 500 &&
+    err.provider.status <= 599
+  );
+}
+
 export function mapAnswerError(err: unknown): Error {
+  if (err instanceof AnswerTaskFailedError) {
+    return new ConflictError("The Answer task failed without releasing an answer.");
+  }
   if (err instanceof AnswerCapacityError) {
     // Its own code, distinct from a gateway that is simply unavailable.
     // "The turn limit is full, ask again shortly" and "this gateway is not
@@ -1151,6 +1179,12 @@ export function mapAnswerError(err: unknown): Error {
     return new ConflictError(err.message);
   }
   if (err instanceof AgentError) {
+    if (answerProviderUnavailable(err)) {
+      // Keep the settled 400 contract: existing integrations retry 5xx errors.
+      return new BadRequestError(
+        "Omnesis could not complete this answer because its model provider is unavailable. No answer was released.",
+      );
+    }
     if (err.code === "session_not_found") return new NotFoundError(err.message);
     if (err.code === "session_busy" || err.code === "conversation_permanent")
       return new ConflictError(err.message);

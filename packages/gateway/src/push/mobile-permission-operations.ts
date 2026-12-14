@@ -14,7 +14,12 @@ import {
   type DeviceForgetOptions,
   type RetiredDeviceSources,
 } from "../data/repositories/DeviceRetirementRepository.js";
-import { getDevice, deleteDevice, revokeDevice } from "../data/repositories/DeviceRepository.js";
+import {
+  getDevice,
+  deleteDevice,
+  revokeDevice,
+  type DeviceRevocationInitiator,
+} from "../data/repositories/DeviceRepository.js";
 import {
   clearSourceRemoved,
   createSource,
@@ -25,10 +30,12 @@ import {
   listSourceMembers,
   markSourceRemoved,
   removeSourceMember,
+  setSourceMemberConfigOverride,
   updateSource,
   type RemoveSourceMemberResult,
   type SourceRecord,
 } from "../data/repositories/SourceRepository.js";
+import { sourceSettingsRevision } from "../data/repositories/source-settings-revision.js";
 import {
   deleteMobilePermissionHealth,
   deleteMobilePermissionHealthForDevice,
@@ -170,6 +177,7 @@ export function moveSourceWithPermissionInvalidation(
     enabled?: boolean;
     deviceId?: DeviceId;
     expectDeviceId?: DeviceId;
+    expectedRevision?: string;
     memberScopedParams?: readonly string[];
   },
   now = Date.now(),
@@ -179,11 +187,22 @@ export function moveSourceWithPermissionInvalidation(
   displacedDeviceIds: DeviceId[];
   streamCleanups: SourceStreamCleanupJob[];
 } | null {
-  const { expectDeviceId, memberScopedParams, ...fields } = patch;
+  const { expectDeviceId, expectedRevision, memberScopedParams, memberConfigOverride, ...fields } =
+    patch;
   return db
     .transaction(() => {
       const before = getSource(db, id);
       if (!before) return null;
+      if (expectedRevision !== undefined && sourceSettingsRevision(before) !== expectedRevision)
+        return null;
+      if (
+        memberConfigOverride !== undefined &&
+        (before.multiDeviceMode !== "exclusive" ||
+          fields.deviceId === undefined ||
+          fields.deviceId === before.deviceId ||
+          isSourceMember(db, id, fields.deviceId))
+      )
+        return null;
       if (expectDeviceId !== undefined && before.deviceId !== expectDeviceId) {
         return {
           record: before,
@@ -226,6 +245,11 @@ export function moveSourceWithPermissionInvalidation(
           : [];
       const updated = updateSource(db, id, fields);
       if (!updated) return null;
+      if (
+        memberConfigOverride !== undefined &&
+        !setSourceMemberConfigOverride(db, id, updated.deviceId, memberConfigOverride)
+      )
+        throw new Error("The source's target member changed during its move");
       if (updated.enabled === false || updated.deviceId !== before.deviceId)
         invalidateMobilePermissionHealth(db, id, now);
       const streamCleanups =
@@ -283,11 +307,16 @@ export function removeSourceWithPermissionInvalidation(
   db: Db,
   id: SourceId,
   now = Date.now(),
+  expectedRevision?: string,
 ): RemovedSource | null {
   return db
     .transaction(() => {
       const source = getSource(db, id);
-      if (!source) return null;
+      if (
+        !source ||
+        (expectedRevision !== undefined && sourceSettingsRevision(source) !== expectedRevision)
+      )
+        return null;
       // Membership capture and cascade share the writer transaction: a join
       // either belongs to this cohort or encounters the removal tombstone.
       const memberDeviceIds = [
@@ -295,7 +324,7 @@ export function removeSourceWithPermissionInvalidation(
       ];
       const deleted = deleteSource(db, id);
       if (deleted) {
-        markSourceRemoved(db, id, { cleanupPending: true });
+        markSourceRemoved(db, id, { cleanupPending: true, hostDeviceIds: memberDeviceIds });
         invalidateMobilePermissionHealth(db, id, now);
       }
       return deleted ? { source, memberDeviceIds } : null;
@@ -334,6 +363,7 @@ export function revokeDeviceWithPermissionInvalidation(
   id: DeviceId,
   now = Date.now(),
   expectedImpactFingerprint?: string,
+  revokedBy: DeviceRevocationInitiator = "owner",
 ): boolean {
   return db
     .transaction(() => {
@@ -353,7 +383,7 @@ export function revokeDeviceWithPermissionInvalidation(
         )
         .all(id, id)
         .map((row) => SourceId(row.id));
-      const revoked = revokeDevice(db, id);
+      const revoked = revokeDevice(db, id, revokedBy);
       if (!revoked) return false;
       supersedeDeliveriesForDevice(db, id);
       // The origin and the recipients are different devices: retire reminders

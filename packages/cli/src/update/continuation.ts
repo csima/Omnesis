@@ -120,7 +120,7 @@ export interface ContinuationOffer {
  * updater then finishes the update itself.
  */
 export interface UpdateContinuation extends ContinuationOffer {
-  version: 1;
+  version: 1 | 2;
   id: string;
   /** The lock owner id the offering process held when it wrote the offer. */
   lockId: string;
@@ -371,7 +371,7 @@ export function parseUpdateContinuation(raw: string | null): UpdateContinuation 
   } catch {
     return null;
   }
-  if (!isRecord(value) || value.version !== 1) return null;
+  if (!isRecord(value) || (value.version !== 1 && value.version !== 2)) return null;
   if (typeof value.id !== "string" || !UUID_PATTERN.test(value.id)) return null;
   if (typeof value.lockId !== "string" || !LOCK_ID_PATTERN.test(value.lockId)) return null;
   if (value.state !== "offered" && value.state !== "accepted") return null;
@@ -397,7 +397,7 @@ export function parseUpdateContinuation(raw: string | null): UpdateContinuation 
     return null;
   }
   return {
-    version: 1,
+    version: value.version,
     id: value.id,
     lockId: value.lockId,
     state: value.state,
@@ -541,8 +541,8 @@ export const CONTAINER_OWN_ENV: ReadonlySet<string> = new Set([
   "OMNESIS_HOST_HOME",
   "OMNESIS_HOST_CWD",
   "OMNESIS_DOCKER_SHARE_REQUEST",
-  // The Cloudflare Access service token is the collector container's own,
-  // from its compose environment; a host copy would name a host path.
+  // The collector container's Cloudflare Access secret is set in its compose
+  // environment; a host copy would put it on the docker command line.
   "OMNESIS_ACCESS_CLIENT_SECRET",
   "OMNESIS_ACCESS_CLIENT_SECRET_FILE",
   UPDATE_LOCK_ENV,

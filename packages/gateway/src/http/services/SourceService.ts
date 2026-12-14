@@ -31,8 +31,10 @@ import {
   type DeviceRecord,
   type Scope,
 } from "@omnesis/types";
+import { sourceContainerListState } from "../../domain/SourceContainers.js";
 import {
   getSource,
+  getSourceMemberConfigOverride,
   getSourceForMember,
   isSourceCleanupPending,
   isSourceRemoved,
@@ -51,6 +53,7 @@ import {
   countRestoredByMember,
   listDeletersByRestorer,
 } from "../../data/repositories/ReplicaDeletionClaimRepository.js";
+import { sourceSettingsRevision } from "../../data/repositories/source-settings-revision.js";
 import {
   deviceForgetImpact,
   isDeviceForgotten,
@@ -97,7 +100,12 @@ import {
   getSourceMemberConfigContract,
 } from "../../data/repositories/SourceMemberConfigContractRepository.js";
 import { cascadeCognitiveStateThroughGate } from "../../brain/cognitive-state-cascade.js";
+import {
+  cascadeDeletedDocuments,
+  type DeletedDocumentPreviews,
+} from "../../document-deletion-cascade.js";
 import { isHiddenBrainSource } from "../../brain/system-sources.js";
+import { listSourceOpenReads } from "../../data/repositories/SourceInventoryRepository.js";
 import { deriveDisplayStatus } from "../../sync-status.js";
 import { buildSourceNotices } from "../../source-notices.js";
 import {
@@ -116,6 +124,8 @@ import { listSourceSyncIssues } from "../../data/repositories/SourceSyncIssueRep
 import { withActivity } from "../../observability/main-activity.js";
 import { getSourceFamilyMeta } from "../../data/repositories/SourceFamilyMetaRepository.js";
 import { gatewayHostedDefinitions } from "../../internal-source-descriptors.js";
+import { isGatewayInternalSource } from "../../internal-sources.js";
+import { SyncNowCoordinator, type SyncNowRequest, type SyncNowResult } from "../../sync-now.js";
 import { assertSourceJoinDiscoverable } from "./source-join-preflight.js";
 import { SourceStreamCleanupCoordinator } from "./SourceStreamCleanupCoordinator.js";
 import {
@@ -180,8 +190,8 @@ const SOURCE_WIRE_UPGRADE_REMEDIATION = {
 export interface SourceServiceDeps {
   db: Db;
   writeGate: WriteGate;
-  /** Removes what other stores keep per document once a removed source's documents go. */
-  onDocumentsDeleted?: (documentIds: readonly string[]) => Promise<void>;
+  /** The preview store, whose rows go with a removed source's documents. */
+  previewStore?: DeletedDocumentPreviews;
   statusCache: StatusCache;
   wsServer?: DeviceWsServer;
   syncStatus?: SyncStatusRegistry;
@@ -389,6 +399,15 @@ export interface PendingRemovalEntry {
   state: "removing";
 }
 
+/** One device's answer to a sync trigger: the collector's reply, or why it never arrived. */
+export type SyncDispatchReply = { deviceId: DeviceId } & WsResponsePayload<"source.sync">;
+
+export interface SyncDispatch {
+  /** The source was sent to each online member rather than to one device. */
+  fanOut: boolean;
+  replies: SyncDispatchReply[];
+}
+
 export class SourceService {
   private readonly streamCleanup: SourceStreamCleanupCoordinator;
   private readonly modeTransition: SourceModeTransitionCoordinator | null;
@@ -407,6 +426,9 @@ export class SourceService {
 
   /** Retry timers, so shutdown can drop them. */
   private readonly retryTimers = new Map<SourceId, NodeJS.Timeout>();
+
+  /** Shares in-flight sync-now runs between callers; created on first use. */
+  private syncNowCoordinator: SyncNowCoordinator | undefined;
 
   constructor(private readonly deps: SourceServiceDeps) {
     this.streamCleanup = new SourceStreamCleanupCoordinator({
@@ -871,6 +893,82 @@ export class SourceService {
   }
 
   /**
+   * Trigger a sync of the source on the devices `syncTargets` names. A
+   * source reached on several members is sent to the ones online, and
+   * `fanOut` says so; otherwise the one hosting device is sent the command,
+   * falling back to the device that last reported a status for an
+   * unregistered source. A device that cannot be reached answers with
+   * `ok: false` and its error rather than throwing.
+   */
+  async dispatchSync(id: SourceId): Promise<SyncDispatch> {
+    const wsServer = this.deps.wsServer;
+    if (!wsServer) throw new ServiceUnavailableError("no WS server");
+    const send = async (deviceId: DeviceId): Promise<SyncDispatchReply> => {
+      try {
+        return {
+          deviceId,
+          ...(await wsServer.sendCommand(deviceId, "source.sync", { sourceId: id })),
+        };
+      } catch (err) {
+        return { deviceId, ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    };
+    const targets = this.syncTargets(id);
+    if (targets.length > 1) {
+      const online = targets.filter((d) => wsServer.isConnected(d));
+      log.info(`Sync triggered: ${id} → ${online.length}/${targets.length} member device(s)`);
+      return { fanOut: true, replies: await Promise.all(online.map(send)) };
+    }
+    const deviceId =
+      targets[0] ?? getSource(this.deps.db, id)?.deviceId ?? this.deps.syncStatus?.deviceFor(id);
+    if (!deviceId) throw new NotFoundError("source not found");
+    log.info(`Sync triggered: ${id} → device ${deviceId}`);
+    return { fanOut: false, replies: [await send(deviceId)] };
+  }
+
+  /**
+   * Sync the named sources, or every source of one type, now and wait a
+   * bounded time for the result; see `SyncNowCoordinator`. Gateway-internal
+   * sources have no sync and are never targets.
+   */
+  async syncNow(req: SyncNowRequest): Promise<SyncNowResult> {
+    this.syncNowCoordinator ??= new SyncNowCoordinator({
+      listSources: () =>
+        this.deps.statusCache.listSources.filter((s) => !isGatewayInternalSource(s.id)),
+      status: (id) => {
+        const st = this.syncStatusFor(SourceId(id));
+        if (!st) return null;
+        return {
+          state: st.state,
+          lastSyncAt: st.lastSyncAt ?? null,
+          erroredAt: st.erroredAt,
+          errorMessage: st.errorMessage,
+        };
+      },
+      dispatch: async (id) => {
+        const { replies } = await this.dispatchSync(SourceId(id));
+        const accepted = replies.filter((r) => r.ok);
+        const sum = (key: "triggered" | "skipped" | "disabled"): number =>
+          accepted.reduce((n, r) => n + (r[key] ?? 0), 0);
+        const errors = replies.map((r) => r.error).filter(Boolean);
+        return {
+          ok: accepted.length > 0,
+          triggered: sum("triggered"),
+          skipped: sum("skipped"),
+          disabled: sum("disabled"),
+          ...(accepted.length === 0
+            ? { error: errors.join("; ") || "no device hosting the source is online" }
+            : {}),
+        };
+      },
+    });
+    const result = await this.syncNowCoordinator.syncNow(req);
+    const outcomes = result.sources.map((s) => `${s.sourceId}=${s.outcome}`).join(", ");
+    log.info(`Sync-now: ${outcomes} in ${result.elapsedMs}ms`);
+    return result;
+  }
+
+  /**
    * The stream a device's documents belong to: its own for a partitioned
    * source — every device contributes a distinct stream, and a snapshot only
    * reconciles the contributor's own — and the source's one stream otherwise.
@@ -886,6 +984,11 @@ export class SourceService {
     // The stream is the device's cursor row: a hosting member's own id, the
     // shared row for an operator identity, and a refusal for a non-member.
     return this.cursorRowFor(rawId, auth);
+  }
+
+  containerListState(rawId: string, auth: { deviceId: DeviceId | null }) {
+    this.cursorRowFor(rawId, auth);
+    return sourceContainerListState(this.deps.db, rawId, this.streamFor(rawId, auth));
   }
 
   /** Ownership changes wait for admitted source writes to finish committing. */
@@ -1055,6 +1158,26 @@ export class SourceService {
       throw new ForbiddenError("Device is unavailable or revoked; pair it again before syncing");
     }
     return device;
+  }
+
+  settingsForAdmin(
+    id: SourceId,
+    member?: DeviceId,
+  ): { source: SourceRecord; revision: string } | null {
+    const source = getSource(this.deps.db, id);
+    if (!source || (member !== undefined && !isSourceMember(this.deps.db, id, member))) return null;
+    return {
+      source: member === undefined ? source : this.sourceForMember(source, member),
+      revision: sourceSettingsRevision(
+        source,
+        member === undefined
+          ? undefined
+          : {
+              deviceId: member,
+              config: getSourceMemberConfigOverride(this.deps.db, id, member),
+            },
+      ),
+    };
   }
 
   private sourceForMember(source: SourceRecord, deviceId: DeviceId): SourceRecord {
@@ -1238,11 +1361,21 @@ export class SourceService {
     deviceId: DeviceId,
     configOverride: Record<string, unknown>,
     pairingFence?: PairingGenerationFence,
+    expectedRevision?: string,
   ): Promise<SourceRecord> {
     this.assertNoModeTransition(sourceId);
     const { db, writeGate: w, statusCache, notifySourceChange } = this.deps;
     const source = getSource(db, sourceId);
     if (!source) throw new HttpError(404, "SOURCE_NOT_FOUND", `source ${sourceId} not found`);
+    if (
+      expectedRevision !== undefined &&
+      this.settingsForAdmin(sourceId, deviceId)?.revision !== expectedRevision
+    )
+      throw new HttpError(
+        409,
+        "SOURCE_SETTINGS_CHANGED",
+        "These source settings changed. Refresh them before saving again.",
+      );
     if (!isSourceMember(db, sourceId, deviceId)) {
       throw new HttpError(409, "DEVICE_NOT_MEMBER", `device ${deviceId} does not host ${sourceId}`);
     }
@@ -1267,9 +1400,17 @@ export class SourceService {
         configOverride,
         memberScopedParams,
         pairingFence,
+        expectedRevision,
       ))
     ) {
       this.assertNoModeTransition(sourceId);
+      const actual = this.settingsForAdmin(sourceId, deviceId);
+      if (expectedRevision !== undefined && actual && actual.revision !== expectedRevision)
+        throw new HttpError(
+          409,
+          "SOURCE_SETTINGS_CHANGED",
+          "These source settings changed. Refresh them before saving again.",
+        );
       if (!getSource(db, sourceId)) {
         throw new HttpError(404, "SOURCE_NOT_FOUND", `source ${sourceId} not found`);
       }
@@ -1279,6 +1420,11 @@ export class SourceService {
     const effective = this.sourceForMember(source, deviceId);
     notifySourceChange("source.updated", deviceId, { source: effective });
     return effective;
+  }
+
+  /** Staged metadata is portable across attempts, never across lease grants. */
+  membershipInventoryLeaseGeneration(sourceId: string): string | undefined {
+    return this.deps.syncLease?.generationOf(sourceId);
   }
 
   /**
@@ -1724,7 +1870,10 @@ export class SourceService {
         disputedDeletions: disputedById.get(s.id) ?? 0,
         joinCandidates: joinCandidatesOf(s, members),
         dormantHosts: dormantHostsOf(s, members),
+        // A source the gateway hosts is fed only by pushes, whichever kind of
+        // device its row names (a phone, a browser, or a desktop app).
         pushBased:
+          GATEWAY_HOSTED_SOURCE_TYPES.has(s.type) ||
           (pushHostById.get(s.deviceId) ?? false) ||
           (pushTypesByDeviceId.get(s.deviceId)?.has(s.type) ?? false),
         resyncModes: host && isPushOnly(host, s.type) ? [] : [...RESYNC_MODES],
@@ -1869,24 +2018,22 @@ export class SourceService {
   }
 
   /**
-   * Clear removal tombstones for every source TYPE a device can host. Called
-   * on (re-)pairing: a push source (browser) survives "Remove" with its token
-   * intact, so re-pairing the device is the user's explicit "resume" — it must
-   * lift the tombstone so the next push re-registers the source. Matches by
-   * source type (the tombstone is keyed by full id; a device advertises types),
-   * so it covers `browser`, `apple-health:local`, `health-connect:local`, etc.
+   * Lift the removal tombstones a device that just paired is entitled to lift:
+   * those of sources it hosted when the owner removed them, of a type its new
+   * credential may write. A push source (browser, phone health) survives
+   * "Remove" with its token intact, so pairing that device again is the
+   * user's explicit "resume" and its next push re-registers the source. A
+   * source another device hosted stays removed, whatever its type: pairing a
+   * phone never brings back a sibling phone's or a collector's removed source.
    */
-  async clearRemovedForDeviceTypes(hostableTypes: readonly string[]): Promise<void> {
-    if (hostableTypes.length === 0) return;
-    const { db, writeGate: w } = this.deps;
-    const types = new Set(hostableTypes);
-    for (const removedId of listRemovedSources(db)) {
-      if (
-        types.has(parseSourceId(removedId).sourceType) &&
-        (await w.clearSourceRemovedIfCleanupDone(removedId))
-      ) {
-        log.info(`Removal tombstone cleared on pairing: ${removedId}`);
-      }
+  async clearRemovedForPairedDevice(
+    deviceId: DeviceId,
+    writableTypes: readonly string[],
+  ): Promise<void> {
+    if (writableTypes.length === 0) return;
+    const cleared = await this.deps.writeGate.clearRemovedSourcesHostedBy(deviceId, writableTypes);
+    for (const id of cleared) {
+      log.info(`Removal tombstone cleared on pairing of its host ${deviceId}: ${id}`);
     }
   }
 
@@ -1937,6 +2084,36 @@ export class SourceService {
       allowed.add(sid);
     }
     return { allowed, rejected };
+  }
+
+  /**
+   * Record a push the gateway refused as the source's sync error, on the
+   * cursor row the push was scoped to, so the portal and `omnesis status`
+   * show it as they show a collector's failed sync. A push client learns of
+   * the refusal from the response; this is what makes it visible to the
+   * operator even when the client does not report it. The next accepted
+   * cursor save or completed sync clears it.
+   */
+  async recordPushRefusal(
+    sourceId: string,
+    cursorRow: string,
+    auth: { deviceId?: DeviceId | null },
+    message: string,
+  ): Promise<void> {
+    try {
+      await this.deps.writeGate.setSyncError(
+        sourceId,
+        message,
+        cursorRow,
+        undefined,
+        auth.deviceId ?? undefined,
+      );
+      this.deps.statusCache.bump();
+    } catch (err) {
+      log.warn(
+        `failed to record the refused push for ${sourceId}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
   }
 
   /**
@@ -2219,6 +2396,8 @@ export class SourceService {
     id: SourceId,
     patch: {
       config?: Record<string, unknown>;
+      memberConfig?: Record<string, unknown>;
+      expectedRevision?: string;
       enabled?: boolean;
       deviceId?: DeviceId;
       multiDeviceMode?: MultiDeviceMode;
@@ -2235,10 +2414,25 @@ export class SourceService {
       notifySourceChange,
     } = this.deps;
     const current = getSource(db, id);
+    if (patch.expectedRevision !== undefined) {
+      if (patch.multiDeviceMode !== undefined)
+        throw new HttpError(
+          400,
+          "MODE_TRANSITION_MUST_BE_ISOLATED",
+          "Change source mode separately from its settings revision.",
+        );
+      if (current && sourceSettingsRevision(current) !== patch.expectedRevision)
+        throw new HttpError(
+          409,
+          "SOURCE_SETTINGS_CHANGED",
+          "These source settings changed. Refresh them before saving again.",
+        );
+    }
     if (patch.multiDeviceMode !== undefined && patch.multiDeviceMode !== current?.multiDeviceMode) {
       if (!current) return null;
       if (
         patch.config !== undefined ||
+        patch.memberConfig !== undefined ||
         patch.enabled !== undefined ||
         patch.deviceId !== undefined
       ) {
@@ -2331,17 +2525,45 @@ export class SourceService {
     }
     const mutablePatch: {
       config?: Record<string, unknown>;
+      memberConfigOverride?: Record<string, unknown>;
+      expectedRevision?: string;
       enabled?: boolean;
       deviceId?: DeviceId;
       memberScopedParams?: readonly string[];
       pairingFence?: PairingGenerationFence;
     } = {
       config: patch.config,
+      memberConfigOverride: patch.memberConfig,
+      expectedRevision: patch.expectedRevision,
       enabled: patch.enabled,
       deviceId: patch.deviceId,
       memberScopedParams: validatedMemberScopedParams,
       pairingFence: patch.pairingFence,
     };
+    if (patch.memberConfig !== undefined && current) {
+      if (
+        !patch.expectedRevision ||
+        current.multiDeviceMode !== "exclusive" ||
+        patch.deviceId === undefined ||
+        patch.deviceId === current.deviceId ||
+        isSourceMember(db, current.id, patch.deviceId)
+      )
+        throw new HttpError(
+          400,
+          "MEMBER_SETTINGS_MUST_BE_ADDRESSED",
+          "Edit an existing device's settings through its addressed source member. New local settings may accompany a confirmed exclusive move.",
+        );
+      const target = getDevice(db, patch.deviceId ?? current.deviceId);
+      if (!target) throw new HttpError(404, "DEVICE_NOT_FOUND", "The source device is unavailable");
+      const names = this.memberConfigContractFor(current);
+      this.assertMemberConfigContract(target, current.type, names);
+      this.assertMemberConfigPlacement(
+        target,
+        { type: current.type, accountId: current.accountId, memberConfig: patch.memberConfig },
+        names,
+      );
+      mutablePatch.memberScopedParams = names;
+    }
     if (patch.deviceId !== undefined) {
       // A deviceId patch is the explicit re-home path, so it validates the
       // target the way a join does: the device must exist, be paired, and
@@ -2404,6 +2626,17 @@ export class SourceService {
     const moved =
       patch.deviceId === undefined ? await move() : await this.withLeaseMutation(id, move);
     if (!moved) {
+      const actual = getSource(db, id);
+      if (
+        patch.expectedRevision !== undefined &&
+        actual &&
+        sourceSettingsRevision(actual) !== patch.expectedRevision
+      )
+        throw new HttpError(
+          409,
+          "SOURCE_SETTINGS_CHANGED",
+          "These source settings changed. Refresh them before saving again.",
+        );
       this.assertNoModeTransition(id);
       if (patch.deviceId !== undefined && isSourceStreamCleanupPending(db, id, patch.deviceId)) {
         throw new HttpError(
@@ -2692,8 +2925,23 @@ export class SourceService {
   async deleteSource(
     id: SourceId,
     pairingFence?: PairingGenerationFence,
+    expectedRevision?: string,
   ): Promise<{ source: SourceRecord } | null> {
     this.assertNoModeTransition(id);
+    const assertRevision = () => {
+      const source = getSource(this.deps.db, id);
+      if (
+        expectedRevision !== undefined &&
+        source &&
+        sourceSettingsRevision(source) !== expectedRevision
+      )
+        throw new HttpError(
+          409,
+          "SOURCE_SETTINGS_CHANGED",
+          "This source changed. Refresh it before confirming removal again.",
+        );
+    };
+    assertRevision();
     const {
       writeGate: w,
       statusCache,
@@ -2702,14 +2950,16 @@ export class SourceService {
       syncSourceSettingsToConfig,
     } = this.deps;
     const removed = await this.withLeaseMutation(id, async () => {
+      assertRevision();
       if (getSource(this.deps.db, id)) {
         await this.deps.sourceDataRemoval.prepareSourceRemoval(id);
       }
-      const result = await w.removeSource(id, pairingFence);
+      const result = await w.removeSource(id, pairingFence, expectedRevision);
       if (result) this.deps.syncLease?.forgetSource(id);
       return result;
     });
     if (!removed) {
+      assertRevision();
       this.assertNoModeTransition(id);
       return null;
     }
@@ -2882,8 +3132,7 @@ export class SourceService {
       // Catch any derivative created after the first purge but before the base
       // document transaction committed. New annotation writes also reject the
       // removal tombstone; this second pass covers every other cognition arm.
-      await cascadeCognitiveStateThroughGate(db, w, doomedDocIds);
-      await this.deps.onDocumentsDeleted?.(doomedDocIds);
+      await cascadeDeletedDocuments(db, w, this.deps.previewStore, doomedDocIds);
       if (!stillOurs()) return;
       await sourceDataRemoval.purgeAnalyticsForSource(id);
       // The index deletion routes through the indexer worker (see
@@ -2893,6 +3142,7 @@ export class SourceService {
       if (indexWriteGate) {
         await indexWriteGate.deleteIndexBySource(id);
       }
+      await sourceDataRemoval.forgetFilterLists(id);
       await w.markSourceCleanupDone(id);
       this.sweepFailures.delete(id);
       log.info(`Post-removal sweep for ${id} finished in ${Date.now() - startedMs}ms`);
@@ -3128,6 +3378,47 @@ export class SourceService {
       now,
       registered?.enabled === true ? permission?.health : undefined,
     );
+    // Filter preparation can span several sync cycles and gateway restarts.
+    const cursorAuthority = registered
+      ? new Set(
+          hasPerDeviceCursor(this.modeFor(registered))
+            ? [
+                registered.deviceId,
+                ...listSourceMembers(this.deps.db, sourceId).map((member) => member.deviceId),
+              ].filter(
+                (deviceId) =>
+                  active(deviceId) && getDevice(this.deps.db, deviceId)?.revokedAt === null,
+              )
+            : [""],
+        )
+      : new Set<string>();
+    const openReads = new Set(
+      listSourceOpenReads(this.deps.db, sourceId)
+        .map((read) => read.cursorRow)
+        .filter((row) => cursorAuthority.has(row) && active(row)),
+    );
+    for (const row of rows) {
+      if (
+        !cursorAuthority.has(row.device_id) ||
+        row.last_synced_at !== null ||
+        row.source_version < 1
+      )
+        continue;
+      const reset = this.deps.db
+        .prepare<[string, string], { epoch: number }>(
+          "SELECT epoch FROM source_wipe_epoch WHERE source_id = ? AND device_id = ?",
+        )
+        .get(sourceId, row.device_id);
+      if ((reset?.epoch ?? 0) > 0) openReads.add(row.device_id);
+    }
+    const applyOpenRead = (display: DisplaySyncStatus, cursorRow?: string) => {
+      if (
+        (display.state === "synced" || display.state === "idle") &&
+        (cursorRow === undefined ? openReads.size > 0 : openReads.has(cursorRow))
+      )
+        display.state = "syncing";
+    };
+    applyOpenRead(status);
     const memberReports = (this.deps.syncStatus?.listMembers(sourceId) ?? []).filter(
       (row) => !row.deviceId || !isDeviceForgotten(this.deps.db, row.deviceId),
     );
@@ -3201,6 +3492,7 @@ export class SourceService {
         };
       });
       for (const member of status.members) {
+        applyOpenRead(member, member.deviceId);
         if (applyWireRefusal(member, member.deviceId!)) applyWireRefusal(status, member.deviceId!);
       }
       if (

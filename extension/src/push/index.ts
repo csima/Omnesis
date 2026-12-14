@@ -49,6 +49,7 @@ export {
   isIpLiteral,
   readGatewayVersion,
   GatewayUrlError,
+  PairingKindMismatchError,
   PairingOutcomeUnknownError,
   minimumGatewayVersionFor,
 } from "./pairing.js";
@@ -69,3 +70,10 @@ export {
   type PreviewQueueItem,
   type VisitQueueItem,
 } from "./types.js";
+
+export { BrowserAccountSignIn } from "./account-signin.js";
+export type {
+  AccountSignInDependencies,
+  GatewayChoice,
+  AccountConnection,
+} from "./account-signin.js";

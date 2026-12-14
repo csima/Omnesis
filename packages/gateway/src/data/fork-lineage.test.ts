@@ -12,8 +12,13 @@ import {
 import { authorizeInteractiveAccess } from "../access/test-utils.js";
 import { createDatabase } from "../db.js";
 import { FORK_LINEAGES, rewindForkLineage, type ForkLineage } from "./fork-lineage.js";
+import { KEYED_MIGRATIONS } from "./keyed-migrations.js";
 import { MIGRATIONS } from "./migrations.js";
-import { LATEST_SCHEMA_VERSION } from "./schema-version.js";
+import {
+  KEYED_SCHEMA_VERSION,
+  LATEST_SCHEMA_VERSION,
+  LEGACY_SCHEMA_HEAD,
+} from "./schema-version.js";
 import type { Db } from "./types.js";
 
 const paths: string[] = [];
@@ -27,8 +32,15 @@ function fresh(): { db: Db; path: string } {
 const lineageAt = (base: number): ForkLineage =>
   FORK_LINEAGES.find((lineage) => lineage.base === base)!;
 
+/** Back to a database from before keyed migrations: no applied keys, no cursor key stamps. */
+function withoutKeyedMigrations(db: Db): void {
+  db.exec("DROP TABLE applied_migrations");
+  db.exec("ALTER TABLE sync_state DROP COLUMN cursor_compat_keys");
+}
+
 /** Rewrite a head database's history to what the fork recorded at `through`. */
 function asFork(db: Db, lineage: ForkLineage, through: number): void {
+  withoutKeyedMigrations(db);
   db.prepare("DELETE FROM schema_migrations WHERE version > ?").run(lineage.base);
   const insert = db.prepare(
     "INSERT INTO schema_migrations (version, description, run_at, duration_ms) VALUES (?, ?, 0, 0)",
@@ -40,6 +52,7 @@ function asFork(db: Db, lineage: ForkLineage, through: number): void {
 
 /** Rewrite a head database's history to what this build's chain recorded at `through`. */
 function asThisChain(db: Db, through: number): void {
+  withoutKeyedMigrations(db);
   db.prepare("DELETE FROM schema_migrations WHERE version > ?").run(through);
   db.exec(`PRAGMA user_version = ${through}`);
 }
@@ -58,6 +71,12 @@ const chainAfter = (after: number) =>
   }));
 
 const userVersion = (db: Db) => db.pragma("user_version", { simple: true });
+
+const appliedKeys = (db: Db) =>
+  db
+    .prepare<[], { key: string }>("SELECT key FROM applied_migrations ORDER BY rowid")
+    .all()
+    .map((row) => row.key);
 
 const columnsOf = (db: Db, table: string) =>
   db
@@ -146,11 +165,29 @@ afterEach(() => {
 });
 
 describe("rewindForkLineage", () => {
-  test("leaves a database at the head alone", () => {
+  test("leaves a database in keyed mode alone", () => {
     const { db } = fresh();
     const before = history(db, 0);
+    const keys = appliedKeys(db);
+    expect(LATEST_SCHEMA_VERSION).toBe(KEYED_SCHEMA_VERSION);
     expect(rewindForkLineage(db)).toBe(false);
-    expect(userVersion(db)).toBe(LATEST_SCHEMA_VERSION);
+    expect(userVersion(db)).toBe(KEYED_SCHEMA_VERSION);
+    expect(history(db, 0)).toEqual(before);
+    expect(appliedKeys(db)).toEqual(keys);
+    db.close();
+  });
+
+  test("leaves a keyed database alone even when its history past a base reads as the fork's", () => {
+    const { db } = fresh();
+    const lineage = lineageAt(212);
+    db.prepare("DELETE FROM schema_migrations WHERE version > ?").run(lineage.base);
+    const insert = db.prepare(
+      "INSERT INTO schema_migrations (version, description, run_at, duration_ms) VALUES (?, ?, 0, 0)",
+    );
+    for (const m of lineage.migrations) insert.run(m.version, m.description);
+    const before = history(db, 0);
+    expect(rewindForkLineage(db)).toBe(false);
+    expect(userVersion(db)).toBe(KEYED_SCHEMA_VERSION);
     expect(history(db, 0)).toEqual(before);
     db.close();
   });
@@ -181,6 +218,19 @@ describe("rewindForkLineage", () => {
     db.close();
   });
 
+  test("a numbered database at the fork's v225 opens without replaying and turns keyed", () => {
+    const { db, path } = fresh();
+    asThisChain(db, LEGACY_SCHEMA_HEAD);
+    const before = history(db, 0);
+    db.close();
+
+    const reopened = createDatabase(path);
+    expect(userVersion(reopened)).toBe(KEYED_SCHEMA_VERSION);
+    expect(history(reopened, 0)).toEqual(before);
+    expect(appliedKeys(reopened)).toEqual(KEYED_MIGRATIONS.map((m) => m.key));
+    reopened.close();
+  });
+
   describe.each(FORK_LINEAGES.map((lineage) => ({ lineage, base: lineage.base })))(
     "the fork's numbering past v$base",
     ({ lineage }) => {
@@ -198,6 +248,7 @@ describe("rewindForkLineage", () => {
           const reopened = createDatabase(path);
           expect(userVersion(reopened)).toBe(LATEST_SCHEMA_VERSION);
           expect(history(reopened, lineage.base)).toEqual(chainAfter(lineage.base));
+          expect(appliedKeys(reopened)).toEqual(KEYED_MIGRATIONS.map((m) => m.key));
           expect(rewindForkLineage(reopened)).toBe(false);
           reopened.close();
         },

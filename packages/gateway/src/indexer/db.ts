@@ -13,8 +13,14 @@ type Db = Database.Database;
 import { DERIVED_INDEX_FILE_PATTERN, createLogger } from "@omnesis/core";
 import { openEncryptedSqlite } from "../sqlite-encryption.js";
 import { useImmediateTransactions } from "../sqlite-transactions.js";
+import { migrationGeneration } from "../data/keyed-migrations.js";
 import { ensureLexicalIndex, registerLexicalFunctions } from "./lexical-index-store.js";
 import { buildEmbeddingPreamble } from "./embedding-input.js";
+import {
+  createFilterCopyTables,
+  deleteFilterCopyDocuments,
+  deleteFilterCopySource,
+} from "./filter-copy.js";
 import { withScanPageCache } from "./scan-page-cache.js";
 
 const log = createLogger("indexer:db");
@@ -112,28 +118,36 @@ function ensureColumn(db: Db, table: string, column: string, ddl: string): void 
  * The index `refreshIndexStats` scans instead of the table. Every chunk row
  * carries its content and embedding, so a scan of the table reads the whole
  * store; the index holds only the three columns the per-source stats need, so
- * the scan reads a small fraction of it. Built once, which reads the table in
- * full on an index database that predates it.
+ * the scan reads a small fraction of it.
  */
 export const CHUNK_STATS_INDEX = "idx_chunks_source_document_date";
 
-function ensureChunkStatsIndex(db: Db): void {
+/**
+ * The index the recency browse walks newest-first (see `search/browse.ts`). It
+ * leads with the date and carries every column the browse filters on except
+ * tags, so the walk reads index pages only and stops once it has its documents.
+ */
+export const CHUNK_RECENCY_INDEX = "idx_chunks_recency";
+
+/**
+ * Create a chunk index an index database may predate. Building it reads every
+ * chunk row once, so an existing store logs the one-time build.
+ */
+function ensureChunkIndex(db: Db, name: string, columns: string): void {
   const present = db
     .prepare<[string], { present: number }>(
       "SELECT 1 AS present FROM sqlite_master WHERE type = 'index' AND name = ?",
     )
-    .get(CHUNK_STATS_INDEX);
+    .get(name);
   if (present) return;
   const chunks = db.prepare<[], { count: number }>("SELECT COUNT(*) AS count FROM chunks").get();
   const startMs = Date.now();
   if (chunks && chunks.count > 0) {
-    log.info(`Building ${CHUNK_STATS_INDEX} over ${chunks.count} chunks (one-time)`);
+    log.info(`Building ${name} over ${chunks.count} chunks (one-time)`);
   }
-  db.exec(
-    `CREATE INDEX IF NOT EXISTS ${CHUNK_STATS_INDEX} ON chunks(source_id, document_id, source_created_at)`,
-  );
+  db.exec(`CREATE INDEX IF NOT EXISTS ${name} ON chunks(${columns})`);
   if (chunks && chunks.count > 0) {
-    log.info(`Built ${CHUNK_STATS_INDEX} in ${Date.now() - startMs}ms`);
+    log.info(`Built ${name} in ${Date.now() - startMs}ms`);
   }
 }
 
@@ -169,7 +183,12 @@ export function createIndexDatabase(path: string, opts: OpenIndexDbOptions = {})
   db.exec("CREATE INDEX IF NOT EXISTS idx_chunks_source ON chunks(source_id)");
   db.exec("CREATE INDEX IF NOT EXISTS idx_chunks_type ON chunks(document_type)");
   db.exec("CREATE INDEX IF NOT EXISTS idx_chunks_date ON chunks(source_created_at)");
-  ensureChunkStatsIndex(db);
+  ensureChunkIndex(db, CHUNK_STATS_INDEX, "source_id, document_id, source_created_at");
+  ensureChunkIndex(
+    db,
+    CHUNK_RECENCY_INDEX,
+    "source_created_at, document_id, source_id, document_type",
+  );
 
   // Queue of chunk rowids whose HNSW vectors still need removing. The HTTP
   // delete cascade runs on the main thread, which holds only a *read*
@@ -427,6 +446,9 @@ export function createIndexDatabase(path: string, opts: OpenIndexDbOptions = {})
   // here, so the search read path can resolve "which generation serves
   // reads" with one cheap PK lookup that is atomically flippable in a single
   // UPDATE. This table holds the per-generation detail.
+  // What source filters read, copied from the corpus (see `filter-copy.ts`).
+  createFilterCopyTables(db);
+
   db.exec(`
     CREATE TABLE IF NOT EXISTS index_versions (
       version      INTEGER PRIMARY KEY,
@@ -1260,7 +1282,8 @@ const GATEWAY_SCHEMA_RECONCILE_KEY = "gateway_schema_version_reconciled";
 
 export interface GatewaySchemaIndexReconcileResult {
   ran: boolean;
-  gatewaySchemaVersion: number;
+  /** The main store's migration generation the index is reconciled against. */
+  gatewaySchema: string;
   removedDocuments: number;
   removedChunks: number;
 }
@@ -1271,7 +1294,9 @@ export interface GatewaySchemaIndexReconcileResult {
  * whether an embedder/indexer worker is configured, so stale BM25 content is
  * never served after an upgrade.
  *
- * Deletions commit in bounded batches. The version marker lands only after
+ * It runs whenever the main store's migration generation differs from the one
+ * the index last reconciled against, which is after any migration was applied.
+ * Deletions commit in bounded batches. The generation marker lands only after
  * every batch succeeds; an interrupted boot safely resumes the idempotent
  * reconciliation next time.
  */
@@ -1283,17 +1308,14 @@ export function reconcileIndexForGatewaySchema(
   if (!Number.isInteger(batchSize) || batchSize <= 0) {
     throw new Error("Index reconciliation batch size must be a positive integer");
   }
-  const gatewaySchemaVersion =
-    gatewayDb.prepare<[], { user_version: number }>("PRAGMA user_version").get()?.user_version ?? 0;
-  const reconciledSchemaVersion = Number(
-    indexDb
-      .prepare<[string], { value: string }>("SELECT value FROM index_meta WHERE key = ?")
-      .get(GATEWAY_SCHEMA_RECONCILE_KEY)?.value ?? 0,
-  );
-  if (gatewaySchemaVersion <= reconciledSchemaVersion) {
+  const gatewaySchema = migrationGeneration(gatewayDb);
+  const reconciledSchema = indexDb
+    .prepare<[string], { value: string }>("SELECT value FROM index_meta WHERE key = ?")
+    .get(GATEWAY_SCHEMA_RECONCILE_KEY)?.value;
+  if (gatewaySchema === reconciledSchema) {
     return {
       ran: false,
-      gatewaySchemaVersion,
+      gatewaySchema,
       removedDocuments: 0,
       removedChunks: 0,
     };
@@ -1340,8 +1362,8 @@ export function reconcileIndexForGatewaySchema(
          value = excluded.value,
          updated_at = excluded.updated_at`,
     )
-    .run(GATEWAY_SCHEMA_RECONCILE_KEY, String(gatewaySchemaVersion), new Date().toISOString());
-  return { ran: true, gatewaySchemaVersion, removedDocuments, removedChunks };
+    .run(GATEWAY_SCHEMA_RECONCILE_KEY, gatewaySchema, new Date().toISOString());
+  return { ran: true, gatewaySchema, removedDocuments, removedChunks };
 }
 
 // ---------------------------------------------------------------------------
@@ -1558,8 +1580,10 @@ export function setIndexedDocument(
   ).run(documentId, contentHash, chunkCount, indexedAt, eventAt, eventIndexedAt);
 }
 
+/** Forget a document that left the corpus, with its copy of filter details. */
 export function removeIndexedDocument(db: Db, documentId: string): void {
   db.prepare("DELETE FROM indexed_documents WHERE document_id = ?").run(documentId);
+  deleteFilterCopyDocuments(db, [documentId]);
 }
 
 export function getAllIndexedDocumentIds(db: Db): Set<string> {
@@ -2063,6 +2087,7 @@ export function deleteChunksByDocumentBatch(
         .get(documentId) !== undefined;
     complete = sourceDeleted && !remaining;
     if (complete) {
+      deleteFilterCopyDocuments(db, [documentId]);
       const indexed = db
         .prepare("DELETE FROM indexed_documents WHERE document_id = ?")
         .run(documentId).changes;
@@ -2353,6 +2378,8 @@ function deleteIndexBySourceInner(db: Db, sourceId: string, options?: IndexWrite
   // previous run, or had only failed docs).
   db.prepare("DELETE FROM source_index_stats WHERE source_id = ?").run(sourceId);
   db.prepare("DELETE FROM indexing_errors WHERE source_id = ?").run(sourceId);
+  // The purge is one transaction already; its copy rows go with it.
+  for (let done = false; !done;) done = deleteFilterCopySource(db, sourceId);
 
   if (docIds.length === 0) return 0;
 
