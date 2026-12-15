@@ -84,6 +84,7 @@ import { ConnectionWatchError } from "../../subscriptions/connection-watches.js"
 import { scope } from "../scope.js";
 import { withFingerprint } from "../../watch/definitions.js";
 import { pausedBy, type WatchPauses } from "../../watch/pause.js";
+import { mountWatchMatchingRoutes } from "./watch-matching.js";
 import type { CompilesInFlight } from "../../watch/in-flight-requests.js";
 import type { WatchV2Author } from "../../subscriptions/watch-v2-plan.js";
 import type {
@@ -850,6 +851,7 @@ export function mountWatchV2Routes(app: RouteApp, deps: WatchV2RoutesDeps): void
   };
 
   app.use("/admin/watch/*", gate);
+  mountWatchMatchingRoutes(app, deps);
 
   /** Anchored, and matching the bare prefix as well as anything under it. */
   const LEGACY_PREFIX = /^\/admin\/watch-v2(?=\/|$)/;
