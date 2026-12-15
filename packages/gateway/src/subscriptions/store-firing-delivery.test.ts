@@ -258,6 +258,28 @@ describe("following up firings nobody handled", () => {
     expect(row("handled")?.followed_up_at).toBeNull();
   });
 
+  it.each(["completed", "nothing_to_do", "failed", "deferred"])(
+    "excludes an existing %s outcome without backfilling or starving the worklist",
+    (status) => {
+      firing("reported", NOW, { route: "webhook" });
+      db.prepare(
+        `INSERT INTO subscription_firing_outcomes
+        (firing_id, delivery_id, subscription_id, status, report, runs, first_reported_at, reported_at)
+        VALUES ('reported', 'delivery-reported', 'sub-1', ?, 'Invented report.', 1, ?, ?)`,
+      ).run(status, NOW + 1, NOW + 1);
+      firing("unreported", NOW + 2, { route: "webhook" });
+      expect(claimFiringFollowUps(db, { now: NOW + UNHANDLED_AFTER_MS + 2, limit: 1 })).toEqual([
+        expect.objectContaining({ firingId: "unreported", reason: "unhandled" }),
+      ]);
+      expect(row("reported")).toMatchObject({
+        handled_at: null,
+        followed_up_at: null,
+        owner_told_at: null,
+      });
+      expect(auditTypes("reported")).toEqual([]);
+    },
+  );
+
   it("closes a withdrawn firing without a word", () => {
     firing("withdrawn", NOW, { route: "webhook", status: "blocked" });
     expect(claimFiringFollowUps(db, { now: NOW + 1, limit: 10 })).toEqual([]);

@@ -202,6 +202,14 @@
                 <td>An AI agent asked to connect and needs approval with the displayed code</td>
               </tr>
               <tr>
+                <td><strong>No agent handled a watch firing</strong></td>
+                <td>
+                  A routed firing has neither been acknowledged nor received an authenticated
+                  workflow outcome after 30 minutes. Completed, nothing-to-do, deferred and failed
+                  outcomes all count as handled; their individual outcome statuses remain visible.
+                </td>
+              </tr>
+              <tr>
                 <td><strong>Re-auth needed</strong></td>
                 <td>
                   A source's sign-in lapsed on one of your devices and needs you to sign in again

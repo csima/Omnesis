@@ -19,6 +19,7 @@
 
 import { SCOPE_SUBSCRIPTIONS_OUTCOME } from "@omnesis/types";
 import { audit } from "./store-mutation-helpers.js";
+import { recordFiringHandled } from "./store-firing-delivery.js";
 import type { Db } from "../data/types.js";
 import type {
   IssueSubscriptionFiringOutcomeAuthorityMutation,
@@ -174,6 +175,10 @@ export function recordSubscriptionFiringOutcome(
       existing?.first_reported_at ?? input.reportedAt,
       input.reportedAt,
     );
+    // A firing-bound report proves that the receiver addressed the firing,
+    // even when it deferred or failed. Commit acknowledgment with the report;
+    // keep its outcome status distinct from successful workflow completion.
+    recordFiringHandled(db, input.firingId, input.reportedAt, "outcome");
     audit(db, {
       subscriptionId: authority.subscription_id,
       revision: authority.revision,
