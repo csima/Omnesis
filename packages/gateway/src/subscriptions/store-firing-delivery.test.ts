@@ -212,6 +212,31 @@ describe("following up firings nobody handled", () => {
     expect(row("nowhere")?.owner_told_at).toBeNull();
   });
 
+  it("keeps genuine delivery failure reasons after custody acceptance and closes blocked evidence quietly", () => {
+    firing("none-accepted", NOW, { route: "none" });
+    firing("gave-up-accepted", NOW, { route: "webhook" });
+    firing("failed-accepted", NOW, { route: "webhook" });
+    firing("blocked-accepted", NOW, { route: "webhook" });
+    for (const id of ["none-accepted", "gave-up-accepted", "failed-accepted", "blocked-accepted"]) {
+      recordFiringHandled(db, id, NOW + 1, "acceptance");
+    }
+    recordFiringGaveUp(db, "gave-up-accepted", NOW + 2);
+    db.prepare(
+      "UPDATE subscription_firings SET status = 'failed' WHERE id = 'failed-accepted'",
+    ).run();
+    db.prepare(
+      "UPDATE subscription_firings SET status = 'blocked' WHERE id = 'blocked-accepted'",
+    ).run();
+    expect(
+      claimFiringFollowUps(db, { now: NOW + 3, limit: 10 }).map((f) => [f.firingId, f.reason]),
+    ).toEqual([
+      ["failed-accepted", "gave_up"],
+      ["gave-up-accepted", "gave_up"],
+      ["none-accepted", "no_route"],
+    ]);
+    expect(row("blocked-accepted")?.followed_up_at).toBe(NOW + 3);
+  });
+
   it("records the owner as told once, when the notification went out", () => {
     firing("nowhere", NOW, { route: "none" });
     claimFiringFollowUps(db, { now: NOW + 1, limit: 10 });

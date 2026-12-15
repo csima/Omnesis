@@ -1293,6 +1293,49 @@ describe("subscription routes", () => {
     expect(wrongScope.status).toBe(403);
 
     const outcomeApp = buildApp([SCOPE_SUBSCRIPTIONS_OUTCOME], { tokenId: outcomeToken.id });
+    const acceptPath = `/subscriptions/firings/${firingId}/accept`;
+    expect(
+      (
+        await answerApp.request(acceptPath, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: "{}",
+        })
+      ).status,
+    ).toBe(403);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const accepted = await outcomeApp.request(acceptPath, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "{}",
+      });
+      expect(accepted.status).toBe(200);
+      expect(accepted.headers.get("cache-control")).toContain("no-store");
+      expect(await accepted.json()).toEqual({ status: "accepted" });
+    }
+    expect(
+      (
+        await outcomeApp.request(acceptPath, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ status: "completed" }),
+        })
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        await outcomeApp.request("/subscriptions/firings/sfiring_other/accept", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: "{}",
+        })
+      ).status,
+    ).toBe(403);
+    expect(
+      db
+        .prepare("SELECT COUNT(*) AS n FROM subscription_firing_outcomes WHERE firing_id = ?")
+        .get(firingId),
+    ).toEqual({ n: 0 });
     const reported = await outcomeApp.request(`/subscriptions/firings/${firingId}/outcome`, {
       method: "POST",
       headers: { "content-type": "application/json" },

@@ -371,6 +371,27 @@ export class SubscriptionService {
     return result.authority;
   }
 
+  /** Acknowledge durable custody, separately from the eventual outcome. */
+  async acceptFiring(caller: DeviceSubscriptionCaller, firingId: string): Promise<void> {
+    if (!caller.tokenId) {
+      throw new SubscriptionServiceError(
+        "outcome_authority_unavailable",
+        "This firing authority is unavailable.",
+      );
+    }
+    const result = await this.deps.writeGate.acceptSubscriptionFiring({
+      tokenId: caller.tokenId,
+      firingId,
+      acceptedAt: this.now(),
+    });
+    if (result.outcome !== "accepted") {
+      throw new SubscriptionServiceError(
+        "outcome_authority_unavailable",
+        "This firing authority is unavailable.",
+      );
+    }
+  }
+
   /**
    * Record what a woken run did.
    *

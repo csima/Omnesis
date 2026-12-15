@@ -682,6 +682,22 @@ the reviewer and the ledger on its way out, which is what makes the research
 safe: the evidence says _which_ occurrence is under discussion, and the reviewer
 decides what may be said about it.
 
+### Durable acceptance
+
+After durably journaling a delivery, a bridge may acknowledge custody with
+`POST /subscriptions/firings/<id>/accept`, JSON `{}`, using that firing's
+`subscriptions:outcome` bearer. The writer revalidates the token's firing binding,
+expiry and revocation, then sets the existing `handled_at` once and audits that
+the bridge accepted custody. A duplicate acknowledgment is harmless. It does not
+create an outcome, increment its run count, or claim that the task succeeded.
+The bridge must still report the real result through `/outcome`.
+
+Acceptance suppresses the 30-minute **unhandled** follow-up while a durable
+receiver is still working. An unaccepted firing remains eligible for that notice;
+actual delivery failures and no-route notices remain eligible, and withdrawn
+blocked evidence still closes quietly. No existing outcome or follow-up history
+is rewritten.
+
 ### What the run did
 
 The second authority is how a woken run says what it did, at

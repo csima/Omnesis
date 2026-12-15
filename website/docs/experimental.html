@@ -3554,18 +3554,21 @@ curl -s -X POST "$OMNESIS_GATEWAY_URL/admin/watch/compile" \
           Each watch names its route: its own hook, the webhook its firings go to, a push stream,
           the connection's hook, or none. A watch's page shows the route and its latest firings,
           each one sending, delivered (a webhook accepted it, or a push stream sent it), handled
-          (the agent asked Omnesis about it), not delivered (every try failed) or with nowhere to
-          go. For a watch a connected app keeps, the page names the app: a firing still on its way
-          reads <strong>Waiting for</strong> the app, with when a session of it was last connected,
-          and one the app's open push stream or webhook took reads <strong>Received by</strong> the
-          app, with the time. <strong>Send test</strong> on that page, like the agent's own
+          (the agent asked about it, reported an outcome, or durably accepted it), not delivered
+          (every try failed) or with nowhere to go. For a watch a connected app keeps, the page
+          names the app: a firing still on its way reads <strong>Waiting for</strong> the app, with
+          when a session of it was last connected, and one the app's open push stream or webhook
+          took reads <strong>Received by</strong> the app, with the time.
+          <strong>Send test</strong> on that page, like the agent's own
           <code>test_watch_route</code>, posts a signed test event marked
           <code>test: true</code>
           through the route and reports what each webhook answered; tests of one watch are at least
           ten seconds apart. Omnesis notifies you once about a watch that starts with nowhere to go,
           and once about each firing that had no route, could not be delivered, waited 10 minutes
-          for a push stream that stayed closed, or that no agent asked about within 30 minutes. The
-          notification says only that a watch needs a look, never what it saw.
+          for a push stream that stayed closed, or that no agent handled within 30 minutes. A bridge
+          that durably accepts a firing can acknowledge custody so a later outcome does not cause an
+          unhandled notice; it must still report the actual result. The notification says only that
+          a watch needs a look, never what it saw.
         </p>
         <h3 id="watch-claude-code">Watches in Claude Code</h3>
         <p>
