@@ -610,6 +610,8 @@ export const NO_STATIC_DEFAULT_PATHS: readonly string[] = [
  * inherited, automatic, or simply not configured.
  */
 const CONFIG_UNSET_DESCRIPTIONS: Readonly<Record<string, string>> = {
+  "/gateway/watch/wake/batchWindowMsByWatch/*":
+    "No batching: each qualifying change fires separately.",
   "/gateway/watch/wake/chargeWindowMsByWatch/*":
     "No charge window: this watch is charged per firing.",
   "/gateway/storage/maxBytes": "No gateway size limit; disk capacity safeguards still apply.",

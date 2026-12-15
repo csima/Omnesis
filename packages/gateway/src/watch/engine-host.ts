@@ -210,6 +210,7 @@ export interface EngineHostDeps {
   readonly agentIntegration?: () => boolean;
   readonly wakeCaps?: Partial<DeliveryCaps>;
   /** Opt-in charge windows by watch ID; only agent-wake uses them. */
+  readonly wakeBatchWindowMsByWatch?: Readonly<Record<string, number>>;
   readonly wakeChargeWindowMsByWatch?: Readonly<Record<string, number>>;
 }
 
@@ -379,6 +380,8 @@ export interface WatchDeliveryOutcome {
   readonly delivered: number;
   /** How many were tried, when the channel knows. */
   readonly attempted?: number;
+  /** The agent-wake anchor durably holds this firing, including an idempotent replay. */
+  readonly durableAccepted?: boolean;
   /**
    * Why nothing arrived, in one line, when the channel can say.
    *
@@ -1149,6 +1152,21 @@ export class WatchEngineHost {
     }
 
     const parsedWatch = watchDslSchema.parse(dsl).watch;
+    const batchWindowMs = this.deps.wakeBatchWindowMsByWatch?.[stored.id] ?? 0;
+    if (
+      batchWindowMs > 0 &&
+      (parsedWatch.delivery?.kind !== "agent-wake" ||
+        parsedWatch.firing_policy !== "stays_active" ||
+        parsedWatch.nodes.some(
+          (n) =>
+            n.type !== "stateless.transform" &&
+            n.type !== "stateless.or" &&
+            !(n.type === "source.document_event" && !n.recall && !n.judge),
+        ))
+    ) {
+      throw new Error("Sink batching requires a stateless document graph and agent-wake delivery");
+    }
+
     const from = this.state.cursor(watchId);
     const events = this.deps.journal.read(from, this.eventsPerWatch);
     const documents = await this.documentsFor(parsedWatch, events);
@@ -1171,6 +1189,7 @@ export class WatchEngineHost {
       // replay takes this from the journal's own end; a live runtime cannot,
       // because the journal ending says nothing about what o'clock it is.
       timeReachedMs: this.now(),
+      sinkBatchWindowMs: batchWindowMs,
       // The store owns its own rows, the journal can be asked rather than
       // remembered, and the state lives on a connection this host opened.
       analytics: this.deps.analytics,
@@ -1202,7 +1221,20 @@ export class WatchEngineHost {
     // already moved past. Nothing will ever revisit it, so a delivery skipped
     // here is one that never happens, silently, which is precisely the shape
     // the suppression record exists to make impossible.
-    const sent = await this.deliver(stored, watchDslSchema.parse(dsl).watch, trace);
+    const pending = this.state.pendingBatchFirings(stored.id).map((f) => ({
+      ...f,
+      key: "singleton",
+      payload: f.payload as Record<string, unknown>,
+    }));
+    const pendingKeys = new Set(pending.map((f) => `${f.seq}:${f.nodeId}:${f.keyHash}`));
+    const deliveryTrace = {
+      ...trace,
+      firings: [
+        ...trace.firings.filter((f) => !pendingKeys.has(`${f.seq}:${f.nodeId}:${f.keyHash}`)),
+        ...pending,
+      ],
+    };
+    const sent = await this.deliver(stored, parsedWatch, deliveryTrace);
 
     // Three ways a watch stops, and they must not be confused. The engine
     // deactivates a watch both when it is finished and when one of its nodes
@@ -1390,6 +1422,19 @@ export class WatchEngineHost {
           payload: firing.payload,
         });
         if (outcome.delivered > 0) delivered += 1;
+        // Both a new anchor and its idempotent duplicate acknowledge durable
+        // custody. Errors and cap refusals keep the batch outbox recoverable.
+        if (
+          !outcome.error &&
+          outcome.durableAccepted === true &&
+          firing.keyHash.startsWith("batch:")
+        ) {
+          await this.deps.writes.run(() =>
+            Promise.resolve(
+              this.state.sinkBatches.delivered(stored.id, Number(firing.keyHash.slice(6))),
+            ),
+          );
+        }
         await this.recordOutcome(stored.id, firing, kind, outcome, attemptedAt);
       } catch (err) {
         // A transport that threw is a fact about the transport, not about the

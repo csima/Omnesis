@@ -1750,6 +1750,22 @@ const gatewayWatch = z
       .optional(),
     wake: z
       .object({
+        batchWindowMsByWatch: z
+          .record(
+            z.string(),
+            z
+              .number()
+              .int()
+              .min(0)
+              .max(300_000)
+              .describe(
+                "Batch window in milliseconds for this watch ID; 0 disables it. Maximum five minutes.",
+              ),
+          )
+          .describe(
+            "Durable document sink batch window by watch ID; 0 or absent is off. Agent-wake stateless graphs only. Retains every qualifying journal revision, including deletions. Maximum five minutes.",
+          )
+          .optional(),
         chargeWindowMsByWatch: z
           .record(
             z.string(),

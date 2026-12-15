@@ -1030,3 +1030,25 @@ is the arm working, not the watch being correct.
 The probe applies the filter's **source and document type** only, not its people
 or metadata predicates. Those narrow, so ignoring them can only over-count; the
 number is reported as `considered` rather than `matched` for that reason.
+
+### Optional durable document batches
+
+`gateway.watch.wake.batchWindowMsByWatch` opts an individual agent-wake,
+`stays_active`, stateless document-source/filter graph into a window of at most
+300000 ms. Absent/zero preserves per-firing behavior. A window begins when its
+first qualifying revision is processed; every qualifying sink member retains
+its journal sequence and complete document event, including deletion metadata.
+Members and cursor advance share the runtime transaction. Deadline emission
+records one immutable firing and a delivery outbox in the same transaction;
+the outbox clears only after a new or idempotently existing anchor accepts it.
+A crash before acceptance replays the same firing identity. Cap suppression
+leaves the outbox pending. Existing charge windows remain independent.
+
+Batch evidence is historical, so it does not pretend current document IDs are
+live evidence references after updates/deletion. It remains in `watch.db` as
+`journalBatch` and its original member rows. Deployment must pair this option
+with an owner-authorized exact-firing batch reader on the receiving bridge;
+otherwise the ordinary opaque wake cannot convey its historical revisions.
+No cooldown, latest-value overwrite, or member pruning is used. Disablement
+stops new batching but drains existing pending windows/outbox; do not remove
+these additive runtime tables or restore old cursors during rollback.

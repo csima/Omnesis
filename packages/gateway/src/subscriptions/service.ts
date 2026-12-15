@@ -953,7 +953,7 @@ export class SubscriptionService {
     /** The thread an agent host's agent asked from, for the same event. */
     thread?: string;
     firedAt: number;
-  }): Promise<{ fired: boolean }> {
+  }): Promise<{ fired: boolean; durableAccepted: boolean }> {
     const policy = await this.deps.policyStore.get();
     const result = await this.deps.writeGate.fireSubscription({
       firingId: `sf_${this.id()}`,
@@ -968,14 +968,14 @@ export class SubscriptionService {
       firedAt: input.firedAt,
       recordedAt: this.now(),
     });
-    if (result.outcome === "fired") return { fired: true };
-    if (result.outcome === "duplicate") return { fired: false };
+    if (result.outcome === "fired") return { fired: true, durableAccepted: true };
+    if (result.outcome === "duplicate") return { fired: false, durableAccepted: true };
     // Every other outcome is the anchor no longer being able to carry a wake —
     // revoked, expired, its grant withdrawn. Said out loud rather than returned
     // as a bare false, because a watch that goes on firing into a dead anchor
     // looks exactly like a watch nobody is listening to.
     log.warn(`watch anchor ${input.subscriptionId} could not take a firing: ${result.outcome}`);
-    return { fired: false };
+    return { fired: false, durableAccepted: false };
   }
 
   /**

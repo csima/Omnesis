@@ -128,6 +128,8 @@ export type DocumentTextReader = (
 ) => Promise<string | DocumentTextEvidence | null>;
 
 export interface EngineOptions {
+  /** Opt-in durable sink batching on the host clock; stateless document graphs only. */
+  readonly sinkBatchWindowMs?: number;
   readonly watch: WatchDefinition;
   /**
    * The identity every piece of durable state is kept under. Defaults to the
@@ -260,6 +262,7 @@ interface Edge {
  * produced *this* signal, not against whatever that node did most recently.
  */
 interface Provenance {
+  readonly journalDocument?: JournalDocument;
   readonly payload: Record<string, unknown>;
   readonly key: Record<string, unknown>;
   readonly firedBy?: unknown;
@@ -721,6 +724,7 @@ export class WatchEngine {
       if (reachedMs !== null && !this.paused && this.store.isActive(this.watchId)) {
         await this.transact(async () => {
           await this.drainTimers(reachedMs);
+          this.flushSinkBatches(reachedMs);
           return this.paused ? "stop" : "continue";
         });
       }
@@ -1801,6 +1805,9 @@ export class WatchEngine {
             payload,
             key: {},
             ...(typeof documentId === "string" ? { documentId } : {}),
+            ...(this.options.sinkBatchWindowMs && node.type === "source.document_event"
+              ? { journalDocument: { seq, event: scope.event as DocEvent } }
+              : {}),
           },
         ],
       ]),
@@ -1957,6 +1964,25 @@ export class WatchEngine {
 
     // A replayed event re-attempts the same firing; the store discards it.
     const keyHash = `${hashKey(signal.key)}:${signal.instance ?? 0}`;
+    const windowMs = this.options.sinkBatchWindowMs ?? 0;
+    if (windowMs > 0) {
+      const now = this.options.timeReachedMs ?? Date.parse(this.currentObservedAt ?? firedAt);
+      this.flushSinkBatches(now);
+      const revisions = [...signal.provenance.values()].flatMap((p) =>
+        p.journalDocument ? [p.journalDocument] : [],
+      );
+      if (revisions.length === 0)
+        throw new Error("A batched firing must retain its journal revision");
+      this.store.sinkBatches.append(this.watchId, now, windowMs, {
+        seq: signal.seq,
+        nodeId: fromId,
+        keyHash,
+        noticedAt: this.currentObservedAt,
+        payload,
+        revisions,
+      });
+      return;
+    }
     const isNew = this.store.recordFiring(
       this.watchId,
       signal.seq,
@@ -1981,6 +2007,33 @@ export class WatchEngine {
     if (this.options.watch.firing_policy === "once_ever") {
       this.store.setActive(this.watchId, false);
       this.trace.end("fired");
+    }
+  }
+
+  private flushSinkBatches(now: number): void {
+    for (const batch of this.store.sinkBatches.due(this.watchId, now)) {
+      const last = batch.entries.at(-1);
+      if (!last) throw new Error("An empty sink batch cannot fire");
+      const keyHash = `batch:${batch.id}`;
+      const firedAt = new Date(batch.dueAt).toISOString();
+      // The immutable batch carries its own revision evidence. Current-document
+      // references would misrepresent earlier versions and fail after deletion.
+      // The owner-authorized bridge reader resolves this exact firing's batch.
+      const documentIds: string[] = [];
+      const payload = { journalBatch: { version: 1, ...batch } };
+      const isNew = this.store.recordFiring(
+        this.watchId,
+        last.seq,
+        last.nodeId,
+        keyHash,
+        firedAt,
+        payload,
+        firedAt,
+        documentIds,
+      );
+      this.store.sinkBatches.emitted(this.watchId, batch.id);
+      if (isNew)
+        this.trace.fire(last.seq, last.nodeId, keyHash, "singleton", firedAt, payload, documentIds);
     }
   }
 

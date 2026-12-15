@@ -2383,13 +2383,24 @@ describe("opt-in agent wake charge windows", () => {
   }
 
   function running(
-    options: { windows?: Record<string, number>; cap?: number; failSend?: boolean } = {},
+    options: {
+      batches?: Record<string, number>;
+      windows?: Record<string, number>;
+      cap?: number;
+      failSend?: boolean;
+      refuse?: boolean;
+      duplicate?: boolean;
+    } = {},
   ) {
     const port = () => ({
       send: async (notice: WatchNotification) => {
         sent.push(notice);
         if (options.failSend) throw new Error("fixture transport failed");
-        return { delivered: 1 };
+        return {
+          delivered: options.refuse || options.duplicate ? 0 : 1,
+          attempted: 1,
+          durableAccepted: !options.refuse,
+        };
       },
     });
     return new WatchEngineHost({
@@ -2409,6 +2420,7 @@ describe("opt-in agent wake charge windows", () => {
       wakeCaps: { dailyCap: options.cap ?? 10, perWatchDailyCap: options.cap ?? 10 },
       deliveryCaps: { dailyCap: options.cap ?? 10, perWatchDailyCap: options.cap ?? 10 },
       ...(options.windows ? { wakeChargeWindowMsByWatch: options.windows } : {}),
+      ...(options.batches ? { wakeBatchWindowMsByWatch: options.batches } : {}),
     });
   }
 
@@ -2448,6 +2460,93 @@ describe("opt-in agent wake charge windows", () => {
       notify: state.deliveredOn("w-1", day),
     };
   }
+
+  it("batches 4000 content-changing revisions losslessly across host restart, including the last millisecond", async () => {
+    await watch();
+    const config = { batches: { "w-1": windowMs }, windows: { "w-1": windowMs } };
+    let engine = running(config);
+    for (let i = 0; i < 8; i++) {
+      append(500);
+      await engine.evaluate();
+    }
+    expect(sent).toHaveLength(0);
+    clock += windowMs - 1;
+    append(1, "deleted");
+    engine = running(config);
+    await engine.evaluate();
+    expect(sent).toHaveLength(0);
+    clock += 1;
+    await engine.evaluate();
+    expect(sent).toHaveLength(1);
+    const batch = sent[0]!.payload.journalBatch as {
+      entries: { seq: number; revisions: { event: { op: string } }[] }[];
+    };
+    expect(sent[0]!.documentIds).toEqual([]);
+    expect(batch.entries).toHaveLength(4001);
+    expect(new Set(batch.entries.map((e) => e.seq)).size).toBe(4001);
+    expect(batch.entries.at(-1)!.revisions[0]!.event.op).toBe("deleted");
+    expect(counts()).toEqual({ own: 1, overall: 1, notify: 0 });
+    await running(config).evaluate();
+    expect(sent).toHaveLength(1);
+  });
+
+  it("retains an emitted batch across a transport failure and restart, without a new firing", async () => {
+    await watch();
+    const options = { batches: { "w-1": windowMs } };
+    const engine = running({ ...options, failSend: true });
+    append(1, "created");
+    await engine.evaluate();
+    clock += windowMs;
+    await engine.evaluate();
+    const first = sent[0]!.firingId;
+    expect(WatchStateStore.on(hostDb, "watch.db").pendingBatchFirings("w-1")).toHaveLength(1);
+    await running(options).evaluate();
+    expect(sent).toHaveLength(2);
+    expect(sent[1]!.firingId).toBe(first);
+    expect(WatchStateStore.on(hostDb, "watch.db").pendingBatchFirings("w-1")).toHaveLength(0);
+    expect(WatchStateStore.on(hostDb, "watch.db").firings("w-1")).toHaveLength(1);
+  });
+
+  it("keeps refused anchors pending and acknowledges only a durable duplicate", async () => {
+    await watch();
+    const options = { batches: { "w-1": windowMs } };
+    const engine = running({ ...options, refuse: true });
+    append(1);
+    await engine.evaluate();
+    clock += windowMs;
+    await engine.evaluate();
+    expect(WatchStateStore.on(hostDb, "watch.db").pendingBatchFirings("w-1")).toHaveLength(1);
+    await running({ ...options, duplicate: true }).evaluate();
+    expect(WatchStateStore.on(hostDb, "watch.db").pendingBatchFirings("w-1")).toHaveLength(0);
+    expect(sent[0]!.firingId).toBe(sent[1]!.firingId);
+  });
+
+  it("emits and charges one batch per fixed window for create, update and delete", async () => {
+    await watch();
+    const engine = running({ batches: { "w-1": windowMs }, windows: { "w-1": windowMs } });
+    for (const op of ["created", "updated", "deleted"] as const) {
+      append(2, op);
+      await engine.evaluate();
+      clock += windowMs;
+      await engine.evaluate();
+    }
+    expect(sent).toHaveLength(3);
+    expect(counts()).toEqual({ own: 3, overall: 3, notify: 0 });
+    expect(
+      sent.map((n) => (n.payload.journalBatch as { entries: unknown[] }).entries.length),
+    ).toEqual([2, 2, 2]);
+  });
+
+  it("keeps a cap-suppressed batch pending instead of discarding its revisions", async () => {
+    await watch();
+    const engine = running({ batches: { "w-1": windowMs }, cap: 0 });
+    append(1);
+    await engine.evaluate();
+    clock += windowMs;
+    expect((await engine.evaluate()).suppressed).toBe(1);
+    expect(sent).toHaveLength(0);
+    expect(WatchStateStore.on(hostDb, "watch.db").pendingBatchFirings("w-1")).toHaveLength(1);
+  });
 
   it("forwards all 4000 content-changing occurrences while charging both caps once", async () => {
     await watch();
