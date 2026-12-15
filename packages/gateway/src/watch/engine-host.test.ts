@@ -2329,3 +2329,262 @@ it("parks watch evaluation while Lab is off and resumes from its journal when en
   enabled = true;
   expect(await running.evaluate()).toMatchObject({ watches: 1, firings: 1 });
 });
+
+describe("opt-in agent wake charge windows", () => {
+  let clock: number;
+  let sent: WatchNotification[];
+  let sequence: number;
+  const windowMs = 300_000;
+
+  beforeEach(() => {
+    clock = new Date(2026, 2, 4, 12).getTime();
+    sent = [];
+    sequence = 0;
+    db.prepare(
+      `INSERT INTO source_document_profiles (source_type, profile_json, published_at)
+      VALUES ('calendar', ?, 0)`,
+    ).run(JSON.stringify({ documentTypes: ["event"], personRoles: [], metadataFields: [] }));
+  });
+
+  async function watch(
+    kind: "agent-wake" | "omnesis-notify" | "mcp-event" = "agent-wake",
+    id = "w-1",
+  ) {
+    addWatch(
+      {
+        watch: {
+          name: `calendar-updates-${id}`,
+          firing_policy: "stays_active",
+          ontology_fingerprint: await fingerprint(),
+          delivery:
+            kind === "mcp-event"
+              ? { kind, connection: "fixture-connection" }
+              : kind === "agent-wake"
+                ? { kind, integration: "fixture-agent", instruction: "Review the fixture change." }
+                : { kind },
+          nodes: [
+            {
+              id: "changes",
+              type: "source.document_event",
+              filter: {
+                source: "calendar",
+                documentType: "event",
+                event: ["created", "updated", "deleted"],
+              },
+              output_map: { doc_id: "$e.docId" },
+            },
+          ],
+          sink: { input: "changes", output_map: { doc_id: "$n.changes.doc_id" } },
+        },
+      },
+      0,
+      id,
+    );
+  }
+
+  function running(
+    options: { windows?: Record<string, number>; cap?: number; failSend?: boolean } = {},
+  ) {
+    const port = () => ({
+      send: async (notice: WatchNotification) => {
+        sent.push(notice);
+        if (options.failSend) throw new Error("fixture transport failed");
+        return { delivered: 1 };
+      },
+    });
+    return new WatchEngineHost({
+      db: hostDb,
+      journal,
+      definitions,
+      analytics: NO_ANALYTICS,
+      judge: NEVER_ASKED,
+      recall: { score: () => 0 },
+      traces: new WatchTraceStore(hostDb),
+      writes: new WriteLease(),
+      ontology: { db, analyticsDb: null, semanticallyIndexed: () => true },
+      now: () => clock,
+      eventsPerWatch: 500,
+      wake: port,
+      delivery: port,
+      wakeCaps: { dailyCap: options.cap ?? 10, perWatchDailyCap: options.cap ?? 10 },
+      deliveryCaps: { dailyCap: options.cap ?? 10, perWatchDailyCap: options.cap ?? 10 },
+      ...(options.windows ? { wakeChargeWindowMsByWatch: options.windows } : {}),
+    });
+  }
+
+  function append(count: number, op: "created" | "updated" | "deleted" = "updated") {
+    journal.commit({
+      events: Array.from({ length: count }, () => {
+        sequence += 1;
+        return {
+          kind: "doc.event" as const,
+          occurredAt: new Date(clock).toISOString(),
+          observedAt: new Date(clock).toISOString(),
+          payload: {
+            op,
+            docId: `c1111111-0000-4000-8000-${String(sequence).padStart(12, "0")}`,
+            sourceId: "calendar",
+            providerId: "google",
+            documentType: "event",
+            title: `Recurring fixture occurrence ${sequence}`,
+            semanticTime: new Date(clock).toISOString(),
+            contentChanged: true,
+            changedFields: ["content"],
+            metadata: { extra: { recurringEventId: "fixture-series", sequence: 0 } },
+            people: [],
+          },
+        };
+      }),
+    });
+  }
+
+  function counts() {
+    const d = new Date(clock);
+    const day = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+    const state = WatchStateStore.on(hostDb, "watch.db");
+    return {
+      own: state.wokeOn("w-1", day),
+      overall: state.wokeAllOn(day),
+      notify: state.deliveredOn("w-1", day),
+    };
+  }
+
+  it("forwards all 4000 content-changing occurrences while charging both caps once", async () => {
+    await watch();
+    const engine = running({ windows: { "w-1": windowMs }, cap: 1 });
+    for (let batch = 0; batch < 8; batch += 1) {
+      append(500);
+      const result = await engine.evaluate();
+      expect(result.delivered).toBe(500);
+      expect(result.suppressed).toBe(0);
+    }
+    expect(sent).toHaveLength(4000);
+    expect(new Set(sent.map((n) => n.firingId)).size).toBe(4000);
+    expect(counts()).toEqual({ own: 1, overall: 1, notify: 0 });
+  });
+
+  it("charges once per fixed window across a continuing burst, without sliding its deadline", async () => {
+    await watch();
+    const engine = running({ windows: { "w-1": windowMs } });
+    for (let window = 0; window < 4; window += 1) {
+      append(20);
+      await engine.evaluate();
+      clock += windowMs - 1;
+      append(20);
+      await engine.evaluate();
+      expect(counts().own).toBe(window + 1);
+      clock += 1;
+    }
+    expect(sent).toHaveLength(160);
+    expect(counts().overall).toBe(4);
+  });
+
+  it.each(["created", "updated", "deleted"] as const)(
+    "delivers and charges a real %s event",
+    async (op) => {
+      await watch();
+      append(1, op);
+      const result = await running({ windows: { "w-1": windowMs } }).evaluate();
+      expect(result.delivered).toBe(1);
+      expect(counts().own).toBe(1);
+    },
+  );
+
+  it("suppresses a new window after the cap is exhausted", async () => {
+    await watch();
+    const engine = running({ windows: { "w-1": windowMs }, cap: 1 });
+    append(1);
+    await engine.evaluate();
+    clock += windowMs;
+    append(2);
+    const result = await engine.evaluate();
+    expect(result.suppressed).toBe(2);
+    expect(sent).toHaveLength(1);
+    expect(counts().overall).toBe(1);
+  });
+
+  it("leaves a watch without an entry charged per firing", async () => {
+    await watch();
+    append(3);
+    const result = await running({ windows: { "other-watch": windowMs }, cap: 2 }).evaluate();
+    expect(result.delivered).toBe(2);
+    expect(result.suppressed).toBe(1);
+    expect(counts().own).toBe(2);
+    expect(counts().overall).toBe(2);
+  });
+
+  it.each(["omnesis-notify", "mcp-event"] as const)(
+    "leaves %s charged per firing even with an entry",
+    async (kind) => {
+      await watch(kind);
+      append(3);
+      const result = await running({ windows: { "w-1": windowMs }, cap: 2 }).evaluate();
+      expect(result.delivered).toBe(2);
+      expect(result.suppressed).toBe(1);
+      expect(counts()).toEqual(
+        kind === "omnesis-notify"
+          ? { own: 0, overall: 0, notify: 2 }
+          : { own: 2, overall: 2, notify: 0 },
+      );
+    },
+  );
+
+  it("shares the overall cap with other watches without sharing a paid window", async () => {
+    await watch();
+    const engine = running({ windows: { "w-1": windowMs }, cap: 2 });
+    append(1);
+    await engine.evaluate();
+    await watch("agent-wake", "w-2");
+    append(1);
+    const result = await engine.evaluate();
+    expect(result.delivered).toBe(2);
+    expect(result.suppressed).toBe(1);
+    expect(sent.filter((notice) => notice.watchId === "w-1")).toHaveLength(2);
+    expect(sent.filter((notice) => notice.watchId === "w-2")).toHaveLength(1);
+    expect(counts().own).toBe(1);
+    expect(counts().overall).toBe(2);
+  });
+
+  it("restart pays again against the same persistent ledger and cannot bypass exhaustion", async () => {
+    await watch();
+    const options = { windows: { "w-1": windowMs }, cap: 2 };
+    append(1);
+    await running(options).evaluate();
+    append(1);
+    await running(options).evaluate();
+    append(1);
+    const result = await running(options).evaluate();
+    expect(result.suppressed).toBe(1);
+    expect(sent).toHaveLength(2);
+    expect(counts().own).toBe(2);
+    expect(counts().overall).toBe(2);
+  });
+
+  it("requires a new charge at local midnight and after a backwards clock jump", async () => {
+    await watch();
+    clock = new Date(2026, 2, 4, 23, 59).getTime();
+    const engine = running({ windows: { "w-1": windowMs } });
+    append(1);
+    await engine.evaluate();
+    clock += 60_000;
+    append(1);
+    await engine.evaluate();
+    expect(counts().own).toBe(1);
+    clock -= 1;
+    append(1);
+    await engine.evaluate();
+    expect(counts().own).toBe(2);
+    expect(sent).toHaveLength(3);
+  });
+
+  it("keeps the debit when transport fails; restarting still requires another charge", async () => {
+    await watch();
+    append(1);
+    await running({ windows: { "w-1": windowMs }, cap: 1, failSend: true }).evaluate();
+    append(1);
+    const result = await running({ windows: { "w-1": windowMs }, cap: 1 }).evaluate();
+    expect(result.suppressed).toBe(1);
+    expect(sent).toHaveLength(1);
+    expect(counts().own).toBe(1);
+  });
+});

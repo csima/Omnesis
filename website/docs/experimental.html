@@ -3317,6 +3317,15 @@ curl -s -X POST "$OMNESIS_GATEWAY_URL/admin/watch/compile" \
                 <td>Agent wakes from one watch per day</td>
               </tr>
               <tr>
+                <td><code>wake.chargeWindowMsByWatch</code></td>
+                <td>Off</td>
+                <td>
+                  Optional watch-ID map: 0–300000 ms. Charge once per fixed window while forwarding
+                  every agent wake; restart or local midnight requires a new charge. Notifications
+                  and MCP events are unchanged.
+                </td>
+              </tr>
+              <tr>
                 <td><code>judge.dailyCap</code></td>
                 <td>200</td>
                 <td>Judge calls from all watches per UTC day (0, or at least 2)</td>

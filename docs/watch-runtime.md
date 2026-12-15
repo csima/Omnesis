@@ -743,6 +743,16 @@ an agent turn rather than your attention. `gateway.watch.wake.dailyCap`
 defaults to 25 and `wake.perWatchDailyCap` to 10, and over either the firing is
 suppressed exactly as a notification would be.
 
+`gateway.watch.wake.chargeWindowMsByWatch` optionally maps watch IDs to a
+charge window in milliseconds (0 or absent disables it; maximum 300000).
+Only `agent-wake` uses it: the first firing pays both daily caps before sending,
+then every qualifying firing in that fixed window is forwarded without another
+charge. It does not group, deduplicate or acknowledge agent task starts. A paid
+window can finish even when its debit used the last unit; a new window is denied
+when either cap is exhausted. The window ends at local midnight and is not
+persisted: restart pays again, so crashes cannot create free windows. Notification
+and MCP-event channels remain charged per firing.
+
 A watch that asks for delivery on a gateway with no APNs configured is not an
 error. It goes on firing and recording, says so in the log, and starts notifying
 the moment push is configured.

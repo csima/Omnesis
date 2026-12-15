@@ -1750,6 +1750,22 @@ const gatewayWatch = z
       .optional(),
     wake: z
       .object({
+        chargeWindowMsByWatch: z
+          .record(
+            z.string(),
+            z
+              .number()
+              .int()
+              .min(0)
+              .max(300_000)
+              .describe(
+                "Charge window in milliseconds for this watch ID; 0 disables it. Maximum five minutes.",
+              ),
+          )
+          .describe(
+            "Agent-wake charge window in milliseconds by watch ID (0 or absent: per firing). A positive window charges both daily caps once, forwards every firing, and ends at local midnight. Maximum five minutes. Restart pays again. Notification and MCP-event delivery are unchanged.",
+          )
+          .optional(),
         dailyCap: z
           .number()
           .int()

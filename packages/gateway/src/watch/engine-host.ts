@@ -209,6 +209,8 @@ export interface EngineHostDeps {
    */
   readonly agentIntegration?: () => boolean;
   readonly wakeCaps?: Partial<DeliveryCaps>;
+  /** Opt-in charge windows by watch ID; only agent-wake uses them. */
+  readonly wakeChargeWindowMsByWatch?: Readonly<Record<string, number>>;
 }
 
 /** What one pass over the active watches did. */
@@ -497,6 +499,8 @@ export class WatchEngineHost {
 
   private readonly caps: DeliveryCaps;
   private readonly wakeCaps: DeliveryCaps;
+  /** Never restored: a restart must pay again before forwarding, not un-cap the day. */
+  private readonly chargedWakeWindows = new Map<string, { day: string; startedAt: number }>();
 
   constructor(private readonly deps: EngineHostDeps) {
     this.state = WatchStateStore.on(deps.db, WATCH_JOURNAL_FILENAME);
@@ -1306,6 +1310,17 @@ export class WatchEngineHost {
       // Re-read per firing rather than once: two firings in one pass spend the
       // same allowance, and a count taken before the loop would let the second
       // through on the strength of the first not having happened yet.
+      const windowMs =
+        kind === "agent-wake" ? (this.deps.wakeChargeWindowMsByWatch?.[stored.id] ?? 0) : 0;
+      const paid = this.chargedWakeWindows.get(stored.id);
+      // Fixed at the first durable debit, not extended by arrivals. Midnight
+      // and backwards clock jumps require a fresh debit. No schema or replay state.
+      const alreadyCharged =
+        Number.isSafeInteger(windowMs) &&
+        windowMs > 0 &&
+        paid?.day === day &&
+        attemptedAtMs >= paid.startedAt &&
+        attemptedAtMs - paid.startedAt < windowMs;
       const overall = channel.spentOverall(day);
       const own = channel.spentByWatch(stored.id, day);
       const why =
@@ -1314,7 +1329,7 @@ export class WatchEngineHost {
           : overall >= channel.caps.dailyCap
             ? `${overall} ${channel.plural} have gone out today across every watch`
             : null;
-      if (why !== null) {
+      if (!alreadyCharged && why !== null) {
         suppressed.push({
           seq: firing.seq,
           nodeId: watch.sink.input,
@@ -1332,7 +1347,14 @@ export class WatchEngineHost {
       const { title, body, authored } = watchNotificationCopy(watch);
       // Counted before the send, so a crash between the two costs one delivery
       // rather than un-capping the day.
-      await this.deps.writes.run(() => Promise.resolve(channel.record(stored.id, day)));
+      if (!alreadyCharged) {
+        await this.deps.writes.run(() => Promise.resolve(channel.record(stored.id, day)));
+        // Publish the in-memory window only AFTER the persistent charge. A
+        // crash before this assignment costs an extra debit, never a free window.
+        if (Number.isSafeInteger(windowMs) && windowMs > 0) {
+          this.chargedWakeWindows.set(stored.id, { day, startedAt: attemptedAtMs });
+        }
+      }
       try {
         if (this.deps.enabled && !this.deps.enabled()) break;
         const outcome = await send.send({

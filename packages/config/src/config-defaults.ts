@@ -610,6 +610,8 @@ export const NO_STATIC_DEFAULT_PATHS: readonly string[] = [
  * inherited, automatic, or simply not configured.
  */
 const CONFIG_UNSET_DESCRIPTIONS: Readonly<Record<string, string>> = {
+  "/gateway/watch/wake/chargeWindowMsByWatch/*":
+    "No charge window: this watch is charged per firing.",
   "/gateway/storage/maxBytes": "No gateway size limit; disk capacity safeguards still apply.",
   "/self/name": "No display name is configured.",
   "/self/emails": "No self email addresses are configured.",
