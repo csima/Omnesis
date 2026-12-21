@@ -7,7 +7,12 @@ import {
   DEFAULT_WEB_CAPTURE_RULES,
   type WebCapturePolicy,
 } from "@omnesis/provider-web/capture-policy";
-import { SCOPE_WRITE_ALL, SourceType, writeScope, documentContinuationProblem } from "@omnesis/types";
+import {
+  SCOPE_WRITE_ALL,
+  SourceType,
+  writeScope,
+  documentContinuationProblem,
+} from "@omnesis/types";
 import {
   MAX_CAPTURED_PAGE_CHARS,
   MAX_CAPTURED_TEXT_CHARS,
