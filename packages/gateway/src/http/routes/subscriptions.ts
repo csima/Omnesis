@@ -5,6 +5,7 @@ import { createHash } from "node:crypto";
 import { createLogger, experimentalVisible } from "@omnesis/core";
 import { refusalSentence } from "@omnesis/watch";
 import { bodyLimit } from "hono/body-limit";
+import { z } from "zod";
 import {
   SubscriptionServiceError,
   type DeviceSubscriptionCaller,
@@ -32,7 +33,6 @@ import { appWithoutStepUp, requireStepUp, stepUpRequired } from "../step-up.js";
 import { validateJson } from "../validate.js";
 import { exactJsonResponse, mapAnswerError } from "./agent.js";
 import type { CompilesInFlight } from "../../watch/in-flight-requests.js";
-import type { z } from "zod";
 import type { Context, MiddlewareHandler } from "hono";
 import type { AuthorWatchRequest, AuthorWatchResult } from "../../watch/authoring.js";
 import type { AnswerService } from "../../privacy/answer-service.js";
@@ -562,6 +562,25 @@ export function mountSubscriptionRoutes(app: RouteApp, deps: SubscriptionRoutesD
         } catch (mapped) {
           throw mapAnswerError(mapped);
         }
+      }
+    },
+  );
+
+  // An acknowledgment means durable custody, not workflow completion. The
+  // existing outcome bearer binds it to exactly one firing; no corpus leaves.
+  app.post(
+    "/subscriptions/firings/:id/accept",
+    requireFeature,
+    noStore,
+    scope.subscriptionsOutcome(),
+    outcomeBodyLimit,
+    validateJson(z.object({}).strict()),
+    async (c) => {
+      try {
+        await requireService().acceptFiring(caller(c.get("auth")), c.req.param("id"));
+        return c.json({ status: "accepted" });
+      } catch (err) {
+        return mapError(err);
       }
     },
   );

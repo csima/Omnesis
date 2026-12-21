@@ -513,6 +513,15 @@ export interface IssueSubscriptionFiringOutcomeAuthorityMutation {
 export type IssueSubscriptionFiringOutcomeAuthorityMutationResult =
   { outcome: "issued"; firingId: string } | { outcome: "not_found" | "token_unavailable" };
 
+export interface AcceptSubscriptionFiringMutation {
+  tokenId: string;
+  firingId: string;
+  acceptedAt: number;
+}
+
+export type AcceptSubscriptionFiringMutationResult =
+  { outcome: "accepted" } | { outcome: "not_found" | "revoked" | "expired" };
+
 export interface RecordSubscriptionFiringOutcomeMutation {
   tokenId: string;
   firingId: string;

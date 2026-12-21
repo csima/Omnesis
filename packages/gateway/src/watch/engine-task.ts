@@ -120,7 +120,10 @@ export interface WatchV2EngineTunables {
   /** How often a watch may interrupt a person. */
   readonly delivery?: Partial<DeliveryCaps>;
   /** How often a watch may wake an agent, budgeted apart from interruptions. */
-  readonly wake?: Partial<DeliveryCaps>;
+  readonly wake?: Partial<DeliveryCaps> & {
+    readonly batchWindowMsByWatch?: Readonly<Record<string, number>>;
+    readonly chargeWindowMsByWatch?: Readonly<Record<string, number>>;
+  };
 }
 
 export interface WatchV2EngineOptions {
@@ -611,6 +614,12 @@ export function startWatchV2Engine(options: WatchV2EngineOptions): WatchV2Engine
     ...(options.agentIntegration ? { agentIntegration: options.agentIntegration } : {}),
     ...(options.tunables?.delivery ? { deliveryCaps: options.tunables.delivery } : {}),
     ...(options.tunables?.wake ? { wakeCaps: options.tunables.wake } : {}),
+    ...(options.tunables?.wake?.batchWindowMsByWatch
+      ? { wakeBatchWindowMsByWatch: options.tunables.wake.batchWindowMsByWatch }
+      : {}),
+    ...(options.tunables?.wake?.chargeWindowMsByWatch
+      ? { wakeChargeWindowMsByWatch: options.tunables.wake.chargeWindowMsByWatch }
+      : {}),
   });
 
   // One pass at a time, and never beside work that replaces a watch's plan.

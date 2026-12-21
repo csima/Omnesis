@@ -87,6 +87,7 @@ import { scope } from "../scope.js";
 import { withFingerprint } from "../../watch/definitions.js";
 import { watchSurfaceReading } from "../../watch/surface.js";
 import { pausedBy, type WatchPauses } from "../../watch/pause.js";
+import { mountWatchMatchingRoutes } from "./watch-matching.js";
 import type { FiringItemReader, FiringItemSummary } from "../../watch/firing-items.js";
 import type { CompilesInFlight } from "../../watch/in-flight-requests.js";
 import type { WatchV2Author } from "../../subscriptions/watch-v2-plan.js";
@@ -867,6 +868,7 @@ export function mountWatchV2Routes(app: RouteApp, deps: WatchV2RoutesDeps): void
   };
 
   app.use("/admin/watch/*", gate);
+  mountWatchMatchingRoutes(app, deps);
 
   const replay = deps.replay;
   if (replay) {

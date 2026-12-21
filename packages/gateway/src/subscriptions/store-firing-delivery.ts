@@ -9,8 +9,9 @@ import type { Db } from "../data/types.js";
  * that tells the owner about one nobody handled.
  *
  * A firing is `sending` until a receiver accepts it (`delivered_at`) or every
- * try fails (`gave_up_at`); it is `handled` once an agent got an answer about
- * it from Omnesis (`handled_at`). A firing nobody handled within
+ * try fails (`gave_up_at`); it is `handled` once an agent asks about it or
+ * reports an authenticated outcome, or a bridge acknowledges durable custody
+ * (`handled_at`). A firing nobody handled within
  * {@link UNHANDLED_AFTER_MS}, one that went nowhere, one Omnesis gave up
  * delivering, and one that waited on a closed push stream for
  * {@link STREAM_CLOSED_AFTER_MS} while its keeper does not poll either are
@@ -81,13 +82,28 @@ export function recordFiringGaveUp(db: Db, firingId: string, now: number): void 
   }
 }
 
-/** An agent got an answer about the firing from Omnesis. The first answer counts. */
-export function recordFiringHandled(db: Db, firingId: string, now: number): void {
+/** An agent addressed the firing. The first acknowledgment counts. */
+export function recordFiringHandled(
+  db: Db,
+  firingId: string,
+  now: number,
+  source: "answer" | "outcome" | "acceptance" = "answer",
+): void {
   const changed = db
     .prepare("UPDATE subscription_firings SET handled_at = ? WHERE id = ? AND handled_at IS NULL")
     .run(now, firingId).changes;
   if (changed > 0) {
-    auditFiring(db, firingId, "firing_handled", "An agent asked about the firing", now);
+    auditFiring(
+      db,
+      firingId,
+      "firing_handled",
+      source === "acceptance"
+        ? "The bridge accepted custody of the firing"
+        : source === "outcome"
+          ? "An agent reported the firing outcome"
+          : "An agent asked about the firing",
+      now,
+    );
   }
 }
 
@@ -233,9 +249,14 @@ export function claimFiringFollowUps(
       >(
         `SELECT id, subscription_id, revision, index_event_key, status, delivery_route, gave_up_at, fired_at
            FROM subscription_firings
-          WHERE handled_at IS NULL AND followed_up_at IS NULL
+          WHERE followed_up_at IS NULL
+            AND (handled_at IS NULL OR NOT EXISTS (
+              SELECT 1 FROM subscription_firing_outcomes recorded
+               WHERE recorded.firing_id = subscription_firings.id))
             AND (status IN ('blocked', 'failed') OR delivery_route = 'none'
-                 OR gave_up_at IS NOT NULL OR routed_at <= ?)
+                 OR gave_up_at IS NOT NULL OR (handled_at IS NULL AND routed_at <= ? AND NOT EXISTS (
+                   SELECT 1 FROM subscription_firing_outcomes outcome
+                    WHERE outcome.firing_id = subscription_firings.id)))
           ORDER BY routed_at, id
           LIMIT ?`,
       )

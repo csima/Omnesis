@@ -1270,7 +1270,7 @@ export function createWakeAnchors(deps: WakeAnchorsDeps): WakeAnchors {
 
     async fire(input) {
       const service = deps.subscriptions();
-      if (!service) return { fired: false };
+      if (!service) return { fired: false, durableAccepted: false };
       return service.fireWatchV2Anchor(input);
     },
 

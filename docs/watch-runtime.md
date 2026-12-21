@@ -1109,6 +1109,22 @@ document at the recorded item time. Missing words, a moved item or revoked
 access make the answer unavailable. A whole-document firing has no item focus.
 Polls and webhooks carry no excerpts.
 
+### Durable acceptance
+
+After durably journaling a delivery, a bridge may acknowledge custody with
+`POST /subscriptions/firings/<id>/accept`, JSON `{}`, using that firing's
+`subscriptions:outcome` bearer. The writer revalidates the token's firing binding,
+expiry and revocation, then sets the existing `handled_at` once and audits that
+the bridge accepted custody. A duplicate acknowledgment is harmless. It does not
+create an outcome, increment its run count, or claim that the task succeeded.
+The bridge must still report the real result through `/outcome`.
+
+Acceptance suppresses the 30-minute **unhandled** follow-up while a durable
+receiver is still working. An unaccepted firing remains eligible for that notice;
+actual delivery failures and no-route notices remain eligible, and withdrawn
+blocked evidence still closes quietly. No existing outcome or follow-up history
+is rewritten.
+
 ### What the run did
 
 The second authority is how a woken run says what it did, at
@@ -1169,6 +1185,16 @@ Wakes have their own allowance, budgeted apart from notifications: a wake costs
 an agent turn rather than your attention. `gateway.watch.wake.dailyCap`
 defaults to 25 and `wake.perWatchDailyCap` to 10, and over either the firing is
 suppressed exactly as a notification would be.
+
+`gateway.watch.wake.chargeWindowMsByWatch` optionally maps watch IDs to a
+charge window in milliseconds (0 or absent disables it; maximum 300000).
+Only `agent-wake` uses it: the first firing pays both daily caps before sending,
+then every qualifying firing in that fixed window is forwarded without another
+charge. It does not group, deduplicate or acknowledge agent task starts. A paid
+window can finish even when its debit used the last unit; a new window is denied
+when either cap is exhausted. The window ends at local midnight and is not
+persisted: restart pays again, so crashes cannot create free windows. Notification
+and MCP-event channels remain charged per firing.
 
 A watch that asks for delivery on a gateway with no APNs configured is not an
 error. It goes on firing and recording, says so in the log, and starts notifying
@@ -1431,3 +1457,25 @@ is the arm working, not the watch being correct.
 The probe applies the filter's **source and document type** only, not its people
 or metadata predicates. Those narrow, so ignoring them can only over-count; the
 number is reported as `considered` rather than `matched` for that reason.
+
+### Optional durable document batches
+
+`gateway.watch.wake.batchWindowMsByWatch` opts an individual agent-wake,
+`stays_active`, stateless document-source/filter graph into a window of at most
+300000 ms. Absent/zero preserves per-firing behavior. A window begins when its
+first qualifying revision is processed; every qualifying sink member retains
+its journal sequence and complete document event, including deletion metadata.
+Members and cursor advance share the runtime transaction. Deadline emission
+records one immutable firing and a delivery outbox in the same transaction;
+the outbox clears only after a new or idempotently existing anchor accepts it.
+A crash before acceptance replays the same firing identity. Cap suppression
+leaves the outbox pending. Existing charge windows remain independent.
+
+Batch evidence is historical, so it does not pretend current document IDs are
+live evidence references after updates/deletion. It remains in `watch.db` as
+`journalBatch` and its original member rows. Deployment must pair this option
+with an owner-authorized exact-firing batch reader on the receiving bridge;
+otherwise the ordinary opaque wake cannot convey its historical revisions.
+No cooldown, latest-value overwrite, or member pruning is used. Disablement
+stops new batching but drains existing pending windows/outbox; do not remove
+these additive runtime tables or restore old cursors during rollback.

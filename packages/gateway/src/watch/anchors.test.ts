@@ -504,7 +504,7 @@ describe("the record a watch wakes through", () => {
       firedAt: h.now,
     });
 
-    expect(fired).toEqual({ fired: true });
+    expect(fired).toEqual({ fired: true, durableAccepted: true });
   });
 
   it("takes a firing from a document watch that had nothing behind it", async () => {
@@ -523,7 +523,7 @@ describe("the record a watch wakes through", () => {
         evidenceDocumentIds: [],
         firedAt: h.now,
       }),
-    ).resolves.toEqual({ fired: true });
+    ).resolves.toEqual({ fired: true, durableAccepted: true });
   });
 
   it("refuses documents against an anchor approved for the condition alone", async () => {
@@ -553,8 +553,11 @@ describe("the record a watch wakes through", () => {
         firedAt: h.now,
       });
 
-    expect(await report()).toEqual({ fired: true });
-    expect(await report(), "a replayed firing woke the agent twice").toEqual({ fired: false });
+    expect(await report()).toEqual({ fired: true, durableAccepted: true });
+    expect(await report(), "a replayed firing woke the agent twice").toEqual({
+      fired: false,
+      durableAccepted: true,
+    });
   });
 
   it("converges on the record it already has when nothing changed", async () => {

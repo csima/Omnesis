@@ -15,6 +15,7 @@
  * is on an append-only migration discipline that a moving shape would abuse.
  */
 
+import { createHash } from "node:crypto";
 import { createLogger } from "@omnesis/core";
 import {
   forwardsDecisionEvidence,
@@ -240,6 +241,11 @@ export function withFingerprint(dsl: unknown, fingerprint: string): unknown {
   return copy;
 }
 
+/** SHA-256 of the stored JSON value, in its stored property order. */
+export function watchDefinitionSha256(dsl: unknown): string {
+  return createHash("sha256").update(JSON.stringify(dsl)).digest("hex");
+}
+
 export class WatchDefinitionStore {
   constructor(private readonly db: EncryptedSqliteDatabase) {
     db.exec(`
@@ -283,6 +289,17 @@ export class WatchDefinitionStore {
         PRIMARY KEY (watch_id, surface_key)
       ) WITHOUT ROWID;
     `);
+    // Operator matching edits have durable, content-free provenance in the
+    // same file/transaction as the accepted definition, not a best-effort log.
+    db.exec(`CREATE TABLE IF NOT EXISTS watch_matching_updates (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      watch_id TEXT NOT NULL,
+      before_sha256 TEXT NOT NULL,
+      after_sha256 TEXT NOT NULL,
+      reference_digest TEXT NOT NULL,
+      actor_token_id TEXT NOT NULL,
+      changed_at TEXT NOT NULL
+    )`);
     // This store predates the column and is not under the main database's
     // numbered-migration discipline, so an install that has been running keeps
     // its table and gains the column here. Probed rather than blind, because
@@ -688,6 +705,50 @@ export class WatchDefinitionStore {
       .prepare<[string, string]>("UPDATE watch_defs SET dsl_json = ? WHERE id = ?")
       .run(JSON.stringify(dsl), id);
     return true;
+  }
+
+  /**
+   * Called under the shared write lease, after validating a stateless matching
+   * replacement. Only the DSL and its ontology proof change. The CAS and audit
+   * commit together; a crash cannot expose a new DSL with an old digest.
+   */
+  replaceMatching(
+    id: string,
+    expectedDefinitionSha256: string,
+    dsl: unknown,
+    referenceDigest: string,
+    referenceEntries: readonly RecordedSurfaceEntry[],
+    actorTokenId: string,
+    changedAt: string,
+  ): "updated" | "stale" | "missing" {
+    // An outer transaction could roll back after the HTTP success. The lease
+    // guarantees the runtime has committed before entering this method.
+    if (this.db.inTransaction) throw new Error("matching update requires its own write turn");
+    return this.db.transaction(() => {
+      const current = this.get(id);
+      if (!current) return "missing" as const;
+      if (watchDefinitionSha256(current.dsl) !== expectedDefinitionSha256) return "stale" as const;
+      this.db
+        .prepare<[string, string, string, string]>(
+          "UPDATE watch_defs SET dsl_json = ?, reference_digest = ?, reference_entries = ? WHERE id = ?",
+        )
+        .run(JSON.stringify(dsl), referenceDigest, JSON.stringify(referenceEntries), id);
+      this.db
+        .prepare<[string, string, string, string, string, string]>(
+          `INSERT INTO watch_matching_updates
+          (watch_id, before_sha256, after_sha256, reference_digest, actor_token_id, changed_at)
+          VALUES (?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          id,
+          expectedDefinitionSha256,
+          watchDefinitionSha256(dsl),
+          referenceDigest,
+          actorTokenId,
+          changedAt,
+        );
+      return "updated" as const;
+    })();
   }
 
   setStatus(id: string, status: WatchStatus, note: string | null = null): void {

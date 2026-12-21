@@ -212,6 +212,31 @@ describe("following up firings nobody handled", () => {
     expect(row("nowhere")?.owner_told_at).toBeNull();
   });
 
+  it("keeps genuine delivery failure reasons after custody acceptance and closes blocked evidence quietly", () => {
+    firing("none-accepted", NOW, { route: "none" });
+    firing("gave-up-accepted", NOW, { route: "webhook" });
+    firing("failed-accepted", NOW, { route: "webhook" });
+    firing("blocked-accepted", NOW, { route: "webhook" });
+    for (const id of ["none-accepted", "gave-up-accepted", "failed-accepted", "blocked-accepted"]) {
+      recordFiringHandled(db, id, NOW + 1, "acceptance");
+    }
+    recordFiringGaveUp(db, "gave-up-accepted", NOW + 2);
+    db.prepare(
+      "UPDATE subscription_firings SET status = 'failed' WHERE id = 'failed-accepted'",
+    ).run();
+    db.prepare(
+      "UPDATE subscription_firings SET status = 'blocked' WHERE id = 'blocked-accepted'",
+    ).run();
+    expect(
+      claimFiringFollowUps(db, { now: NOW + 3, limit: 10 }).map((f) => [f.firingId, f.reason]),
+    ).toEqual([
+      ["failed-accepted", "gave_up"],
+      ["gave-up-accepted", "gave_up"],
+      ["none-accepted", "no_route"],
+    ]);
+    expect(row("blocked-accepted")?.followed_up_at).toBe(NOW + 3);
+  });
+
   it("records the owner as told once, when the notification went out", () => {
     firing("nowhere", NOW, { route: "none" });
     claimFiringFollowUps(db, { now: NOW + 1, limit: 10 });
@@ -257,6 +282,28 @@ describe("following up firings nobody handled", () => {
     expect(claimFiringFollowUps(db, { now: later + 1, limit: 10 })).toEqual([]);
     expect(row("handled")?.followed_up_at).toBeNull();
   });
+
+  it.each(["completed", "nothing_to_do", "failed", "deferred"])(
+    "excludes an existing %s outcome without backfilling or starving the worklist",
+    (status) => {
+      firing("reported", NOW, { route: "webhook" });
+      db.prepare(
+        `INSERT INTO subscription_firing_outcomes
+        (firing_id, delivery_id, subscription_id, status, report, runs, first_reported_at, reported_at)
+        VALUES ('reported', 'delivery-reported', 'sub-1', ?, 'Invented report.', 1, ?, ?)`,
+      ).run(status, NOW + 1, NOW + 1);
+      firing("unreported", NOW + 2, { route: "webhook" });
+      expect(claimFiringFollowUps(db, { now: NOW + UNHANDLED_AFTER_MS + 2, limit: 1 })).toEqual([
+        expect.objectContaining({ firingId: "unreported", reason: "unhandled" }),
+      ]);
+      expect(row("reported")).toMatchObject({
+        handled_at: null,
+        followed_up_at: null,
+        owner_told_at: null,
+      });
+      expect(auditTypes("reported")).toEqual([]);
+    },
+  );
 
   it("closes a withdrawn firing without a word", () => {
     firing("withdrawn", NOW, { route: "webhook", status: "blocked" });

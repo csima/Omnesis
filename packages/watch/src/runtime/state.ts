@@ -29,6 +29,7 @@ import { createHash } from "node:crypto";
 
 import DatabaseConstructor, { type Database } from "better-sqlite3";
 
+import { SinkBatches } from "./sink-batches.js";
 import { HOLDING_SQL, SPEC_TABLE, specRow, type WatchHoldingSpec } from "./holding.js";
 import { addMissingColumns, type ColumnAdditions } from "./schema-additions.js";
 import { FAILURE_CLASSES, type FailureClass, type FiringItem } from "./trace.js";
@@ -531,6 +532,7 @@ export function hashKey(key: Readonly<Record<string, unknown>>): string {
 }
 
 export class WatchStateStore {
+  readonly sinkBatches: SinkBatches;
   private readonly db: Database;
   private readonly ownsConnection: boolean;
 
@@ -554,6 +556,7 @@ export class WatchStateStore {
     }
     this.db.exec(SCHEMA);
     this.addMissingColumns();
+    this.sinkBatches = new SinkBatches(this.db);
   }
 
   /**
@@ -1115,6 +1118,28 @@ export class WatchStateStore {
       payload: JSON.parse(row.payload_json as string) as unknown,
       documentIds: parseDocumentIds(row.document_ids),
       forced: row.forced === 1,
+      items: parseFiringItems(row.items_json),
+    }));
+  }
+
+  /** The durable batch outbox survives a crash after firing and before send. */
+  pendingBatchFirings(watchId: string): ReturnType<WatchStateStore["firings"]> {
+    const rows = this.db
+      .prepare(
+        `SELECT f.* FROM watch_firings f
+      JOIN watch_sink_batches b ON b.watch_id=f.watch_id AND f.key_hash='batch:' || b.id
+      WHERE b.watch_id=? AND b.emitted=1 AND b.delivered=0 ORDER BY b.id`,
+      )
+      .all(watchId) as Record<string, unknown>[];
+    return rows.map((row) => ({
+      seq: row.seq as number,
+      nodeId: row.node_id as string,
+      keyHash: row.key_hash as string,
+      firedAt: row.fired_at as string,
+      noticedAt: row.noticed_at as string | null,
+      payload: JSON.parse(row.payload_json as string) as unknown,
+      documentIds: parseDocumentIds(row.document_ids),
+      forced: false,
       items: parseFiringItems(row.items_json),
     }));
   }

@@ -201,6 +201,7 @@ import {
   type SourceUrlRecanonicalizationMutation,
 } from "../domain/SourceUrlRecanonicalization.js";
 import {
+  acceptSubscriptionFiring,
   issueSubscriptionFiringOutcomeAuthority,
   recordSubscriptionFiringOutcome,
 } from "../subscriptions/store-outcome-mutations.js";
@@ -816,6 +817,7 @@ import type {
   FireSubscriptionMutation,
   IssueSubscriptionFiringAnswerAuthorityMutation,
   IssueSubscriptionFiringOutcomeAuthorityMutation,
+  AcceptSubscriptionFiringMutation,
   RecordSubscriptionFiringOutcomeMutation,
   PurgeSubscriptionMutation,
   RecordSubscriptionPrivacyReviewMutation,
@@ -2026,6 +2028,8 @@ export const writerHandlers = {
     db: Db,
     input: IssueSubscriptionFiringOutcomeAuthorityMutation,
   ) => issueSubscriptionFiringOutcomeAuthority(db, input),
+  "subscriptions.firingAccept": (db: Db, input: AcceptSubscriptionFiringMutation) =>
+    acceptSubscriptionFiring(db, input),
   "subscriptions.outcomeRecord": (db: Db, input: RecordSubscriptionFiringOutcomeMutation) =>
     recordSubscriptionFiringOutcome(db, input),
   "subscriptions.answerAuthorityUse": (

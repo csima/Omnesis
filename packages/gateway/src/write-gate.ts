@@ -448,6 +448,7 @@ import {
   type CommitPrivacyPolicyResult,
 } from "./privacy/policy-history.js";
 import {
+  acceptSubscriptionFiring,
   issueSubscriptionFiringOutcomeAuthority,
   recordSubscriptionFiringOutcome,
 } from "./subscriptions/store-outcome-mutations.js";
@@ -536,6 +537,8 @@ import type {
   IssueSubscriptionFiringAnswerAuthorityMutation,
   IssueSubscriptionFiringOutcomeAuthorityMutation,
   IssueSubscriptionFiringOutcomeAuthorityMutationResult,
+  AcceptSubscriptionFiringMutation,
+  AcceptSubscriptionFiringMutationResult,
   RecordSubscriptionFiringOutcomeMutation,
   RecordSubscriptionFiringOutcomeMutationResult,
   IssueSubscriptionFiringAnswerAuthorityMutationResult,
@@ -2250,6 +2253,9 @@ export interface WriteGate extends KnowledgeWriteGate {
   issueSubscriptionFiringOutcomeAuthority(
     input: IssueSubscriptionFiringOutcomeAuthorityMutation,
   ): Promise<IssueSubscriptionFiringOutcomeAuthorityMutationResult>;
+  acceptSubscriptionFiring(
+    input: AcceptSubscriptionFiringMutation,
+  ): Promise<AcceptSubscriptionFiringMutationResult>;
   recordSubscriptionFiringOutcome(
     input: RecordSubscriptionFiringOutcomeMutation,
   ): Promise<RecordSubscriptionFiringOutcomeMutationResult>;
@@ -3377,6 +3383,7 @@ export function writeGateFromCall(call: WriterCallFn): WriteGate {
       call("subscriptions.answerAuthorityIssue", [input]),
     issueSubscriptionFiringOutcomeAuthority: (input) =>
       call("subscriptions.outcomeAuthorityIssue", [input]),
+    acceptSubscriptionFiring: (input) => call("subscriptions.firingAccept", [input]),
     recordSubscriptionFiringOutcome: (input) => call("subscriptions.outcomeRecord", [input]),
     useSubscriptionFiringAnswerAuthority: (input) =>
       call("subscriptions.answerAuthorityUse", [input]),
@@ -4245,6 +4252,7 @@ export function directWriteGate(db: Db): WriteGate {
       issueSubscriptionFiringAnswerAuthority(db, input),
     issueSubscriptionFiringOutcomeAuthority: async (input) =>
       issueSubscriptionFiringOutcomeAuthority(db, input),
+    acceptSubscriptionFiring: async (input) => acceptSubscriptionFiring(db, input),
     recordSubscriptionFiringOutcome: async (input) => recordSubscriptionFiringOutcome(db, input),
     useSubscriptionFiringAnswerAuthority: async (input) =>
       useSubscriptionFiringAnswerAuthority(db, input),

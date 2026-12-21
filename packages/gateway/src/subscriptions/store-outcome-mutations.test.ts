@@ -13,9 +13,15 @@ import { createSubscription, resolveSubscriptionApproval } from "./store-mutatio
 import { fireSubscription } from "./store-firing-mutations.js";
 import { claimSubscriptionDeliveries } from "./store-delivery-mutations.js";
 import {
+  acceptSubscriptionFiring,
   issueSubscriptionFiringOutcomeAuthority,
   recordSubscriptionFiringOutcome,
 } from "./store-outcome-mutations.js";
+import {
+  claimFiringFollowUps,
+  stampFiringRoute,
+  UNHANDLED_AFTER_MS,
+} from "./store-firing-delivery.js";
 import { listWorkflowOutcomesForFiringKeys } from "./store-queries.js";
 import type { CreateSubscriptionMutation, WorkflowOutcomeStatus } from "./store-types.js";
 
@@ -133,6 +139,174 @@ describe("workflow outcome reporting", () => {
 
   afterEach(() => db.close());
 
+  function handledAt(firingId: string) {
+    return db
+      .prepare<[string], { handled_at: number | null }>(
+        "SELECT handled_at FROM subscription_firings WHERE id = ?",
+      )
+      .get(firingId)?.handled_at;
+  }
+
+  function handlingAudit(firingId: string) {
+    return db
+      .prepare<[string], { title: string }>(
+        "SELECT json_extract(display_json, '$.title') AS title FROM subscription_audit_events WHERE firing_id = ? AND event_type = 'firing_handled'",
+      )
+      .all(firingId);
+  }
+
+  it("accepts durable custody once and records the real late failed outcome independently", () => {
+    const { firingId, tokenId } = wokenRun();
+    stampFiringRoute(db, firingId, "webhook", 300);
+    expect(acceptSubscriptionFiring(db, { firingId, tokenId, acceptedAt: 500 })).toEqual({
+      outcome: "accepted",
+    });
+    expect(acceptSubscriptionFiring(db, { firingId, tokenId, acceptedAt: 600 })).toEqual({
+      outcome: "accepted",
+    });
+    expect(handledAt(firingId)).toBe(500);
+    expect(handlingAudit(firingId)).toEqual([
+      { title: "The bridge accepted custody of the firing" },
+    ]);
+    expect(db.prepare("SELECT COUNT(*) AS n FROM subscription_firing_outcomes").get()).toEqual({
+      n: 0,
+    });
+    expect(claimFiringFollowUps(db, { now: UNHANDLED_AFTER_MS + 900, limit: 10 })).toEqual([]);
+    expect(
+      recordSubscriptionFiringOutcome(db, {
+        firingId,
+        tokenId,
+        status: "failed",
+        report: "Invented task failed validation",
+        reportedAt: UNHANDLED_AFTER_MS + 1000,
+      }),
+    ).toEqual({ outcome: "recorded", runs: 1 });
+    expect(db.prepare("SELECT status, report FROM subscription_firing_outcomes").get()).toEqual({
+      status: "failed",
+      report: "Invented task failed validation",
+    });
+    expect(handledAt(firingId)).toBe(500);
+    // A genuine authenticated failed outcome remains the result, not a
+    // transport failure notice introduced by acceptance acknowledgment.
+    db.prepare("UPDATE subscription_firings SET status = 'failed' WHERE id = ?").run(firingId);
+    expect(claimFiringFollowUps(db, { now: UNHANDLED_AFTER_MS + 2000, limit: 10 })).toEqual([]);
+  });
+
+  it.each(["wrong_firing", "revoked", "expired", "deleted_token", "wrong_scope"] as const)(
+    "refuses %s acceptance without marking handled",
+    (reason) => {
+      const { firingId, tokenId } = wokenRun();
+      if (reason === "revoked")
+        db.prepare("UPDATE subscription_firing_outcome_authorities SET revoked_at = 490").run();
+      if (reason === "deleted_token") db.prepare("DELETE FROM tokens WHERE id = ?").run(tokenId);
+      if (reason === "wrong_scope")
+        db.prepare("UPDATE tokens SET scopes = ? WHERE id = ?").run(
+          JSON.stringify([SCOPE_SUBSCRIPTIONS_ANSWER]),
+          tokenId,
+        );
+      expect(
+        acceptSubscriptionFiring(db, {
+          firingId: reason === "wrong_firing" ? "sfiring_other" : firingId,
+          tokenId,
+          acceptedAt: reason === "expired" ? 86_400_450 : 500,
+        }).outcome,
+      ).not.toBe("accepted");
+      expect(handledAt(firingId)).toBeNull();
+      expect(handlingAudit(firingId)).toEqual([]);
+    },
+  );
+
+  it.each(["completed", "nothing_to_do", "failed", "deferred"] as const)(
+    "acknowledges a %s outcome without changing its meaning or sending an unhandled notice",
+    (status) => {
+      const { firingId, tokenId } = wokenRun();
+      stampFiringRoute(db, firingId, "webhook", 300);
+      expect(
+        recordSubscriptionFiringOutcome(db, {
+          tokenId,
+          firingId,
+          status,
+          report: "Invented workflow report.",
+          reportedAt: 5_000,
+        }),
+      ).toEqual({ outcome: "recorded", runs: 1 });
+      expect(handledAt(firingId)).toBe(5_000);
+      expect(handlingAudit(firingId)).toEqual([{ title: "An agent reported the firing outcome" }]);
+      expect(
+        listWorkflowOutcomesForFiringKeys(db, [EVENT_KEY]).get(EVENT_KEY)?.outcome,
+      ).toMatchObject({
+        status,
+        report: "Invented workflow report.",
+        reportedAt: 5_000,
+      });
+      expect(claimFiringFollowUps(db, { now: UNHANDLED_AFTER_MS + 300, limit: 10 })).toEqual([]);
+    },
+  );
+
+  it("keeps the first handling timestamp and one handling audit on a duplicate report", () => {
+    const { firingId, tokenId } = wokenRun();
+    for (const reportedAt of [5_000, 6_000]) {
+      expect(
+        recordSubscriptionFiringOutcome(db, {
+          tokenId,
+          firingId,
+          status: "completed",
+          report: "Invented report.",
+          reportedAt,
+        }).outcome,
+      ).toBe("recorded");
+    }
+    expect(handledAt(firingId)).toBe(5_000);
+    expect(handlingAudit(firingId)).toHaveLength(1);
+    expect(
+      listWorkflowOutcomesForFiringKeys(db, [EVENT_KEY]).get(EVENT_KEY)?.outcome,
+    ).toMatchObject({
+      status: "completed",
+      report: "Invented report.",
+      reportedAt: 6_000,
+    });
+    expect(
+      db
+        .prepare<[string], { runs: number }>(
+          "SELECT runs FROM subscription_firing_outcomes WHERE firing_id = ?",
+        )
+        .get(firingId)?.runs,
+    ).toBe(2);
+  });
+
+  it("rolls back the outcome and handling together if the audit cannot be written", () => {
+    const { firingId, tokenId } = wokenRun();
+    db.exec(`CREATE TEMP TRIGGER reject_outcome_audit BEFORE INSERT ON subscription_audit_events
+      WHEN NEW.event_type = 'workflow_outcome_reported'
+      BEGIN SELECT RAISE(ABORT, 'invented audit failure'); END;`);
+    expect(() =>
+      recordSubscriptionFiringOutcome(db, {
+        tokenId,
+        firingId,
+        status: "completed",
+        reportedAt: 5_000,
+      }),
+    ).toThrow("invented audit failure");
+    expect(handledAt(firingId)).toBeNull();
+    expect(handlingAudit(firingId)).toEqual([]);
+    expect(listWorkflowOutcomesForFiringKeys(db, [EVENT_KEY]).get(EVENT_KEY)?.outcome).toBeNull();
+  });
+
+  it("does not acknowledge a revoked outcome authority", () => {
+    const { firingId, tokenId } = wokenRun();
+    db.prepare("UPDATE subscription_firing_outcome_authorities SET revoked_at = 1_000").run();
+    expect(
+      recordSubscriptionFiringOutcome(db, {
+        tokenId,
+        firingId,
+        status: "completed",
+        reportedAt: 5_000,
+      }),
+    ).toEqual({ outcome: "revoked" });
+    expect(handledAt(firingId)).toBeNull();
+    expect(handlingAudit(firingId)).toEqual([]);
+  });
+
   it("records what the run reported and reads it back beside the firing", () => {
     const { firingId, tokenId } = wokenRun();
     expect(
@@ -206,6 +380,8 @@ describe("workflow outcome reporting", () => {
         reportedAt: 5_000,
       }),
     ).toMatchObject({ outcome: "not_found" });
+    expect(handledAt(firingId)).toBeNull();
+    expect(handlingAudit(firingId)).toEqual([]);
   });
 
   it("refuses a report once the authority's window has closed", () => {
@@ -218,6 +394,8 @@ describe("workflow outcome reporting", () => {
         reportedAt: 86_400_451,
       }),
     ).toMatchObject({ outcome: "expired" });
+    expect(handledAt(firingId)).toBeNull();
+    expect(handlingAudit(firingId)).toEqual([]);
   });
 
   it("refuses to issue an authority over a token that could also answer", () => {

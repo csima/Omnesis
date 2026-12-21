@@ -1153,6 +1153,8 @@ const WATCH_STATE_TABLES = [
   "watch_state",
   "delivery_counts",
   "wake_counts",
+  "watch_sink_batches",
+  "watch_sink_batch_members",
 ];
 
 /** A plan with these nodes, as the runtime reads one. */
