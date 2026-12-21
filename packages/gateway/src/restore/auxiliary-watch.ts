@@ -56,6 +56,9 @@ const preserve = new Set([
   "watch_judgements",
   "watch_judge_exchanges",
   "watch_judge_spend",
+  "watch_matching_updates",
+  "watch_sink_batches",
+  "watch_sink_batch_members",
 ]);
 /**
  * Tables a backup may lack because the build that wrote it predates them. The
@@ -72,7 +75,21 @@ const absentInOlderBackups = new Set([
   "pending_item_nominations",
   "watch_definition_revisions",
   "watch_item_recompiles",
+  "watch_matching_updates",
+  "watch_sink_batches",
+  "watch_sink_batch_members",
 ]);
+/**
+ * The rows of a table that are history. A delivery that never went out and a
+ * batch that never fired are future work, which a restore removes; a batch
+ * that fired stays, with its members, as the evidence of its firing.
+ */
+const historyOnly: Readonly<Record<string, string>> = {
+  watch_deliveries: " WHERE COALESCE(retry_delivered,delivered)>0",
+  watch_sink_batches: " WHERE emitted=1",
+  watch_sink_batch_members:
+    " WHERE EXISTS (SELECT 1 FROM watch_sink_batches b WHERE b.watch_id=watch_sink_batch_members.watch_id AND b.id=watch_sink_batch_members.batch_id AND b.emitted=1)",
+};
 /**
  * Columns a backup's table may lack for the same reason. Each has a default
  * that says what its absence meant.
@@ -220,8 +237,7 @@ export function rebuildRestoredWatchDatabase(
           `INSERT INTO ${identifier(table)} (${names.map(identifier).join(",")}) VALUES (${names.map(() => "?").join(",")})`,
         );
         let copied = 0;
-        const where =
-          table === "watch_deliveries" ? " WHERE COALESCE(retry_delivered,delivered)>0" : "";
+        const where = historyOnly[table] ?? "";
         for (const row of source!
           .prepare(`SELECT ${names.map(identifier).join(",")} FROM ${identifier(table)}${where}`)
           .iterate() as Iterable<Record<string, unknown>>) {
@@ -242,6 +258,9 @@ export function rebuildRestoredWatchDatabase(
       );
       destination.exec("UPDATE watch_item_recompiles SET compile_run_id=NULL");
       destination.exec("UPDATE watch_state SET active=0");
+      // A fired batch still waiting on its receiver is not sent again: like a
+      // delivery that never went out, that is work the restore leaves behind.
+      destination.exec("UPDATE watch_sink_batches SET delivered=1");
     })();
     const watchesPaused = Number(
       output.prepare("SELECT count(*) FROM watch_defs WHERE status='paused'").pluck().get(),

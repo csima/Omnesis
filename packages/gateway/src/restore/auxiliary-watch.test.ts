@@ -169,6 +169,51 @@ test("item state is restored as history, with parked item work discarded and com
     output.close();
   }
 });
+test("a fired batch is restored as history, an open batch is discarded, and matching updates are kept", async () => {
+  const f = await fixture();
+  const source = openEncryptedSqlite(f.sourcePath, { key: f.sourceKey, migratePlaintext: false });
+  const batch = source.prepare(
+    "INSERT INTO watch_sink_batches(watch_id,id,opened_at,due_at,emitted,delivered) VALUES('invented-watch',?,1,2,?,0)",
+  );
+  const member = source.prepare(
+    "INSERT INTO watch_sink_batch_members(watch_id,batch_id,seq,node_id,key_hash,evidence_json) VALUES('invented-watch',?,?,'n','k','{}')",
+  );
+  batch.run(1, 1);
+  member.run(1, 1);
+  batch.run(2, 0);
+  member.run(2, 2);
+  source
+    .prepare(
+      "INSERT INTO watch_matching_updates(id,watch_id,before_sha256,after_sha256,reference_digest,actor_token_id,changed_at) VALUES(7,'invented-watch','a','b','d','t','2025-01-02')",
+    )
+    .run();
+  source.close();
+  const result = rebuildRestoredWatchDatabase({
+    sourcePath: f.sourcePath,
+    sourceKey: f.sourceKey,
+    destinationPath: f.destinationPath,
+    destinationKey: f.destinationKey,
+    signal: f.signal,
+  });
+  // The fixture's timer and undelivered row, and the open batch with its member.
+  expect(result.pendingWorkDiscarded).toBe(4);
+  const output = openEncryptedSqlite(f.destinationPath, {
+    key: f.destinationKey,
+    readonly: true,
+    migratePlaintext: false,
+  });
+  try {
+    expect(output.prepare("SELECT id, emitted, delivered FROM watch_sink_batches").all()).toEqual([
+      { id: 1, emitted: 1, delivered: 1 },
+    ]);
+    expect(output.prepare("SELECT batch_id FROM watch_sink_batch_members").pluck().all()).toEqual([
+      1,
+    ]);
+    expect(output.prepare("SELECT id FROM watch_matching_updates").pluck().all()).toEqual([7]);
+  } finally {
+    output.close();
+  }
+});
 test("a backup written before items existed restores, with the item tables left empty", async () => {
   const f = await fixture();
   const source = openEncryptedSqlite(f.sourcePath, { key: f.sourceKey, migratePlaintext: false });
