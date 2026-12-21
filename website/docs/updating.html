@@ -140,6 +140,8 @@
                 <li><a href="#docker-restore">Restoring on Docker</a></li>
                 <li><a href="#restore-new-machine">Restoring on a new machine</a></li>
                 <li><a href="#updating">Updating</a></li>
+                <li><a href="#package-update">Packages and archives</a></li>
+                <li><a href="#switch-method">Change the installation method</a></li>
                 <li><a href="#fleet-update">Updating every machine</a></li>
                 <li><a href="#docker-update">Docker installs</a></li>
                 <li><a href="#adopt-source">Adopting a source install</a></li>
@@ -159,45 +161,12 @@
         <p class="docs-lead">
           Keeping a copy of your Omnesis data, getting it back, and moving every machine to a new
           release: <code>omnesis backup</code>, <code>restore</code> and <code>export</code>,
-          <code>omnesis update</code> on one machine or the whole fleet, Docker and source installs,
-          and how the gateway judges which device versions it still supports. Commands run on the
-          gateway machine unless a section says otherwise.
+          updating one machine or a fleet with different installation methods, and how the gateway
+          judges which device versions it still supports. Commands run on the gateway machine unless
+          a section says otherwise.
         </p>
 
         <h2 id="backup">Backup</h2>
-        <p>
-          In the Mac app, Settings → Backups can create a library backup or a data export and follow
-          the job until it finishes. The completed files remain on the library Mac. Save a copy
-          downloads an archive to a new file you choose on the Mac you are using; cancelling or
-          failing a download removes its incomplete local copy. The app explains whether the archive
-          includes readable contents before saving it. Recovery protection is prepared separately on
-          the library Mac under Settings → General.
-        </p>
-        <p>
-          Automatic recovery copies made for Mac app updates and library restores are separate from
-          personal backups and exports. Omnesis tracks up to sixteen verified automatic copies,
-          including copies retained after recovered update or restore attempts. Pinned copies count
-          toward that limit. The current operation's copy and a pending restore's recovery copy are
-          kept. At the limit, another update waits for reviewed cleanup instead of silently removing
-          a personal backup. Older copies whose ownership cannot be verified remain kept for review.
-          <strong>Settings → Backups → Automatic recovery copies on this Mac</strong> shows recorded
-          copies, when they were retained and their recorded size.
-          <strong>Always keep this copy</strong>
-          saves your keep preference. Clearing that preference does not remove the copy; copies
-          still needed for recovery stay protected. Unfinished and older unlisted copies remain
-          kept. Removing an eligible automatic copy requires a separate review and confirmation; the
-          app keeps copies that are still in use or whose ownership is uncertain. This does not
-          remove personal backups or exports. An interrupted cleanup can finish only against the
-          same original copy.
-        </p>
-        <p>
-          For a data export, <strong>Save readable export</strong> offers a separate choice. After
-          you approve saving private information without encryption, it downloads a TAR archive of
-          JSON Lines or CSV files you can use outside Omnesis. Anyone with that saved archive can
-          read its contents. Your library's stored files stay encrypted, and backups keep their
-          existing protection. If an older encrypted export cannot be downloaded in readable form,
-          create a new export and try again; you can still save its stored encrypted copy.
-        </p>
         <p>
           <code>omnesis backup</code> takes a snapshot while the gateway keeps running, into
           <code>~/.config/omnesis/backups/&lt;timestamp&gt;/</code> on the gateway machine. It holds
@@ -255,63 +224,36 @@
           </li>
         </ul>
         <p>
-          <code>omnesis update</code> takes no backup by default. Add <code>--backup</code> to
-          request a pre-update backup on the gateway host. After each successful backup, Omnesis
-          keeps the newest two such pre-update backups and deletes older ones; backups you took
-          yourself are never deleted. Set <code>backupRetention.preUpdateCount</code> to keep a
-          different number, or <code>0</code> to keep them all.
+          Changing installation methods includes an offline gateway backup. For an ordinary
+          <code>omnesis update</code>, add <code>--backup</code> to request a pre-update backup on
+          the gateway host. For a stopped systemd or launchd gateway, Omnesis reads the database
+          paths from the service and the configuration directory's <code>.env</code>. If a
+          configured database is missing, the update stops. Check that any external drive is mounted
+          before trying again.
+        </p>
+        <p>
+          After each successful backup, Omnesis keeps the newest two such pre-update backups and
+          deletes older ones; backups you took yourself are never deleted. Set
+          <code>backupRetention.preUpdateCount</code> to keep a different number, or
+          <code>0</code> to keep them all.
         </p>
 
         <h2 id="restore">Restore and export</h2>
-        <h3 id="desktop-restore">In the Mac app</h3>
-        <p>
-          On the Mac that keeps the library, choose a completed backup archive in Backups settings.
-          Omnesis previews its measured contents and asks before replacing the current library. An
-          encrypted backup from another installation needs that backup's recovery code and, when
-          absent from the archive, its sealed recovery file. The app keeps this Mac's existing root
-          key, account, devices, access settings, certificates and model connections. If the Mac
-          needs an account during restore, sign in with your existing account. You can also create
-          one when signup is open or use an invitation when one is required.
-        </p>
-        <p>
-          Import staging and restored stores stay encrypted. A protected copy of the current library
-          is retained before replacement. Restored sources, watches and background automation remain
-          paused for review. Model connections are kept, while model assignments and automatic
-          deletion pause until you review Models and retention settings. Review source paths,
-          credentials and device assignments before resuming collection; search indexes and chat
-          summaries are rebuilt. The selected original archive is left untouched, so an original
-          containing readable data remains readable where you selected it.
-        </p>
-        <p>
-          After applying the backup, explicitly start the library to verify its protected startup,
-          retained device identity and restored data. The app reports completion only after those
-          checks pass. An interrupted or unverified restore blocks automatic startup and offers
-          recovery of the previous library. Unsupported database versions and backups with
-          uncheckpointed database sidecars are refused; create a completed online backup instead. A
-          Mac that only collects cannot restore the library.
-        </p>
-        <p>
-          Imported recording history, when present, keeps its saved audio and transcripts unchanged.
-          Its background work stays paused until you review transcription, speaker models and audio
-          retention on the portal's recording review page. This review remains available with
-          Recordings off. A zero-day audio retention choice can delete old or failed audio
-          immediately after resuming. Pending audio needs a transcription model before the guided
-          review can resume it. Recording features remain experimental; see
-          <a href="experimental#recordings">Recording conversations</a>.
-        </p>
         <h3 id="command-line-restore">From the command line</h3>
         <p>
           <code>omnesis restore &lt;backup-dir&gt;</code> puts a backup back into a configuration
-          directory, <code>~/.config/omnesis/</code> or the one <code>--target</code> names. It
-          replaces what a backup holds: the databases, <code>omnesis.json</code>,
-          <code>OMNESIS.md</code>, tokens, config secrets, pasted API keys, sweeps, TLS certificates
-          and the recovery envelope. An item of that kind the backup does not hold is removed, so an
-          index the backup was taken without does not survive beside the restored documents; the
-          gateway rebuilds it, and the search graph, at its next start. Everything else in the
-          directory stays as it was: other backups, models, exports, logs, the keyring passphrase
-          file and the keyring's own entries, and a Docker install's Compose file. In
-          <code>.env</code>, the image tag, the keyring settings and the gateway port stay this
-          machine's.
+          directory, <code>~/.config/omnesis/</code> or the one <code>--target</code> names. Before
+          replacing anything, restore checks for a nonempty database and compares each listed file
+          or directory with the byte count in the backup manifest. If a copy is incomplete, copy the
+          backup again. These checks also apply with <code>--force</code>. Restore replaces the
+          databases, <code>omnesis.json</code>, <code>OMNESIS.md</code>, tokens, config secrets,
+          pasted API keys, sweeps, TLS certificates and the recovery envelope. An item of that kind
+          the backup does not hold is removed, so an index the backup was taken without does not
+          survive beside the restored documents; the gateway rebuilds it, and the search graph, at
+          its next start. Everything else in the directory stays as it was: other backups, models,
+          exports, logs, the keyring passphrase file and the keyring's own entries, and a Docker
+          install's Compose file. In <code>.env</code>, the image tag, the keyring settings and the
+          gateway port stay this machine's.
         </p>
         <p>
           Restoring over an existing corpus needs <code>--force</code>. The restore unpacks the
@@ -445,11 +387,172 @@
 
         <h2 id="updating">Updating</h2>
         <p>
-          Source and package updates check the exact target's Node requirement before changing the
-          checkout or stopping services. Omnesis requires Node 24.22.1 or newer within Node 24, or
-          Node 26.12.1 or newer. Check the runtime selected by your terminal and by each gateway or
-          collector service: a service can retain a different PATH or absolute Node command after a
-          version-manager upgrade. If either selects an unsupported Node, upgrade it, ensure
+          Update the gateway first. Once it is serving the new release, update the collectors. Each
+          computer can use a different installation method. For example, a gateway installed with
+          Homebrew on a Mac and a collector installed through APT on Linux stay paired when you
+          update each one separately.
+        </p>
+        <h3 id="package-update">Packages and archives</h3>
+        <p>
+          For user services configured with <code>omnesis setup</code> through Homebrew, APT or
+          global npm, run <code>omnesis update</code> on that computer as the service owner. The
+          command asks before refreshing Homebrew taps or APT lists and before installing the new
+          version. Only APT needs sudo. The npm launcher uses its original global prefix.
+        </p>
+        <p>
+          The updater stops the running services, upgrades the package and checks the installed
+          version. It starts the services that were running, checking the gateway before starting a
+          local collector. Add <code>--backup</code> for an offline gateway backup or
+          <code>--dry-run</code> to preview the candidate without refreshing system lists.
+          <code>--yes</code> accepts Omnesis prompts. APT may still ask for your password.
+        </p>
+        <p>
+          If an upgrade fails, check <code>omnesis --version</code> and
+          <code>omnesis service status</code>. An unchanged package can resume. If a replacement
+          cannot be verified, repair it before restarting. There is no automatic package downgrade.
+        </p>
+        <p>
+          For archives, manual processes, local Debian files without a repository, or an upgrade you
+          want to perform yourself, use the following steps. The npm launcher needs a supported Node
+          on your computer. The services include their own Node runtime.
+        </p>
+        <ol>
+          <li>
+            On the gateway host, take a <a href="#backup">backup</a> with
+            <code>omnesis backup</code>. Package managers do not back up the library.
+          </li>
+          <li>
+            On the computer you are updating, run <code>omnesis service status</code> and note which
+            services are running. Stop those services with <code>omnesis service stop</code>.
+          </li>
+          <li>Use the matching row below to replace the software.</li>
+        </ol>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>How you installed it</th>
+                <th>How to update it</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Homebrew</td>
+                <td><code>brew upgrade --formula omnesis</code></td>
+              </tr>
+              <tr>
+                <td>Debian or Ubuntu</td>
+                <td>
+                  With the repository configured, run <code>sudo apt update</code>, then
+                  <code>sudo apt install --only-upgrade omnesis</code>. For a local
+                  <code>.deb</code>, install the new file with
+                  <code>sudo apt install ./&lt;filename&gt;.deb</code>.
+                </td>
+              </tr>
+              <tr>
+                <td>Global npm package</td>
+                <td>
+                  Use <code>npm install -g @omnesis/omnesis@latest</code> in the original npm
+                  prefix. Run <code>omnesis --version</code> as the service user so the launcher can
+                  download and verify the matching runtime before the service starts.
+                </td>
+              </tr>
+              <tr>
+                <td>Standalone archive</td>
+                <td>
+                  Verify the new archive and unpack it into an empty directory. Replace the old
+                  program directory at the same path. Keep your configuration and data separate.
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p>
+          Check the installed version with <code>omnesis --version</code>. Restart only the services
+          you stopped. If you run a gateway, use <code>omnesis service start gateway</code> and
+          check <code>omnesis status</code> before starting any collectors with
+          <code>omnesis service start collector</code>. You do not need to pair them again. If the
+          new gateway opened the library, restoring older program files alone can leave them unable
+          to read it. See <a href="#restore">Restore</a>.
+        </p>
+
+        <h3 id="switch-method">Change the installation method</h3>
+        <p>
+          If another application manages the library, use that application to update it. Keep its
+          configuration directory separate from command-line installations.
+        </p>
+        <p>
+          Use <code>omnesis update --method</code> to move an existing gateway, collector or both to
+          another installer on the same computer. You can switch between a stable source release
+          installed with the script, the Homebrew formula, the Debian package and global
+          <code>@omnesis/omnesis</code>. Both copies must be stable releases. Omnesis accepts the
+          same version or a newer one. If the new manager offers an older version, keep using the
+          original installation until it catches up.
+        </p>
+        <ol>
+          <li>
+            Before installing anything, run <code>command -v omnesis</code> and note the full path
+            to the current command. Check <code>omnesis --version</code> and
+            <code>omnesis service status</code>. Use the account that owns those services.
+          </li>
+          <li>
+            Install the <a href="install#packages">target package directly</a> beside the original.
+            Skip <code>omnesis setup</code>. If installing it would replace the current command,
+            stop and choose a separate installation directory. Keep your current configuration
+            directory and encryption keys.
+          </li>
+          <li>
+            Run the original command by its full path to preview the change. For example, to move
+            from the default source installation to APT, use
+            <code>~/.local/bin/omnesis update --method apt --dry-run</code>. For another
+            destination, replace <code>apt</code> with <code>brew</code>, <code>npm</code> or
+            <code>source</code>. If needed, use
+            <code>--target-bin /absolute/path/to/omnesis</code> to identify the new launcher.
+            Checking an npm target for the first time can download its runtime.
+          </li>
+          <li>
+            Check the version and role, then repeat without <code>--dry-run</code>. Omnesis stops
+            the services, takes an offline backup on a gateway host and changes which program the
+            services run. The library stays in place. Run <code>omnesis service status</code> and
+            <code>omnesis --version</code>
+            through the new launcher. Confirm that the original gateway and collectors reconnect.
+          </li>
+          <li>
+            The previous program files stay on disk. Make sure your shell finds the new command
+            first with <code>command -v omnesis</code>. Never run
+            <code>omnesis uninstall --purge</code> to clean up a switch.
+          </li>
+        </ol>
+        <p>
+          Keep all services for this installation running until the command stops them. If a power
+          loss interrupts a switch, check for <code>method-switch-recovery.json</code> in the
+          configuration directory. It contains private copies of the original and intended files.
+          Keep it private. Stop the affected services before repairing inconsistent definitions. If
+          the new version might have started, repair forward using the new launcher and matching
+          service files. Never start an older version against that library. Keep the backup until
+          both the gateway and the paired devices are healthy.
+        </p>
+        <p>
+          To prepare a source target, run
+          <code>curl -fsSL https://omnesis.dev/install.sh | sh -s -- --prepare-source</code>. This
+          builds a new checkout in <code>~/omnesis</code> and prints the
+          <code>--target-bin</code> path to use with your original command. If that directory
+          exists, add <code>--source-dir "$HOME/omnesis-new"</code> to select a fresh location. Add
+          <code>--version X.Y.Z</code> to prepare a specific stable release.
+        </p>
+        <p>
+          Switch one computer at a time. Keep the same role, user services and library on each.
+          Manual processes and Docker use their own update procedures.
+        </p>
+
+        <h3 id="host-update">Source and Docker installs</h3>
+        <p>
+          Source and traditional npm updates check the exact target's Node requirement before
+          changing the checkout or stopping services. Omnesis requires Node 24.22.1 or newer within
+          Node 24, or Node 26.12.1 or newer. Check the runtime selected by your terminal and by each
+          gateway or collector service: a service can retain a different PATH or absolute Node
+          command after a version-manager upgrade. If either selects an unsupported Node, upgrade
+          it, ensure
           <code>node</code> and <code>npm</code> select it on <code>PATH</code>, then rerun
           <code>omnesis update</code>. Rerunning the installer tries to select or install a
           supported Node before updating an existing installation. If Homebrew cannot provide a
@@ -575,8 +678,8 @@
           Rolling back code does not roll back files, databases or source checkpoints. The recovery
           boundary is recorded before a target launch; a later service start or source-recovery
           command keeps that target rather than automatically restoring the previous checkout. To
-          return to an older build, restore a coherent pre-update backup as described under
-          <a href="#restore">Restore</a>. The update takes no backup unless requested.
+          recover lost data, see <a href="#restore">Restore</a>. A method change backs up the
+          gateway automatically. For ordinary updates, request a backup with <code>--backup</code>.
         </p>
         <p>
           An older updater that cannot hand control to the installed build still follows its own
@@ -586,46 +689,9 @@
           Start only the roles that were running before the update.
         </p>
         <p>
-          Reading a migrated database does not make a downgrade safe. An older gateway may ignore
-          access restrictions introduced by a newer release. Prefer a forward fix; if you must
-          revert, restore a coherent pre-update backup rather than relying on the older code to
-          understand newer state. Restoring also discards changes made after that backup.
-        </p>
-        <p>
-          Where the keyring requires secret files to be encrypted, the gateway encrypts
-          <code>OMNESIS.md</code>, sweep files, saved chats and Brain transcripts at rest. A release
-          that predates this reads an encrypted <code>OMNESIS.md</code> or sweep file as text,
-          passing the envelope to the agent as instructions, and cannot open encrypted chats. Before
-          moving to such a release, restore a backup taken before the update.
-        </p>
-        <p>
-          On a machine with a root key, <code>omnesis cloud pair</code> stores the CLI's or
-          collector's pairing encrypted. A release that predates this cannot read that pairing;
-          after moving to such a release, run <code>omnesis cloud pair</code> again on that machine.
-        </p>
-        <p>
-          Mobile apps keep pending uploads locally, outside the gateway backup. Their queue formats
-          and local databases can also change. Avoid downgrading an app with unsent notes or audio;
-          preserve or export those items first.
-        </p>
-        <p>
-          A release that predates the search index's current keyword rules cannot write to an index
-          a newer release built: on it, deleting a document fails and new documents are not indexed,
-          while reads and search keep working. Update to the newer release again, or stop the
-          gateway and remove <code>index.db</code> (with its <code>-wal</code> and
-          <code>-shm</code> files) and <code>index.usearch</code> from the configuration directory;
-          the older release then rebuilds the search index from the documents at its next start,
-          embedding them again.
-        </p>
-        <p>
-          An older release does not know the settings a newer one added, and drops them from
-          <code>omnesis.json</code> the next time it changes the configuration, for example when you
-          add a source or assign a model. So before a rollback or a move to an older release, the
-          update saves the configuration beside it as <code>omnesis.json.newer-settings</code>. When
-          a release that knows those settings next starts its gateway, it puts back each one the
-          configuration lacks, logs which, and removes the saved copy. A setting you changed on the
-          older release keeps your change. A setting the older release knew and you removed there is
-          also put back, because the gateway cannot tell it from one that release dropped.
+          Omnesis refuses version downgrades. An older gateway may ignore newer access restrictions,
+          mishandle encrypted files or damage search indexes. Keep the current release and repair it
+          or update forward. Restoring a backup discards changes made after that backup.
         </p>
         <p>
           If the update was cut short by a power loss or a forced kill, run
@@ -714,11 +780,16 @@
               </tr>
               <tr>
                 <td><code>--backup</code></td>
-                <td>Takes a pre-update backup on the gateway host. Off by default.</td>
+                <td>
+                  Requests a gateway backup for an ordinary update. A method change always backs up
+                  the gateway.
+                </td>
               </tr>
               <tr>
                 <td><code>--no-backup</code></td>
-                <td>Accepted for compatibility; has no effect.</td>
+                <td>
+                  Accepted for ordinary updates. You cannot skip the backup during a method change.
+                </td>
               </tr>
               <tr>
                 <td><code>--health-timeout &lt;seconds&gt;</code></td>
@@ -731,30 +802,21 @@
                 </td>
               </tr>
               <tr>
-                <td><code>--allow-rewind</code></td>
+                <td><code>--force</code></td>
                 <td>
-                  Source installs only: allows a target that is not a newer release and does not
-                  contain the build installed now, such as going back from an exact-commit test
-                  build. The commits it drops are listed. With <code>--fleet</code>, it is passed to
-                  each machine commanded at that moment.
+                  On Docker, pull and recreate the current version. This never permits a downgrade.
                 </td>
               </tr>
               <tr>
-                <td><code>--force</code></td>
+                <td><code>--method source|npm|brew|apt</code></td>
                 <td>
-                  Allows moving to an older release, and implies <code>--allow-rewind</code>. There
-                  are no down-migrations. Sources keep their sync positions, except where the older
-                  release predates a change in how the gateway reads them; those sources sync again
-                  from the start. Settings it does not know are saved for the next upgrade, as
-                  described under <a href="#update-failures">If it fails</a>. An OpenClaw or Hermes
-                  plugin that has followed a certificate renewal stops connecting when moved back to
-                  a release whose plugin pins the certificate; afterwards, run
-                  <code
-                    >omnesis connect &lt;harness&gt; --refresh --trust-fingerprint
-                    sha256:&lt;served&gt;</code
-                  >
-                  on its machine, with the fingerprint <code>omnesis tls status</code> shows on the
-                  gateway machine.
+                  <a href="#switch-method">Switch to a prepared installation</a> on this computer.
+                </td>
+              </tr>
+              <tr>
+                <td><code>--target-bin &lt;absolute-path&gt;</code></td>
+                <td>
+                  With <code>--method</code>, identify the new launcher when switching methods.
                 </td>
               </tr>
               <tr>
@@ -773,29 +835,32 @@
           A source install that was moved to an exact commit, for example an unmerged test build,
           updates to the next release normally: a newer release is a forward update even when it was
           cut without that commit, and the update lists the commits it leaves behind. A target at
-          the same or an older version that does not contain the installed build is refused unless
-          you pass <code>--allow-rewind</code>.
+          the same version must contain the installed build. An older version is always refused.
         </p>
         <p>
           The same rule covers a repository whose history was replaced, so that the target shares no
           commits with the installed build: a newer version is a forward update, and the update says
           the history was replaced instead of listing commits. This holds for stable and edge
           installs alike. When the installer itself moves an existing checkout, as it does with
-          <code>--reconfigure</code>, it applies the same rules, with <code>--force</code> in place
-          of <code>--allow-rewind</code>.
+          <code>--reconfigure</code>, it applies the same rules.
         </p>
         <p>
-          Running the install command again on a machine it already set up is an update: the
-          installer finds the checkout the earlier install recorded, makes sure it can fetch from
-          its origin, and runs <code>omnesis update</code> on the machine, so the update backs up,
-          rebuilds, refreshes the service definitions, restarts and rolls back exactly as described
-          above. The certificate, keyring, embedding model and pairing stay as they are, so a
-          collector does not pair again. A plain re-run updates any machine that runs a gateway or a
-          collector; to turn a collector machine into a gateway, pass <code>--reconfigure</code>.
-          The full install also runs for <code>--collector</code> or <code>--client-only</code> on a
-          machine with another role, for a first install that never registered its services, and for
-          a flag that sets one of the kept choices, such as <code>--code</code>,
-          <code>--mkcert</code> or <code>--embedder</code>.
+          After switching to source, use the new command's full path to run
+          <code>omnesis update</code>. The installer will refuse to repeat setup over a transferred
+          installation.
+        </p>
+        <p>
+          Running the install command again on a machine originally set up from source is an update:
+          the installer finds the checkout the earlier install recorded, makes sure it can fetch
+          from its origin, and runs <code>omnesis update</code> on the machine, so the update backs
+          up, rebuilds, refreshes the service definitions, restarts and rolls back exactly as
+          described above. The certificate, keyring, embedding model and pairing stay as they are,
+          so a collector does not pair again. A plain re-run updates any machine that runs a gateway
+          or a collector; to turn a collector machine into a gateway, pass
+          <code>--reconfigure</code>. The full install also runs for <code>--collector</code> or
+          <code>--client-only</code> on a machine with another role, for a first install that never
+          registered its services, and for a flag that sets one of the kept choices, such as
+          <code>--code</code>, <code>--mkcert</code> or <code>--embedder</code>.
         </p>
 
         <h3 id="several-collectors">Several collectors, one source</h3>
@@ -810,18 +875,21 @@
         <h3 id="release-check">Release notices</h3>
         <p>
           The gateway checks for a newer stable release shortly after it starts and every 24 hours,
-          asking the source checkout's origin or the container registry, according to how it was
-          installed. Clients do not check. A newer release shows as a quiet line in the portal
-          sidebar and in <code>omnesis doctor</code>; failures say nothing. The check never
-          downloads or installs anything. What each release changes is in the
-          <a href="https://github.com/omnesis-dev/Omnesis/releases">release notes</a> and the
+          using the source checkout's origin, the container registry or the npm registry. For
+          Homebrew it reads the local tap. For APT it reads the local candidate version. These
+          notices reflect the last refresh of that computer's package lists. Run
+          <code>omnesis update</code> to check again with a refresh. An archive skips the check. A
+          newer release shows in the portal sidebar and in <code>omnesis doctor</code>; failures say
+          nothing. The check never downloads or installs anything. What each release changes is in
+          the <a href="https://github.com/omnesis-dev/Omnesis/releases">release notes</a> and the
           <a href="https://github.com/omnesis-dev/Omnesis/blob/main/packages/cli/CHANGELOG.md"
             >changelog</a
           >.
         </p>
         <p>
-          It does tell that Git host or registry the gateway's network address. Omnesis adds no
-          install identifier, corpus data or version information to the request. Turn it off with
+          Network checks reveal the gateway's network address to the Git host or registry. Omnesis
+          adds no install identifier, corpus data or version information to the request. Turn it off
+          with
           <code>omnesis config set /releaseCheck false</code>.
         </p>
 
@@ -881,39 +949,16 @@
           </p>
         </details>
 
-        <h3 id="desktop-update">In the Mac app</h3>
-        <p>
-          The Mac app updates itself. When Settings → Updates shows a new version, one button
-          downloads it, checks its signature and notarization, backs up the library, puts the new
-          app in place of the old one and opens it. The new version finishes the update as soon as
-          its library is open and encrypted. If the app's folder cannot be written, for example
-          because another account installed it, Finder opens the new version instead: drag it to
-          Applications and open it, and Omnesis carries on from there.
-        </p>
-        <p>
-          A newer Omnesis copied into Applications by hand is handled the same way. On its first
-          launch the app says which version it was updated to and offers
-          <strong>Finish Update</strong>, which checks the app, backs up the library and switches to
-          it in one step, showing each step as it runs. Nothing is asked unless a real choice
-          remains: an app older than the version your library uses is never switched to, and an
-          update that lacks the disk space for its backup says so before switching the app or
-          library.
-        </p>
-        <p>
-          Every update keeps the previous version and an automatic recovery copy of the library.
-          <strong>Go back to the previous version…</strong> in Settings → Updates restores that copy
-          and reopens the previous version; changes made since the update are replaced.
-        </p>
-
         <h2 id="fleet-update">Updating every machine</h2>
         <p>
-          <code>omnesis update --fleet</code> on the gateway machine updates that machine, waits up
-          to 90 seconds for the collectors and agent harnesses that were connected to reconnect, and
-          then asks each one to run <code>omnesis update</code> on itself. You confirm each machine
-          after seeing its current and target version; <code>--yes</code> confirms them all. It then
-          waits, up to 45 minutes, for each commanded machine to report: updated, restart still
-          owed, or failed with its reason. The command exits with an error when any machine failed
-          or never answered, so a machine that refused cannot pass for one that updated.
+          On a source or Docker gateway, <code>omnesis update --fleet</code> updates that machine,
+          waits up to 90 seconds for the collectors and agent harnesses that were connected to
+          reconnect, and then asks each one to run <code>omnesis update</code> on itself. You
+          confirm each machine after seeing its current and target version;
+          <code>--yes</code> confirms them all. It then waits, up to 45 minutes, for each commanded
+          machine to report: updated, restart still owed, or failed with its reason. The command
+          exits with an error when any machine failed or never answered, so a machine that refused
+          cannot pass for one that updated.
         </p>
         <div class="term">
           <div class="term-bar"><span></span><span></span><span></span></div>
@@ -922,6 +967,19 @@
             <p><span class="t-prompt">❯</span> <span class="t-cmd">omnesis update --fleet</span></p>
           </div>
         </div>
+        <p>
+          On a <a href="#package-update">packaged gateway</a>, first run
+          <code>omnesis update</code> or upgrade manually and restart the gateway. Then run
+          <code>omnesis update --fleet</code> on that computer. The command checks that you used
+          this installation to set up the local gateway and that the gateway is serving the
+          installed version. You can add <code>--yes</code> to approve all eligible devices. The
+          command leaves the gateway package alone.
+        </p>
+        <p>
+          A packaged collector cannot upgrade itself on request. If it receives an update request,
+          it reports a failure with instructions for its own installation method. Update it on that
+          machine and restart its service.
+        </p>
         <p>
           No code travels over the connection. A device receives only a version number, runs its own
           update against its own release source, and
@@ -932,9 +990,9 @@
           the request and runs it when it next connects.
         </p>
         <p>
-          A collector restarts on the new release when it finishes, through its service or, when it
-          was started some other way, by exiting for its supervisor to restart. A machine with an
-          agent harness installs the new plugin and restarts the harness.
+          A collector that can update itself restarts on the new release when it finishes, through
+          its service or, when it was started some other way, by exiting for its supervisor to
+          restart. A machine with an agent harness installs the new plugin and restarts the harness.
           <strong>OpenClaw restarts at once, interrupting any agent run in progress.</strong>
           OpenClaw restarts even when its running gateway saved the new plugin but could not load
           it; the restart is what loads it. Hermes lets running work finish for up to its drain
@@ -1000,9 +1058,10 @@
         </p>
         <p>
           <strong>Update fleet</strong> works for source installs running as the standard user
-          service. For named instances, hand-started or hardened gateways and Docker installs, the
-          button explains why it is disabled; run <code>omnesis update --fleet</code> on the gateway
-          machine instead.
+          service. For a <a href="#package-update">package</a>, the sidebar shows the local command
+          <code>omnesis update</code>. For named instances, hand-started or hardened gateways and
+          Docker installs, the button explains why it is disabled; run
+          <code>omnesis update --fleet</code> on the gateway machine instead.
         </p>
         <p>
           External MCP clients keep their own sign-in, which an ordinary update does not affect. If
@@ -1271,6 +1330,20 @@
           accepts only grows, which is why the gateway is always updated first. A CLI that has not
           been updated yet keeps working against it: a model backend, certificate source or other
           value newer than the CLI is shown by its name instead of stopping the command.
+        </p>
+        <p>
+          Showing a document <a href="search#reading-a-document">entry by entry</a> needs every side
+          to know about entries, and nothing breaks when one does not. A collector from before sends
+          documents without them, and the gateway stores and shows those as plain text, as it always
+          has. An app from before shows the text of a document that has them. After a collector is
+          updated, the days it already sent gain their entries when they next change, or when the
+          source is <a href="sources#day-to-day">resynced</a>; nothing is rewritten at update time.
+        </p>
+        <p>
+          A collector updated before its gateway sends that gateway each long document as its first
+          part only, the way earlier collectors cut it, and remembers which sources it shortened.
+          Once the gateway is updated too, the collector reads each of those sources again in place,
+          on its own and deleting nothing, so their documents are stored whole.
         </p>
         <p>
           <code>GET /health</code> needs no token and returns the gateway's version and a

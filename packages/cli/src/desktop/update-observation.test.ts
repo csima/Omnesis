@@ -4,10 +4,14 @@
 import { mkdir, mkdtemp, open, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, expect, test as vitestTest, vi } from "vitest";
+import { desktopRuntimeHost } from "../test-fixtures/desktop-platform.js";
 import { planDesktopCurrentApplicationReplacement } from "./update-plan.js";
 import type { DesktopProfile } from "./environment.js";
 import type { DesktopUpdateMetadata } from "./update-plan.js";
+
+// Desktop runtime suite: reported as skipped outside DESKTOP_RUNTIME_PLATFORMS.
+const test = vitestTest.runIf(desktopRuntimeHost);
 
 const fixture = vi.hoisted(() => ({
   mode: "home" as "home" | "joined",
@@ -61,13 +65,13 @@ test("a held home library is observed without a gateway, from the runtime that l
   expect(await observeDesktopUpdate(profile, current, signal())).toEqual({
     mode: "home",
     observed: { mainDbVersion: 240, configVersion: 3 },
-    backupBytes: 2,
     freeBytes: expect.any(Number),
   });
 });
 
-test("excluded exports and Codex runtimes cannot make a fitting recovery copy fail update preflight", async () => {
+test("large stores, exports and cached runtimes add no copy requirement to update preflight", async () => {
   for (const [directory, bytes] of [
+    ["stores", 2 * 1024 ** 3],
     ["exports", 2 * 1024 ** 3],
     ["codex-runtimes", 256 * 1024 ** 2],
   ] as const) {
@@ -111,7 +115,7 @@ test("excluded exports and Codex runtimes cannot make a fitting recovery copy fa
       freeBytes: 512 * 1024 ** 2 + 8192,
     }),
   ).not.toThrow();
-  expect(observed.backupBytes).toBe(2);
+  expect(observed).not.toHaveProperty("backupBytes");
 });
 
 test("a home library without both encryption markers is refused with a message the app can show", async () => {

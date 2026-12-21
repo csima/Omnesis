@@ -171,6 +171,16 @@
         }
       }
     },
+    "%@, with a link": {
+      "localizations": {
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@, con un link"
+          }
+        }
+      }
+    },
     "%@: %@. %@": {
       "localizations": {
         "it": {
@@ -357,6 +367,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Un filtro può includere al massimo %lld elementi."
+          }
+        }
+      }
+    },
+    "A link to review and approve the answer in Omnesis": {
+      "localizations": {
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Un link per rivedere e approvare la risposta in Omnesis"
           }
         }
       }
@@ -591,6 +611,16 @@
         }
       }
     },
+    "Agent": {
+      "localizations": {
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agente"
+          }
+        }
+      }
+    },
     "All %@": {
       "localizations": {
         "it": {
@@ -721,6 +751,16 @@
         }
       }
     },
+    "Answer held inside Omnesis": {
+      "localizations": {
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Risposta trattenuta in Omnesis"
+          }
+        }
+      }
+    },
     "Answer is required by this integration.": {
       "localizations": {
         "it": {
@@ -767,6 +807,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Approva modifica"
+          }
+        }
+      }
+    },
+    "Approve from the agent's app": {
+      "localizations": {
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Approva dall'app dell'agente"
           }
         }
       }
@@ -887,6 +937,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Autorizza connessione MCP"
+          }
+        }
+      }
+    },
+    "Automated": {
+      "localizations": {
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Automatico"
           }
         }
       }
@@ -1017,6 +1077,26 @@
           "stringUnit": {
             "state": "translated",
             "value": "Non può leggere"
+          }
+        }
+      }
+    },
+    "Cards in chat apps": {
+      "localizations": {
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Schede nelle app di chat"
+          }
+        }
+      }
+    },
+    "Cards in chat apps and questions in the terminal": {
+      "localizations": {
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Schede nelle app di chat e domande nel terminale"
           }
         }
       }
@@ -1661,6 +1741,16 @@
         }
       }
     },
+    "Edited": {
+      "localizations": {
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Modificato"
+          }
+        }
+      }
+    },
     "Email address": {
       "localizations": {
         "it": {
@@ -1727,6 +1817,26 @@
           "stringUnit": {
             "state": "translated",
             "value": "Segui la policy sulla privacy"
+          }
+        }
+      }
+    },
+    "For apps that can show cards, such as ChatGPT and Claude.": {
+      "localizations": {
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Per le app che possono mostrare schede, come ChatGPT e Claude."
+          }
+        }
+      }
+    },
+    "For terminal agents that support it, such as Claude Code. The agent waits until you answer there.": {
+      "localizations": {
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Per gli agenti da terminale che lo supportano, come Claude Code. L'agente aspetta finché non rispondi lì."
           }
         }
       }
@@ -1817,6 +1927,166 @@
           "stringUnit": {
             "state": "translated",
             "value": "INTEGRAZIONE"
+          }
+        }
+      }
+    },
+    "In reply to %@": {
+      "localizations": {
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "In risposta a %@"
+          }
+        }
+      }
+    },
+    "In reply to %@ in %@": {
+      "localizations": {
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "In risposta a %@ in %@"
+          }
+        }
+      }
+    },
+    "In reply to an earlier call": {
+      "localizations": {
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "In risposta a una chiamata precedente"
+          }
+        }
+      }
+    },
+    "In reply to an earlier call in %@": {
+      "localizations": {
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "In risposta a una chiamata precedente in %@"
+          }
+        }
+      }
+    },
+    "In reply to an earlier comment": {
+      "localizations": {
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "In risposta a un commento precedente"
+          }
+        }
+      }
+    },
+    "In reply to an earlier comment in %@": {
+      "localizations": {
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "In risposta a un commento precedente in %@"
+          }
+        }
+      }
+    },
+    "In reply to an earlier entry": {
+      "localizations": {
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "In risposta a una voce precedente"
+          }
+        }
+      }
+    },
+    "In reply to an earlier entry in %@": {
+      "localizations": {
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "In risposta a una voce precedente in %@"
+          }
+        }
+      }
+    },
+    "In reply to an earlier message": {
+      "localizations": {
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "In risposta a un messaggio precedente"
+          }
+        }
+      }
+    },
+    "In reply to an earlier message in %@": {
+      "localizations": {
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "In risposta a un messaggio precedente in %@"
+          }
+        }
+      }
+    },
+    "In reply to an earlier turn": {
+      "localizations": {
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "In risposta a un turno precedente"
+          }
+        }
+      }
+    },
+    "In reply to an earlier turn in %@": {
+      "localizations": {
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "In risposta a un turno precedente in %@"
+          }
+        }
+      }
+    },
+    "In reply to an earlier voicemail": {
+      "localizations": {
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "In risposta a un messaggio vocale precedente"
+          }
+        }
+      }
+    },
+    "In reply to an earlier voicemail in %@": {
+      "localizations": {
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "In risposta a un messaggio vocale precedente in %@"
+          }
+        }
+      }
+    },
+    "In reply to you": {
+      "localizations": {
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "In risposta a te"
+          }
+        }
+      }
+    },
+    "In reply to you in %@": {
+      "localizations": {
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "In risposta a te in %@"
           }
         }
       }
@@ -2031,6 +2301,16 @@
         }
       }
     },
+    "Mentions you": {
+      "localizations": {
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ti menziona"
+          }
+        }
+      }
+    },
     "Missing filter details": {
       "localizations": {
         "it": {
@@ -2147,6 +2427,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Le nuove sorgenti saranno incluse senza un'ulteriore approvazione."
+          }
+        }
+      }
+    },
+    "Next part": {
+      "localizations": {
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Parte successiva"
           }
         }
       }
@@ -2297,6 +2587,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Nessuno"
+          }
+        }
+      }
+    },
+    "Not available here": {
+      "localizations": {
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Non disponibile qui"
           }
         }
       }
@@ -2471,6 +2771,16 @@
         }
       }
     },
+    "Only in Omnesis": {
+      "localizations": {
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Solo in Omnesis"
+          }
+        }
+      }
+    },
     "Only matching content": {
       "localizations": {
         "it": {
@@ -2491,6 +2801,16 @@
         }
       }
     },
+    "Open this person": {
+      "localizations": {
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apri la scheda di questa persona"
+          }
+        }
+      }
+    },
     "Opens the Omnesis mobile privacy policy in your browser": {
       "localizations": {
         "it": {
@@ -2507,6 +2827,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Dati del filtro non aggiornati"
+          }
+        }
+      }
+    },
+    "Part %lld of %lld": {
+      "localizations": {
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Parte %lld di %lld"
           }
         }
       }
@@ -2561,6 +2891,16 @@
         }
       }
     },
+    "Previous part": {
+      "localizations": {
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Parte precedente"
+          }
+        }
+      }
+    },
     "Privacy policy": {
       "localizations": {
         "it": {
@@ -2587,6 +2927,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Proposta"
+          }
+        }
+      }
+    },
+    "Questions in the terminal": {
+      "localizations": {
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Domande nel terminale"
           }
         }
       }
@@ -3121,6 +3471,16 @@
         }
       }
     },
+    "Show the original": {
+      "localizations": {
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mostra l'originale"
+          }
+        }
+      }
+    },
     "Signed in from %@": {
       "localizations": {
         "it": {
@@ -3267,6 +3627,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "L'agente vede solo i dati dei record consentiti, ma nessun revisore della privacy controlla la risposta."
+          }
+        }
+      }
+    },
+    "The answer, with buttons to share it or not": {
+      "localizations": {
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "La risposta, con i pulsanti per condividerla o no"
           }
         }
       }
@@ -3751,6 +4121,16 @@
         }
       }
     },
+    "Waiting for the first step…": {
+      "localizations": {
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "In attesa del primo passaggio…"
+          }
+        }
+      }
+    },
     "Waiting for you": {
       "localizations": {
         "it": {
@@ -3881,6 +4261,16 @@
         }
       }
     },
+    "What to show": {
+      "localizations": {
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cosa mostrare"
+          }
+        }
+      }
+    },
     "What was asked": {
       "localizations": {
         "it": {
@@ -3971,12 +4361,32 @@
         }
       }
     },
+    "You": {
+      "localizations": {
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tu"
+          }
+        }
+      }
+    },
     "You approved this watch request.": {
       "localizations": {
         "it": {
           "stringUnit": {
             "state": "translated",
             "value": "Hai approvato questa richiesta di watch."
+          }
+        }
+      }
+    },
+    "You can always approve in the Omnesis app, the portal or your webhook.": {
+      "localizations": {
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Puoi sempre approvare nell'app Omnesis, nel portale o con il tuo webhook."
           }
         }
       }

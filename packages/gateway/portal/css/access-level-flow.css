@@ -203,6 +203,44 @@
   color: var(--text-secondary);
   font-size: 12px;
 }
+.agent-app-approvals {
+  max-width: 680px;
+}
+.agent-app-approval-way {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 20px;
+  padding: 12px 0;
+}
+.agent-app-approval-way strong {
+  display: block;
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 600;
+}
+.agent-app-approval-way small {
+  display: block;
+  margin-top: 2px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.agent-app-approval-way .lab-switch {
+  flex: none;
+}
+.agent-app-approval-show {
+  min-width: 0;
+  margin: 12px 0 0;
+  padding: 0;
+  border: 0;
+}
+.agent-app-approval-show legend {
+  padding: 0;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+}
 .guided-choice-row > .guided-choice {
   width: auto;
   flex: 0 1 auto;
@@ -854,9 +892,13 @@ button.account-columns:focus-visible {
 button.account-columns[aria-expanded="true"] .account-chevron {
   transform: rotate(180deg);
 }
+/* The hint floats over whatever follows the account row, often another decision's
+   Change button. It only informs: the trigger it describes announces it and the
+   account's details repeat it, so it never takes the pointer from what lies under it. */
 .account-hint {
   position: absolute;
   z-index: 2;
+  pointer-events: none;
   inset-inline-end: 12px;
   top: calc(100% - 12px);
   max-width: min(36ch, 90%);

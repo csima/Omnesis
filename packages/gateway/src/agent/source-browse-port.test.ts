@@ -132,6 +132,7 @@ function authorization(filtered = true) {
         sourceIds: [sourceId],
         releaseMode: "reviewed",
         watches: "off",
+        agentAppApprovals: { cards: true, terminal: false, show: "answer" as const },
         policyFamilyId: "family",
         policyRevision: "revision",
         privacyPolicy: null,

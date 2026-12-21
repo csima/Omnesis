@@ -28,18 +28,14 @@ extension GatewayRoutingProxyTests {
         ))
         let clock = ScriptedGatewayClock()
         let network = HeldReadinessNetwork(clock: clock, unreachable: Int(unavailable.port), held: peer.info.targetPort)
-        let proxy = try GatewayRoutingProxy(
+        let proxy = try await listeningProxy(
             route: route,
-            limits: .production,
-            listenPort: 0,
             transport: network.transport,
-            clock: clock.clock
+            clock: clock
         )
         defer { proxy.close() }
         let configuration = URLSessionConfiguration.ephemeral
-        // No resource deadline: URLSession's starts with the task and runs on the wall clock, so a stalled runner
-        // can spend it before the proxy has even accepted the connection. The default request timeout still fails
-        // a connection that stops making progress.
+        configuration.timeoutIntervalForRequest = Self.hangGuard
         proxy.configure(configuration)
         let pin = PinnedSession(
             fingerprintHex: peer.info.fingerprint,
@@ -54,14 +50,14 @@ extension GatewayRoutingProxyTests {
         let request = probe
         let response = Task { try await session.data(for: request).0 }
         defer { response.cancel() }
-        await fulfillment(of: [network.unreachableDialled], timeout: 30)
+        await fulfillment(of: [network.unreachableDialled], timeout: Self.hangGuard)
         // Reading the proxy's state waits for its queue, so the attempt deadline made after the dial exists.
         _ = proxy.activeStreamCount
         let attempt = try XCTUnwrap(network.unreachableAttempt)
         clock.advance(GatewayRoutingProxy.Limits.production.attempt)
         // A refused dial may already have moved on, cancelling this deadline; expiring it is then a no-op.
         attempt.expireIfDue(at: clock.now)
-        await fulfillment(of: [network.heldReady], timeout: 30)
+        await fulfillment(of: [network.heldReady], timeout: Self.hangGuard)
         // The reachable candidate's readiness is held past any wall-clock attempt budget.
         XCTAssertEqual(network.dialledPorts, [Int(unavailable.port), peer.info.targetPort])
         network.releaseReady()
@@ -71,20 +67,20 @@ extension GatewayRoutingProxyTests {
     }
 }
 
-/// Live connections whose selected endpoint readiness waits for the test. An optional unreachable endpoint
-/// records its attempt deadline for explicit expiry.
+/// Live connections that record the ports dialled. Readiness of an optional held endpoint waits for the test, and an
+/// optional unreachable endpoint records its attempt deadline for explicit expiry.
 final class HeldReadinessNetwork: @unchecked Sendable {
     let unreachableDialled = XCTestExpectation(description: "The unreachable candidate is dialled")
     let heldReady = XCTestExpectation(description: "The reachable candidate is ready")
     private let lock = NSLock()
     private let clock: ScriptedGatewayClock
     private let unreachable: Int?
-    private let held: Int
+    private let held: Int?
     private var ports: [Int] = []
     private var attemptIndex: Int?
     private var pendingReady: (() -> Void)?
 
-    init(clock: ScriptedGatewayClock, unreachable: Int? = nil, held: Int) {
+    init(clock: ScriptedGatewayClock, unreachable: Int? = nil, held: Int? = nil) {
         self.clock = clock
         self.unreachable = unreachable
         self.held = held

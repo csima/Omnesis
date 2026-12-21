@@ -45,6 +45,7 @@ function restrictedAuthorization(mode: "allowlist" | "denylist", sourceIds: stri
         policyFamilyId: null,
         policyRevision: null,
         watches: "off",
+        agentAppApprovals: { cards: true, terminal: false, show: "answer" as const },
         privacyPolicy: null,
       },
     ],
@@ -251,6 +252,38 @@ describe("maintained knowledge read boundary", () => {
 });
 
 describe("createGatewayDocumentPort.fetch", () => {
+  test.each([
+    [
+      "a timed event",
+      "event",
+      { start: "2027-03-12T10:00:00+01:00" },
+      Date.parse("2027-03-12T09:00:00Z"),
+    ],
+    ["an all-day event", "event", { start: "2027-03-12" }, null],
+    [
+      "an all-day event stored as midnight",
+      "event",
+      { start: "2027-03-12T00:00:00.000Z", allDay: true },
+      null,
+    ],
+    ["a repeating event", "event", { start: "2027-03-12T10:00:00Z", recurrence: "weekly" }, null],
+    ["an event with no recorded start", "event", {}, undefined],
+    ["any other document", "note", { start: "2027-03-12T10:00:00Z" }, undefined],
+  ])("says when %s takes place", async (_name, documentType, extra, eventAt) => {
+    insertDocument({
+      id: "invented-doc",
+      sourceId: "files:test",
+      title: "Invented",
+      content: "Body",
+    });
+    db.prepare("UPDATE documents SET metadata = ? WHERE id = ?").run(
+      JSON.stringify({ documentType, extra }),
+      "invented-doc",
+    );
+    const fetched = await createGatewayDocumentPort(db).fetch("invented-doc");
+    expect(fetched?.ref.eventAt).toBe(eventAt);
+  });
+
   test.each(["share", "hide"] as const)(
     "filters document bodies and URL lookup with %s lists",
     async (action) => {
@@ -286,6 +319,7 @@ describe("createGatewayDocumentPort.fetch", () => {
             policyRevision: null,
             privacyPolicy: null,
             watches: "off" as const,
+            agentAppApprovals: { cards: true, terminal: false, show: "answer" as const },
             filterRevision: 1,
             scopePolicies: [
               {
@@ -701,6 +735,31 @@ describe("createGatewaySearchPort.search", () => {
       port.search({ query: "budget type:email after:2026-01-01" }),
     ).resolves.toMatchObject({ results: [] });
     expect(search).toHaveBeenCalledOnce();
+  });
+
+  test("a restricted literal search keeps filter-like words as text and stays inside the grant", async () => {
+    insertDocument({ id: "alpha", sourceId: "mail:alpha", title: "Alpha", content: "safe" });
+    insertDocument({ id: "beta", sourceId: "mail:beta", title: "Beta", content: "safe" });
+    const search = vi.fn<SearchPipeline["search"]>(async () => ({
+      query: { original: "" },
+      timing: { totalMs: 1 },
+      results: [],
+    }));
+    const port = createGatewaySearchPort(
+      { search } as unknown as SearchPipeline,
+      undefined,
+      db,
+      restrictedAuthorization("allowlist", ["mail:alpha"]),
+    );
+    await expect(
+      port.search({ query: "Ask from:maya about #work", literal: true }),
+    ).resolves.toMatchObject({ results: [] });
+    expect(search).toHaveBeenCalledOnce();
+    const [asked, boundary] = search.mock.calls[0];
+    expect(asked).toMatchObject({ text: "Ask from:maya about #work", literal: true });
+    expect(asked.filters).toBeUndefined();
+    expect(boundary?.sourceIds).toContain("mail:alpha");
+    expect(boundary?.sourceIds).not.toContain("mail:beta");
   });
 
   test("a refused filter is a typed error naming the token as the caller typed it", async () => {

@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Adrien Conrath
 
 import type { SourceFilter } from "@omnesis/types";
+import type { AgentAppApprovals } from "./agent-app-approvals.js";
 
 export const MCP_ACCESS_SCOPE = "omnesis:access";
 
@@ -33,6 +34,8 @@ export interface AccessGrantCapability {
   policyRevision: string | null;
   /** Watches on an Answer rule; always `off` for Direct and Notes. */
   watches: WatchApprovalMode;
+  /** Approvals in the agent's app on an Answer rule; always the default for Direct and Notes. */
+  agentAppApprovals: AgentAppApprovals;
   /** Legacy display alias; new writes use the tagged release fields above. */
   privacyPolicy: string | null;
 }
@@ -51,6 +54,8 @@ export type AccessGrantRuleInput = {
       release: { mode: "reviewed"; policyFamilyId: string } | { mode: "unreviewed" };
       /** Absent means `off`. */
       watches?: WatchApprovalMode;
+      /** Absent keeps what the rule holds, or the default for a new rule. */
+      agentAppApprovals?: AgentAppApprovals;
     }
 );
 
@@ -142,6 +147,11 @@ export interface McpToolInvocationSubject {
   instructionsChange?: boolean;
   /** `create_watch` answered while the compile was still running. */
   compiling?: boolean;
+  /**
+   * `get_watch_ticket` asked for by the agent itself, not by the Claude Code
+   * plugin's helper fetching its own ticket.
+   */
+  fromModel?: boolean;
 }
 
 export interface McpToolInvocationAuditInput {

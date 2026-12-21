@@ -8,6 +8,12 @@ import { runSchemaSetup } from "../data/schema.js";
 import { commitPrivacyPolicy } from "../privacy/policy-history.js";
 import { setLabFlag } from "../lab/store.js";
 import {
+  DEFAULT_STORED_AGENT_APP_APPROVALS,
+  decodeAgentAppApprovals,
+  STORED_AGENT_APP_APPROVALS,
+  type AgentAppApprovals,
+} from "./agent-app-approvals.js";
+import {
   agentDeviceRevocationImpacts,
   createAccessLevel,
   createAuthorizationRequest,
@@ -1122,5 +1128,99 @@ describe("the overview", () => {
     expect(overview.principals[0]?.grants[0]?.credentials[0]).toMatchObject({
       clientName: "Stellar MCP Client",
     });
+  });
+});
+
+describe("approvals in the agent's app on the Answer rule", () => {
+  const answerWith = (agentAppApprovals: AgentAppApprovals): AccessGrantRuleInput[] => [
+    { ...(ANSWER_RULES[0] as AccessGrantRuleInput & { capability: "answer" }), agentAppApprovals },
+  ];
+
+  const DEFAULT = { cards: true, terminal: false, show: "answer" } as const;
+  const LINK = { cards: true, terminal: false, show: "link" } as const;
+
+  function tokenCapability(accessToken: string) {
+    return lookupPrincipalAccessToken(db, accessToken, RESOURCE, NOW + 11)?.capabilities.find(
+      (capability) => capability.capability === "answer",
+    );
+  }
+
+  test("defaults to cards that show the answer, which is never written back, and reaches a connection's tokens", () => {
+    const plain = level("Plain", ANSWER_RULES);
+    expect(plain.rules).toEqual(ANSWER_RULES);
+    const connection = connectOnLevel("plain desk", plain.id);
+    expect(tokenCapability(connection.tokens.accessToken)).toMatchObject({
+      agentAppApprovals: DEFAULT,
+    });
+  });
+
+  test("stores every other choice on a level and its connections", () => {
+    for (const [index, mode] of STORED_AGENT_APP_APPROVALS.entries()) {
+      const choice = decodeAgentAppApprovals(mode)!;
+      if (mode === DEFAULT_STORED_AGENT_APP_APPROVALS) continue;
+      const chosen = level(`Chosen ${index}`, answerWith(choice));
+      expect(chosen.rules).toEqual(answerWith(choice));
+      const connection = connectOnLevel(`desk ${index}`, chosen.id);
+      expect(grantOf(connection.principalId)?.rules).toEqual(answerWith(choice));
+      expect(tokenCapability(connection.tokens.accessToken)).toMatchObject({
+        agentAppApprovals: choice,
+      });
+    }
+  });
+
+  test("an editor that omits it keeps what the level holds, and a current one can change it", () => {
+    const chosen = level("Linked", answerWith(LINK));
+    const connection = connectOnLevel("linked desk", chosen.id);
+    expect(
+      updateAccessLevel(
+        db,
+        { levelId: chosen.id, expectedRevision: 1, actorTokenId: ACTOR, rules: BOTH_RULES },
+        NOW + 20,
+      ),
+    ).toMatchObject({ ok: true });
+    expect(currentLevel(chosen.id).rules).toEqual([...answerWith(LINK), ...DIRECT_RULES]);
+    expect(grantOf(connection.principalId)?.rules).toEqual([...answerWith(LINK), ...DIRECT_RULES]);
+    expect(
+      updateAccessLevel(
+        db,
+        {
+          levelId: chosen.id,
+          expectedRevision: 2,
+          actorTokenId: ACTOR,
+          rules: answerWith(DEFAULT),
+        },
+        NOW + 30,
+      ),
+    ).toMatchObject({ ok: true });
+    expect(currentLevel(chosen.id).rules).toEqual(ANSWER_RULES);
+  });
+
+  test("is refused on any rule but Answer, by the rules and by the database", () => {
+    expect(
+      createAccessLevel(
+        db,
+        {
+          name: "Direct asks",
+          rules: [{ ...DIRECT_RULES[0]!, agentAppApprovals: LINK } as never],
+          actorTokenId: ACTOR,
+        },
+        NOW,
+      ),
+    ).toMatchObject({ ok: false });
+    const both = level("Both", BOTH_RULES);
+    expect(() =>
+      db
+        .prepare(
+          "UPDATE access_level_capabilities SET agent_app_approvals = 'cards:link' WHERE level_id = ? AND capability = 'direct'",
+        )
+        .run(both.id),
+    ).toThrow(/CHECK/);
+    expect(() =>
+      db
+        .prepare(
+          "UPDATE access_level_capabilities SET agent_app_approvals = 'sometimes' WHERE level_id = ? AND capability = 'answer'",
+        )
+        .run(both.id),
+    ).toThrow(/CHECK/);
   });
 });

@@ -4,8 +4,9 @@
 import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, expect, test } from "vitest";
+import { afterEach, expect, test as vitestTest } from "vitest";
 import { MANAGED_INSTALLATION_FILE, managedRefusal, readManagedInstallation } from "@omnesis/core";
+import { desktopRuntimeHost } from "../test-fixtures/desktop-platform.js";
 import {
   DESKTOP_MANAGER,
   DESKTOP_MANAGER_ID,
@@ -14,6 +15,9 @@ import {
   ensureDesktopManagedInstallation,
 } from "./managed-installation.js";
 import type { DesktopProfile } from "./environment.js";
+
+// Desktop runtime suite: reported as skipped outside DESKTOP_RUNTIME_PLATFORMS.
+const test = vitestTest.runIf(desktopRuntimeHost);
 
 const dirs: string[] = [];
 function profile(): DesktopProfile {
@@ -61,42 +65,34 @@ test("naming the app's devices protects both, and a restart before they are know
   ).toBeUndefined();
 });
 
-test("an unchanged declaration is not rewritten, and a damaged one is replaced", async () => {
+test("an unchanged declaration is not rewritten", async () => {
   const p = profile();
   const path = join(p.configDir, MANAGED_INSTALLATION_FILE);
   await declareDesktopManagedDevices(p, devices);
   const before = statSync(path).mtimeMs;
+  const reviewed = statSync(p.configDir, { bigint: true }).ctimeNs;
   await declareDesktopManagedDevices(p, devices);
   expect(statSync(path).mtimeMs).toBe(before);
-
-  writeFileSync(path, "{");
-  await ensureDesktopManagedInstallation(p);
-  expect(JSON.parse(readFileSync(path, "utf8"))).toMatchObject({
-    managerId: DESKTOP_MANAGER_ID,
-    by: DESKTOP_MANAGER,
-  });
+  expect(statSync(p.configDir, { bigint: true }).ctimeNs).toBe(reviewed);
 });
 
-test("another program's declaration is replaced by the app's own", async () => {
+test.each([
+  "{",
+  JSON.stringify({ version: 1, by: DESKTOP_MANAGER, owns: [{ kind: "config", key: "locale" }] }),
+])("a foreign or unreadable declaration cannot be taken over", async (text) => {
   const p = profile();
   const path = join(p.configDir, MANAGED_INSTALLATION_FILE);
-  writeFileSync(
-    path,
-    JSON.stringify({ version: 1, by: DESKTOP_MANAGER, owns: [{ kind: "config", key: "locale" }] }),
-  );
-  await ensureDesktopManagedInstallation(p);
-  expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({
-    version: 1,
-    managerId: DESKTOP_MANAGER_ID,
-    by: DESKTOP_MANAGER,
-    owns: [{ kind: "account-link" }, { kind: "runtime" }],
-  });
+  writeFileSync(path, text);
+  await expect(ensureDesktopManagedInstallation(p)).rejects.toThrow(/ownership/);
+  await expect(ensureDesktopJoinedManagedInstallation(p)).rejects.toThrow(/ownership/);
+  await expect(declareDesktopManagedDevices(p, devices)).rejects.toThrow(/ownership/);
+  expect(readFileSync(path, "utf8")).toBe(text);
 });
 
 test("the gateway's start never discards devices the status pass declares at the same time", async () => {
   for (let round = 0; round < 40; round += 1) {
     const p = profile();
-    if (round % 2 === 1) writeFileSync(join(p.configDir, MANAGED_INSTALLATION_FILE), "{");
+    if (round % 2 === 1) await ensureDesktopManagedInstallation(p);
     await Promise.all([
       ensureDesktopManagedInstallation(p),
       declareDesktopManagedDevices(p, devices),

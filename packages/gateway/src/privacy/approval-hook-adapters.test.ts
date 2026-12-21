@@ -45,6 +45,39 @@ const review: PrivacyReviewRecord = {
   rationale: "Owner review required.",
 };
 
+const CITATIONS = [
+  {
+    documentId: "invented-calendar:1",
+    sourceType: "invented-calendar",
+    title: "Fictional outing",
+    timestamp: "2027-03-12T10:00:00.000Z",
+    sourceUrl: "https://calendar.example.com/e/1",
+  },
+  {
+    documentId: "invented-chat:2",
+    sourceType: "invented-chat",
+    appUrl: "invented-chat://thread/2",
+  },
+];
+
+/** The whole review of the held answer: question, reason, answer, then everything released with it. */
+const REVIEW_TEXT = `External agent asked: What is the invented schedule?
+
+Purpose: Plan a fictional outing.
+
+Why Omnesis asks you: your privacy policy asks for your approval first.
+
+Approve shares the answer below and the 2 sources listed after it with this agent, once. Deny shares nothing.
+
+Answer:
+Tuesday afternoon.
+
+Sources also shared (2):
+- Fictional outing (invented-calendar, 2027-03-12T10:00:00.000Z)
+  https://calendar.example.com/e/1
+- Untitled (invented-chat)
+  invented-chat://thread/2`;
+
 describe("approval hook domain adapters", () => {
   let db: Database.Database;
   let dir: string;
@@ -115,8 +148,8 @@ describe("approval hook domain adapters", () => {
         kind: "approval",
         approvalId: "approval",
         candidateAnswer: "Tuesday afternoon.",
-        candidateCitations: [],
-        candidateDigest: digestCandidate("Tuesday afternoon."),
+        candidateCitations: CITATIONS,
+        candidateDigest: digestCandidate("Tuesday afternoon.", CITATIONS),
         releaseStatus: "released",
         reductions: [],
         expiresAt: 5_000,
@@ -173,10 +206,11 @@ describe("approval hook domain adapters", () => {
       question: "What is the invented schedule?",
       workflowPurpose: "Plan a fictional outing.",
     });
-    expect(pending.review?.title).toBe("Share proposed answer");
-    expect(pending.review?.text).toContain("Tuesday afternoon.");
-    expect(pending.review?.text).toContain(JSON.stringify(pending.disclosure, null, 2));
-    await adapter.resolve(pending.id, "approve", pending);
+    expect(pending.review).toEqual({
+      title: "Share this answer with External agent?",
+      text: REVIEW_TEXT,
+    });
+    await adapter.resolve(pending.id, "approve", pending, "hook");
     await privacy.resolveApproval(pending.id, "deny", {
       requestId: "app",
       tokenId: null,
@@ -201,7 +235,7 @@ describe("approval hook domain adapters", () => {
         tokenId: null,
         deviceId: null,
       }),
-      adapter.resolve(pending.id, "approve", pending),
+      adapter.resolve(pending.id, "approve", pending, "hook"),
     ]);
     expect((await adapter.get(pending.id))?.status).toBe("denied");
     expect(db.prepare("SELECT COUNT(*) AS n FROM answer_releases").get()).toEqual({ n: 0 });
@@ -213,12 +247,12 @@ describe("approval hook domain adapters", () => {
     db.prepare("UPDATE answer_tasks SET candidate_digest = ? WHERE id = 'task'").run(
       digestCandidate("Changed."),
     );
-    await expect(adapter.resolve(pending.id, "approve", pending)).rejects.toThrow(
+    await expect(adapter.resolve(pending.id, "approve", pending, "hook")).rejects.toThrow(
       "disclosure changed",
     );
     expect((await adapter.get(pending.id))?.status).toBe("pending");
     now = 6_000;
-    await adapter.resolve(pending.id, "approve", pending);
+    await adapter.resolve(pending.id, "approve", pending, "hook");
     expect((await adapter.get(pending.id))?.status).toBe("expired");
   });
 
@@ -253,7 +287,9 @@ describe("approval hook domain adapters", () => {
         }
         return original(input);
       };
-      await expect(adapter.resolve(id, "approve", pending)).rejects.toThrow("policy changed");
+      await expect(adapter.resolve(id, "approve", pending, "hook")).rejects.toThrow(
+        "policy changed",
+      );
       expect((await adapter.get(id))?.status).toBe("pending");
       expect(db.prepare("SELECT COUNT(*) AS n FROM subscription_grants").get()).toEqual({ n: 0 });
     },
@@ -262,10 +298,12 @@ describe("approval hook domain adapters", () => {
   it("approves exactly one watch grant when a callback is retried", async () => {
     const { adapter, id } = await holdWatch();
     const pending = (await adapter.list())[0]!;
-    await adapter.resolve(id, "approve", pending);
+    await adapter.resolve(id, "approve", pending, "hook");
     expect((await adapter.get(id))?.status).toBe("approved");
     expect(db.prepare("SELECT COUNT(*) AS n FROM subscription_grants").get()).toEqual({ n: 1 });
-    await expect(adapter.resolve(id, "approve", pending)).rejects.toThrow("already resolved");
+    await expect(adapter.resolve(id, "approve", pending, "hook")).rejects.toThrow(
+      "already resolved",
+    );
     expect(db.prepare("SELECT COUNT(*) AS n FROM subscription_grants").get()).toEqual({ n: 1 });
   });
 
@@ -298,8 +336,11 @@ describe("approval hook domain adapters", () => {
     expect(JSON.stringify(pending)).not.toContain("fictional-task-credential");
     expect(pending.review?.title).toBe("Allow proposed watch");
     expect(pending.review?.text).toContain("existence-only");
-    expect(pending.review?.text).toContain(JSON.stringify(pending.disclosure, null, 2));
-    await adapter.resolve(id, "approve", pending);
+    // Every field by name, as text rather than JSON.
+    expect(pending.review?.text).toContain("Description: When a fictional itinerary arrives");
+    expect(pending.review?.text).toContain("Push detail: existence");
+    expect(pending.review?.text).not.toMatch(/[{}]|\[object/);
+    await adapter.resolve(id, "approve", pending, "hook");
     expect((await adapter.get(id))?.status).toBe("approved");
     expect(subscriptions.getApproval(id).resolvedBy).toBe("hook");
     expect(getWatchHook(db, "wat_fictional", now)?.awaitingOwner).toBe(true);
@@ -334,7 +375,9 @@ describe("approval hook domain adapters", () => {
         }
         return original(input);
       };
-      await expect(adapter.resolve(id, "approve", pending)).rejects.toThrow("policy changed");
+      await expect(adapter.resolve(id, "approve", pending, "hook")).rejects.toThrow(
+        "policy changed",
+      );
       expect((await adapter.get(id))?.status).toBe("pending");
       expect(db.prepare("SELECT COUNT(*) AS n FROM subscription_grants").get()).toEqual({ n: 0 });
     },
@@ -346,7 +389,7 @@ describe("approval hook domain adapters", () => {
     const original = writer.resolveSubscriptionApproval.bind(writer);
     writer.resolveSubscriptionApproval = async (input) =>
       original({ ...input, grantExpiresAt: input.resolvedAt + 2 * 365 * 24 * 60 * 60 * 1000 });
-    await expect(adapter.resolve(id, "approve", pending)).rejects.toThrow("policy changed");
+    await expect(adapter.resolve(id, "approve", pending, "hook")).rejects.toThrow("policy changed");
     expect((await adapter.get(id))?.status).toBe("pending");
     expect(db.prepare("SELECT COUNT(*) AS n FROM subscription_grants").get()).toEqual({ n: 0 });
   });
@@ -370,7 +413,9 @@ describe("approval hook domain adapters", () => {
           ).run(id);
         return original(input);
       };
-      await expect(adapter.resolve(id, "approve", pending)).rejects.toThrow("can no longer change");
+      await expect(adapter.resolve(id, "approve", pending, "hook")).rejects.toThrow(
+        "can no longer change",
+      );
       expect((await adapter.get(id))?.status).toBe("pending");
       expect(db.prepare("SELECT COUNT(*) AS n FROM subscription_grants").get()).toEqual({ n: 0 });
     },
@@ -379,7 +424,7 @@ describe("approval hook domain adapters", () => {
   it("shares watch decisions with the app and attributes the hook rather than a human device", async () => {
     const { adapter, id } = await holdWatch();
     const pending = (await adapter.list())[0]!;
-    await adapter.resolve(id, "deny", pending);
+    await adapter.resolve(id, "deny", pending, "hook");
     await expect(
       subscriptions.resolveApproval({ deviceId: null, tokenId: null }, id, "approve"),
     ).rejects.toThrow("already resolved");
@@ -397,14 +442,14 @@ describe("approval hook domain adapters", () => {
     const pending = (await adapter.list())[0]!;
     const results = await Promise.allSettled([
       subscriptions.resolveApproval({ deviceId: null, tokenId: null }, id, "deny"),
-      adapter.resolve(id, "approve", pending),
+      adapter.resolve(id, "approve", pending, "hook"),
     ]);
     expect(results[0]!.status).toBe("fulfilled");
     expect((await adapter.get(id))?.status).toBe("denied");
     enabled = false;
     expect(await adapter.list()).toEqual([]);
     expect(await adapter.get(id)).toBeNull();
-    await expect(adapter.resolve(id, "approve", pending)).rejects.toThrow("disabled");
+    await expect(adapter.resolve(id, "approve", pending, "hook")).rejects.toThrow("disabled");
   });
 
   it("delivers a watch request that needs the owner, with the app's warning, and lets the hook approve it", async () => {
@@ -429,7 +474,7 @@ describe("approval hook domain adapters", () => {
       "Expected activity: Rarely: it would not have fired in recent history. Some older documents could not be read, so this is a rough guess. Needs your approval: how often it would fire is unknown, because 2 older document revisions could not be read",
     );
     expect((await adapter.get(id))?.id).toBe(id);
-    await adapter.resolve(id, "approve", pending);
+    await adapter.resolve(id, "approve", pending, "hook");
     expect(subscriptions.getApproval(id)).toMatchObject({ status: "approved", resolvedBy: "hook" });
     expect(db.prepare("SELECT COUNT(*) AS n FROM subscription_grants").get()).toEqual({ n: 1 });
   });
@@ -540,14 +585,14 @@ describe("approval hook domain adapters", () => {
       expect(pending.review?.text).toContain("Fictional connected app may ask about them");
       expect(JSON.stringify(pending)).not.toContain("fictional-task-credential");
       expect((await adapter.get(pending.id))?.id).toBe(pending.id);
-      await adapter.resolve(pending.id, "approve", pending);
+      await adapter.resolve(pending.id, "approve", pending, "hook");
       expect(getWatchHook(db, "wat_fictional", now)).toMatchObject({
         awaitingOwner: false,
         askGrantId: "grant-fixture",
       });
       expect(await adapter.list()).toEqual([]);
       expect(await adapter.get(pending.id)).toBeNull();
-      await expect(adapter.resolve(pending.id, "approve", pending)).rejects.toThrow(
+      await expect(adapter.resolve(pending.id, "approve", pending, "hook")).rejects.toThrow(
         "no longer waiting",
       );
     });
@@ -555,7 +600,7 @@ describe("approval hook domain adapters", () => {
     it("deny removes the waiting task and leaves the watch", async () => {
       const adapter = await proposeTask();
       const pending = (await adapter.list())[0]!;
-      await adapter.resolve(pending.id, "deny", pending);
+      await adapter.resolve(pending.id, "deny", pending, "hook");
       expect(getWatchHook(db, "wat_fictional", now)).toBeNull();
     });
 
@@ -568,13 +613,15 @@ describe("approval hook domain adapters", () => {
         actorTokenId: null,
         now,
       });
-      await expect(adapter.resolve(pending.id, "deny", pending)).rejects.toThrow(
+      await expect(adapter.resolve(pending.id, "deny", pending, "hook")).rejects.toThrow(
         "no longer waiting",
       );
       expect(getWatchHook(db, "wat_fictional", now)?.awaitingOwner).toBe(false);
       enabled = false;
       expect(await adapter.list()).toEqual([]);
-      await expect(adapter.resolve(pending.id, "approve", pending)).rejects.toThrow("disabled");
+      await expect(adapter.resolve(pending.id, "approve", pending, "hook")).rejects.toThrow(
+        "disabled",
+      );
     });
   });
 });

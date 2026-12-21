@@ -41,12 +41,19 @@ final class DesktopPrivacyPoliciesModel {
     }
 
     func load(context: DesktopAPIContext) async {
+        if failure != nil {
+            failure = nil
+            loaded = false
+        }
         let client = DesktopPolicyClient(context: context)
         do {
             async let catalogue = client.families()
             async let overview = client.access()
-            families = try await catalogue
-            access = try? await overview
+            let next = try await catalogue
+            let usage = try? await overview
+            try context.check()
+            families = next
+            access = usage
             failure = nil
         } catch {
             guard !DesktopPlainFailure.isCancellation(error) else { return }
@@ -67,6 +74,7 @@ struct DesktopPrivacyPoliciesView: View {
     @State private var copying: DesktopPolicyFamily?
     @State private var copyName = ""
     @State private var deleting: DesktopPolicyFamily?
+    @State private var readAttempt: UInt64 = 0
     @StateObject private var actions = DesktopActionRunner()
 
     @MainActor init(model: DesktopPrivacyPoliciesModel? = nil) {
@@ -84,7 +92,8 @@ struct DesktopPrivacyPoliciesView: View {
         } content: {
             if let failure = actionFailure { DesktopInlineFailure(message: failure) }
             if let failure = model.failure {
-                DesktopInlineFailure(message: failure)
+                DesktopInlineFailure(message: failure, retryTitle: "Try again") { readAttempt &+= 1 }
+                    .disabled(store.apiContext == nil)
             } else if !model.loaded {
                 DesktopLoadingRows(count: 3)
             } else if model.listing.isEmpty {
@@ -126,7 +135,7 @@ struct DesktopPrivacyPoliciesView: View {
         } message: {
             Text("The policy leaves the library. Its version history and past audit records are kept.")
         }
-        .task(id: store.apiContextEpoch) {
+        .task(id: [store.apiContextEpoch, readAttempt]) {
             if let context = store.apiContext { await model.load(context: context) }
         }
     }
@@ -141,7 +150,7 @@ struct DesktopPrivacyPoliciesView: View {
         ) {
             HStack(spacing: DesktopDesignTokens.Space.small) {
                 if model.isDefault(family) { DesktopPolicyDefaultTag() }
-                if actions.isWorking(family.id) { ProgressView().controlSize(.small) }
+                if actions.isWorking(family.id) { DesktopActivityIndicator().controlSize(.small) }
                 DesktopRowMenu(label: "Actions for \(family.displayName)") { menu(family, blocked: blocked) }
                     .disabled(actions.isWorking(family.id))
             }

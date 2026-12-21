@@ -4,7 +4,7 @@
 import { access, chmod, copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 import { CODEX_RUNTIME_COMPAT, CodexAppServerRuntime } from "@omnesis/agent";
 import { z } from "zod";
@@ -585,6 +585,16 @@ describe("Codex JavaScript command lifecycle", () => {
       const command = join(dir, "codex command & $().mjs");
       const pidPath = join(dir, "child.pid");
       const wrapperPidPath = join(dir, "wrapper.pid");
+      const childPath = join(dir, "child.mjs");
+      // The child records its own pid before it prints the login code, so the
+      // file exists by the time the login is pending.
+      await writeFile(
+        childPath,
+        `import { writeFileSync } from 'node:fs';
+if (process.argv.includes('--device-auth')) writeFileSync(${JSON.stringify(pidPath)}, String(process.pid));
+await import(${JSON.stringify(pathToFileURL(fakeCodexPath).href)});
+`,
+      );
       await writeFile(
         command,
         `#!/usr/bin/env node
@@ -592,9 +602,8 @@ import { spawn } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
 const args = process.argv.slice(2);
 if (args.includes("--device-auth")) writeFileSync(${JSON.stringify(wrapperPidPath)}, String(process.pid));
-const child = spawn(process.execPath, [${JSON.stringify(fakeCodexPath)}, ...args], { detached: ${wrapperExits}, stdio: 'inherit' });
-child.once('spawn', () => { if (args.includes('--device-auth')) writeFileSync(${JSON.stringify(pidPath)}, String(child.pid)); });
 process.on('SIGTERM', () => child.kill('SIGTERM'));
+const child = spawn(process.execPath, [${JSON.stringify(childPath)}, ...args], { detached: ${wrapperExits}, stdio: 'inherit' });
 child.on('exit', (code) => process.exit(code ?? 1));
 if (${wrapperExits} && args.includes('--device-auth')) child.once('spawn', () => { child.unref(); process.exit(0); });
 `,
@@ -863,6 +872,71 @@ describe("CodexRuntimeService parsers", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  it("arms a tool call the app server makes with its lane's deadline", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "omnesis-codex-tool-deadline-live-"));
+    const service = new CodexRuntimeService({
+      configDir: dir,
+      command: process.execPath,
+      args: [fakeCodexPath, "app-server", "--listen", "stdio://"],
+      versionArgs: [fakeCodexPath, "--version"],
+      env: { ...process.env, OMNESIS_FAKE_CODEX_SCENARIO: "tool" },
+      refreshTimeoutMs: 2_000,
+    });
+    const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+    let armed: number[] = [];
+    const timeout = vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => {
+      armed.push(ms);
+      return realTimeout(ms);
+    });
+    const deadlineSeen = async (lane: "background" | "interactive") => {
+      let during: number[] = [];
+      let live = false;
+      armed = [];
+      for await (const event of service
+        .createBackend({ model: "gpt-example-frontier", lane })
+        .runTurn({
+          sessionId: "synthetic-session",
+          messageId: `deadline-${lane}`,
+          userMessage: "Search the fictional notes.",
+          systemPrompt: "",
+          history: [],
+          tools: [
+            {
+              name: "search_documents",
+              description: "Search fictional documents.",
+              schema: z.object({ query: z.string().optional() }),
+              async invoke(_args, ctx) {
+                during = [...armed];
+                live = ctx.abortSignal !== undefined && !ctx.abortSignal.aborted;
+                return {
+                  kind: "search.results" as const,
+                  query: "fictional notes",
+                  durationMs: 1,
+                  results: [],
+                };
+              },
+              summarize: () => "fictional notes",
+            },
+          ],
+        }))
+        void event;
+      expect(live).toBe(true);
+      return during;
+    };
+    try {
+      const background = await deadlineSeen("background");
+      expect(background).toContain(BACKGROUND_TOOL_TIMEOUT_MS);
+      expect(background).not.toContain(60_000);
+      const interactive = await deadlineSeen("interactive");
+      expect(interactive).toContain(60_000);
+      expect(interactive).not.toContain(BACKGROUND_TOOL_TIMEOUT_MS);
+    } finally {
+      timeout.mockRestore();
+      await service.dispose();
+      await rm(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
 
   it("defaults to four background turns with independent interactive capacity and immediate refill", async () => {
     const dir = await mkdtemp(join(tmpdir(), "omnesis-codex-capacity-"));

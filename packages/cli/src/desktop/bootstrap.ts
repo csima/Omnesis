@@ -6,7 +6,6 @@ import { basename, dirname, join, resolve } from "node:path";
 import { z } from "zod";
 import { omnesisConfigSchema } from "@omnesis/config";
 import {
-  acquireGatewayLock,
   atomicWriteFile,
   ensureInstallRootKey,
   inspectInstallRootKey,
@@ -15,7 +14,10 @@ import {
   secretFileEncryptionRequired,
   storageEncryptionRequired,
 } from "@omnesis/core";
+import { SETUP_RECORD } from "../setup/journal.js";
+import { planServices, withSetupLease } from "../setup/plan.js";
 import { selectedDesktopDirectory } from "./generation.js";
+import { readDesktopDeclaration } from "./managed-installation.js";
 import { desktopJournalPath, recommendDesktopResources, type DesktopProfile } from "./profile.js";
 import {
   assertDesktopProcessAuthority,
@@ -46,7 +48,7 @@ export type DesktopInstall = z.infer<typeof installSchema>;
 
 /** Whether this Mac runs a collector: a home library always does, a joined Mac unless it opted out. */
 export function desktopInstallCollects(install: Pick<DesktopInstall, "mode" | "collect">): boolean {
-  return install.mode === "home" || install.collect !== false;
+  return planServices({ kind: "desktop", mode: install.mode, collect: install.collect }).collector;
 }
 
 const protections = {
@@ -98,17 +100,12 @@ export async function withDesktopInstallLease<T>(
   signal: AbortSignal,
   work: () => Promise<T>,
 ): Promise<T> {
-  // Use the existing process-identity lease in a separate folder: its lock
-  // records must not make an otherwise fresh data directory look occupied.
-  const lockDir = `${profile.configDir}.bootstrap`;
-  signal.throwIfAborted();
-  await ensureInstallDirectory(profile, lockDir);
-  const lease = await acquireGatewayLock(lockDir, { signal });
-  try {
-    return await work();
-  } finally {
-    lease.release();
-  }
+  return withSetupLease(
+    profile.configDir,
+    (path) => ensureInstallDirectory(profile, path),
+    work,
+    signal,
+  );
 }
 
 async function prepareLockedInstall(
@@ -221,6 +218,17 @@ export async function readDesktopInstall(profile: DesktopProfile): Promise<Deskt
   const path = desktopJournalPath(profile);
   try {
     await assertOwnedDirectory(profile.configDir);
+    // A released package journal still describes headless keys and services.
+    // Validate on every read, including retries of an already configured app.
+    if (
+      await lstat(join(profile.configDir, SETUP_RECORD)).catch((error: unknown) => {
+        if (hasCode(error, "ENOENT")) return null;
+        throw error;
+      })
+    )
+      throw new Error(
+        "This folder belongs to a command-line setup. Sign in to its library from a separate Desktop profile.",
+      );
     await assertPrivateFile(path);
     const contents = await readFile(path, "utf8");
     if (contents.length > 16_384) throw new Error("Invalid desktop installation record");
@@ -228,6 +236,7 @@ export async function readDesktopInstall(profile: DesktopProfile): Promise<Deskt
     if (journal.instance !== profile.instance || journal.secretService !== profile.secretService) {
       throw new Error("The desktop installation identity does not match this folder");
     }
+    await readDesktopDeclaration(profile);
     return journal;
   } catch (error) {
     if (hasCode(error, "ENOENT")) return null;

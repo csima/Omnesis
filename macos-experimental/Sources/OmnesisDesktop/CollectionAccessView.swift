@@ -53,7 +53,7 @@ struct DesktopCollectionAccessCard: View {
             card
             if blocked, !granted {
                 HStack(spacing: DesktopDesignTokens.Space.small) {
-                    ProgressView().controlSize(.small)
+                    DesktopActivityIndicator().controlSize(.small)
                     Text(flow.restarting ? "Restarting collection to pick up the new permission…" : "Waiting for access…")
                         .font(DesktopDesignTokens.Typography.secondary).foregroundStyle(DesktopTheme.secondary)
                 }
@@ -262,7 +262,7 @@ struct DesktopAccessCoach: View {
     private func focused(_ target: DesktopAccessTarget) -> some View {
         let identity = target.sourceId.map { store.sourceIdentity($0, sourceType: target.descriptorId) } ?? store.sourceIdentity(type: target.descriptorId)
         let source = store.sources.first(where: { $0.id == target.sourceId })
-        let account = source.flatMap { DesktopSourceText.account($0, descriptor: nil) }
+        let account = source.flatMap { store.sourceAccount($0) }
         return DesktopPage(
             title: identity.name,
             subtitle: account,

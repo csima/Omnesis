@@ -37,12 +37,19 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import {
+  detectInstallMethod,
+  distributionUpdateHint,
+  isDistribution,
+} from "@omnesis/core/release-check";
+import {
   capDeviceUpdateDetail,
+  compareProductVersions,
   beginUpdateLockChildJoin,
   createLogger,
   DEFAULT_CONFIG_DIR,
   getUpdateLockProcessGroup,
   nodeCommandInvocation,
+  runsInManagedRuntime,
   spawnWindowsJob,
   summarizeCommandFailure,
   UPDATE_LOCK_ENV,
@@ -73,10 +80,10 @@ export interface SelfUpdateAttempt {
 
 /** Runs one local update. The seam the E2E replaces. */
 export interface SelfUpdater {
+  /** A manager-owned collector refuses before acquiring a lock or accepting the command. */
+  readonly refusal?: string;
   run(
     target: ({ version: string } | { commit: string }) & {
-      /** The operator allowed a target that neither contains this build nor is a newer release. */
-      allowRewind?: boolean;
       lockId: string;
       /**
        * What is left of the command's overall deadline once this host's update
@@ -134,7 +141,7 @@ export function resolveCliPath(env: NodeJS.ProcessEnv = process.env): string {
  */
 export function updateInvocation(
   cliPath: string,
-  requested: string | (({ version: string } | { commit: string }) & { allowRewind?: boolean }),
+  requested: string | { version: string } | { commit: string },
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
   waitForLockMinutes = lockWaitMinutes(SELF_UPDATE_DEADLINE_MS),
@@ -149,7 +156,6 @@ export function updateInvocation(
     "--yes",
     "--no-restart",
     "version" in target ? `--target-version=${target.version}` : `--commit=${target.commit}`,
-    ...(typeof requested !== "string" && requested.allowRewind ? ["--allow-rewind"] : []),
     `--wait-for-lock=${waitForLockMinutes}`,
   ];
   if (platform === "linux" && env.INVOCATION_ID) {
@@ -296,6 +302,7 @@ function signalPublishedApplyGroup(configDir: string, signal: NodeJS.Signals): b
 export function createCliUpdater(
   opts: {
     cliPath?: string;
+    argv1?: string;
     spawnFn?: typeof spawn;
     deadlineMs?: number;
     stopGraceMs?: number;
@@ -307,6 +314,15 @@ export function createCliUpdater(
 ): SelfUpdater {
   const hostEnv = opts.env ?? process.env;
   const platform = opts.platform ?? process.platform;
+  // Capture ownership while the running entry still exists. A package upgrade may
+  // remove it before the next request. Never dispatch to an unrelated CLI on PATH.
+  const install = detectInstallMethod(opts.argv1 ?? process.argv[1] ?? "");
+  const refusal = runsInManagedRuntime(hostEnv, opts.configDir)
+    ? "Update this collector through the application that manages it."
+    : isDistribution(install)
+      ? distributionUpdateHint(install)
+      : null;
+  if (refusal) return { refusal, run: () => Promise.resolve({ state: "failed", detail: refusal }) };
   const cliPath = opts.cliPath ?? resolveCliPath(hostEnv);
   const spawnProcess = opts.spawnFn ?? spawn;
   const deadlineMs = opts.deadlineMs ?? SELF_UPDATE_DEADLINE_MS;
@@ -620,6 +636,12 @@ export function registerSelfUpdateCommand(dispatch: CommandDispatch, deps: SelfU
     if ("version" in target && target.version === deps.currentVersion) {
       return { accepted: false, reason: `Already running ${target.version}.` };
     }
+    if (
+      "version" in target &&
+      (compareProductVersions(target.version, deps.currentVersion) ?? 0) <= 0
+    )
+      return { accepted: false, reason: "A fleet update requires a newer release." };
+    if (deps.updater.refusal) return { accepted: false, reason: deps.updater.refusal };
     if (handoverPending) {
       return { accepted: false, reason: "This host is restarting after its completed update." };
     }
@@ -667,7 +689,7 @@ export function registerSelfUpdateCommand(dispatch: CommandDispatch, deps: SelfU
       if (held) {
         try {
           attempt = await deps.updater.run({
-            ...target,
+            ...("version" in target ? { version: target.version } : { commit: target.commit }),
             lockId: held.id,
             ...(waitedMs > 0 ? { budgetMs: SELF_UPDATE_DEADLINE_MS - waitedMs } : {}),
           });

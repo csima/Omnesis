@@ -25,6 +25,7 @@ struct DesktopSourcesView: View {
     @State private var showCollecting = false
     @State private var starting: DesktopDescriptor?
     @State private var showingSafari = false
+    @State private var suggestionWidth: CGFloat = 0
     @State private var browsingRecent: DesktopSource?
     @State private var importing: DesktopSource?
     @State private var detaching: DesktopSourceMember?
@@ -60,7 +61,7 @@ struct DesktopSourcesView: View {
         store.sources.map { source in
             DesktopSourceRow(
                 source: source,
-                descriptor: store.descriptors.first(where: { $0.id == source.type }),
+                account: store.sourceAccount(source),
                 identity: store.sourceIdentity(source.id, sourceType: source.type),
                 status: DesktopSourceStatus.make(source: source, health: health.statuses[source.id], devices: store.devices),
                 health: health.statuses[source.id]
@@ -202,7 +203,7 @@ struct DesktopSourcesView: View {
                     message: "Omnesis keeps trying and updates this page when it’s back."
                 )
             }
-            ForEach(rows.filter { $0.status?.needsPerson == true }) { row in problemCard(row) }
+            ForEach(DesktopSourceProblemGroup.groups(rows)) { group in problemCard(group) }
             if !store.sources.isEmpty {
                 DesktopSourcesTable(lines: rows.map(line), open: { open($0) }) { source in
                     if usesLibraryOnly {
@@ -252,10 +253,11 @@ struct DesktopSourcesView: View {
         .accessibilityElement(children: .combine).accessibilityIdentifier("sources-summary")
     }
 
-    @ViewBuilder private func problemCard(_ row: DesktopSourceRow) -> some View {
+    @ViewBuilder private func problemCard(_ group: DesktopSourceProblemGroup) -> some View {
+        let row = group.first
         let name = row.name
         let art = AnyView(DesktopIdentityIcon(art: row.art, size: 28))
-        let problem = DesktopSourceProblem.of(row.health, source: row.source)
+        let problem = group.problem
         switch row.status?.problem {
         case .access(let device) where collects(device):
             let computer = DesktopSourceText.computer(device, devices: store.devices, localId: store.api?.connection.collectorDeviceId)
@@ -282,15 +284,18 @@ struct DesktopSourcesView: View {
                     .accessibilityIdentifier("source-reauth-\(row.source.id)-\(device)")
             }
         case .access, .failed:
-            // Omnesis retries a background failure itself, and a phone fixes its own access, so the card
-            // says what failed and where; its page shows the steps.
-            DesktopStatusCard(
-                kind: row.status?.kind == .attention ? .attention : .failed,
-                title: row.status?.kind == .attention ? "\(name) needs permission" : "\(name) stopped collecting",
-                message: problem.map { $0.summary(device: deviceName($0.deviceId)) } ?? "Omnesis will keep trying on its own.",
-                icon: art
+            DesktopSourceProblemCard(
+                problem: problem,
+                device: deviceName(problem?.deviceId),
+                name: group.others.isEmpty ? name : "\(group.others.count + 1) sources",
+                icon: AnyView(DesktopIdentityIcon(art: row.art, size: 20)),
+                attention: row.status?.kind == .attention,
+                overview: true
             ) {
-                Button("Details") { open(row.source) }.accessibilityIdentifier("source-details-\(row.source.id)")
+                ForEach([row] + group.others) { item in
+                    Button("Details — \(item.sortKey)") { open(item.source) }
+                        .accessibilityIdentifier("source-details-\(item.id)")
+                }
             }
             .accessibilityIdentifier("source-problem-\(row.source.id)")
         case nil:
@@ -312,9 +317,6 @@ struct DesktopSourcesView: View {
 
     private func line(_ row: DesktopSourceRow) -> DesktopSourcesTableLine {
         var state = row.status.map { (kind: $0.kind, label: $0.label) }
-        if let progress = row.status?.progress, row.status?.kind == .working {
-            state?.label = "Collecting \(Int((progress * 100).rounded()))%"
-        }
         let id = row.source.id
         if let action = runningAction[id] {
             switch running.phase(id) {
@@ -325,8 +327,15 @@ struct DesktopSourcesView: View {
         }
         let members = DesktopSourceActionPolicy(source: row.source, devices: store.devices).members
         let collectedBy = members.count > 1 ? "\(members.count) computers" : computer(members.first)
+        let reports = row.health?.collectionReports ?? []
+        let progress = reports.compactMap { report -> String? in
+            guard row.source.enabled, row.status?.kind != .off, let label = report.collectionProgress else { return nil }
+            if reports.count > 1, let id = report.deviceId { return computer(id) + " · " + label }
+            return label
+        }
         return DesktopSourcesTableLine(
             row: row,
+            progress: progress,
             state: state,
             count: live.counts.items[id].map { DesktopSourceText.count($0, unitName: row.unitName) },
             indexed: live.counts.indexed[id].map { "\($0)%" },
@@ -405,16 +414,27 @@ struct DesktopSourcesView: View {
         }
     }
 
+    private static let suggestionMinimum: CGFloat = 220
+
+    /// Only the full set needs balanced rows. Smaller sets use the grid's adaptive columns.
+    static func suggestionColumns(for width: CGFloat, browser: Bool, safari: Bool) -> Int? {
+        guard browser, safari else { return nil }
+        return DesktopTileLayout.columns(for: width, minimum: suggestionMinimum)
+    }
+
     private var suggestions: some View {
-        DesktopSection(title: "More connections") {
-            DesktopTileGrid(minimum: 220) {
+        let capture = store.api == nil ? nil : DesktopAddSourceCatalog.browserCapture(store.descriptors)
+        let safari = store.api != nil && store.safariCapture.progress.available
+        let columns = Self.suggestionColumns(for: suggestionWidth, browser: capture != nil, safari: safari)
+        return DesktopSection(title: "More connections") {
+            DesktopTileGrid(minimum: Self.suggestionMinimum, uniformText: true, columnCount: columns) {
                 DesktopIconTile(
                     title: "Connect your phone",
                     detail: "Add your health data, photos and notes from your phone.",
                     art: DesktopIdentityArt(color: "#FFFFFF", background: "#3A7BE0", symbol: "iphone"),
                     badgedIcon: true
                 ) { store.destination = .devices }
-                if let capture = DesktopAddSourceCatalog.browserCapture(store.descriptors), store.api != nil {
+                if let capture {
                     DesktopIconTile(
                         title: "Browser extension",
                         detail: "Keep the web pages you read so you can find them again.",
@@ -424,7 +444,7 @@ struct DesktopSourcesView: View {
                         .accessibilityIdentifier("sources-browser-extension")
                 }
                 // A copy of Omnesis that cannot add an extension to Safari offers no Safari tile.
-                if store.api != nil, store.safariCapture.progress.available {
+                if safari {
                     DesktopSafariCaptureTile(capture: store.safariCapture) { showingSafari = true }
                 }
                 DesktopIconTile(
@@ -434,6 +454,7 @@ struct DesktopSourcesView: View {
                     badgedIcon: true
                 ) { store.destination = .assistants }
             }
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { suggestionWidth = $0 }
         }.padding(.top, DesktopDesignTokens.Space.regular)
     }
 
@@ -570,7 +591,7 @@ struct DesktopSourcesView: View {
 /// One row's resolved presentation.
 struct DesktopSourceRow: Identifiable {
     let source: DesktopSource
-    let descriptor: DesktopDescriptor?
+    let account: String?
     let identity: DesktopSourceIdentity
     let status: DesktopSourceStatus?
     let health: DesktopSourceHealth?
@@ -580,10 +601,6 @@ struct DesktopSourceRow: Identifiable {
 
     var name: String {
         identity.name
-    }
-
-    var account: String? {
-        DesktopSourceText.account(source, descriptor: descriptor)
     }
 
     var art: DesktopIdentityArt {

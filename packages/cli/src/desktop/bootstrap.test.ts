@@ -5,7 +5,8 @@ import { randomUUID } from "node:crypto";
 import { mkdtemp, mkdir, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it as vitestIt, vi } from "vitest";
+import { desktopRuntimeHost } from "../test-fixtures/desktop-platform.js";
 import {
   DESKTOP_MIN_FREE_DISK_MB,
   prepareDesktopInstall,
@@ -16,6 +17,9 @@ import { writeDesktopRetirement } from "./retirement.js";
 import { prepareDesktopRuntime } from "./runtime-state.js";
 import { writeDesktopUpdateState } from "./update-state.js";
 import { desktopProfile, desktopJournalPath } from "./profile.js";
+
+// Desktop runtime suite: reported as skipped outside DESKTOP_RUNTIME_PLATFORMS.
+const it = vitestIt.runIf(desktopRuntimeHost);
 
 const roots: string[] = [];
 afterEach(async () => {
@@ -135,6 +139,53 @@ describe("encrypted desktop bootstrap", () => {
       /symbolic link/,
     );
     expect(dependencies.ensureInstallRootKey).not.toHaveBeenCalled();
+  });
+
+  it.each(["started", "configured", "released"])(
+    "refuses a mixed %s CLI profile before inspecting keys",
+    async (phase) => {
+      const { profile, options, dependencies } = await fixture();
+      await prepareDesktopInstall(profile, options, dependencies);
+      const path = desktopJournalPath(profile);
+      const identity = await readFile(path);
+      const other = join(profile.configDir, "headless-setup.json");
+      const record = JSON.stringify({
+        format: 1,
+        phase,
+        role: "both",
+        method: "brew",
+        launcher: "/example/bin/omnesis",
+        releasedVersion: "1.2.3",
+      });
+      await writeFile(other, record);
+      vi.clearAllMocks();
+      await expect(prepareDesktopInstall(profile, options, dependencies)).rejects.toThrow(
+        /command-line/,
+      );
+      expect(dependencies.ensureInstallRootKey).not.toHaveBeenCalled();
+      expect(dependencies.inspectInstallRootKey).not.toHaveBeenCalled();
+      expect(await readFile(path)).toEqual(identity);
+      expect(await readFile(other, "utf8")).toBe(record);
+    },
+  );
+
+  it("refuses a linked management record even if it points to a Desktop declaration", async () => {
+    const { profile, options, dependencies } = await fixture();
+    await prepareDesktopInstall(profile, options, dependencies);
+    const other = join(roots.at(-1)!, "other-manager");
+    const record = JSON.stringify({
+      version: 1,
+      managerId: "omnesis-desktop",
+      by: "Example",
+      owns: [{ kind: "runtime" }],
+    });
+    await writeFile(other, record);
+    await symlink(other, join(profile.configDir, "managed-installation.json"));
+    await expect(prepareDesktopInstall(profile, options, dependencies)).rejects.toThrow(
+      /ownership/,
+    );
+    expect(dependencies.inspectInstallRootKey).not.toHaveBeenCalled();
+    expect(await readFile(other, "utf8")).toBe(record);
   });
 
   it("does not change a home into a joining installation", async () => {

@@ -2,10 +2,11 @@
 // Copyright (c) 2026 Adrien Conrath
 
 import { ChildProcess } from "node:child_process";
+import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { expect, test, vi } from "vitest";
 import { startDesktopBackgroundDaemon } from "./background-start.js";
-import { desktopProfile } from "./environment.js";
+import { desktopLogDirectory, desktopProfile } from "./environment.js";
 const profile = desktopProfile("/example/home");
 function ownerFixture() {
   const child = Object.assign(new ChildProcess(), {
@@ -103,4 +104,38 @@ test("only an explicit source adapter detaches, preserving the exact restore tup
   ]);
   expect(call[2]).toMatchObject({ detached: true, stdio: "ignore" });
   expect(unref).toHaveBeenCalledOnce();
+});
+test("the source adapter's daemon logs beside a private bridge log, and nowhere otherwise", async () => {
+  const started = async () => {
+    const child = new ChildProcess();
+    vi.spyOn(child, "unref");
+    const sourceSpawn = vi.fn(() => {
+      queueMicrotask(() => child.emit("spawn"));
+      return child;
+    });
+    await startDesktopBackgroundDaemon(profile, undefined, undefined, {
+      invocation: () => null,
+      sourceSpawn,
+    });
+    const call = sourceSpawn.mock.calls[0] as unknown as [
+      string,
+      string[],
+      { env: NodeJS.ProcessEnv },
+    ];
+    return call[2].env.OMNESIS_LOG_FILE;
+  };
+  // The private log directory comes from the platform's path rules and the
+  // current user's home, which Windows reads from USERPROFILE rather than HOME.
+  const home = "/example/home";
+  const logs = desktopLogDirectory(home);
+  vi.stubEnv("HOME", home);
+  vi.stubEnv("USERPROFILE", home);
+  try {
+    vi.stubEnv("OMNESIS_LOG_FILE", join(logs, "bridge.log"));
+    expect(await started()).toBe(join(logs, "background.log"));
+    vi.stubEnv("OMNESIS_LOG_FILE", join(home, "elsewhere.log"));
+    expect(await started()).toBeUndefined();
+  } finally {
+    vi.unstubAllEnvs();
+  }
 });

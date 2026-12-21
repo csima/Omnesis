@@ -39,7 +39,10 @@ extension DesktopStore {
 enum DesktopFriendlyDate {
     static func parse(_ iso: String?) -> Date? {
         guard let iso, !iso.isEmpty else { return nil }
-        return NotesTime.date(fromISO: iso)
+        // List layout can ask for hundreds of dates in one pass. The value-style parser
+        // avoids allocating one or two ICU formatters for each visible timestamp.
+        let format = Date.ISO8601FormatStyle(includingFractionalSeconds: iso.contains("."))
+        return (try? format.parse(iso)) ?? NotesTime.date(fromISO: iso)
     }
 
     static func date(milliseconds: Int64?) -> Date? {
@@ -135,7 +138,7 @@ enum DesktopHighlight {
         var result = AttributedString(text)
         for term in terms {
             var searchRange = result.startIndex ..< result.endIndex
-            while let found = result[searchRange].range(of: term, options: [.caseInsensitive, .diacriticInsensitive]) {
+            while let found = result[searchRange].range(of: term, options: matchOptions) {
                 result[found].inlinePresentationIntent = .stronglyEmphasized
                 result[found].foregroundColor = DesktopTheme.ink
                 result[found].backgroundColor = DesktopTheme.accent.opacity(0.16)
@@ -145,9 +148,45 @@ enum DesktopHighlight {
         return result
     }
 
-    /// Collapses whitespace so a snippet reads as one paragraph.
-    static func snippet(_ text: String) -> String {
-        text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    /// Some indexed chunks begin with a Markdown title and labelled fields above a divider.
+    /// Prefer the body, keeping any field that explains a match absent from the body.
+    static func snippet(_ text: String, terms: [String]) -> String {
+        let lines = text.split(whereSeparator: \.isNewline).map {
+            $0.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        }.filter { !$0.isEmpty }
+        guard let first = lines.first, first.hasPrefix("# "), let divider = lines.firstIndex(of: "---"), divider > 1 else {
+            return excerpt(lines.joined(separator: " "), terms: terms)
+        }
+        var fields = [String(first.dropFirst(2))]
+        for line in lines[1 ..< divider] {
+            let field = line.dropFirst(2)
+            guard line.hasPrefix("**"), let end = field.range(of: ":**"), end.lowerBound > field.startIndex,
+                  !field[..<end.lowerBound].contains("*") else {
+                return excerpt(lines.joined(separator: " "), terms: terms)
+            }
+            fields.append("\(field[..<end.lowerBound]):\(field[end.upperBound...])")
+        }
+        let body = lines.dropFirst(divider + 1).joined(separator: " ")
+        if body.isEmpty { return excerpt(fields.joined(separator: " · "), terms: terms) }
+        let missing = terms.filter { body.range(of: $0, options: matchOptions) == nil }
+        let matches = fields.filter { field in missing.contains { field.range(of: $0, options: matchOptions) != nil } }
+        return excerpt((matches + [body]).joined(separator: " · "), terms: terms)
+    }
+
+    private static let matchOptions: String.CompareOptions = [.caseInsensitive, .diacriticInsensitive]
+
+    /// Leave enough context for a two-line row, even for a match late in the chunk.
+    private static func excerpt(_ text: String, terms: [String]) -> String {
+        let phrase = terms.joined(separator: " ")
+        let match = text.range(of: phrase, options: matchOptions)?.lowerBound ??
+            terms.compactMap { text.range(of: $0, options: matchOptions)?.lowerBound }.min()
+        var start = text.startIndex
+        if let match, text.distance(from: start, to: match) > 60 {
+            start = text.index(match, offsetBy: -36)
+            if let space = text[..<start].suffix(16).lastIndex(of: " ") { start = text.index(after: space) }
+        }
+        let visible = text[start...].prefix(240)
+        return (start == text.startIndex ? "" : "…") + String(visible) + (visible.endIndex == text.endIndex ? "" : "…")
     }
 }
 
@@ -158,14 +197,17 @@ enum DesktopPlainFailure {
     /// has one; everything else is logged and replaced by `fallback`.
     static func message(_ error: Error, fallback: String) -> String {
         desktopLibraryLog.error("Library request failed: \(String(describing: error), privacy: .private)")
+        let slowDown = "Too many requests. Wait a little before trying again."
         if let gateway = error as? GatewayClient.Error {
             switch gateway {
+            case .serverError(429, _): return slowDown
             case .unauthorized: return "This Mac is no longer signed in to your library."
             case .forbidden: return "This Mac does not have permission to do that."
             default: break
             }
         }
         if case .refusal(let status, _, _)? = error as? DesktopAPIError {
+            if status == 429 { return slowDown }
             if status == 401 { return "This Mac is no longer signed in to your library." }
             if status == 403 { return "This Mac does not have permission to do that." }
         }
@@ -186,6 +228,7 @@ struct DesktopFilterChip: View {
     var art: DesktopIdentityArt?
     var symbol: String?
     let selected: Bool
+    var removable = false
     let action: () -> Void
     @State private var hovered = false
 
@@ -195,11 +238,15 @@ struct DesktopFilterChip: View {
                 if let art { DesktopIdentityIcon(art: art, size: 16) }
                 else if let symbol { Image(systemName: symbol).font(.system(size: 11, weight: .semibold)).accessibilityHidden(true) }
                 Text(title).font(DesktopDesignTokens.Typography.secondary.weight(.medium)).lineLimit(1)
+                if removable {
+                    Image(systemName: "xmark").font(.system(size: 9, weight: .semibold)).accessibilityHidden(true)
+                }
             }
-            .padding(.horizontal, 10).frame(height: 28)
+            .padding(.horizontal, 10).frame(height: removable ? 24 : 28)
             .foregroundStyle(selected ? DesktopTheme.accent : DesktopTheme.ink)
             .background(selected ? DesktopTheme.accent.opacity(0.14) : hovered ? DesktopTheme.hover : DesktopTheme.elevated, in: Capsule())
             .overlay(Capsule().strokeBorder(selected ? DesktopTheme.accent.opacity(0.55) : DesktopTheme.border))
+            .frame(height: 28)
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
@@ -209,7 +256,7 @@ struct DesktopFilterChip: View {
     }
 }
 
-/// A large rounded search field that submits on Return.
+/// A rounded search field that submits on Return.
 struct DesktopSearchField: View {
     let prompt: String
     @Binding var text: String
@@ -221,7 +268,7 @@ struct DesktopSearchField: View {
         HStack(spacing: DesktopDesignTokens.Space.small) {
             Image(systemName: "magnifyingglass").font(.system(size: 15, weight: .medium)).foregroundStyle(DesktopTheme.secondary)
                 .accessibilityHidden(true)
-            TextField(prompt, text: $text).textFieldStyle(.plain).font(.system(size: 16))
+            TextField(prompt, text: $text).textFieldStyle(.plain).font(DesktopDesignTokens.Typography.body)
                 .focused(focused).onSubmit(onSubmit)
                 .accessibilityLabel(prompt).accessibilityIdentifier(identifier)
             if !text.isEmpty {
@@ -230,11 +277,17 @@ struct DesktopSearchField: View {
                 }.buttonStyle(.plain).accessibilityLabel("Clear")
             }
         }
-        .padding(.horizontal, DesktopDesignTokens.Space.medium).frame(height: 40)
+        .padding(.horizontal, DesktopDesignTokens.Space.medium).frame(height: DesktopDesignTokens.Control.height)
         .background(DesktopTheme.elevated, in: RoundedRectangle(cornerRadius: DesktopDesignTokens.Radius.medium))
         .overlay(RoundedRectangle(cornerRadius: DesktopDesignTokens.Radius.medium).strokeBorder(
             focused.wrappedValue ? DesktopTheme.accent.opacity(0.7) : DesktopTheme.border, lineWidth: focused.wrappedValue ? 2 : 1
         ))
+    }
+}
+
+struct DesktopMoreIcon: View {
+    var body: some View {
+        Image(systemName: "ellipsis").frame(minWidth: 22, minHeight: 22).contentShape(Rectangle())
     }
 }
 
@@ -245,7 +298,7 @@ struct DesktopRowMenu<Content: View>: View {
 
     var body: some View {
         Menu(content: content) {
-            Image(systemName: "ellipsis.circle").font(.system(size: 15)).foregroundStyle(DesktopTheme.secondary)
+            DesktopMoreIcon().font(.system(size: 15)).foregroundStyle(DesktopTheme.secondary)
         }
         .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
         .accessibilityLabel(label)

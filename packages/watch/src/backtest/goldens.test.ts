@@ -200,10 +200,13 @@ describe("what the traces actually say", () => {
   it("names which watches decide without a model at all", () => {
     const procedural = NAMES.filter((name) => golden(name).backtest.totalReaches === 0);
     expect(procedural.sort()).toEqual([
+      "distinct-mail-threads",
       "elevated-resting-hr-week",
       "large-card-spending-streak",
       "maya-conversation-lapsed",
+      "maya-messages-me",
       "meeting-with-lost-touch",
+      "mentioned-in-a-group",
       "mum-call-rhythm-stopped",
       "restaurant-budget-500",
       "tax-loop-closed",

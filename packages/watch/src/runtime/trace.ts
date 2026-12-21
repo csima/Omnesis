@@ -98,7 +98,7 @@ export const FAILURE_CLASSES = [
   "query",
   /** A judge or recall backend refused, timed out, or was unreachable. */
   "provider",
-  /** One event needed more rounds of off-host answers than are allowed. */
+  /** The event would exceed the off-host round limit or a collection state bound. */
   "budget",
   /** Anything the runtime could not attribute — a defect until proven otherwise. */
   "internal",
@@ -133,6 +133,24 @@ export interface TraceRecord {
    * may quote a value out of the corpus.
    */
   readonly failure?: FailureClass;
+}
+
+/**
+ * One item a firing was reached through: which item, the document it sits in,
+ * and when it was written.
+ */
+export interface FiringItem {
+  readonly id: string;
+  readonly docId: string;
+  readonly at: string;
+  /**
+   * The source and device stream the item was read from. An item id is unique
+   * only within these, so they are what lets a reader follow the item to the
+   * document holding it now once `docId` is gone. Absent on firings recorded
+   * before they were kept, and `streamId` on events that did not name one.
+   */
+  readonly sourceId?: string;
+  readonly streamId?: string;
 }
 
 export interface WatchFiring {
@@ -172,6 +190,12 @@ export interface WatchFiring {
    * firing with no document behind it has none to offer.
    */
   readonly documentIds: readonly string[];
+  /**
+   * The items that made this firing true, oldest link first: which item, the
+   * document it sits in, and when it was written. Absent for a firing reached
+   * through no item.
+   */
+  readonly items?: readonly FiringItem[];
 }
 
 export interface WatchTrace {
@@ -361,8 +385,18 @@ export class TraceRecorder {
     firedAt: string,
     payload: Readonly<Record<string, unknown>>,
     documentIds: readonly string[] = [],
+    items: readonly FiringItem[] = [],
   ): void {
-    this.firings.push({ seq, nodeId, keyHash, key, firedAt, payload, documentIds });
+    this.firings.push({
+      seq,
+      nodeId,
+      keyHash,
+      key,
+      firedAt,
+      payload,
+      documentIds,
+      ...(items.length === 0 ? {} : { items }),
+    });
   }
 
   finish(): WatchTrace {

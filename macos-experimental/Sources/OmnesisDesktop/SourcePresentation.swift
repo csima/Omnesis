@@ -113,7 +113,7 @@ struct DesktopSourceStatus: Equatable {
         if policy.historical { return Self(kind: .off, label: "History only") }
         if !source.enabled { return Self(kind: .paused, label: "Paused") }
         guard let health else { return nil }
-        let reports = health.members?.isEmpty == false ? health.members ?? [] : [health]
+        let reports = health.collectionReports
         if let access = reports.first(where: \.needsAccessRecovery) {
             let device = access.deviceId ?? (policy.members.count == 1 ? policy.members.first : nil)
             return Self(kind: .attention, label: "Needs permission", problem: .access(deviceId: device))
@@ -132,15 +132,20 @@ struct DesktopSourceStatus: Equatable {
                 problem: repairable.map { .signIn(deviceId: $0.1) }
             )
         }
-        if reports.contains(where: { ["error", "stale"].contains($0.state) }) {
+        if reports.contains(where: \.failed) {
             return Self(kind: .failed, label: "Error", problem: .failed)
         }
+        if reports.contains(where: \.waitingForConnection) {
+            return Self(kind: .working, label: "Retrying soon")
+        }
         if let syncing = reports.first(where: { $0.state == "syncing" }) {
-            return Self(kind: .working, label: "Collecting", progress: syncing.progress?.fraction)
+            return Self(kind: .working, label: "Collecting", progress: reports.count == 1 ? syncing.progress?.fraction : nil)
         }
         switch health.state {
         case "synced", "completed": return Self(kind: .ready, label: "Up to date")
-        case "idle": return Self(kind: .working, label: "Starting")
+        // A push source can stay idle between deliveries even after it has sent many items.
+        case "idle" where source.pushBased == true: return Self(kind: .ready, label: "Automatic")
+        case "idle": return Self(kind: .working, label: "Awaiting sync")
         case "rate-limited": return Self(kind: .working, label: "Retrying soon")
         case "paused": return Self(kind: .paused, label: "Paused")
         case "unavailable": return Self(kind: .off, label: "Computer offline")
@@ -150,15 +155,37 @@ struct DesktopSourceStatus: Equatable {
     }
 }
 
+extension DesktopStore {
+    func sourceAccount(_ source: DesktopSource) -> String? {
+        let name = sourceIdentity(source.id, sourceType: source.type).name
+        return DesktopSourceText.account(source, among: sources, sourceName: name)
+    }
+}
+
 /// Plain words for source pages: names, counts, times and computers, never internal identifiers.
 enum DesktopSourceText {
     private static let logger = Logger(subsystem: "dev.omnesis.desktop", category: "sources")
 
-    /// The account a person recognises, or nil when the source has only an internal key.
-    static func account(_ source: DesktopSource, descriptor: DesktopDescriptor?) -> String? {
+    /// An account label is descriptive only. If it could identify a sibling, keep the stable account id.
+    static func account(_ source: DesktopSource, among sources: [DesktopSource], sourceName: String? = nil) -> String? {
+        if let label = declaredLabel(source), sourceName?.caseInsensitiveCompare(label) != .orderedSame {
+            let duplicate = sources.contains { other in
+                guard other.type == source.type, other.id != source.id else { return false }
+                return other.accountId.caseInsensitiveCompare(label) == .orderedSame
+                    || declaredLabel(other)?.caseInsensitiveCompare(label) == .orderedSame
+            }
+            if !duplicate { return label }
+        }
         let value = source.accountId.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !value.isEmpty, value != "local", value != "default", value != source.type, value != descriptor?.id else { return nil }
+        guard !value.isEmpty, value != "local", value != "default", value != source.type else { return nil }
         return value
+    }
+
+    private static func declaredLabel(_ source: DesktopSource) -> String? {
+        guard let account = source.account, account.id == source.accountId,
+              let label = account.label?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !label.isEmpty, label.rangeOfCharacter(from: .controlCharacters) == nil else { return nil }
+        return label
     }
 
     static func computer(_ id: String?, devices: [DesktopDevice], localId: String?, hosts: [DesktopDescriptor.Host] = []) -> String {
@@ -186,9 +213,7 @@ enum DesktopSourceText {
     }
 
     static func date(_ stamp: String) -> Date? {
-        let fractional = ISO8601DateFormatter()
-        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return fractional.date(from: stamp) ?? ISO8601DateFormatter().date(from: stamp)
+        DesktopFriendlyDate.parse(stamp)
     }
 
     /// One plain sentence for a failed request. Messages Omnesis wrote for people pass through;

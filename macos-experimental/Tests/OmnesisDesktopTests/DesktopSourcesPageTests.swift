@@ -57,9 +57,9 @@ final class DesktopSourcesPageTests: XCTestCase {
             DesktopSource.self,
             #"{"id":"mail:maya","type":"mail","accountId":"maya.reeves@example.com","enabled":true,"deviceId":"d1"}"#
         )
-        XCTAssertNil(DesktopSourceText.account(local, descriptor: nil))
-        XCTAssertNil(DesktopSourceText.account(typed, descriptor: nil))
-        XCTAssertEqual(DesktopSourceText.account(person, descriptor: nil), "maya.reeves@example.com")
+        XCTAssertNil(DesktopSourceText.account(local, among: []))
+        XCTAssertNil(DesktopSourceText.account(typed, among: []))
+        XCTAssertEqual(DesktopSourceText.account(person, among: []), "maya.reeves@example.com")
         let devices = try decode([DesktopDevice].self, #"[{"id":"d2","name":"Studio iMac","kind":"collector"}]"#)
         XCTAssertEqual(DesktopSourceText.computer("d1", devices: devices, localId: "d1"), "This Mac")
         XCTAssertEqual(DesktopSourceText.computer("d2", devices: devices, localId: "d1"), "Studio iMac")
@@ -69,6 +69,27 @@ final class DesktopSourcesPageTests: XCTestCase {
         XCTAssertEqual(DesktopSourceText.count(1200, unitName: nil).filter(\.isNumber), "1200")
         XCTAssertTrue(DesktopSourceText.count(1200, unitName: nil).hasSuffix(" items"))
         XCTAssertEqual(DesktopSourceText.relative(Date().addingTimeInterval(-10)), "just now")
+    }
+
+    func testAccountLabelsRequireMatchingIdentityAndDistinguishSiblings() throws {
+        func source(_ id: String, _ label: String, type: String = "notes", declared: String? = nil) throws -> DesktopSource {
+            try decode(DesktopSource.self, #"""
+            {"id":"\#(type):\#(id)","type":"\#(type)","accountId":"\#(id)","deviceId":"device","enabled":true,
+             "account":{"id":"\#(declared ?? id)","label":"\#(label)"}}
+            """#)
+        }
+        let first = try source("opaque-1", " Fieldwork ")
+        let second = try source("opaque-2", "fieldwork")
+        let unrelated = try source("other", "Fieldwork", type: "calendar")
+        XCTAssertEqual(DesktopSourceText.account(first, among: [first, unrelated]), "Fieldwork")
+        XCTAssertEqual(DesktopSourceText.account(first, among: [first, second]), "opaque-1")
+        XCTAssertEqual(DesktopSourceText.account(second, among: [first, second]), "opaque-2")
+        XCTAssertEqual(DesktopSourceText.account(first, among: [first], sourceName: "Fieldwork"), "opaque-1")
+        let legacy = try source("Fieldwork", "")
+        XCTAssertEqual(DesktopSourceText.account(first, among: [first, legacy]), "opaque-1")
+        XCTAssertEqual(DesktopSourceText.account(legacy, among: [legacy]), "Fieldwork")
+        let mismatched = try source("opaque-3", "Fieldwork", declared: "opaque-1")
+        XCTAssertEqual(DesktopSourceText.account(mismatched, among: [mismatched]), "opaque-3")
     }
 
     func testRawFailuresAreReplacedWithPlainSentences() {
@@ -142,6 +163,27 @@ final class DesktopSourcesPageTests: XCTestCase {
         return store
     }
 
+    func testSourcesTableShrinksAfterShowingAllColumns() async throws {
+        var measured: CGFloat = 0
+        let table = DesktopSourcesTable(lines: [], open: { _ in }) { _ in EmptyView() }
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { measured = $0 }
+        let hosting = NSHostingView(rootView: table)
+        hosting.sizingOptions = []
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1100, height: 300),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = hosting
+        defer { window.contentView = nil }
+        for width in [CGFloat(1100), 540, 960, 560] {
+            window.setContentSize(NSSize(width: width, height: 300))
+            let deadline = ContinuousClock.now + .seconds(2)
+            repeat {
+                hosting.layoutSubtreeIfNeeded()
+                try await Task.sleep(for: .milliseconds(20))
+            } while abs(measured - width) > 1 && ContinuousClock.now < deadline
+            XCTAssertEqual(measured, width, accuracy: 1)
+        }
+    }
+
     func testSourcesPageShowsEveryIconCountAndState() async throws {
         let library = try SourceRenderFixtures.library()
         defer { library.close() }
@@ -164,7 +206,8 @@ final class DesktopSourcesPageTests: XCTestCase {
             for fact in [
                 "Mail",
                 "maya.reeves@example.com",
-                "Collecting 42%",
+                "Collecting",
+                "Reading messages from 2024 · 42%",
                 "18,204 emails",
                 "87% searchable",
                 "collected 1 hour ago",
@@ -174,6 +217,8 @@ final class DesktopSourcesPageTests: XCTestCase {
                 XCTAssertTrue(mail.contains(fact), "The mail row says \(fact): \(mail)")
             }
             let files = try DesktopAccessibilityDriver.element("source-row-files:projects", in: hosting).accessibilityLabel() ?? ""
+            XCTAssertTrue(files.contains("Project archive"))
+            XCTAssertFalse(files.contains("folder-0001"))
             XCTAssertTrue(files.contains("Paused"))
             XCTAssertFalse(files.contains("searchable"), "Nothing indexed is said only as a dash")
             XCTAssertFalse(try DesktopAccessibilityDriver.contains("local", in: hosting), "Internal account keys stay hidden")
@@ -229,7 +274,13 @@ final class DesktopSourcesPageTests: XCTestCase {
             for id in ["mail", "messages", "notes", "calendar", "files", "health", "bookmarks", "tasks"] {
                 XCTAssertNoThrow(try DesktopAccessibilityDriver.element("add-source-\(id)", in: hosting))
             }
-            XCTAssertEqual(try DesktopAccessibilityDriver.element("add-source-mail", in: hosting).accessibilityLabel(), "Mail, added")
+            let mail = try DesktopAccessibilityDriver.element("add-source-mail", in: hosting)
+            XCTAssertEqual(mail.accessibilityLabel(), "Mail, added")
+            let frame = mail.accessibilityFrame()
+            XCTAssertGreaterThanOrEqual(frame.width, 139)
+            XCTAssertLessThan(frame.width, 160, "Six tiles fit across the source picker")
+            XCTAssertGreaterThanOrEqual(frame.height, 107)
+            XCTAssertLessThan(frame.height, 120)
             for group in ["On your computer", "Online accounts", "Apps and devices", "Experimental"] {
                 XCTAssertTrue(try DesktopAccessibilityDriver.contains(group, in: hosting))
             }

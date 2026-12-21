@@ -131,6 +131,10 @@ export function agentWakeDelivery(getAnchors: () => WatchWakeAnchorPort | null):
         // some — a watch reclassified under a newer build, say — must lose them
         // here rather than release corpus content against an approval that
         // never admitted any.
+        //
+        // A firing reached through items reports the documents those items sit
+        // in. A connection's private Answer recovers the exact items from
+        // the runtime ledger by eventKey, within those documents only.
         evidenceDocumentIds: anchor.evidence === "documents" ? notification.documentIds : [],
         // The mirror image of the line above. Where documents are the
         // evidence they already say what happened; where there are none, this

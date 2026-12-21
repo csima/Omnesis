@@ -333,7 +333,7 @@ export class DesktopCoordinator {
         }
         case "stop": {
           const install = await this.deps.readInstall(this.profile);
-          if (!install) return { phase: "welcome" };
+          if (!install) return await this.setupChoice();
           if (!(await this.deps.stopDaemon(this.profile, context.signal)))
             return {
               phase: "error",
@@ -424,11 +424,16 @@ export class DesktopCoordinator {
     if (this.transport === transport) this.transport = undefined;
   }
 
+  private async setupChoice(): Promise<DesktopState> {
+    const choice: DesktopState = this.homeChoice ?? { phase: "welcome" };
+    return (await this.deps.hasCommandLineSetup()) ? { ...choice, commandLineSetup: true } : choice;
+  }
+
   private async status(signal: AbortSignal): Promise<DesktopState> {
     const retirement = await this.currentLifecycleBlock();
     if (retirement) return retirement;
     const install = await this.deps.readInstall(this.profile);
-    if (!install) return this.homeChoice ?? { phase: "welcome" };
+    if (!install) return this.setupChoice();
     if (install.phase !== "configured" || !(await this.deps.protected(this.profile)))
       return {
         phase: "error",
@@ -540,7 +545,17 @@ export class DesktopCoordinator {
       progress.step("start");
       await this.deps.startDaemon(this.profile, undefined, context.signal);
       if (input.mode === "home") {
-        await this.waitForHome(context.signal);
+        // The supervisor keeps retrying after setup. Hand a slow first boot back to the
+        // app's status polling instead of making the owner retry an already installed library.
+        const deadline = AbortSignal.timeout(180_000);
+        try {
+          await this.waitForHome(context.signal, deadline);
+        } catch (error) {
+          if (!deadline.aborted || context.signal.aborted) throw error;
+          this.homeStartTried = true;
+          log.warn("The local library is still starting after initial setup");
+          return { phase: "waiting", mode: "home" };
+        }
         progress.step("search");
         return await this.homeState(context.signal);
       }
@@ -559,8 +574,11 @@ export class DesktopCoordinator {
     return state;
   }
 
-  private async waitForHome(parentSignal: AbortSignal): Promise<void> {
-    const signal = AbortSignal.any([parentSignal, AbortSignal.timeout(180_000)]);
+  private async waitForHome(
+    parentSignal: AbortSignal,
+    deadline = AbortSignal.timeout(180_000),
+  ): Promise<void> {
+    const signal = AbortSignal.any([parentSignal, deadline]);
     for (;;) {
       signal.throwIfAborted();
       try {
@@ -682,13 +700,13 @@ export class DesktopCoordinator {
       ui.finish();
       if (homes.kind === "no-home") {
         this.homeChoice = { phase: "chooseHome", message: desktopLibraryNotFoundMessage };
-        return this.homeChoice;
+        return this.setupChoice();
       }
       const selected = await chooseDesktopHome(context, homes.homes, context.signal, true);
       context.signal.throwIfAborted();
       if (selected === "createSeparate") {
         this.homeChoice = { phase: "chooseHome", separateLibrary: true };
-        return this.homeChoice;
+        return this.setupChoice();
       }
       if (!selected.online)
         return {

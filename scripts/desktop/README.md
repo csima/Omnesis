@@ -77,8 +77,9 @@ checks Gatekeeper assessment, creates/signs the DMG, submits/staples it and
 validates its ticket. None of this publishes an artifact.
 
 The stable-tag release workflow optionally owns both native architecture builds,
-signing and notarization with `OMNESIS_DESKTOP_RELEASE=1`. Its release-only wrapper
-requires notarization and an isolated temporary signing Keychain. It uploads only
+signing and notarization. Use `OMNESIS_DESKTOP_RELEASE=qa` for private encrypted
+installers on 0.10. The public mode (`1`) is disabled on that line. Its release-only wrapper
+requires notarization and an isolated temporary signing Keychain. Public mode uploads only
 canonical `Omnesis-X.Y.Z-macos-{arm64,x64}.dmg` files and bounded manifests, then
 verifies actual GitHub asset digests in a draft before publication. Both installers
 must succeed before package/image publication starts. The default headless release
@@ -99,6 +100,21 @@ Use the repository's admitted check runner for heavy local validation. A real
 macOS packaged-app smoke test remains necessary to prove native module loading,
 service registration, TCC permissions and the user interface. Pure packaging
 units do not prove those properties.
+
+## Installer window
+
+The DMG uses the volume name `Omnesis`. Finder places the app to the left of
+the Applications link, with a directional arrow on a two-resolution background.
+Packaging stages these assets outside the signed bundle and needs no desktop
+session. For a local QA image, place `Omnesis.app` and a symlink named
+`Applications` targeting `/Applications` in a fresh staging directory, then run
+`node scripts/desktop/dmg-layout.mjs "$volume"` before creating the image with
+`hdiutil create -volname Omnesis -srcfolder "$volume" -format UDZO "$output"`.
+
+Only when updating the artwork, regenerate `installer.dsstore` and
+`installer.tiff` with `python3 scripts/desktop/generate-dmg-layout.py` in a
+development environment with Lato Bold, CairoSVG 2.9.0, Pillow 10.2.0,
+ds_store 1.3.1 and mac_alias 2.2.2. Check the mounted image in Finder.
 
 ## Standalone native composition QA
 

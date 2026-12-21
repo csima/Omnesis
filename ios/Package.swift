@@ -60,7 +60,9 @@ let package = Package(
                 "PreviewSnapshotTests.swift",
                 "AccessSnapshotTests.swift",
                 "WatchReviewSnapshotTests.swift",
+                "DocumentItemsSnapshotTests.swift",
                 "SourceFilterCompatibilitySnapshotTests.swift",
+                "PrivacyHeldAnswerSnapshotTests.swift",
                 "TaskWidgetSnapshotTests.swift",
                 "TaskFanControllerTests.swift",
                 // Exercises MarkdownCache and real clipboard controls through UIKit.

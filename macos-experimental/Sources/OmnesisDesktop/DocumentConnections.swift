@@ -17,6 +17,12 @@ struct DesktopDocumentConnections: View {
     let loadMore: @MainActor (DesktopDocumentPagedList) async throws -> Void
     @State private var tab = Tab.kinds
 
+    static func relationship(_ kind: String) -> String? {
+        guard kind != "references", !kind.isEmpty else { return nil }
+        let words = kind.replacingOccurrences(of: "-", with: " ").replacingOccurrences(of: "_", with: " ")
+        return words.prefix(1).uppercased() + words.dropFirst()
+    }
+
     enum Tab: Hashable { case kinds, timeline }
 
     static func hasEdges(_ content: DesktopDocumentContent, attachmentInfos: [DesktopAttachmentInfo]) -> Bool {
@@ -67,7 +73,7 @@ struct DesktopDocumentConnections: View {
             group("Links to", hint: "documents this one references") {
                 ForEach(linked) { ref in
                     documentRow(id: ref.targetDocId ?? "", title: ref.targetTitle, sourceId: ref.targetSourceId,
-                                extra: ref.linkType == "references" ? nil : ref.linkType)
+                                extra: Self.relationship(ref.linkType))
                 }
             }
         }
@@ -75,7 +81,7 @@ struct DesktopDocumentConnections: View {
             group("Linked from", hint: "documents that reference this one") {
                 ForEach(content.inbound) { ref in
                     documentRow(id: ref.sourceDocId, title: ref.sourceTitle, sourceId: ref.sourceSourceId,
-                                extra: ref.linkType == "references" ? nil : ref.linkType)
+                                extra: Self.relationship(ref.linkType))
                 }
                 if content.inboundPage?.hasMore == true {
                     DesktopActionButton(title: "Load More", workingTitle: "Loading…") { try await loadMore(.inbound) }
@@ -145,7 +151,9 @@ struct DesktopDocumentConnections: View {
         let detail = [info.size.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) },
                       info.status(hasDocument: child != nil)].compactMap { $0 }.joined(separator: " · ")
         let label = HStack(alignment: .top, spacing: 8) {
-            Image(systemName: DesktopAttachmentStrip.symbol(info.mimeType)).frame(width: 16).foregroundStyle(DesktopTheme.secondary)
+            DesktopPreviewThumbnail(preview: child?.preview, context: context, width: 32, height: 32) {
+                Image(systemName: DesktopAttachmentStrip.symbol(info.mimeType)).frame(width: 16).foregroundStyle(DesktopTheme.secondary)
+            }
             VStack(alignment: .leading, spacing: 1) {
                 Text(info.filename).font(DesktopDesignTokens.Typography.secondary).lineLimit(2)
                 Text(detail).font(DesktopDesignTokens.Typography.caption).foregroundStyle(DesktopTheme.secondary)
@@ -224,10 +232,7 @@ struct DesktopDocumentTimeline: View {
                     events(trail.events)
                 }
             } else {
-                HStack(spacing: 6) {
-                    ProgressView().controlSize(.small)
-                    Text("Building the timeline…").font(DesktopDesignTokens.Typography.secondary).foregroundStyle(DesktopTheme.secondary)
-                }
+                DesktopLoadingRows(count: 3, style: .compact).accessibilityLabel("Building the timeline…")
             }
         }
         .accessibilityIdentifier("document-timeline")

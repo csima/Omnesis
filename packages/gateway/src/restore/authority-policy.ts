@@ -51,6 +51,7 @@ const groups: Record<
     "lab_features",
     // MCP event delivery belongs to the destination's connections, like subscriptions.
     "mcp_event_deliveries",
+    "mcp_event_polls",
     "mcp_event_streams",
     "mcp_event_subscriptions",
     "mcp_event_tickets",
@@ -213,6 +214,9 @@ const groups: Record<
     "source_filter_item_members",
     "source_filter_items",
     "source_filter_lists",
+    "document_continuations",
+    "document_item_layouts",
+    "document_items",
     "document_people",
     "document_temporal_projection_sources",
     "document_temporal_projections",

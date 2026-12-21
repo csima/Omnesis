@@ -75,7 +75,7 @@ struct PrivacyApprovalRoute: View {
     @ViewBuilder
     private var content: some View {
         if loading, detail == nil {
-            ProgressView().tint(Theme.accent).frame(maxWidth: .infinity, maxHeight: .infinity)
+            LoadingSkeleton(style: .detail).page
         } else if let loadError, detail == nil {
             GatewayErrorView(
                 context: "load the review",
@@ -224,6 +224,14 @@ struct PrivacyApprovalRoute: View {
 #Preview("Privacy approval deep link") {
     NavigationStack {
         PrivacyApprovalRoute(previewDetail: PreviewMocks.privacyApprovalDetail)
+    }
+    .environment(AppStore.preview())
+    .omnesisColorScheme()
+}
+
+#Preview("Privacy approval — Markdown answer") {
+    NavigationStack {
+        PrivacyApprovalRoute(previewDetail: PreviewMocks.privacyMarkdownApproval)
     }
     .environment(AppStore.preview())
     .omnesisColorScheme()

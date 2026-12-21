@@ -1,0 +1,194 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (c) 2026 Adrien Conrath
+name: Headless distribution
+
+# Native release builds run the same qualification as a packaging PR. Only
+# callers supplying a fixed commit receive artifacts, never a publishing token.
+on:
+  workflow_call:
+    inputs:
+      target_sha:
+        description: Exact 40-character source commit
+        type: string
+        required: true
+  workflow_dispatch:
+  pull_request:
+    branches: [main, "release/**"]
+    paths:
+      - ".github/workflows/distribution.yml"
+      - ".github/workflows/release.yml"
+      - "package*.json"
+      - "packages/**/package.json"
+      - "patches/**"
+      - "packages/cli/src/commands/setup.ts"
+      - "packages/cli/src/commands/service.ts"
+      - "packages/cli/src/commands/update.ts"
+      - "packages/cli/src/commands/uninstall.ts"
+      - "packages/cli/src/update/**"
+      - "packages/cli/src/uninstall/**"
+      - "packages/core/src/distribution.ts"
+      - "packages/collector/src/self-update.ts"
+      - "packages/gateway/src/release-check/**"
+      - "packages/cli/src/service/**"
+      - "packages/cli/src/setup/**"
+      - "packages/core/src/release-check.ts"
+      - "packages/tailnet-helper/**"
+      - "packages/collector/src/e2e/desktop-account*.ts"
+      - "packages/collector/src/e2e/desktop-restore-fixture.ts"
+      - "scripts/ci/npm-ci.sh"
+      - "scripts/desktop/**"
+      - "scripts/distribution/**"
+      - "scripts/install-e2e/lib.sh"
+      - "scripts/install-e2e/probe.mjs"
+      - "scripts/install-e2e/fixture.mjs"
+      - "scripts/install-e2e/redact.mjs"
+      - "scripts/runtime/**"
+      - "scripts/release/**"
+      - "scripts/tailnet-helper/**"
+      - "scripts/install.sh"
+      - "scripts/native*.mjs"
+      - "scripts/duckdb-extensions.mjs"
+
+permissions:
+  contents: read
+concurrency:
+  group: distribution-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  runtime:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: linux, arch: x64, runner: ubuntu-24.04 }
+          - { platform: linux, arch: arm64, runner: ubuntu-24.04-arm }
+          - { platform: darwin, arch: x64, runner: macos-26-intel }
+          - { platform: darwin, arch: arm64, runner: macos-26 }
+    runs-on: ${{ matrix.runner }}
+    # Intel compiles two source checkouts as well as the native release.
+    # On a slow host the final upgrade checks can still be progressing at 150 minutes.
+    timeout-minutes: ${{ matrix.runner == 'macos-26-intel' && 210 || 90 }}
+    env:
+      TARGET_SHA: ${{ inputs.target_sha || github.sha }}
+      TARGET: ${{ matrix.platform }}-${{ matrix.arch }}
+      OMNESIS_RUNTIME_MODE: test
+      OMNESIS_TELEMETRY: "off"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ env.TARGET_SHA }}
+      - name: Keep this job off production Omnesis services
+        id: production-network
+        run: $GITHUB_WORKSPACE/scripts/ci/production-network.sh isolate
+      - name: Verify the revision and read the pinned toolchain
+        id: runtime
+        run: |
+          [[ "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$TARGET_SHA"
+          echo "node=$(python3 -c 'import json; print(json.load(open("scripts/desktop/node-runtime.json"))["version"])')" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ steps.runtime.outputs.node }}
+          cache: npm
+      - name: Install Linux runtime and signed repository tools
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends apt-utils gnupg libatomic1 binutils g++-12 curl
+          # npm ci builds native add-ons a second time in the release staging tree.
+          echo "CC=gcc-12" >> "$GITHUB_ENV"
+          echo "CXX=g++-12" >> "$GITHUB_ENV"
+      - name: Verify the host and install locked build dependencies
+        run: |
+          test "$(node -p 'process.platform+"-"+process.arch')" = "$TARGET"
+          scripts/ci/npm-ci.sh
+      - name: Rehearse protected signing and interrupted APT promotion with disposable credentials
+        if: matrix.platform == 'linux'
+        run: |
+          for tool in gpg gpgv apt-ftparchive apt-get apt-cache dpkg-deb gpgconf curl; do "$tool" --version >/dev/null; done
+          exec node scripts/run-check.mjs unit scripts/release/apt-signing.test.mjs
+      - name: Compile and assemble one native release
+        run: |
+          version=$(node -p 'require("./packages/cli/package.json").version')
+          archive="$RUNNER_TEMP/archives/Omnesis-$version-$TARGET.tar.gz"
+          node scripts/runtime/prepare-headless.mjs --out "$RUNNER_TEMP/runtime" --archive "$archive"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: Qualify the extracted archive after moving it
+        run: |
+          # Remove the previous build to prove relocation and free space for dpkg.
+          rm -rf -- "$RUNNER_TEMP/runtime"
+          mkdir "$RUNNER_TEMP/installed"
+          tar xzf "$RUNNER_TEMP/archives/Omnesis-$VERSION-$TARGET.tar.gz" -C "$RUNNER_TEMP/installed"
+          node scripts/runtime/installed-smoke.mjs --cli "$RUNNER_TEMP/installed/bin/omnesis" --version "$VERSION"
+      - name: Check Linux ABI compatibility on the extracted release
+        if: matrix.platform == 'linux'
+        run: python3 scripts/runtime/check-linux-abi.py "$RUNNER_TEMP/installed"
+      - name: Check package previews and sync with npm in both directions
+        run: |
+          node scripts/distribution/verify-packages.mjs --input "$RUNNER_TEMP/archives" --runtime-cli "$RUNNER_TEMP/installed/bin/omnesis"
+      - name: Exercise installed binaries across Debian and Ubuntu releases
+        if: matrix.platform == 'linux'
+        run: bash scripts/runtime/linux-distros.sh "$RUNNER_TEMP/archives" "$VERSION"
+      - name: Prepare Linuxbrew for the local tap
+        if: matrix.platform == 'linux'
+        run: |
+          # Keep this installation outside the runner image's own prefix.
+          prefix="$RUNNER_TEMP/linuxbrew"
+          git init -q "$prefix/Homebrew"
+          git -C "$prefix/Homebrew" remote add origin https://github.com/Homebrew/brew.git
+          git -C "$prefix/Homebrew" fetch --depth=1 origin 013bf00d550d9645bbbb3bc62071157d5069ec9f # 7.0.21
+          git -C "$prefix/Homebrew" checkout -q --detach FETCH_HEAD
+          mkdir "$prefix/bin"
+          ln -s ../Homebrew/bin/brew "$prefix/bin/brew"
+          echo "$prefix/bin" >> "$GITHUB_PATH"
+      - name: Install the local formula and pair it with the archive
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+          HOMEBREW_NO_ANALYTICS: "1"
+        run: |
+          tap="$RUNNER_TEMP/homebrew-local"
+          node scripts/distribution/package.mjs brew --input "$RUNNER_TEMP/archives" --output "$tap" --test-local-tap
+          git -C "$tap" init -q
+          git -C "$tap" add Formula
+          git -C "$tap" -c user.name=CI -c user.email=ci@example.org commit -qm fixture
+          brew tap omnesis-test/local "$tap"
+          brew install --build-from-source omnesis-test/local/omnesis
+          brew test omnesis-test/local/omnesis
+          diff -r "$RUNNER_TEMP/installed/packages/gateway/duckdb-extensions" \
+            "$(brew --prefix omnesis-test/local/omnesis)/libexec/packages/gateway/duckdb-extensions"
+          node scripts/runtime/installed-smoke.mjs --cli "$(brew --prefix)/bin/omnesis" --collector-cli "$RUNNER_TEMP/installed/bin/omnesis" --version "$VERSION"
+      - name: Install through a signed local apt repository and exercise user services
+        if: matrix.platform == 'linux'
+        run: |
+          bash scripts/runtime/linux-services.sh "$RUNNER_TEMP/archives"
+      # Account sign-in owns DNS, the local ACME authority and a fixture
+      # Keychain. These operations run only in the networkless account container.
+      - name: Pair Desktop with the installed gateway and collector in both directions
+        if: matrix.platform == 'linux' && matrix.arch == 'x64'
+        run: exec node scripts/desktop/test-account-container.mjs --headless-peer "$RUNNER_TEMP/installed"
+      - name: Switch every installation pair with a live gateway and collector
+        run: |
+          # The matrix retains several separate installations on the same host.
+          rm -rf -- "$RUNNER_TEMP/installed"
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+            sudo loginctl enable-linger "$(id -un)"
+            sudo systemctl start "user@$(id -u).service"
+          fi
+          bash scripts/distribution/method-matrix.sh "$RUNNER_TEMP/archives"
+      - name: Save only the native release archive for the caller
+        if: inputs.target_sha != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: runtime-${{ matrix.platform }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/archives/Omnesis-*.tar.gz
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 0
+          retention-days: 3
+      - name: Check nothing tried to reach production Omnesis services
+        if: ${{ always() && steps.production-network.outcome == 'success' }}
+        run: $GITHUB_WORKSPACE/scripts/ci/production-network.sh verify

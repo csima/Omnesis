@@ -78,9 +78,15 @@ The installer supports **macOS** and **Linux**. The **Windows x64** runtime runs
 curl -fsSL https://omnesis.dev/install.sh | sh
 ```
 
-The installer requires Node 24.22.1 or newer within Node 24, or Node 26.12.1 or newer, and tries to install Node 24 if needed. Homebrew availability on macOS varies; Intel Macs may need a manual Node installation from [nodejs.org](https://nodejs.org).
+With installer 0.10.1 or newer, a fresh interactive install offers the methods your machine supports. Append `-s -- --source` after `sh` to build from source. Homebrew and APT include Node.
 
-It installs the newest stable release, sets up TLS, registers the gateway and a collector as background services, and downloads an embedding model. It asks at most a few questions, such as which embedding model to use. [Install](https://omnesis.dev/docs/install) covers the requirements and every flag. `omnesis uninstall` removes it again, all of it or the parts you name, and keeps your data unless you add `--purge`.
+The source installer requires Node 24.22.1 or newer within Node 24, or Node 26.12.1 or newer, and tries to install Node 24 if needed. Homebrew availability on macOS varies; Intel Macs may need a manual Node installation from [nodejs.org](https://nodejs.org).
+
+For releases with [prebuilt packages](https://omnesis.dev/docs/install#packages), install one package per computer and run `omnesis setup`. Choose `both` on a single computer, or `gateway` on the server and `collector` on each computer that sends data to it. The computers can use different installation methods. Run `omnesis update` locally to upgrade services installed through Homebrew, APT or global npm.
+
+Use `sh scripts/install.sh --recommend` to inspect local options without installing. To [change installation methods](https://omnesis.dev/docs/updating#switch-method), prepare the target alongside the current installation, then use the original command to preview the switch, for example `omnesis update --method apt --dry-run`. A switch preserves this machine's role and requires the same or a newer stable version.
+
+The shell command above installs the newest stable release, sets up TLS, registers the gateway and a collector as background services, and downloads an embedding model. It asks at most a few questions, such as which embedding model to use. [Install](https://omnesis.dev/docs/install) covers the requirements and every flag. `omnesis uninstall` removes it again, all of it or the parts you name, and keeps your data unless you add `--purge`.
 
 For Docker on a Linux server or NAS, add `--docker --combined` to run the gateway and collector in one container. `--docker --gateway-only` runs a gateway for collectors on other machines. See the [Docker and Unraid guide](https://omnesis.dev/docs/install#docker) for persistent storage, encryption, networking, and the included Compose configuration.
 
@@ -191,6 +197,8 @@ npm run typecheck
 
 A development checkout is for working on Omnesis; to use it, install with the command in [Quick start](#quick-start). Tests use `vitest` and sit next to the code as `*.test.ts`, and every feature or fix comes with tests. [`CONTRIBUTING.md`](CONTRIBUTING.md) covers setup, conventions and the pull-request process, and [`ARCHITECTURE.md`](ARCHITECTURE.md) the big picture.
 
+[WatchBench](evals/watch/README.md) measures compiled watches against a timed fictional corpus. Run `npm run eval:watch -- --list` for the original suite or `npm run eval:watch -- --suite challenge --list` for Hard and Frontier. Listing makes no model calls.
+
 Native macOS development lives in [`macos-experimental/`](macos-experimental/README.md). The managed runtime and packaging boundaries are described in [`docs/desktop.md`](docs/desktop.md); the desktop app keeps its state and services separate from headless installations.
 
 Building a new source? The contract is on [Building sources](https://omnesis.dev/docs/building-sources), and the repository ships a shared `source-review` skill for Codex (`$source-review`) and Claude Code (`/source-review`) (`.agents/skills/source-review/SKILL.md`) that checks a source against it before you open the pull request.
@@ -226,6 +234,6 @@ reserved; see [`TRADEMARKS.md`](TRADEMARKS.md).
 Two larger features are experimental: unstable research and exploration projects within the Omnesis code base, hidden unless the gateway starts with `OMNESIS_EXPERIMENTAL=1`.
 
 - **Omnesis Brain** reads your records in the background, without waiting for a question, and records what it learns: dates and deadlines buried in documents, open commitments, cited notes about documents and people, and a once-a-day morning brief of what you may want to know. What you accept, ignore or give a thumbs to teaches it what you care about. It spends model tokens with nobody asking, so it has its own spend limits.
-- **Omnesis Watch** notices when a condition becomes true — an unanswered renewal notice, a trend in your health data — and can notify your phone or wake a paired agent. Each watch is a validated definition you can trial against history before turning delivery on.
+- **Omnesis Watch** notices when a condition becomes true — an unanswered renewal notice, a trend in your health data — and can notify your phone or wake a paired agent. Each watch is a validated definition you can trial against history before turning delivery on. Watches can follow a changing deadline, count distinct active participants, classify events and investigate a question with scoped read-only tools.
 
 [Experimental](https://omnesis.dev/docs/experimental) documents both in detail. [Learn more about the Omnesis Brain →](https://omnesis.dev/brain)

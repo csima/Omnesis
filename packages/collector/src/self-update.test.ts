@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Adrien Conrath
 
 import { randomUUID } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, test, vi } from "vitest";
@@ -77,7 +77,7 @@ function bench(opts: { currentVersion?: string; answer?: SelfUpdateAttempt } = {
 const settle = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
 
 describe("device.update handler", () => {
-  test("a rewind permission reaches the updater but not the reported result", async () => {
+  test("a legacy rewind flag reaches neither the updater nor the reported result", async () => {
     const dispatch = createCommandDispatch();
     const seen: unknown[] = [];
     const results: Array<WsEventPayload<"device.update.result">> = [];
@@ -99,10 +99,30 @@ describe("device.update handler", () => {
       }),
     ).toEqual({ accepted: true });
     await settle();
-    expect(seen).toEqual([{ version: "0.5.5", allowRewind: true }]);
+    expect(seen).toEqual([{ version: "0.5.5" }]);
     // The result event's schema is strict: an extra field would be dropped by
     // the gateway, leaving the row reading "dispatched" with no result.
     expect(results).toEqual([{ version: "0.5.5", state: "failed", detail: "invented failure" }]);
+  });
+
+  test("an older release is refused before acquiring the lock, even with a legacy flag", async () => {
+    const dispatch = createCommandDispatch();
+    const updater = createRecordingUpdater();
+    const acquireLock = vi.fn(testLock);
+    registerSelfUpdateCommand(dispatch, {
+      updater,
+      currentVersion: "0.10.0",
+      acquireLock,
+      emitResult: vi.fn(),
+    });
+    expect(
+      await dispatch.handle({
+        type: "device.update",
+        payload: { version: "0.9.9", allowRewind: true },
+      }),
+    ).toMatchObject({ accepted: false });
+    expect(acquireLock).not.toHaveBeenCalled();
+    expect(updater.calls).toEqual([]);
   });
 
   test("an exact commit is passed through and reported unchanged", async () => {
@@ -338,15 +358,13 @@ describe("resolveCliPath", () => {
 });
 
 describe("updateInvocation", () => {
-  test("the operator's rewind permission becomes --allow-rewind, and only when given", () => {
-    expect(
-      updateInvocation("/bin/omnesis", { version: "0.5.0", allowRewind: true }, {}, "darwin").args,
-    ).toEqual([
+  test("a legacy rewind field never becomes a CLI flag", () => {
+    const legacy = { version: "0.5.0", allowRewind: true };
+    expect(updateInvocation("/bin/omnesis", legacy, {}, "darwin").args).toEqual([
       "update",
       "--yes",
       "--no-restart",
       "--target-version=0.5.0",
-      "--allow-rewind",
       "--wait-for-lock=30",
     ]);
     expect(updateInvocation("/bin/omnesis", { version: "0.5.0" }, {}, "darwin").args).not.toContain(
@@ -1022,4 +1040,74 @@ describe("what a failed self-update reports", () => {
     expect(detail).toHaveLength(DEVICE_UPDATE_DETAIL_MAX_CHARS);
     expect(deviceUpdateResultEvent.safeParse(b.results[0]).success).toBe(true);
   });
+});
+
+test("an APT collector refuses fleet updates before trying a shadowing source CLI", async () => {
+  const root = mkdtempSync(join(tmpdir(), "omnesis-apt-"));
+  const argv1 = join(root, "packages", "cli", "dist", "index.js");
+  try {
+    mkdirSync(join(root, "packages", "cli", "dist"), { recursive: true });
+    mkdirSync(join(root, "bin"));
+    writeFileSync(argv1, "");
+    for (const name of ["omnesis", "node"]) writeFileSync(join(root, "bin", name), "");
+    writeFileSync(join(root, "runtime.json"), '{"format":1,"productVersion":"1.2.3"}');
+    writeFileSync(join(root, "omnesis-distribution.json"), '{"format":1,"method":"apt"}');
+    const spawnFn = vi.fn((): never => {
+      throw new Error("Unexpected updater subprocess");
+    });
+    const updater = createCliUpdater({ ...systemdHost, argv1, cliPath: "/other/omnesis", spawnFn });
+    rmSync(argv1);
+    const dispatch = createCommandDispatch();
+    const acquireLock = vi.fn(testLock);
+    registerSelfUpdateCommand(dispatch, {
+      updater,
+      currentVersion: "1.2.3",
+      acquireLock,
+      emitResult: vi.fn(),
+    });
+    await expect(
+      dispatch.handle({ type: "device.update", payload: { version: "1.3.0" } }),
+    ).resolves.toMatchObject({ accepted: false, reason: expect.stringContaining("APT") });
+    expect(acquireLock).not.toHaveBeenCalled();
+    const result = await updater.run({ version: "1.3.0", lockId: "lock" });
+    expect(result).toMatchObject({ state: "failed", detail: expect.stringContaining("APT") });
+    expect(result.detail).not.toContain(root);
+    expect(spawnFn).not.toHaveBeenCalled();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("an app-managed collector refuses a remote gateway's command before invoking a shell CLI", async () => {
+  const configDir = mkdtempSync(join(tmpdir(), "omnesis-managed-"));
+  try {
+    writeFileSync(
+      join(configDir, "managed-installation.json"),
+      JSON.stringify({
+        version: 1,
+        managerId: "omnesis-desktop",
+        by: "the local application",
+        owns: [{ kind: "runtime" }],
+      }),
+    );
+    const updater = createCliUpdater({
+      configDir,
+      env: { OMNESIS_DESKTOP_MANAGED: "1" },
+      cliPath: "/other/omnesis",
+    });
+    const dispatch = createCommandDispatch();
+    const acquireLock = vi.fn(testLock);
+    registerSelfUpdateCommand(dispatch, {
+      updater,
+      currentVersion: "1.2.3",
+      acquireLock,
+      emitResult: vi.fn(),
+    });
+    await expect(
+      dispatch.handle({ type: "device.update", payload: { commit: "b".repeat(40) } }),
+    ).resolves.toMatchObject({ accepted: false, reason: expect.stringContaining("application") });
+    expect(acquireLock).not.toHaveBeenCalled();
+  } finally {
+    rmSync(configDir, { recursive: true, force: true });
+  }
 });

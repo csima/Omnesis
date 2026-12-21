@@ -5,7 +5,8 @@ import { randomUUID } from "node:crypto";
 import { access, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, expect, test } from "vitest";
+import { afterEach, expect, test as vitestTest } from "vitest";
+import { desktopRuntimeHost } from "../test-fixtures/desktop-platform.js";
 import { withDesktopInstallLease } from "./bootstrap.js";
 import { desktopProfile } from "./environment.js";
 import { desktopRootIdentity } from "./retirement.js";
@@ -31,6 +32,9 @@ import {
 import { finishDesktopSnapshotCleanup } from "./snapshot-retention-delete.js";
 import { desktopRecoveryCopiesCatalog } from "./snapshot-retention-catalog.js";
 import { desktopSnapshotStagingPath, writeDesktopSnapshotOwner } from "./snapshot-owner.js";
+
+// Desktop runtime suite: reported as skipped outside DESKTOP_RUNTIME_PLATFORMS.
+const test = vitestTest.runIf(desktopRuntimeHost);
 const homes: string[] = [];
 const signal = () => new AbortController().signal;
 afterEach(async () => {
@@ -147,7 +151,7 @@ test("a historical copy without actual runtime evidence stays unknown and is nev
     access(desktopUpdateSnapshotPath(f.profile, old.operationId)),
   ).resolves.toBeUndefined();
 });
-test("the shared cap includes a completed restore even when the next operation is an application update", async () => {
+test("a snapshot-free update can retain the last restore in the final slot", async () => {
   const f = await fixture();
   let update: DesktopUpdateState | undefined;
   for (let index = 0; index < 15; index++) {
@@ -178,7 +182,7 @@ test("the shared cap includes a completed restore even when the next operation i
     withDesktopInstallLease(f.profile, signal(), () =>
       retainDesktopUpdateBeforeReplacement(f.profile, update!, signal()),
     ),
-  ).rejects.toMatchObject({ code: "RECOVERY_COPIES_FULL" });
+  ).resolves.toBeUndefined();
   expect((await readDesktopSnapshotRetention(f.profile))?.records).toHaveLength(16);
 });
 test("a rolled-back restore's owned partial stage is reviewed without requiring any application-update journal", async () => {

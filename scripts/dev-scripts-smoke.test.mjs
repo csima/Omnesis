@@ -2324,7 +2324,9 @@ describe("release.yml verification permissions", () => {
     const dryRun = packageSteps.find((step) => step.name === "Publication dry run (not armed)");
 
     expect(workflow.env.ARMED).toBe("${{ vars.OMNESIS_RELEASE_PUBLISH == '1' }}");
-    expect(workflow.jobs.verify.outputs.armed).toBe("${{ vars.OMNESIS_RELEASE_PUBLISH == '1' }}");
+    expect(workflow.jobs.verify.outputs.armed).toBe(
+      "${{ vars.OMNESIS_RELEASE_PUBLISH == '1' && steps.arming.outputs.distribution == 'false' }}",
+    );
     expect(workflow.env.PACKAGE_REGISTRY).toBe(
       "${{ vars.OMNESIS_RELEASE_REGISTRY || 'https://registry.npmjs.org' }}",
     );
@@ -2363,11 +2365,15 @@ describe("release.yml verification permissions", () => {
     const workflow = parse(readFileSync(join(repoRoot, ".github/workflows/release.yml"), "utf8"));
     const steps = workflow.jobs["github-release"].steps;
     const create = steps.find((step) => step.name === "Create the GitHub Release");
-    expect(create.if).toBe("needs.verify.outputs.desktop_armed != 'true'");
+    expect(create.if).toBe(
+      "needs.verify.outputs.desktop_armed != 'true' && needs.verify.outputs.distribution == 'false'",
+    );
     const desktop = steps.find(
       (step) => step.name === "Publish complete verified desktop release from a draft",
     );
-    expect(desktop.if).toBe("needs.verify.outputs.desktop_armed == 'true'");
+    expect(desktop.if).toBe(
+      "needs.verify.outputs.desktop_armed == 'true' && needs.verify.outputs.distribution == 'false'",
+    );
     expect(desktop.run).toBe("node scripts/release/github-release.mjs release --publish-desktop");
     const notes = steps.find((step) => step.name === "Compose the release notes");
     expect(notes.env.PACKAGES_PUBLISHED).toBe("${{ needs.verify.outputs.armed }}");
@@ -2381,9 +2387,18 @@ describe("release.yml verification permissions", () => {
     const { parse } = await import("yaml");
     const workflow = parse(readFileSync(join(repoRoot, ".github/workflows/release.yml"), "utf8"));
     const verify = workflow.jobs.verify;
-    expect(
-      verify.steps.some((step) => /merge-base|on main/u.test(`${step.name}\n${step.run}`)),
-    ).toBe(false);
+    // Only a desktop preview needs main ancestry. A stable patch tag can
+    // still be cut from a release branch without reaching main first.
+    const version = verify.steps.find((step) => step.id === "version");
+    const preview = version.run.match(
+      /^if \[ "\$RELEASE_TAG" = desktop-preview \]; then\n[\s\S]*?^fi$/mu,
+    )?.[0];
+    expect(preview).toContain('git merge-base --is-ancestor "$candidate" "$GITHUB_SHA"');
+    expect(preview).toContain('test "$GITHUB_REF" = refs/heads/main');
+    for (const step of verify.steps) {
+      const run = step === version ? step.run.replace(preview, "") : step.run;
+      expect(`${step.name}\n${run}`).not.toMatch(/merge-base|on main/u);
+    }
     expect(
       verify.steps.find((step) => step.uses?.startsWith("actions/checkout@")).with,
     ).toMatchObject({ "fetch-depth": 0 });
@@ -2643,8 +2658,19 @@ describe("full-validation workflow topology", () => {
       expect(step("node", "lane [changed-format-lint]").run).toBe(
         "exec node scripts/nx/ci-scope.mjs static",
       );
+      // Each unit part runs its slice of every affected project; the cloud relay's
+      // whole-suite coverage gate runs once, in the `rest` part.
       expect(step("unit", "lane [affected-unit]").run).toContain(
-        'npx nx run-many --targets=nx-unit --projects="$PROJECTS" --parallel=1 --output-style=static',
+        'npx nx run-many --targets=nx-unit --projects="$PROJECTS" --exclude=@omnesis/cloud-relay --parallel=1 --output-style=static',
+      );
+      expect(step("unit", "lane [affected-unit]").env.OMNESIS_UNIT_SHARD).toBe(
+        "${{ matrix.part }}",
+      );
+      expect(step("unit", "lane [affected-unit-rest]").if).toBe(
+        "${{ inputs.scope == 'affected' && inputs.projects != 'all' && matrix.part == 'rest' }}",
+      );
+      expect(step("unit", "lane [affected-unit-rest]").run).toContain(
+        "npx nx run @omnesis/cloud-relay:nx-unit --output-style=static",
       );
       // A green affected lane shows the suites it ran; Nx folds that away by default.
       expect(step("node", "lane [affected-typecheck]").run).toContain("--output-style=static");

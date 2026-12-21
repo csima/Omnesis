@@ -21,6 +21,10 @@ struct DesktopDocumentInspector: View {
         VStack(alignment: .leading, spacing: DesktopDesignTokens.Space.large) {
             DesktopInspectorCard(title: "Details", identifier: "document-details") {
                 details(facts)
+                if let context {
+                    DesktopDocumentAccessLink(context: context, document: content.document)
+                        .id(content.document.id).id(context.id)
+                }
             }
             let people = DesktopDocumentFacts.people(content.people)
             if !people.isEmpty || !facts.listedPeople.isEmpty {
@@ -41,7 +45,7 @@ struct DesktopDocumentInspector: View {
                     DesktopDocumentConnections(content: content, attachmentInfos: facts.attachmentInfos, context: context, loadMore: loadMore)
                 }
             }
-            DesktopInspectorCard(title: "Identifiers", identifier: "document-identifiers", collapsed: true) {
+            DesktopInspectorCard(title: "Identifiers", identifier: "document-identifiers") {
                 identifiers
             }
         }
@@ -52,7 +56,9 @@ struct DesktopDocumentInspector: View {
     @ViewBuilder private func details(_ facts: DesktopDocumentFacts) -> some View {
         let document = content.document
         let source = store.sourceIdentity(document.sourceId)
-        let account = store.sources.first { $0.id == document.sourceId }?.accountId
+        let account = store.sources.first { $0.id == document.sourceId }.flatMap {
+            store.sourceAccount($0)
+        }
         DesktopInspectorField(label: "Source") {
             HStack(spacing: 6) {
                 DesktopIdentityIcon(art: source.art, size: 16)
@@ -105,6 +111,9 @@ struct DesktopDocumentInspector: View {
         return VStack(alignment: .leading, spacing: DesktopDesignTokens.Space.small) {
             DesktopInspectorField(label: "Document", value: document.id, monospaced: true)
             DesktopInspectorField(label: "In its source", value: document.externalId, monospaced: true)
+            if let parent = content.facts.parentExternalID {
+                DesktopInspectorField(label: "Parent in its source", value: parent, monospaced: true)
+            }
             DesktopInspectorField(label: "Source", value: document.sourceId, monospaced: true)
             DesktopInspectorField(label: "Provider", value: document.providerId, monospaced: true)
             if let stream = content.streamId { DesktopInspectorField(label: "Computer", value: stream, monospaced: true) }
@@ -132,25 +141,17 @@ struct DesktopDocumentInspector: View {
 
 // MARK: - Inspector building blocks
 
-/// One inspector section on its own surface, with a small heading; `collapsed` sections open on demand.
+/// One inspector section on its own surface, with a small heading.
 struct DesktopInspectorCard<Content: View>: View {
     let title: String
     var symbol: String?
     let identifier: String
-    var collapsed = false
     @ViewBuilder let content: () -> Content
-    @State private var expanded: Bool?
 
     var body: some View {
         VStack(alignment: .leading, spacing: DesktopDesignTokens.Space.medium) {
-            if collapsed {
-                DisclosureGroup(isExpanded: Binding(get: { expanded ?? false }, set: { expanded = $0 })) {
-                    content().padding(.top, DesktopDesignTokens.Space.small)
-                } label: { heading }
-            } else {
-                heading
-                content()
-            }
+            heading
+            content()
         }
         .padding(DesktopDesignTokens.Space.medium)
         .frame(maxWidth: .infinity, alignment: .leading)

@@ -36,6 +36,7 @@ import {
   systemdUnitName,
 } from "../service/units.js";
 import {
+  captureOptionalRegularFile,
   captureRegularFile,
   replaceFileSnapshot,
   restoreFileSnapshot,
@@ -281,8 +282,7 @@ function parsePlist(content: string): Map<string, PlistValue> {
   return root;
 }
 
-function readLaunchdInputs(content: string): InstalledInputs {
-  const plist = parsePlist(content);
+function readLaunchdInputs(content: string, plist = parsePlist(content)): InstalledInputs {
   const args = plist.get("ProgramArguments");
   if (!Array.isArray(args) || args.length === 0 || !args.every((a) => typeof a === "string")) {
     throw new Unreadable("it has no ProgramArguments to run");
@@ -327,6 +327,79 @@ function launchdLoss(before: string, after: string, dropped: ReadonlySet<string>
 }
 
 // ── Regeneration ───────────────────────────────────────────────────────
+
+/** Use the service's actual store paths for an offline backup, never the updating shell's. */
+export function serviceStoreEnvironment(
+  platform: "darwin" | "linux",
+  content: string,
+  dotenv: string,
+): NodeJS.ProcessEnv {
+  const unit = platform === "darwin" ? readLaunchdInputs(content) : readSystemdInputs(content);
+  const env = { ...parseDotEnv(dotenv), ...unit.env };
+  const paths: NodeJS.ProcessEnv = {};
+  for (const key of ["OMNESIS_DB_PATH", "OMNESIS_ANALYTICS_DB_PATH"]) {
+    const path = env[key];
+    if (path === undefined) continue;
+    if (!posix.isAbsolute(path))
+      throw new Error("Service database paths must be absolute for an offline backup.");
+    paths[key] = path;
+  }
+  return paths;
+}
+
+/** A stopped service can use different stores from the shell running the update. */
+export async function gatewayBackupEnvironment(
+  configDir: string,
+  supervisor: Pick<Supervisor, "platform" | "unitPath" | "inspectDefinition">,
+): Promise<NodeJS.ProcessEnv> {
+  const path = supervisor.unitPath("gateway");
+  const definition = await supervisor.inspectDefinition("gateway");
+  if (
+    definition.fragmentPath !== path ||
+    definition.overridePaths.length ||
+    definition.inheritedEnvironment.some(
+      (key) => key === "OMNESIS_DB_PATH" || key === "OMNESIS_ANALYTICS_DB_PATH",
+    )
+  ) {
+    throw new Error("Cannot verify gateway database paths with service manager overrides.");
+  }
+  const { content } = captureRegularFile(path);
+  const invocation = serviceInvocation(supervisor.platform, content);
+  if (!invocation?.configDir || posix.resolve(invocation.configDir) !== posix.resolve(configDir)) {
+    throw new Error("Cannot verify the gateway service for this configuration directory.");
+  }
+  return serviceStoreEnvironment(
+    supervisor.platform,
+    content,
+    captureOptionalRegularFile(join(configDir, ".env"))?.content ?? "",
+  );
+}
+
+/** Read the actual launch command and profile, not a path embedded in unrelated settings. */
+export function serviceInvocation(
+  platform: "darwin" | "linux",
+  content: string,
+): { exec: string[]; configDir?: string; instance?: string } | null {
+  try {
+    const plist = platform === "darwin" ? parsePlist(content) : null;
+    if (plist?.has("Program") || plist?.has("BundleProgram")) return null;
+    if (
+      !plist &&
+      /^(?:EnvironmentFile|PassEnvironment|UnsetEnvironment|Exec(?!Start=)\w+)=/mu.test(content)
+    )
+      return null;
+    const input = plist ? readLaunchdInputs(content, plist) : readSystemdInputs(content);
+    if (input.env.OMNESIS_SERVICE_MANAGER !== (plist ? "launchd-user" : "systemd-user"))
+      return null;
+    return {
+      exec: input.exec,
+      configDir: input.env.OMNESIS_CONFIG_DIR,
+      instance: input.env.OMNESIS_SERVICE_INSTANCE,
+    };
+  } catch {
+    return null;
+  }
+}
 
 /** Node selection in a readable generated service; custom executables remain operator-owned. */
 export function serviceNodeSelection(

@@ -7,6 +7,7 @@ import { EventEmitter } from "node:events";
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
+import { parseArgs } from "node:util";
 import { dirname, join, resolve } from "node:path";
 import { waitForChild } from "../lib/check-process.mjs";
 import { ensureBundledExtensions } from "../duckdb-extensions.mjs";
@@ -22,14 +23,39 @@ const mountedDependencies = "/run/desktop-account-dependencies/node_modules";
 const dependencyAliases = modules.startsWith(root + "/")
   ? []
   : ["--mount", `type=bind,source=${modules},target=${modules},readonly`];
+// CI can qualify the exact archive extracted for the package checks. Only
+// this mount crosses the boundary, never the host environment or its secrets.
+const { values } = parseArgs({ options: { "headless-peer": { type: "string" } } });
+const peerMount = [];
+const mountedInputs = [root, modules];
+if (values["headless-peer"] !== undefined) {
+  const peer = await realpath(values["headless-peer"]);
+  const metadata = JSON.parse(await readFile(join(peer, "runtime.json"), "utf8"));
+  const receipt = JSON.parse(await readFile(join(peer, "omnesis-distribution.json"), "utf8"));
+  if (
+    /[,"\\\p{Cc}]/u.test(peer) ||
+    metadata.format !== 1 ||
+    receipt.format !== 1 ||
+    metadata.platform !== "linux" ||
+    metadata.architecture !== process.arch ||
+    receipt.method !== "archive" ||
+    metadata.productVersion !==
+      JSON.parse(await readFile(join(root, "packages/cli/package.json"), "utf8")).version
+  )
+    throw Error("Expected a native Linux archive matching this checkout");
+  mountedInputs.push(peer);
+  peerMount.push(
+    "--mount",
+    `type=bind,source=${peer},target=/run/omnesis-headless,readonly`,
+    "--env",
+    "OMNESIS_DESKTOP_ACCOUNT_HEADLESS=1",
+  );
+}
 const dockerfile = join(root, "scripts/desktop/account-test.Dockerfile");
+const dockerfileText = await readFile(dockerfile, "utf8");
 const image =
   "omnesis-desktop-account-e2e:" +
-  createHash("sha256")
-    .update(await readFile(dockerfile))
-    .update(playwright)
-    .digest("hex")
-    .slice(0, 16);
+  createHash("sha256").update(dockerfileText).update(playwright).digest("hex").slice(0, 16);
 const nonce = randomUUID();
 const name = "omnesis-desktop-e2e-" + nonce;
 // This directory is never mounted: child input cannot alter Docker control or receipts.
@@ -40,7 +66,7 @@ if (
 )
   throw Error("Account fixture requires the local default Docker endpoint");
 const scratch = await realpath(await mkdtemp(join(tmpdir(), "omnesis-account-container-")));
-for (const mounted of [root, modules]) {
+for (const mounted of mountedInputs) {
   if (scratch === mounted || scratch.startsWith(mounted + "/") || mounted.startsWith(scratch + "/"))
     throw Error("Account private control overlaps a mounted input");
 }
@@ -166,12 +192,30 @@ try {
   process.stdout.write("Preparing pinned DuckDB extensions for the isolated account fixture.\n");
   await ensureBundledExtensions({ packageDir: join(root, "packages/gateway") });
   process.stdout.write("Preparing the isolated browser and Node fixture image.\n");
+  // A digest cannot be retagged into another registry. Select the repository
+  // before the build and keep the Dockerfile's original digest in both cases.
+  let nodeRepository = "node";
+  if (process.env.GITHUB_ACTIONS === "true") {
+    const pin = /^FROM \$\{NODE_REPOSITORY\}(:[\w.-]+@sha256:[a-f0-9]{64})$/mu.exec(
+      dockerfileText,
+    )?.[1];
+    if (!pin) throw Error("Account fixture needs a pinned Node base");
+    try {
+      await command(["pull", "--quiet", "node" + pin]);
+    } catch (error) {
+      if (clientCleanupFailure || controller.signal.aborted) throw error;
+      nodeRepository = "mirror.gcr.io/library/node";
+      process.stderr.write("Using Docker Hub cache for the pinned Node base.\n");
+    }
+  }
   await command([
     "build",
     "--file",
     dockerfile,
     "--build-arg",
     `PLAYWRIGHT_VERSION=${playwright}`,
+    "--build-arg",
+    `NODE_REPOSITORY=${nodeRepository}`,
     "--tag",
     image,
     join(root, "scripts/desktop"),
@@ -215,6 +259,7 @@ exec timeout --foreground 900 npm run test:e2e -- packages/collector/src/e2e/des
       "--mount",
       `type=bind,source=${modules},target=${mountedDependencies},readonly`,
       ...dependencyAliases,
+      ...peerMount,
       "--mount",
       `type=bind,source=${marker},target=/run/desktop-account-container.json,readonly`,
       "--env",

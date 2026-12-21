@@ -24,8 +24,12 @@ import {
   produceEncryptedArtifact,
 } from "@omnesis/core";
 import { pack, type Header } from "tar-stream";
-import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test as vitestTest } from "vitest";
+import { desktopRuntimeHost } from "../test-fixtures/desktop-platform.js";
 import { extractDesktopBackupArchive } from "./restore-archive.js";
+
+// Desktop runtime suite: reported as skipped outside DESKTOP_RUNTIME_PLATFORMS.
+const test = vitestTest.runIf(desktopRuntimeHost);
 
 let root: string;
 let rootKey: string;
@@ -244,10 +248,14 @@ describe("private desktop backup archive boundary", () => {
     setImmediate(() => controller.abort());
     await expect(pending).rejects.toThrow();
     await expect(stat(opts.destination)).rejects.toMatchObject({ code: "ENOENT" });
-    const stale = extractDesktopBackupArchive(opts);
+    // Observe the rejection before awaiting anything else: the extraction can notice
+    // the unlinked input and reject before this test resumes after `unlink`.
+    const stale = expect(extractDesktopBackupArchive(opts)).rejects.toThrow(
+      "complete supported Omnesis backup",
+    );
     await new Promise<void>((resolve) => setImmediate(resolve));
     await unlink(opts.archivePath);
-    await expect(stale).rejects.toThrow("complete supported Omnesis backup");
+    await stale;
     await expect(stat(opts.destination)).rejects.toMatchObject({ code: "ENOENT" });
   });
 

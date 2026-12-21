@@ -15,7 +15,12 @@ import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
 import { isAbsolute, join, relative } from "node:path";
 import { atomicWriteFileSync, KEYRING_ENV_KEYS, PASSPHRASE_ENV } from "@omnesis/core";
-import type { ReleaseCheckSnapshot } from "@omnesis/core/release-check";
+import {
+  detectInstallMethod,
+  distributionUpdateHint,
+  isDistribution,
+  type ReleaseCheckSnapshot,
+} from "@omnesis/core/release-check";
 
 export interface PortalFleetUpdateCapability {
   supported: boolean;
@@ -76,6 +81,9 @@ export function portalFleetUpdateCapability(
 ): PortalFleetUpdateCapability {
   if (!release || (!release.updateAvailable && !options.allowCurrentTarget)) {
     return unsupported("No newer stable release is available from a successful release check.");
+  }
+  if (["brew", "apt", "npm-platform"].includes(release.installMethod)) {
+    return unsupported("Run omnesis update on the gateway host to update its package.");
   }
   if (release.installMethod === "docker") {
     return unsupported(
@@ -237,6 +245,7 @@ function defaultSpawnAndWait(command: string, args: string[]): Promise<SpawnResu
 export class ServiceManagerPortalFleetUpdateLauncher implements PortalFleetUpdateLauncher {
   private readonly platform: NodeJS.Platform;
   private readonly env: NodeJS.ProcessEnv;
+  private readonly unsupportedDistribution?: string;
   private readonly cliCommand: string[] | null;
   private readonly spawnAndWait: (command: string, args: string[]) => Promise<SpawnResult>;
   private readonly linuxCgroup?: string;
@@ -248,6 +257,8 @@ export class ServiceManagerPortalFleetUpdateLauncher implements PortalFleetUpdat
     this.platform = options.platform ?? process.platform;
     this.env = options.env ?? process.env;
     const cliEntry = options.cliEntry ?? process.argv[1] ?? "";
+    const install = detectInstallMethod(cliEntry);
+    if (isDistribution(install)) this.unsupportedDistribution = distributionUpdateHint(install);
     this.cliCommand = cliEntry
       ? [options.execPath ?? process.execPath, ...(options.execArgv ?? process.execArgv), cliEntry]
       : null;
@@ -275,6 +286,7 @@ export class ServiceManagerPortalFleetUpdateLauncher implements PortalFleetUpdat
     release: ReleaseCheckSnapshot | null,
     options: { allowCurrentTarget?: boolean } = {},
   ): PortalFleetUpdateCapability {
+    if (this.unsupportedDistribution) return unsupported(this.unsupportedDistribution);
     if (!this.cliCommand) {
       return unsupported(
         "The gateway CLI could not be launched independently. Run `omnesis update --fleet` on its host.",
@@ -294,6 +306,7 @@ export class ServiceManagerPortalFleetUpdateLauncher implements PortalFleetUpdat
   }
 
   async launch(spec: PortalFleetUpdateLaunchSpec): Promise<void> {
+    if (this.unsupportedDistribution) throw new Error(this.unsupportedDistribution);
     if (!this.cliCommand) {
       throw new Error("the gateway CLI cannot be launched independently");
     }

@@ -69,6 +69,7 @@ function rule(
     policyFamilyId: null,
     policyRevision: null,
     watches: "off",
+    agentAppApprovals: { cards: true, terminal: false, show: "answer" as const },
     privacyPolicy: null,
     ...release,
   };
@@ -143,6 +144,30 @@ describe("intersectCapabilities", () => {
         [rule("answer", "denylist", ["mail:alpha"], ask)],
       ]),
     ).toEqual([rule("answer", "denylist", ["mail:alpha"])]);
+  });
+
+  it("offers approvals in the agent's app only where every set allows, showing the least", () => {
+    const link = {
+      agentAppApprovals: { cards: true, terminal: false, show: "link" as const },
+    };
+    const terminal = {
+      agentAppApprovals: { cards: false, terminal: true, show: "answer" as const },
+    };
+    const off = {
+      agentAppApprovals: { cards: false, terminal: false, show: "answer" as const },
+    };
+    expect(
+      intersectCapabilities([[rule("answer", "all")], [rule("answer", "all", [], link)]]),
+    ).toEqual([rule("answer", "all", [], link)]);
+    expect(
+      intersectCapabilities([
+        [rule("answer", "all", [], link)],
+        [rule("answer", "all", [], terminal)],
+      ]),
+    ).toEqual([rule("answer", "all", [], off)]);
+    expect(intersectCapabilities([[rule("answer", "all")], [rule("answer", "all")]])).toEqual([
+      rule("answer", "all"),
+    ]);
   });
 
   it("keeps no watches once another set's filter narrows Answer", () => {

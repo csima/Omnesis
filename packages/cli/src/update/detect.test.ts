@@ -122,6 +122,30 @@ function hostPath(path: string): string {
 
 // ── detectInstallMethod ─────────────────────────────────────────────────
 
+describe("packaged updates", () => {
+  test.each(["brew", "apt", "archive"] as const)("defers %s to the package owner", (method) => {
+    expect(
+      planUpdate({ method, rootDir: "/private/path" }, { channel: "stable", edge: false }),
+    ).toMatchObject({ kind: "refuse", message: expect.stringMatching(/this host/) });
+  });
+  test("a platform wrapper cannot invoke npm against a different prefix", () => {
+    const plan = planUpdate(
+      {
+        method: "npm-platform",
+        rootDir: "/private/path",
+        node: "/private/node",
+        launcher: "/private/launcher",
+      },
+      { channel: "stable", edge: false },
+    );
+    expect(plan).toMatchObject({
+      kind: "refuse",
+      message: expect.stringMatching(/original installation prefix/),
+    });
+    expect(JSON.stringify(plan)).not.toContain("private");
+  });
+});
+
 describe("detectInstallMethod", () => {
   test("npm-global: bin shim resolving into node_modules/omnesis", () => {
     const fs = fakeFs({
@@ -995,6 +1019,20 @@ describe("detectHostRoles", () => {
     expect(roles.gateway).toEqual({ present: true, supervised: true, manualRestart: null });
     expect(roles.collector).toEqual({ present: false, supervised: false, manualRestart: null });
     expect(roles.harnesses).toEqual([]);
+  });
+
+  test("finds a stopped unsupervised gateway with only an external database", () => {
+    const gatewayDbPath = "/media/example/library.db";
+    const fs = fakeHostFs({}, [gatewayDbPath]);
+    expect(detectHostRoles(layout({ gatewayDbPath }), fakeHostFs({}, [])).gateway.present).toBe(
+      true,
+    );
+    expect(detectHostRoles(layout({ gatewayDbPath, gatewayRunning: false }), fs).gateway).toEqual({
+      present: true,
+      supervised: false,
+      manualRestart: null,
+      stopped: true,
+    });
   });
 
   test("a corpus with no service unit is a role this command cannot restart", () => {

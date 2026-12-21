@@ -5,7 +5,8 @@
  * What the Beeper source persists between runs, kept per Beeper account: the
  * newest chat activity a finished walk covered and the activity of each chat
  * inside the late-arrival window (so an unchanged chat there is not read
- * again); and, while a cycle is running, where its walk's listing stands and
+ * again), and how many documents each day too long for one was written as;
+ * and, while a cycle is running, where its walk's listing stands and
  * which chats it has still to read.
  *
  * `rebootstrap` is the answer to a value this build cannot read. Beeper keeps
@@ -14,6 +15,7 @@
  */
 
 import { z } from "zod";
+import { DOCUMENT_CONTINUATION_MAX_PARTS } from "@omnesis/types";
 import type { SourceStateSpec } from "@omnesis/source-sdk";
 
 const chatRefSchema = z.object({
@@ -29,11 +31,26 @@ const walkSchema = z.object({
   floor: z.number(),
   /** Newest activity this walk has listed; the account's watermark once it finishes. */
   target: z.number(),
+  /**
+   * Whether the account's recent messages still have pages to search. A walk
+   * that starts from a watermark searches them before listing chats, since a
+   * reply posted only in a thread leaves its chat's activity where it was.
+   */
+  searching: z.boolean().optional(),
+  /** The cursor for the next (older) page of the message search. */
+  searchCursor: z.string().optional(),
+  /** Pages of the message search read so far this walk. */
+  searchPages: z.number().int().nonnegative().optional(),
+  /**
+   * Newest message the search found in each chat, by chat id, for the chats
+   * the listing has not reached yet. Queued once the listing ends.
+   */
+  searched: z.record(z.string(), z.number()).optional(),
   /** Whether the chat list still has pages to walk. */
   listing: z.boolean(),
   /** The cursor for the next (older) page of the chat list. */
   listCursor: z.string().optional(),
-  /** Chats listed and still to read. Never more than one list page. */
+  /** Chats listed or found by the search and still to read. */
   pending: z.array(chatRefSchema),
   /** Activity of every chat this walk has read or found unchanged, by chat id. */
   seen: z.record(z.string(), z.number()),
@@ -61,6 +78,14 @@ const accountStateSchema = z.object({
   watermark: z.number().optional(),
   /** Activity of the chats inside the late-arrival window when that walk finished. */
   recent: z.record(z.string(), z.number()).optional(),
+  /**
+   * How many documents each chat-day written as more than one holds, by the
+   * day's own external id. A day that fits one document is not listed. Read
+   * only to name every document of a day whose messages were all deleted.
+   */
+  split: z
+    .record(z.string(), z.number().int().min(2).max(DOCUMENT_CONTINUATION_MAX_PARTS))
+    .optional(),
 });
 
 const cursorSchema = z.object({

@@ -24,13 +24,27 @@ import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import Database from "better-sqlite3";
 
-import { Ontology, type AnalyticsPort } from "@omnesis/watch";
+import {
+  Ontology,
+  type AnalyticsPort,
+  type DocItemEvent,
+  type DocumentItemNode,
+  type ItemTextReader,
+  type OntologyReads,
+} from "@omnesis/watch";
+import { bindingTokens } from "@omnesis/watch/journal";
 import { runSchemaSetup } from "../data/schema.js";
 import { openEncryptedSqlite } from "../sqlite-encryption.js";
 import { buildOntologySnapshot } from "./ontology.js";
-import { perReadCeiling, preflight } from "./preflight.js";
+import { itemNounOf, perReadCeiling, preflight } from "./preflight.js";
 import { WatchJournalStore } from "./store.js";
-import { journalDocumentHistories } from "./journal-document.js";
+import {
+  journalDocumentHistories,
+  journalEventsAfter,
+  journalReplayStart,
+  type JournalReadHandle,
+  type JournalReplayReader,
+} from "./journal-document.js";
 import type { Db } from "../data/types.js";
 import type { NewJournalEvent } from "./store.js";
 
@@ -40,6 +54,7 @@ const SELF = "0a1b2c3d-0000-4000-8000-000000000001";
 let dir: string;
 let db: Db;
 let journal: WatchJournalStore;
+let replayHandle: Database.Database;
 
 function at(day: number): string {
   return new Date(Date.UTC(2026, 2, day, 9)).toISOString();
@@ -96,14 +111,22 @@ const NO_ANALYTICS: AnalyticsPort = {
   query: () => Promise.resolve({ rows: [], columns: [] } as never),
 };
 
+/** A replay reader answering on `handle`, the way the gateway's io worker does. */
+function replayOn(handle: JournalReadHandle): JournalReplayReader {
+  return {
+    start: (iso, floorSeq) => Promise.resolve(journalReplayStart(handle, iso, floorSeq)),
+    page: (afterSeq, limit) => Promise.resolve(journalEventsAfter(handle, afterSeq, limit)),
+  };
+}
+
 function deps(overrides: { canScore?: boolean; now?: () => number } = {}) {
   return {
     journal: {
       head: () => journal.head(),
-      read: (afterSeq: number, limit: number) => journal.read(afterSeq, limit),
       documentAt: (docId: string, atSeq: number) => journal.documentAt(docId, atSeq),
-      firstSeqAtOrAfter: (iso: string) => journal.firstSeqAtOrAfter(iso),
     },
+    // A second, read-only connection, as the io worker holds.
+    replay: replayOn(replayHandle),
     now: overrides.now ?? (() => Date.UTC(2026, 2, 20, 9)),
     ontology: async () =>
       Ontology.parse(
@@ -150,15 +173,57 @@ beforeEach(() => {
              '{}', ?, ?, ?, ?)`,
   ).run(at(1), at(1), at(1), at(1));
   journal = WatchJournalStore.open(join(dir, "watch.db"), null);
+  replayHandle = openEncryptedSqlite(join(dir, "watch.db"), { readonly: true });
 });
 
 afterEach(() => {
+  replayHandle.close();
   journal.close();
   db.close();
   rmSync(dir, { recursive: true, force: true });
 });
 
 describe("trying a candidate against the recent past", () => {
+  it("estimates investigation cost behind a shadow decision without reading tools", async () => {
+    journal.commit({ events: [mail(1, "d0000000-0000-4000-8000-000000000001", "one")] });
+    const base = fromAlice(await fingerprint()) as { nodes: unknown[] };
+    const result = await preflight(deps(), {
+      ...base,
+      nodes: [
+        ...base.nodes,
+        {
+          id: "score",
+          type: "decision",
+          question: "Is this a request?",
+          labels: ["request", "other"],
+          fire_when: "request >= 0.7",
+          mode: "shadow",
+          inputs: { mail: { role: "arm" } },
+        },
+        {
+          id: "review",
+          type: "llm",
+          mode: "investigation",
+          proposition: "The request is complete",
+          output_schema: {},
+          tools: ["search"],
+          scope: { horizon: "7 days" },
+          budget: { tool_calls: 2, tokens: 7000 },
+          inputs: { score: { role: "arm" } },
+          deadline: "1 day",
+          on_collision: "reset",
+        },
+      ],
+      sink: { input: "review" },
+    } as never);
+    expect(result.outcome).toBe("probed");
+    if (result.outcome !== "probed") return;
+    expect(result.report.firings).toBe(0);
+    expect(result.report.nodes.map((n) => n.wouldAsk)).toEqual([0, 1, 1]);
+    expect(result.report.nodes[2]?.diagnostics.join(" ")).toContain(
+      "2 tool calls, 3 model calls and 7000 tokens",
+    );
+  });
   it("says how many events reached each node and how many it took up", async () => {
     // The whole question: a filter that admits nothing and a quiet week look
     // the same from a stored watch, and this is what separates them.
@@ -199,6 +264,9 @@ describe("trying a candidate against the recent past", () => {
       1,
     );
     expect(result.report.nodes[0]?.matched).toBe(0);
+    expect(result.report.nodes[0]?.diagnostics).toContain(
+      "Structural filter admitted 0 arrival(s). First exclusions: participant (1)",
+    );
     expect(result.report.firings).toBe(0);
   });
 
@@ -561,5 +629,260 @@ describe("historical bodies a replay could not read", () => {
     ]) {
       expect(perReadCeiling({ nodes: [...stateless.nodes, check] } as never)).toBeNull();
     }
+  });
+});
+
+describe("the word a source uses for one of its items", () => {
+  const node = (source: string | string[]): DocumentItemNode =>
+    ({ id: "n", type: "source.document_item", filter: { source, changes: ["added"] } }) as never;
+  const ontology = (nouns: Record<string, string | undefined>): OntologyReads =>
+    ({
+      sourceIds: () => Object.keys(nouns),
+      source: (id: string) =>
+        id in nouns
+          ? { profile: nouns[id] === undefined ? {} : { items: { noun: nouns[id] } } }
+          : undefined,
+    }) as never;
+
+  it("is the source's own noun, by exact id or through the type's accounts", () => {
+    expect(itemNounOf(node("chat"), ontology({ chat: "message" }))).toBe("message");
+    expect(
+      itemNounOf(node("chat"), ontology({ "chat:maya": "message", "chat:jamie": "message" })),
+    ).toBe("message");
+    expect(itemNounOf(node(["chat", "notes"]), ontology({ chat: "note", notes: "note" }))).toBe(
+      "note",
+    );
+  });
+
+  it("is `item` when the sources disagree, declare none, or are unknown", () => {
+    expect(itemNounOf(node(["chat", "notes"]), ontology({ chat: "message", notes: "note" }))).toBe(
+      "item",
+    );
+    expect(itemNounOf(node("chat"), ontology({ chat: undefined }))).toBe("item");
+    expect(itemNounOf(node("chat"), ontology({}))).toBe("item");
+    // A longer id that merely starts with the same letters is another source.
+    expect(itemNounOf(node("chat"), ontology({ chatter: "post" }))).toBe("item");
+  });
+});
+
+describe("trying a candidate that reads items", () => {
+  const DOC = "22222222-2222-4333-8444-555555555555";
+
+  function message(
+    minute: number,
+    id: string,
+    change: "added" | "edited" | "removed" = "added",
+    fingerprint = `fp-${id}`,
+  ): NewJournalEvent & { payload: DocItemEvent } {
+    const when = new Date(Date.UTC(2026, 2, 10, 9, minute)).toISOString();
+    return {
+      kind: "doc.item",
+      occurredAt: when,
+      observedAt: when,
+      payload: {
+        docId: DOC,
+        sourceId: "synth-chat",
+        providerId: "synth",
+        documentType: "chat",
+        title: "Team chat, 10 March",
+        contentHash: "hash-day",
+        metadata: { extra: {} },
+        people: [{ personId: ALICE, role: "participant", isSelf: false }],
+        item: {
+          id,
+          at: when,
+          change,
+          author: { personId: ALICE, isSelf: false, name: "Maya Reeves", kind: "person" },
+          flags: [],
+          fingerprint,
+          hasText: true,
+        },
+      },
+    };
+  }
+
+  function chatWatch(fp: string, node: Record<string, unknown> = {}): unknown {
+    return {
+      name: "maya-mentions-the-invoice",
+      firing_policy: "stays_active",
+      ontology_fingerprint: fp,
+      nodes: [
+        {
+          id: "messages",
+          type: "source.document_item",
+          filter: { source: "synth-chat", changes: ["added"] },
+          output_map: { message: "$e.item.id" },
+          ...node,
+        },
+      ],
+      sink: { input: "messages", output_map: { message: "$n.messages.message" } },
+    };
+  }
+
+  const WORDS: Record<string, string> = {
+    "chat+g.us:3EB0/1": "The invoice is attached 🧾",
+    "m-2": "See you at lunch",
+    "m-3": "請款單 invoice שלום",
+  };
+  const reading: ItemTextReader = (request) => {
+    const text = WORDS[request.event.item.id];
+    return text === undefined ? null : { text, context: [] };
+  };
+  const RECALL = {
+    recall: { lexical: { terms: ["invoice"], match: "token" } },
+    judge: { proposition: "Someone mentions an invoice.", output_schema: {} },
+  };
+
+  beforeEach(() => {
+    db.prepare(
+      `INSERT INTO source_document_profiles (source_type, profile_json, published_at)
+       VALUES ('synth-chat', ?, 0)`,
+    ).run(
+      JSON.stringify({
+        documentTypes: ["chat"],
+        personRoles: ["participant"],
+        metadataFields: [],
+        items: { noun: "message", authored: true, threaded: false, flags: [] },
+      }),
+    );
+    db.prepare(
+      `INSERT INTO documents (id, provider_id, source_id, external_id, title, content, content_hash,
+                              metadata, source_created_at, source_updated_at, ingested_at, updated_at)
+       VALUES (?, 'synth', 'synth-chat', 'day', 'day', '', 'hash-day', '{}', ?, ?, ?, ?)`,
+    ).run(DOC, at(10), at(10), at(10), at(10));
+  });
+
+  async function parsed(node: Record<string, unknown> = {}) {
+    const { watchDslSchema } = await import("@omnesis/watch");
+    return watchDslSchema.parse({ watch: chatWatch(await fingerprint(), node) }).watch;
+  }
+
+  it.each([
+    ["another sender", "Jamie Lopez", "+15550100012", true],
+    ["another number", "MAYA REEVES", "+15550100012", false],
+    ["a rename", "Jamie Lopez", "+15550100011", false],
+    ["missing identifiers", "Jamie Lopez", "", false],
+  ] as const)(
+    "checks one person against the original handles for %s",
+    async (_, name, phone, ambiguous) => {
+      function sent(minute: number, label: string, number: string): NewJournalEvent {
+        const event = message(minute, "note-" + minute);
+        return {
+          ...event,
+          payload: {
+            ...event.payload,
+            bindings: bindingTokens("synth-chat", [{ phones: [number] }], true),
+            item: {
+              ...event.payload.item,
+              author: { personId: ALICE, isSelf: false, name: label, kind: "person" },
+            },
+          },
+        };
+      }
+      journal.commit({ events: [sent(1, "Maya Reeves", "+15550100011"), sent(2, name, phone)] });
+      const filter = { source: "synth-chat", changes: ["added"], author: { person: ALICE } };
+      const result = await preflight(deps(), await parsed({ filter }), { events: 100 });
+      if (result.outcome !== "probed") throw new Error("probe expected");
+      expect(result.report.firings).toBe(2);
+      expect(!!result.report.ambiguousItemAuthor).toBe(ambiguous);
+      if (!ambiguous) return;
+      const exact = await preflight(
+        deps(),
+        await parsed({
+          filter: {
+            ...filter,
+            bind: { role: "item_author", kind: "phone", value: "+15550100011" },
+          },
+        }),
+        { events: 100 },
+      );
+      if (exact.outcome !== "probed") throw new Error("exact probe expected");
+      expect(exact.report.firings).toBe(1);
+      expect(exact.report.ambiguousItemAuthor).toBeUndefined();
+    },
+  );
+
+  it("counts messages, one per item event, and says so in the source's own noun", async () => {
+    journal.commit({
+      events: [
+        mail(9, "33333333-2222-4333-8444-555555555555", "Not a chat"),
+        message(1, "chat+g.us:3EB0/1"),
+        message(2, "m-2"),
+        message(3, "m-3"),
+      ],
+    });
+    const result = await preflight(deps(), await parsed(), { events: 100 });
+    expect(result.outcome).toBe("probed");
+    if (result.outcome !== "probed") return;
+    const [node] = result.report.nodes;
+    expect(node).toMatchObject({ type: "source.document_item", matched: 3 });
+    expect(result.report.firings).toBe(3);
+    expect(node!.diagnostics).toContain(
+      "this node is offered one event per message added, edited or removed, so its counts are messages, not documents",
+    );
+    expect(result.report).not.toHaveProperty("unavailableItems");
+  });
+
+  it("matches a recall arm on each message's own words and counts what would reach the judge", async () => {
+    journal.commit({
+      events: [message(1, "chat+g.us:3EB0/1"), message(2, "m-2"), message(3, "m-3")],
+    });
+    const result = await preflight({ ...deps(), itemText: reading }, await parsed(RECALL), {
+      events: 100,
+    });
+    if (result.outcome !== "probed") throw new Error(JSON.stringify(result));
+    const [node] = result.report.nodes;
+    expect(node!.wouldAsk).toBe(2);
+    expect(result.report.firings).toBe(0);
+    expect(result.report.judgeGated).toBe(true);
+    expect(node!.diagnostics).toContain(
+      "2 message(s) reached the judge; a probe never asks a model, so nothing downstream of this node fired",
+    );
+    expect(node!.diagnostics).toContain(
+      "its recall arm reads each message's own words as they stand now; a message edited or removed since it was written is skipped and counted as unavailable",
+    );
+  });
+
+  it("counts the messages whose words are gone instead of reading them as misses", async () => {
+    journal.commit({
+      events: [
+        message(1, "chat+g.us:3EB0/1"),
+        message(2, "gone-1"),
+        message(3, "gone-2"),
+        message(4, "gone-2", "edited", "fp-gone-2-edited"),
+      ],
+    });
+    const result = await preflight(
+      { ...deps(), itemText: reading },
+      await parsed({ ...RECALL, filter: { source: "synth-chat", changes: ["added", "edited"] } }),
+      { events: 100 },
+    );
+    if (result.outcome !== "probed") throw new Error(JSON.stringify(result));
+    expect(result.report.nodes[0]!.wouldAsk).toBe(1);
+    // Two messages, three sets of words: the edit is its own fingerprint.
+    expect(result.report.unavailableItems).toBe(3);
+  });
+
+  it("says a recall arm matched nothing because this host reads no item text", async () => {
+    journal.commit({ events: [message(1, "chat+g.us:3EB0/1")] });
+    const result = await preflight(deps(), await parsed(RECALL), { events: 100 });
+    if (result.outcome !== "probed") throw new Error(JSON.stringify(result));
+    const [node] = result.report.nodes;
+    expect(node!.wouldAsk).toBe(0);
+    expect(node!.diagnostics).toContain(
+      "this host cannot read a message's words here, so its recall arm matched nothing; that is not evidence the watch would stay silent",
+    );
+  });
+
+  it("refuses a semantic arm over items when nothing can score", async () => {
+    journal.commit({ events: [message(1, "chat+g.us:3EB0/1")] });
+    const semantic = {
+      recall: { semantic: { query: "an invoice", threshold: 0.5 } },
+      judge: { proposition: "Someone mentions an invoice.", output_schema: {} },
+    };
+    expect(await preflight(deps({ canScore: false }), await parsed(semantic))).toEqual({
+      outcome: "refused",
+      refusal: { reason: "cannot-score" },
+    });
   });
 });

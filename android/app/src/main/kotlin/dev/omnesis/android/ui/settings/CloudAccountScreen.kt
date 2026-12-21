@@ -74,6 +74,7 @@ import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
+import dev.omnesis.android.designsystem.components.LoadingStyle
 import dev.omnesis.android.designsystem.components.LoadingView
 import dev.omnesis.android.designsystem.components.OmSpinner
 import dev.omnesis.android.designsystem.components.OmnesisCard
@@ -128,10 +129,10 @@ import javax.inject.Inject
  * here. The session extra is the whole Custom Tabs contract a caller without a warmed-up
  * session needs; a browser that does not offer Custom Tabs opens the address as a normal tab.
  */
-internal fun openInCustomTab(context: Context, url: String) {
+internal fun openInCustomTab(context: Context, url: String): Boolean {
     val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
         .putExtras(Bundle().apply { putBinder("android.support.customtabs.extra.SESSION", null) })
-    runCatching { context.startActivity(intent) }
+    return runCatching { context.startActivity(intent) }.isSuccess
 }
 
 @HiltViewModel
@@ -259,7 +260,7 @@ fun CloudAccountContent(
     ) { padding ->
         val status = state.status
         if (status == null && state.loading) {
-            LoadingView(Modifier.padding(padding).fillMaxSize().background(c.bgPrimary))
+            LoadingView(Modifier.padding(padding).fillMaxSize().background(c.bgPrimary), style = LoadingStyle.Cards)
             return@Scaffold
         }
         if (status == null) {

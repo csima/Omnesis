@@ -6,6 +6,7 @@ import { BadRequestError, ConflictError } from "./errors.js";
 import type { PendingAnswerMcpResponse } from "../mcp/answer-server.js";
 import type { AnswerService } from "../privacy/answer-service.js";
 import type { AnswerProfileReport } from "../privacy/answer-profile.js";
+import type { AnswerStage } from "../privacy/answer-stage.js";
 import type {
   AnswerEgressEndpoint,
   RecordAnswerEgressInput,
@@ -21,6 +22,8 @@ export type DeviceAnswerAuthority = NonNullable<RecordAnswerEgressInput["deviceA
 export interface AnswerEgressOptions {
   /** MCP status calls may wait on a hold before recording their single egress. */
   waitSeconds?: number;
+  /** Told what a wait is for while it lasts. */
+  onStage?: (stage: AnswerStage) => void;
   /** Only clients explicitly declaring receipt support accept a pending result. */
   allowPending?: boolean;
   mcpInvocationAudit?: McpToolInvocationAuditInput;
@@ -40,6 +43,11 @@ export interface AnswerEgressOptions {
 export interface SubmitAnswerBoundaryInput {
   question: string;
   clientRequestId: string;
+  /**
+   * The caller's program made `clientRequestId` for this one ask, as `POST /answer`
+   * documents, so a repeat is a retry. Leave unset when a model may have chosen it.
+   */
+  requestIdIsRetryKey?: boolean;
   workflowId?: string;
   conversationId?: string;
   workflowName?: string;
@@ -56,6 +64,8 @@ export interface SubmitAnswerBoundaryInput {
    * `profiling` flag sets this; the REST answer route never does.
    */
   profiling?: boolean;
+  /** Told each stage of the turn as it begins. */
+  onStage?: (stage: AnswerStage) => void;
 }
 
 /**
@@ -128,6 +138,7 @@ export async function getMcpAnswerBoundary(
         waitSeconds: options.waitSeconds,
         signal,
         waitForGeneration: true,
+        onStage: options.onStage,
       })
     : await service.getResponse(taskId, ownerId);
   signal?.throwIfAborted();
@@ -148,7 +159,11 @@ export async function getAnswerBoundary(
   egress: AnswerEgressOptions = {},
 ): Promise<RecordedAnswerEgress> {
   const response = egress.waitSeconds
-    ? await service.getResponse(taskId, ownerId, { waitSeconds: egress.waitSeconds, signal })
+    ? await service.getResponse(taskId, ownerId, {
+        waitSeconds: egress.waitSeconds,
+        signal,
+        onStage: egress.onStage,
+      })
     : await service.getResponse(taskId, ownerId);
   if (!response) throw new ConflictError("Answer task has not reached a release decision.");
   return releaseAnswerBoundary(service, taskId, ownerId, endpoint, signal, egress);

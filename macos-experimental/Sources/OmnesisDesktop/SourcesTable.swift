@@ -33,6 +33,8 @@ struct DesktopSourcesTable<Actions: View>: View {
                 }
             }
         }
+        // Let the width probe receive a narrower proposal before the old columns drop out.
+        .frame(minWidth: 0, maxWidth: .infinity)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("sources-table")
     }
@@ -63,28 +65,15 @@ private struct DesktopSourcesTableRow<Actions: View>: View {
     @State private var hovered = false
 
     var body: some View {
-        HStack(spacing: Column.spacing) {
-            HStack(spacing: DesktopDesignTokens.Space.medium) {
-                DesktopIdentityIcon(art: line.row.art, size: 24)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(line.row.name).font(DesktopDesignTokens.Typography.body.weight(.medium)).lineLimit(1)
-                    if let account = line.row.account {
-                        Text(account).font(DesktopDesignTokens.Typography.metadata).foregroundStyle(DesktopTheme.secondary)
-                            .lineLimit(1).truncationMode(.middle)
-                    }
-                }
+        VStack(alignment: .leading, spacing: DesktopDesignTokens.Space.xSmall) {
+            cells
+            ForEach(line.progress.indices, id: \.self) { index in
+                Text(line.progress[index])
+                    .font(DesktopDesignTokens.Typography.metadata.monospacedDigit())
+                    .foregroundStyle(DesktopTheme.secondary)
+                    .padding(.leading, 24 + DesktopDesignTokens.Space.medium)
+                    .accessibilityHidden(true)
             }
-            .frame(minWidth: Column.sourceMinimum, maxWidth: .infinity, alignment: .leading)
-            ForEach(columns, id: \.self) { column in cell(column).frame(
-                width: column.width,
-                alignment: column.trailing ? .trailing : .leading
-            ) }
-            Menu { actions() } label: {
-                Image(systemName: "ellipsis.circle").font(.system(size: 15)).foregroundStyle(DesktopTheme.secondary)
-            }
-            .menuStyle(.borderlessButton).menuIndicator(.hidden).frame(width: Column.menuWidth)
-            .accessibilityLabel("Actions for \(line.row.name)")
-            .accessibilityIdentifier("source-actions-\(line.row.source.id)")
         }
         .padding(.horizontal, DesktopDesignTokens.Space.medium).padding(.vertical, 9)
         .background(hovered ? DesktopTheme.hover : Color.clear, in: RoundedRectangle(cornerRadius: DesktopDesignTokens.Radius.medium))
@@ -97,6 +86,32 @@ private struct DesktopSourcesTableRow<Actions: View>: View {
         .accessibilityAddTraits(.isButton)
         .accessibilityAction(named: "Open", open)
         .accessibilityIdentifier("source-row-\(line.row.source.id)")
+    }
+
+    private var cells: some View {
+        HStack(spacing: Column.spacing) {
+            HStack(spacing: DesktopDesignTokens.Space.medium) {
+                DesktopIdentityIcon(art: line.row.art, size: 24)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(line.row.name).font(DesktopDesignTokens.Typography.body.weight(.medium)).lineLimit(1)
+                    if let account = line.row.account {
+                        Text(account).font(DesktopDesignTokens.Typography.metadata).foregroundStyle(DesktopTheme.secondary)
+                            .lineLimit(1).truncationMode(.middle).help(account)
+                    }
+                }
+            }
+            .frame(minWidth: Column.sourceMinimum, maxWidth: .infinity, alignment: .leading)
+            ForEach(columns, id: \.self) { column in cell(column).frame(
+                width: column.width,
+                alignment: column.trailing ? .trailing : .leading
+            ) }
+            Menu { actions() } label: {
+                DesktopMoreIcon().font(.system(size: 15)).foregroundStyle(DesktopTheme.secondary)
+            }
+            .menuStyle(.borderlessButton).menuIndicator(.hidden).frame(width: Column.menuWidth)
+            .accessibilityLabel("Actions for \(line.row.name)")
+            .accessibilityIdentifier("source-actions-\(line.row.source.id)")
+        }
     }
 
     @ViewBuilder private func cell(_ column: Column) -> some View {
@@ -130,6 +145,7 @@ private struct DesktopSourcesTableRow<Actions: View>: View {
         var parts = [line.row.name]
         if let account = line.row.account { parts.append(account) }
         if let state = line.state { parts.append(state.label) }
+        parts.append(contentsOf: line.progress)
         if let count = line.count { parts.append(count) }
         if let indexed = line.indexed { parts.append("\(indexed) searchable") }
         if let lastSync = line.lastSync { parts.append("collected \(lastSync)") }
@@ -142,6 +158,7 @@ private struct DesktopSourcesTableRow<Actions: View>: View {
 /// One source as the table shows it.
 struct DesktopSourcesTableLine: Identifiable {
     let row: DesktopSourceRow
+    let progress: [String]
     let state: (kind: DesktopStatusKind, label: String)?
     let count: String?
     let indexed: String?
@@ -199,6 +216,6 @@ enum DesktopSourcesTableColumn: CaseIterable {
 
     private static func needed(_ columns: [DesktopSourcesTableColumn]) -> CGFloat {
         let fixed = columns.reduce(0) { $0 + $1.width + spacing }
-        return sourceMinimum + fixed + menuWidth + spacing + 2 * DesktopDesignTokens.Space.medium
+        return sourceMinimum + fixed + menuWidth + spacing + 2 * (DesktopDesignTokens.Space.medium + DesktopDesignTokens.Space.xSmall)
     }
 }

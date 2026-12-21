@@ -377,6 +377,9 @@ export async function compile(
       return { status: "compiled", watch, document, report: null, attempts, usage };
     }
 
+    // A reach repair must never fix an ambiguous sender by dropping the filter.
+    if (report.ambiguousItemAuthor) return ambiguousSender(attempts, usage);
+
     // The request is read only for its cadence, so withholding it withholds
     // that half of the operational-bounds calibration — keeping the two halves
     // on one switch.
@@ -401,6 +404,7 @@ export async function compile(
     );
     usage = addUsage(usage, revised.usage);
     attempts.push(revised.attempt);
+    if (revised.accepted?.report?.ambiguousItemAuthor) return ambiguousSender(attempts, usage);
     return revised.accepted === null
       ? { status: "compiled", watch, document, report, attempts, usage }
       : { status: "compiled", ...revised.accepted, attempts, usage };
@@ -492,16 +496,6 @@ function validateCandidate(document: unknown, context: CompilerContext): Validat
   if (!parsed.success) return result;
   const diagnostics: WatchDiagnostic[] = [...result.diagnostics];
   for (const [index, node] of parsed.data.watch.nodes.entries()) {
-    if (node.type === "llm" && node.mode === "investigation") {
-      diagnostics.push({
-        code: "LLM_INVESTIGATION_UNSUPPORTED",
-        severity: "error",
-        path: `/watch/nodes/${index}/mode`,
-        message:
-          "Investigation tools are not executed by this runtime. Use a source.document_event judge for document content, or refuse unsupported conditions.",
-        details: { nodeId: node.id },
-      });
-    }
     const output =
       node.type === "llm"
         ? node.output_schema
@@ -558,6 +552,21 @@ async function replayFor(
   if (options.backtest) return options.backtest(watch);
   if (options.ontologyIsCallers === true) return null;
   return backtestDefinition(watch, { universe: options.universe });
+}
+
+function ambiguousSender(
+  attempts: CompileResult["attempts"],
+  usage: CompileResult["usage"],
+): CompileResult {
+  return {
+    status: "refused",
+    codes: ["ambiguous_request"],
+    reasons: [
+      "This person matched different sender addresses with different displayed names on one account. Specify the exact sender address or phone number, or check the linked contacts.",
+    ],
+    attempts,
+    usage,
+  };
 }
 
 function errorsOf(diagnostics: readonly WatchDiagnostic[]): WatchDiagnostic[] {
@@ -708,6 +717,9 @@ function coveredFraction(report: LoopBacktest): number {
  */
 function asksAModel(watch: WatchDefinition): boolean {
   return watch.nodes.some(
-    (node) => node.type === "llm" || ("judge" in node && node.judge !== undefined),
+    (node) =>
+      node.type === "llm" ||
+      node.type === "decision" ||
+      ("judge" in node && node.judge !== undefined),
   );
 }

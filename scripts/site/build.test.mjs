@@ -110,6 +110,49 @@ describe("site build", () => {
   });
   afterEach(() => rmSync(root, { recursive: true, force: true }));
 
+  it("only enables configured package commands with matching stable installer support", () => {
+    const out = join(root, "out");
+    write(repo, {
+      "website/index.html": readFileSync(join(REPO_ROOT, "website/index.html"), "utf8"),
+      "website/install.sh": "#!/bin/sh\n#   --method npm|brew|apt\n",
+    });
+    const env = { ...GIT_ENV, OMNESIS_SITE_PACKAGES: "brew, npm,brew,cask" };
+    const html = () => readFileSync(join(out, "index.html"), "utf8");
+    build({ repo, out, env });
+    expect(html()).toContain('data-packages=""');
+    git(repo, "commit", "-qam", "Add installer support");
+    git(repo, "tag", "v0.9.99");
+    build({ repo, out, env });
+    expect(html()).toContain('data-packages=""');
+    expect(html()).not.toMatch(/Homebrew|@omnesis\/omnesis|apt install omnesis/u);
+    git(repo, "tag", "v0.10.0");
+    build({ repo, out });
+    expect(html()).toContain('data-packages=""');
+    expect(html()).not.toContain("@omnesis/omnesis");
+    build({ repo, out, env });
+    expect(html()).toContain("@omnesis/omnesis");
+    expect(html()).toContain('data-packages="brew,npm"');
+    expect(html()).not.toMatch(/cask|Mac app/u);
+    expect(html()).toContain('data-package-setup="manual"');
+    write(repo, {
+      "website/install.sh":
+        "#!/bin/sh\n#   --method npm|brew|apt\nconfigure_omnesis_apt() ( : )\nchoose_install_method() { :; }\n",
+    });
+    git(repo, "commit", "-qam", "Configure package repositories");
+    build({ repo, out, env });
+    expect(html()).toContain('data-package-setup="manual"');
+    git(repo, "tag", "v0.10.1");
+    build({ repo, out, env });
+    expect(html()).toContain('data-package-setup="automatic"');
+    expect(html()).toContain('id="install-method" data-source-flag');
+    build({ repo, out, env: { ...GIT_ENV, OMNESIS_SITE_PACKAGES: "cask" } });
+    expect(html()).toContain('data-packages=""');
+    expect(html()).not.toMatch(/Homebrew|@omnesis\/omnesis|apt install omnesis/u);
+    expect(() =>
+      build({ repo, out, env: { ...GIT_ENV, OMNESIS_SITE_PACKAGES: 'npm" onclick="oops' } }),
+    ).toThrow(/Unknown OMNESIS_SITE_PACKAGES/);
+  });
+
   it("resolves the newest stable tag from origin, and fails without one", () => {
     expect(resolveNewestStableTag(repo, GIT_ENV)).toBe("v0.1.0");
     git(repo, "tag", "-d", "v0.1.0");

@@ -51,6 +51,31 @@ class MarkdownTest {
     }
 
     @Test
+    fun a_spelled_out_link_states_its_destination_unless_its_label_already_is_it() {
+        fun text(md: String) = parseInline(md, spellOutLinks = true).text
+        assertEquals("the plan (https://example.com/plan)", text("[the plan](https://example.com/plan)"))
+        assertEquals(
+            "https://example.com (https://evil.example.org/a_b_c)",
+            text("[https://example.com](https://evil.example.org/a_b_c)"),
+        )
+        assertEquals("https://example.com", text("[https://example.com](https://example.com)"))
+        assertEquals("see a (https://example.org/x)", text("**see [a](https://example.org/x)**"))
+        assertEquals("!chart (https://example.org/pixel.png)", text("![chart](https://example.org/pixel.png)"))
+        assertEquals("<img src=x onerror=alert(1)>", text("<img src=x onerror=alert(1)>"))
+    }
+
+    @Test
+    fun a_spelled_out_link_is_tappable_only_when_it_is_a_web_link() {
+        val web = parseInline("[a](https://example.com)", spellOutLinks = true)
+        assertEquals(1, web.getLinkAnnotations(0, web.length).size)
+        for (url in listOf("javascript:alert", "intent://open", "file:///etc/hosts", "/relative")) {
+            val other = parseInline("[a]($url)", spellOutLinks = true)
+            assertEquals("a ($url)", other.text)
+            assertTrue(other.getLinkAnnotations(0, other.length).isEmpty())
+        }
+    }
+
+    @Test
     fun inline_values_keep_monospace_without_a_background_in_nested_styles() {
         val parsed = parseInline("Reference: `0012` and **`A12`**.")
         for (text in listOf(parsed, inlineCopyText(parsed, true))) {
@@ -132,4 +157,14 @@ class MarkdownTest {
         assertEquals(raw, text.getStringAnnotations(CopyCodeAnnotation, 0, text.length).single().item)
     }
 
+    @Test
+    fun an_inline_start_keeps_the_first_line_a_paragraph_and_reads_the_rest_as_usual() {
+        for (opening in listOf("# not a heading", "- not a list", "1. not a list", "> not a quote", "---", "```", "a | b")) {
+            val blocks = parseMarkdownBlocks("$opening\nstill the paragraph\n\n- a list", inlineStart = true)
+            assertEquals(opening, listOf(MdBlock.Paragraph("$opening\nstill the paragraph"), MdBlock.ListItem(false, "•", "a list", 0)), blocks)
+        }
+        assertEquals(listOf(MdBlock.Heading(1, "A heading")), parseMarkdownBlocks("# A heading"))
+        // A blank first line is no line of text: the block after it is read as written.
+        assertEquals(listOf(MdBlock.Heading(1, "A heading")), parseMarkdownBlocks("\n# A heading", inlineStart = true))
+    }
 }

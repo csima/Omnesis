@@ -11,6 +11,17 @@ import XCTest
 
 @MainActor
 final class DesktopConnectionsTests: XCTestCase {
+    func testOpenSetupClosesConnectionDetailsEvenWhenAlreadyInSetup() {
+        let store = DesktopStore(startRuntime: false)
+        for origin in [DesktopStore.Destination.setup, .settings] {
+            store.destination = origin
+            var dismissed = false
+            DesktopLibraryConnectionView.openSetup(store: store) { dismissed = true }
+            XCTAssertTrue(dismissed)
+            XCTAssertEqual(store.destination, .setup)
+        }
+    }
+
     func testReadyAuthorizedRelayIsTheOnlyCopiedAddress() async throws {
         let script = ScriptedDesktopHTTP { request in
             switch request.url?.path {
@@ -51,6 +62,87 @@ final class DesktopConnectionsTests: XCTestCase {
         XCTAssertTrue(script.requests.allSatisfy { $0.httpMethod == "GET" })
     }
 
+    private nonisolated static let failedBootstrap = #"""
+    {"enabled":true,"account":{"linked":true},"tunnel":{"state":"online"},
+     "certificate":{"state":"bootstrap","lastError":"certificate-renewal-failed"},
+     "publicMcp":{"ready":false,"url":"https://library.example.com/mcp"}}
+    """#
+
+    func testFailedBootstrapEndsPairingWaitWithoutIssuingACodeEvenWithAnAdvertisedAddress() async throws {
+        for ready in [false, true] {
+            let response = Self.failedBootstrap.replacingOccurrences(of: #""ready":false"#, with: #""ready":\#(ready)"#)
+            let lock = NSLock()
+            var reads = 0
+            let script = ScriptedDesktopHTTP { request in
+                if request.url?.path == "/admin/access" { return Self.overviewJSON }
+                guard request.url?.path == "/admin/cloud-relay" else { throw URLError(.unsupportedURL) }
+                // Bound a regression that would otherwise keep polling forever.
+                return try lock.withLock {
+                    reads += 1
+                    guard reads == 1 else { throw URLError(.timedOut) }
+                    return response
+                }
+            }
+            let fixture = try makeAPI(script: script)
+            defer { fixture.cleanup() }
+            let model = DesktopConnections(), pairing = DesktopPhonePairing()
+            pairing.addressRetryInterval = .milliseconds(1)
+            await pairing.requestCode(context: DesktopAPIContext(api: fixture.api, id: 1), connections: model)?.value
+            XCTAssertNil(pairing.payload)
+            XCTAssertEqual(script.requests.count, 2)
+            XCTAssertEqual(model.readiness, .certificateFailed)
+            XCTAssertTrue(model.readiness?.needsRepair == true)
+            XCTAssertEqual(model.failure, DesktopRelayReadiness.certificateFailed.message)
+            XCTAssertFalse(model.waitingForAddress)
+            XCTAssertNil(model.gatewayOrigin)
+            XCTAssertNil(model.mcpURL)
+            XCTAssertTrue(script.requests.allSatisfy { $0.httpMethod == "GET" })
+        }
+    }
+
+    func testReviewShowsReconnectForFailedBootstrapEvenWithAnOnlineTunnel() async throws {
+        let script = ScriptedDesktopHTTP { _ in Self.failedBootstrap }
+        let fixture = try makeAPI(script: script)
+        defer { fixture.cleanup() }
+        let store = DesktopStore(startRuntime: false, monitorPrerequisites: false)
+        store.state = DesktopState(phase: .ready, mode: "home", connection: fixture.api.connection, encrypted: true)
+        store.api = fixture.api
+        try await DesktopSnapshotRenderer.render(
+            DesktopLibraryConnectionView().environment(store),
+            name: "library-connection-failed-bootstrap",
+            size: CGSize(width: 720, height: 540)
+        ) { host in
+            XCTAssertTrue(try DesktopAccessibilityDriver.contains("Couldn’t secure this Mac’s address", in: host))
+            XCTAssertFalse(try DesktopAccessibilityDriver.contains("Remote access is ready", in: host))
+            XCTAssertFalse(try DesktopAccessibilityDriver.contains("Preparing your secure address", in: host))
+            XCTAssertTrue(try DesktopAccessibilityDriver.element("library-connection-reconnect", in: host).isAccessibilityEnabled())
+        }
+    }
+
+    func testReviewRequiresFreshCoordinatorEvidenceAndSeparatesFirstProbeFromFailure() async throws {
+        let cases: [(String, DesktopLibraryConnectionFlow.Summary)] = [
+            (#"{"ready":true}"#, .ready),
+            (#"{"ready":false}"#, .checking),
+            (#"{"ready":false,"lastError":"public-endpoint-unreachable"}"#, .repair),
+        ]
+        for (probe, expected) in cases {
+            let script = ScriptedDesktopHTTP { _ in
+                #"""
+                {"enabled":true,"account":{"linked":true},"tunnel":{"state":"online"},
+                 "certificate":{"state":"valid"},"publicMcp":\#(probe)}
+                """#
+            }
+            let fixture = try makeAPI(script: script)
+            defer { fixture.cleanup() }
+            let flow = DesktopLibraryConnectionFlow()
+            flow.bind(DesktopAPIContext(api: fixture.api, id: 1))
+            await flow.load()
+            XCTAssertEqual(flow.summary(route: .ready), expected)
+            XCTAssertNotEqual(flow.summary(route: .unavailable), .ready)
+            XCTAssertNotEqual(flow.summary(route: .checking), .ready)
+        }
+    }
+
     func testRelayAddressOutsideAuthorizedResourcesIsNotOffered() async throws {
         let script = ScriptedDesktopHTTP { request in
             request.url?.path == "/admin/cloud-relay"
@@ -67,6 +159,51 @@ final class DesktopConnectionsTests: XCTestCase {
         XCTAssertNotNil(model.failure)
     }
 
+    func testAndroidQRUsesOnlyTheUsableAuthorizedRelayEvenWhenManualEntryIsUnavailable() async throws {
+        let expiry = Int64(Date().addingTimeInterval(600).timeIntervalSince1970 * 1000)
+        for usable in [true, false] {
+            let script = ScriptedDesktopHTTP { request in
+                let body = try Self.body(request)
+                switch (request.httpMethod, request.url?.path) {
+                case ("GET", "/admin/cloud-relay"):
+                    return #"{"enabled":true,"publicMcp":{"ready":true,"url":"https://library.example.com/mcp"}}"#
+                case ("GET", "/admin/access"): return Self.overviewJSON
+                case ("GET", "/admin/devices"): return #"{"items":[]}"#
+                case ("POST", "/admin/devices/pair"):
+                    XCTAssertEqual(body["kind"] as? String, "android")
+                    return #"{"pairingCode":"invented-code","expiresAt":\#(expiry)}"#
+                case ("POST", "/admin/devices/pair-addresses"):
+                    return #"""
+                    {"platform":"android","addresses":[
+                      {"gatewayUrl":"https://other.example.com","host":"other.example.com","label":"Other","usable":true,"systemTrust":true,"kind":"relay"},
+                      {"gatewayUrl":"https://library.example.com","host":"library.example.com","label":"Local","usable":true,"systemTrust":true},
+                      {"gatewayUrl":"https://library.example.com","host":"library.example.com","label":"Relay","usable":\#(usable),"systemTrust":false,"kind":"relay"}
+                    ]}
+                    """#
+                case ("POST", "/admin/devices/pair-qr"):
+                    XCTAssertTrue(usable)
+                    XCTAssertEqual(body["trustMode"] as? String, "auto")
+                    XCTAssertEqual(body["gatewayUrl"] as? String, "https://library.example.com")
+                    XCTAssertEqual(body["pairingCode"] as? String, "invented-code")
+                    return #"{"qrPayload":"invented-pinned-qr"}"#
+                case ("DELETE", "/admin/devices/pair"): return #"{"revoked":true}"#
+                default: throw URLError(.unsupportedURL)
+                }
+            }
+            let fixture = try makeAPI(script: script)
+            defer { fixture.cleanup() }
+            let model = DesktopPhonePairing()
+            model.kind = "android"
+            let context = DesktopAPIContext(api: fixture.api, id: 1)
+            let creation = try XCTUnwrap(model.requestCode(context: context, connections: DesktopConnections()))
+            await creation.value
+            XCTAssertEqual(model.payload, usable ? "invented-pinned-qr" : nil)
+            XCTAssertEqual(model.failure == nil, usable)
+            XCTAssertEqual(script.requests.contains { $0.httpMethod == "DELETE" }, !usable)
+            await model.cancel()
+        }
+    }
+
     func testUnrelatedPhoneDoesNotConsumeCodeAndExplicitCloseWithdrawsCanonicalGrant() async throws {
         let expiry = Int64(Date().addingTimeInterval(600).timeIntervalSince1970 * 1000)
         let roster = PhoneRosterSequence()
@@ -80,7 +217,7 @@ final class DesktopConnectionsTests: XCTestCase {
                 XCTAssertNil(body["scopes"])
                 return #"{"pairingCode":"invented-code","expiresAt":\#(expiry)}"#
             case ("POST", "/admin/devices/pair-addresses"):
-                return #"{"platform":"ios","addresses":[{"gatewayUrl":"https://localhost:17601","host":"localhost","label":"Local","usable":true,"systemTrust":false},{"gatewayUrl":"https://library.example.com","host":"library.example.com","label":"Omnesis","usable":true,"systemTrust":true,"kind":"relay"}],"recommendedUrl":"https://localhost:17601"}"#
+                return #"{"platform":"ios","addresses":[{"gatewayUrl":"https://localhost:17601","host":"localhost","label":"Local","usable":true,"systemTrust":false},{"gatewayUrl":"https://library.example.com","host":"library.example.com","label":"Omnesis","usable":true,"systemTrust":false,"kind":"relay"}],"recommendedUrl":"https://localhost:17601"}"#
             case ("POST", "/admin/devices/pair-qr"):
                 XCTAssertEqual(body["gatewayUrl"] as? String, "https://library.example.com")
                 XCTAssertEqual(body["pairingCode"] as? String, "invented-code")
@@ -125,17 +262,21 @@ final class DesktopConnectionsTests: XCTestCase {
                 let boundary = try XCTUnwrap(rules.first?["sources"] as? [String: Any])
                 XCTAssertEqual(boundary["mode"] as? String, "allowlist")
                 XCTAssertEqual(boundary["sourceIds"] as? [String], ["fixture-source"])
+                let filter = try XCTUnwrap((rules.first?["scopePolicies"] as? [[String: Any]])?.first)
+                XCTAssertEqual(filter["audience"] as? [String: String], ["accessLevel": "new", "capability": "direct"])
+                XCTAssertEqual(filter["sourceId"] as? String, "fixture-source")
                 return #"{"request":{"status":"approved"}}"#
             }
             throw URLError(.unsupportedURL)
         }
         let fixture = try makeAPI(script: script)
         defer { fixture.cleanup() }
-        let overview = AccessOverview(
+        var overview = AccessOverview(
             principals: [],
             sources: [AccessSourceInstance(id: "fixture-source", name: "Invented source")],
             policyFamilies: []
         )
+        overview.sourceFilters = try JSONDecoder().decode(AccessOverview.SourceFilters.self, from: Data(#"{"enabled":true}"#.utf8))
         let model = DesktopAgentAuthorization()
         let context = DesktopAPIContext(api: fixture.api, id: 1)
         model.code = "invented-code"
@@ -148,8 +289,102 @@ final class DesktopConnectionsTests: XCTestCase {
         XCTAssertNil(model.decision)
         model.allowAnswers = false
         model.allowDirect = true
-        model.allowedSources = ["fixture-source"]
+        model[direct: true].allowed = ["fixture-source"]
+        var policy = ScopePolicy.empty(sourceId: "fixture-source", levelId: "new", capability: "direct")
+        policy.rules[0].match = [.membership(field: "folder", id: "plans")]
+        model.setFilter(policy, sourceId: "fixture-source", direct: true, requestID: try XCTUnwrap(model.requestID))
         try await model.decide(approve: true, requestID: XCTUnwrap(model.requestID), context: context, overview: overview)
+        XCTAssertEqual(model.decision, .approved)
+        XCTAssertNil(model.failure)
+    }
+
+    func testWatchPermissionRequiresTheFeatureAndEverySourceBeforeSubmittingTheApprovalChoice() async throws {
+        let script = ScriptedDesktopHTTP { request in
+            if request.url?.path == "/admin/access/authorizations/lookup" { return Self.authorizationJSON() }
+            XCTAssertEqual(request.url?.path, "/admin/access/authorizations/approval-1/decision")
+            let selection = try XCTUnwrap(Self.body(request)["selection"] as? [String: Any])
+            let rules = try XCTUnwrap(selection["rules"] as? [[String: Any]])
+            XCTAssertEqual(rules.count, 1)
+            XCTAssertEqual(rules.first?["capability"] as? String, "answer")
+            XCTAssertEqual(rules.first?["watches"] as? String, "ask")
+            XCTAssertEqual(rules.first?["agentAppApprovals"] as? NSDictionary, ["cards": true, "terminal": false, "show": "link"])
+            return #"{"request":{"status":"approved"}}"#
+        }
+        let fixture = try makeAPI(script: script)
+        defer { fixture.cleanup() }
+        let model = DesktopAgentAuthorization(), context = DesktopAPIContext(api: fixture.api, id: 1)
+        let overview = Self.authorizationOverview
+        model.code = "invented-code"
+        await model.requestLookup(context: context, overview: overview, expectedResource: Self.resource)?.value
+        let id = try XCTUnwrap(model.requestID)
+        model[direct: false].allowed = overview.availableSourceIds
+        model.watches = .ask
+        model.agentAppApprovals = .init(show: .link)
+        await model.decide(approve: true, requestID: id, context: context, overview: overview, watchesAvailable: true)
+        XCTAssertEqual(script.requests.count, 1, "New sources have not been shared")
+        model[direct: false].includeFuture = true
+        await model.decide(approve: true, requestID: id, context: context, overview: overview)
+        XCTAssertEqual(script.requests.count, 1, "A stale watch choice cannot be sent when Watches is off")
+        await model.decide(approve: true, requestID: id, context: context, overview: overview, watchesAvailable: true)
+        XCTAssertEqual(model.decision, .approved)
+        XCTAssertNil(model.agentAppApprovals)
+        XCTAssertEqual(model.watches, .off)
+    }
+
+    func testApprovalSeparatesSourcesFutureAccessAndFiltersForAnswerAndDirect() async throws {
+        let script = ScriptedDesktopHTTP { request in
+            if request.url?.path == "/admin/access/authorizations/lookup" { return Self.authorizationJSON() }
+            XCTAssertEqual(request.url?.path, "/admin/access/authorizations/approval-1/decision")
+            let selection = try XCTUnwrap(Self.body(request)["selection"] as? [String: Any])
+            let rules = try XCTUnwrap(selection["rules"] as? [[String: Any]])
+            XCTAssertEqual(rules.count, 2)
+            for (capability, mode, sourceId) in [("answer", "allowlist", "archive"), ("direct", "denylist", "library")] {
+                let rule = try XCTUnwrap(rules.first { $0["capability"] as? String == capability })
+                let boundary = try XCTUnwrap(rule["sources"] as? [String: Any])
+                XCTAssertEqual(boundary["mode"] as? String, mode)
+                // Answer allows just the archive. Direct excludes the archive and includes future accounts.
+                XCTAssertEqual(boundary["sourceIds"] as? [String], ["archive"])
+                let policies = try XCTUnwrap(rule["scopePolicies"] as? [[String: Any]])
+                XCTAssertEqual(policies.count, 1)
+                XCTAssertEqual(policies.first?["sourceId"] as? String, sourceId)
+                XCTAssertEqual(policies.first?["audience"] as? [String: String], ["accessLevel": "new", "capability": capability])
+            }
+            return #"{"request":{"status":"approved"}}"#
+        }
+        let fixture = try makeAPI(script: script)
+        defer { fixture.cleanup() }
+        var overview = AccessOverview(
+            principals: [], sources: [.init(id: "archive", name: "Archive"), .init(id: "library", name: "Library")], policyFamilies: []
+        )
+        overview.sourceFilters = try JSONDecoder().decode(AccessOverview.SourceFilters.self, from: Data(#"{"enabled":true}"#.utf8))
+        let model = DesktopAgentAuthorization(), context = DesktopAPIContext(api: fixture.api, id: 1)
+        model.code = "invented-code"
+        await model.requestLookup(context: context, overview: overview, expectedResource: Self.resource)?.value
+        let id = try XCTUnwrap(model.requestID)
+        model.allowDirect = true
+        model[direct: false].setAllowed("archive", true)
+        var answer = ScopePolicy.empty(sourceId: "archive", levelId: "new", capability: "answer")
+        answer.rules[0].match = [.membership(field: "labels", id: "reading")]
+        model.setFilter(answer, sourceId: "archive", direct: false, requestID: id)
+        model.separateSources = true
+        XCTAssertEqual(model[direct: true].filters.policies, [answer])
+        model[direct: true].blockAll()
+        XCTAssertFalse(model.hasSelectedSources)
+        await model.decide(approve: true, requestID: id, context: context, overview: overview)
+        XCTAssertEqual(script.requests.count, 1)
+        XCTAssertNil(model.decision)
+        model[direct: true].setAllowed("library", true)
+        model[direct: true].includeFuture = true
+        var direct = ScopePolicy.empty(sourceId: "library", levelId: "new", capability: "direct")
+        direct.rules[0].match = [.membership(field: "labels", id: "projects")]
+        model.setFilter(direct, sourceId: "library", direct: true, requestID: id)
+        model.separateSources = false
+        XCTAssertEqual(model[direct: true].allowed, ["archive"])
+        XCTAssertFalse(model[direct: true].includeFuture)
+        model.separateSources = true
+        XCTAssertEqual(model[direct: true].allowed, ["library"])
+        XCTAssertTrue(model.hasSelectedSources)
+        await model.decide(approve: true, requestID: id, context: context, overview: overview)
         XCTAssertEqual(model.decision, .approved)
         XCTAssertNil(model.failure)
     }
@@ -206,11 +441,21 @@ final class DesktopConnectionsTests: XCTestCase {
         await model.requestLookup(context: context, overview: Self.authorizationOverview, expectedResource: Self.resource)?.value
         let oldID = try XCTUnwrap(model.requestID)
         consent(model)
-        model.includeFutureSources = true
+        model[direct: false].includeFuture = true
+        model.separateSources = true
+        var policy = ScopePolicy.empty(sourceId: "fixture-source", levelId: "new", capability: "direct")
+        policy.rules[0].match = [.membership(field: "folder", id: "reports")]
+        model.setFilter(policy, sourceId: "fixture-source", direct: true, requestID: oldID)
         model.reviewedAnswers = false
+        model.watches = .policy
+        model.agentAppApprovals = .init(cards: false)
         model.policyFamilyId = "invented-policy"
         model.code = "invented-code-b"
         assertNoConsent(model)
+        model.separateSources = true
+        XCTAssertTrue(model[direct: true].allowed.isEmpty)
+        XCTAssertFalse(model[direct: true].includeFuture)
+        XCTAssertTrue(model[direct: true].filters.policies.isEmpty)
         await model.requestLookup(context: context, overview: Self.authorizationOverview, expectedResource: Self.resource)?.value
         XCTAssertNotNil(model.failure)
         await model.decide(approve: true, requestID: oldID, context: context, overview: Self.authorizationOverview)
@@ -423,7 +668,7 @@ final class DesktopConnectionsTests: XCTestCase {
             case ("GET", "/admin/devices"): return try roster.read()
             case ("POST", "/admin/devices/pair"): return #"{"pairingCode":"invented-code","expiresAt":\#(expiry)}"#
             case ("POST", "/admin/devices/pair-addresses"):
-                return #"{"platform":"ios","addresses":[{"gatewayUrl":"https://library.example.com","host":"library.example.com","label":"Omnesis","usable":true,"systemTrust":true,"kind":"relay"}],"recommendedUrl":"https://library.example.com"}"#
+                return #"{"platform":"ios","addresses":[{"gatewayUrl":"https://library.example.com","host":"library.example.com","label":"Omnesis","usable":true,"systemTrust":false,"kind":"relay"}],"recommendedUrl":"https://library.example.com"}"#
             case ("POST", "/admin/devices/pair-qr"): return #"{"qrPayload":"invented-server-encoded-qr"}"#
             case ("DELETE", "/admin/devices/pair"): return #"{"revoked":true}"#
             default: throw URLError(.unsupportedURL)
@@ -571,24 +816,28 @@ final class DesktopConnectionsTests: XCTestCase {
     private func consent(_ model: DesktopAgentAuthorization) {
         model.allowAnswers = false
         model.allowDirect = true
-        model.allowedSources = ["fixture-source"]
+        model[direct: true].allowed = ["fixture-source"]
     }
 
     private func assertNoConsent(_ model: DesktopAgentAuthorization, file: StaticString = #filePath, line: UInt = #line) {
         XCTAssertNil(model.request, file: file, line: line)
         XCTAssertNil(model.requestID, file: file, line: line)
-        XCTAssertTrue(model.allowedSources.isEmpty, file: file, line: line)
-        XCTAssertFalse(model.includeFutureSources, file: file, line: line)
+        XCTAssertFalse(model.separateSources, file: file, line: line)
+        XCTAssertTrue(model[direct: false].allowed.isEmpty, file: file, line: line)
+        XCTAssertFalse(model[direct: false].includeFuture, file: file, line: line)
+        XCTAssertTrue(model[direct: false].filters.policies.isEmpty, file: file, line: line)
         XCTAssertFalse(model.allowDirect, file: file, line: line)
         XCTAssertTrue(model.allowAnswers, file: file, line: line)
         XCTAssertTrue(model.reviewedAnswers, file: file, line: line)
+        XCTAssertNil(model.agentAppApprovals, file: file, line: line)
+        XCTAssertEqual(model.watches, .off, file: file, line: line)
         XCTAssertEqual(model.policyFamilyId, "", file: file, line: line)
         XCTAssertNil(model.decision, file: file, line: line)
     }
 
     private nonisolated static let overviewJSON = #"{"principals":[],"sources":[],"policyFamilies":[],"oauth":{"resource":"https://localhost:17601/mcp","resources":[{"resource":"https://library.example.com/mcp","publiclyTrusted":true}]}}"#
 
-    private nonisolated static func body(_ request: URLRequest) throws -> [String: Any] {
+    nonisolated static func body(_ request: URLRequest) throws -> [String: Any] {
         let data: Data
         if let body = request.httpBody { data = body }
         else if let stream = request.httpBodyStream {
@@ -630,14 +879,14 @@ final class DesktopConnectionsTests: XCTestCase {
 // MARK: ChatGPT account and answer-model selection over the shared Apple transport
 
 extension DesktopConnectionsTests {
-    private nonisolated static let chatGPTStatus = """
+    nonisolated static let chatGPTStatus = """
     {"type":"codex","status":"ok","loggedIn":true,"configured":true,
      "runtime":{"source":"bundled","command":"codex","supported":true},
      "models":["fictional-reader","fictional-chat"],"modelRoles":{"fictional-reader":["ocr"],"fictional-chat":["agent"]},
      "modelDetails":[{"id":"retired","recommended":true},{"id":"fictional-chat","name":"Fictional Chat"}]}
     """
 
-    private nonisolated static func answerOverview(_ kind: String) -> String {
+    nonisolated static func answerOverview(_ kind: String) -> String {
         let provider = kind == "codex" ? "Codex" : "Local"
         let model = kind == "codex" ? "fictional-chat" : "fictional-local"
         return """

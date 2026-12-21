@@ -3,7 +3,7 @@
 
 import Foundation
 
-func accessFilterEntryVisible(authoringEnabled: Bool?, sourceAllowed: Bool, hasDeclaration: Bool, hasSavedPolicy: Bool) -> Bool {
+public func accessFilterEntryVisible(authoringEnabled: Bool?, sourceAllowed: Bool, hasDeclaration: Bool, hasSavedPolicy: Bool) -> Bool {
     hasSavedPolicy || (authoringEnabled == true && sourceAllowed && hasDeclaration)
 }
 
@@ -37,44 +37,72 @@ extension AccessGrantRule {
     var scopePolicies: [ScopePolicy] {
         switch self {
         case .notes: []
-        case .answer(_, _, _, _, let policies), .direct(_, _, let policies): policies
+        case .answer(_, _, _, _, _, let policies), .direct(_, _, let policies): policies
         }
     }
 
     var filterRevision: Int? {
         switch self {
         case .notes: nil
-        case .answer(_, _, _, let revision, _), .direct(_, let revision, _): revision
+        case .answer(_, _, _, _, let revision, _), .direct(_, let revision, _): revision
         }
     }
 
     var boundary: AccessSourceBoundary {
         switch self {
         case .notes: .init(mode: .all, sourceIds: [])
-        case .direct(let sources, _, _), .answer(let sources, _, _, _, _): sources
+        case .direct(let sources, _, _), .answer(let sources, _, _, _, _, _): sources
         }
     }
 
     var release: AccessAnswerRelease? {
-        if case .answer(_, let release, _, _, _) = self { release } else { nil }
+        if case .answer(_, let release, _, _, _, _) = self { release } else { nil }
+    }
+
+    /// How an Answer rule asks for approvals from the agent's app; nil when it names no setting, and for any other rule.
+    var agentAppApprovals: AccessAgentAppApprovals? {
+        if case .answer(_, _, _, let approvals, _, _) = self { approvals } else { nil }
+    }
+
+    /// The rule as two rules that ask the same way compare: an explicit default reads as no choice at all, and what
+    /// an app that never asks would show is dropped.
+    var comparingAgentAppApprovals: Self {
+        guard case .answer(let sources, let release, let watches, let approvals?, let revision, let policies) = self else { return self }
+        let canonical: AccessAgentAppApprovals? = if approvals.asksLike(AccessAgentAppApprovals()) {
+            nil
+        } else if approvals.asksInAgentApp {
+            approvals
+        } else {
+            AccessAgentAppApprovals(cards: false, terminal: false)
+        }
+        return .answer(
+            sources: sources,
+            release: release,
+            watches: watches,
+            agentAppApprovals: canonical,
+            filterRevision: revision,
+            scopePolicies: policies
+        )
     }
 
     func replacing(
         boundary: AccessSourceBoundary? = nil,
         policies: [ScopePolicy]? = nil,
         release: AccessAnswerRelease? = nil,
-        watches: AccessWatchApproval? = nil
+        watches: AccessWatchApproval? = nil,
+        agentAppApprovals: AccessAgentAppApprovals? = nil
     )
         -> Self {
         switch self {
         case .notes: .notes
         case .direct(let old, let revision, let previous):
             .direct(sources: boundary ?? old, filterRevision: revision, scopePolicies: policies ?? previous)
-        case .answer(let old, let oldRelease, let oldWatches, let revision, let previous):
+        case .answer(let old, let oldRelease, let oldWatches, let oldApprovals, let revision, let previous):
             .answer(
                 sources: boundary ?? old,
                 release: release ?? oldRelease,
                 watches: watches ?? oldWatches,
+                agentAppApprovals: agentAppApprovals ?? oldApprovals,
                 filterRevision: revision,
                 scopePolicies: policies ?? previous
             )
@@ -143,7 +171,7 @@ struct AccessLevelDraft: Equatable {
 
     /// Whether the level's Answer keeps watches, whoever approves them.
     var keepsWatches: Bool {
-        if case .answer(_, _, let watches, _, _) = rule("answer") { return watches != .off }
+        if case .answer(_, _, let watches, _, _, _) = rule("answer") { return watches != .off }
         return false
     }
 
@@ -251,7 +279,9 @@ struct AccessLevelDraft: Equatable {
 
 /// Navigation never mutates permissions; only explicit decisions change the draft.
 enum AccessFlowStep: String, Hashable {
-    case overview, name, permissions, answerData, directChoice, directData, future, release, watches, review
+    /// `agentApp` is never a step of the creation walk: a new level starts at the default and changes it from the
+    /// review, as a saved level does from its page.
+    case overview, name, permissions, answerData, directChoice, directData, future, release, watches, agentApp, review
 }
 
 extension AccessLevelDraft {
@@ -285,7 +315,7 @@ extension AccessLevelDraft {
 
 /// How much of a shared account a filter leaves: "All content", or what the filter does and how many items it names,
 /// "Share matching content · 3 items".
-func accessBoundaryStatus(_ policy: ScopePolicy?) -> String {
+public func accessBoundaryStatus(_ policy: ScopePolicy?) -> String {
     guard let policy else { return String(localized: "All content") }
     guard policy.editable else { return AccessAccountStatus.savedFilter }
     let count = policy.rules[0].match.count
@@ -296,19 +326,19 @@ func accessBoundaryStatus(_ policy: ScopePolicy?) -> String {
 let accessShareMatchingText = String(localized: "Share matching content")
 let accessHideMatchingText = String(localized: "Hide matching content")
 
-enum ScopeFilterStep: Equatable { case mode, matches, review }
+public enum ScopeFilterStep: Equatable { case mode, matches, review }
 
-enum ScopeFilterMode: String, CaseIterable {
+public enum ScopeFilterMode: String, CaseIterable {
     case all, only, except
 
-    func applying(to policy: ScopePolicy) -> ScopePolicy {
+    public func applying(to policy: ScopePolicy) -> ScopePolicy {
         var copy = policy
         copy.rules = [.init(match: self == .all ? [] : policy.rules.first?.match ?? [], action: self == .only ? "share" : "hide")]
         copy.otherwise = self == .only ? "hide" : "share"
         return copy
     }
 
-    init(policy: ScopePolicy, hasSavedPolicy: Bool) {
+    public init(policy: ScopePolicy, hasSavedPolicy: Bool) {
         self = !hasSavedPolicy ? .all : policy.rules.first?.action == "share" ? .only : .except
     }
 }
@@ -319,7 +349,7 @@ let accessLevelNameTakenMessage = String(localized: "An access level already use
 /// Why a name cannot be given to the level `id`, or nil when it can: it is empty, longer than the gateway accepts, or
 /// the name of another level in `levels`, ignoring case and surrounding spaces as the gateway does. The gateway's own
 /// refusal still backs this up for a level created after the levels were read.
-func accessLevelNameProblem(_ value: String, id: String, levels: [AccessLevelSummary]) -> String? {
+public func accessLevelNameProblem(_ value: String, id: String, levels: [AccessLevelSummary]) -> String? {
     let name = value.trimmingCharacters(in: .whitespacesAndNewlines)
     if name.isEmpty { return String(localized: "Enter a name for this access level.") }
     if name.utf16.count > accessConnectionNameMaxLength {
@@ -369,20 +399,27 @@ extension AccessLevelDraft {
     }
 }
 
-enum ScopeFilterCommit: Equatable {
+public enum ScopeFilterCommit: Equatable {
     case blocked
     case apply(ScopePolicy?)
 }
 
-struct ScopeFilterCommitState {
+public struct ScopeFilterCommitState {
     var mode: ScopeFilterMode
     var policy: ScopePolicy
     var sourceId: String
     var authoringEnabled: Bool
 
+    public init(mode: ScopeFilterMode, policy: ScopePolicy, sourceId: String, authoringEnabled: Bool) {
+        self.mode = mode
+        self.policy = policy
+        self.sourceId = sourceId
+        self.authoringEnabled = authoringEnabled
+    }
+
     /// Counts never hold a filter back: the gateway enforces whatever it saves, and a count still being worked out
     /// says nothing about whether the filter is right.
-    var decision: ScopeFilterCommit {
+    public var decision: ScopeFilterCommit {
         guard authoringEnabled, policy.editable, policy.sourceId == sourceId else { return .blocked }
         // Hiding nothing shares everything, which is the account without a filter.
         if mode == .all || (mode == .except && policy.rules.allSatisfy(\.match.isEmpty)) { return .apply(nil) }
@@ -395,7 +432,7 @@ struct ScopeFilterCommitState {
 /// What applying a filter does for an account that is no longer connected. Nothing can be counted for it,
 /// so its saved filter can only lose items: a filter that lost none is not applied, a hiding filter with
 /// none left is removed, and a sharing filter with none left is refused because it would share nothing.
-func scopeDisconnectedFilterCommit(mode: ScopeFilterMode, policy: ScopePolicy, initial: ScopePolicy?) -> ScopeFilterCommit {
+public func scopeDisconnectedFilterCommit(mode: ScopeFilterMode, policy: ScopePolicy, initial: ScopePolicy?) -> ScopeFilterCommit {
     let kept = policy.rules.first?.match ?? []
     guard policy.editable, kept != initial?.rules.first?.match ?? [] else { return .blocked }
     if kept.isEmpty { return mode == .except ? .apply(nil) : .blocked }
@@ -512,7 +549,7 @@ func canonicalAccessPolicy(_ value: ScopePolicy) -> ScopePolicy {
 extension AccessLevelDraft {
     var comparisonRules: [AccessGrantRule] {
         let rules = serializedRules.map { rule in
-            rule.replacing(
+            rule.comparingAgentAppApprovals.replacing(
                 boundary: canonicalAccessBoundary(rule.boundary),
                 policies: rule.scopePolicies.map(canonicalAccessPolicy).sorted { $0.sourceId < $1.sourceId }
             )
@@ -624,13 +661,13 @@ func accessSourcesMatching(_ sources: [AccessSourceInstance], query: String) -> 
     return sources.filter { (accessAccountLineText($0) + " " + sourceAccountOf($0.id)).localizedCaseInsensitiveContains(needle) }
 }
 
-func scopeFilterHasChanges(initial: ScopePolicy?, policy: ScopePolicy, mode: ScopeFilterMode) -> Bool {
+public func scopeFilterHasChanges(initial: ScopePolicy?, policy: ScopePolicy, mode: ScopeFilterMode) -> Bool {
     let openingMode = initial.map { ScopeFilterMode(policy: $0, hasSavedPolicy: true) } ?? .all
     if mode != openingMode { return true }
     return mode == .all ? initial != nil : policy != initial
 }
 
-func scopePreviewCanRetry(_ error: Error) -> Bool {
+public func scopePreviewCanRetry(_ error: Error) -> Bool {
     if case GatewayClient.Error.unauthorized = error { return false }
     if case GatewayClient.Error.notFound = error { return false }
     return true
@@ -638,7 +675,7 @@ func scopePreviewCanRetry(_ error: Error) -> Bool {
 
 /// What the review says when the counts cannot be read. The editor keeps asking by itself while another try may
 /// succeed.
-func scopePreviewFailureMessage(_ error: Error) -> String {
+public func scopePreviewFailureMessage(_ error: Error) -> String {
     if case GatewayClient.Error.unauthorized = error {
         return String(localized: "Your gateway connection changed. Check your connection, then close and reopen this filter.")
     }

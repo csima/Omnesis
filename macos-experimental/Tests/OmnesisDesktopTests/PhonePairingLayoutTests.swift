@@ -36,6 +36,15 @@ private enum PhonePairingFixturePhase: String {
 
 @MainActor
 final class PhonePairingLayoutTests: XCTestCase {
+    func testMoreConnectionsBalancesFourCardsAndKeepsSmallerSetsAdaptive() {
+        XCTAssertEqual(DesktopSourcesView.suggestionColumns(for: 790, browser: true, safari: true), 2)
+        XCTAssertEqual(DesktopSourcesView.suggestionColumns(for: 980, browser: true, safari: true), 4)
+        XCTAssertEqual(DesktopSourcesView.suggestionColumns(for: 420, browser: true, safari: true), 1)
+        XCTAssertNil(DesktopSourcesView.suggestionColumns(for: 790, browser: false, safari: true))
+        XCTAssertNil(DesktopSourcesView.suggestionColumns(for: 790, browser: true, safari: false))
+        XCTAssertNil(DesktopSourcesView.suggestionColumns(for: 790, browser: false, safari: false))
+    }
+
     private func wait(timeout: Duration = .seconds(3), _ condition: @MainActor () async throws -> Bool) async throws {
         let deadline = ContinuousClock.now + timeout
         while ContinuousClock.now < deadline {
@@ -74,6 +83,13 @@ final class PhonePairingLayoutTests: XCTestCase {
             }
         }
         XCTAssertEqual(completed, 16)
+    }
+
+    func testPhonePairingFitsBesideTheSidebarAtMinimumWindowWidth() async throws {
+        // An 860-point window leaves about 644 points after the sidebar.
+        for scenario in ["active", "error"] {
+            try await exercise(scenario, appearance: .aqua, parentWidth: 644, captureNativeWindow: false)
+        }
     }
 
     func testActualDoneWithdrawsIssuedPhoneCodesWithoutClaimingNativeCapture() async throws {
@@ -316,7 +332,7 @@ final class PhonePairingLayoutTests: XCTestCase {
             "POST /admin/devices/pair-addresses": ["body": [
                 "platform": "ios", "addresses": [[
                     "gatewayUrl": "https://library.example.com", "host": "library.example.com",
-                    "label": "Fictional library", "usable": true, "systemTrust": true, "kind": "relay",
+                    "label": "Fictional library", "usable": true, "systemTrust": false, "kind": "relay",
                 ]],
             ]],
             "POST /admin/devices/pair-qr": ["body": ["qrPayload": "fictional-late-server-encoded-qr"]],
@@ -372,7 +388,7 @@ final class PhonePairingLayoutTests: XCTestCase {
                     "host": "library.example.com",
                     "label": "Fictional library",
                     "usable": true,
-                    "systemTrust": true,
+                    "systemTrust": false,
                     "kind": "relay",
                 ]],
             ]],
@@ -431,6 +447,10 @@ final class PhonePairingLayoutTests: XCTestCase {
             let pixel = 1 / window.backingScaleFactor
             let viewport = window.convertToScreen(hosting.convert(hosting.bounds, to: nil)).insetBy(dx: -pixel, dy: -pixel)
             phase = .geometry
+            let panel = try DesktopAccessibilityDriver.element("phone-pairing-content", in: content).accessibilityFrame()
+            XCTAssertGreaterThan(panel.width, 0)
+            XCTAssertGreaterThanOrEqual(panel.minX, viewport.minX + DesktopDesignTokens.Layout.wideMargin)
+            XCTAssertLessThanOrEqual(panel.maxX, viewport.maxX - DesktopDesignTokens.Layout.wideMargin)
             if scenario == "active" || scenario == "many" {
                 let qr = try DesktopAccessibilityDriver.element("phone-pairing-qr", in: content).accessibilityFrame()
                 XCTAssertTrue([qr.minX, qr.minY, qr.width, qr.height].allSatisfy(\.isFinite))

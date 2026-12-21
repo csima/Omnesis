@@ -79,6 +79,7 @@ describe("external Answer context", () => {
           policyRevision: null,
           privacyPolicy: null,
           watches: "off" as const,
+          agentAppApprovals: { cards: true, terminal: false, show: "answer" as const },
           ...(filtered
             ? {
                 filterRevision: 1,

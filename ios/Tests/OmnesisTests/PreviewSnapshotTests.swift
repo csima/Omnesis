@@ -73,6 +73,22 @@ private actor ScopePickerRetrySession: URLSessionLike {
 @MainActor
 // swiftlint:disable:next type_body_length
 final class PreviewSnapshotTests: XCTestCase {
+    func testLoadingSkeletons() {
+        snapshot(LoadingSkeletonPreview().preferredColorScheme(.light), name: "loading-rows-light")
+        snapshot(
+            LoadingSkeletonPreview().preferredColorScheme(.dark),
+            name: "loading-rows-dark",
+            size: CGSize(width: 320, height: 720)
+        )
+        snapshot(
+            NavigationStack { LabView(preview: true) }.environment(AppStore.preview()),
+            name: "loading-lab"
+        )
+        let controller = UIHostingController(rootView: LoadingSkeleton(style: .compact, count: 1))
+        let size = controller.sizeThatFits(in: CGSize(width: 320, height: 640))
+        XCTAssertEqual(size.height, 10, accuracy: 1, "Paging uses a single line without reserving a whole page")
+    }
+
     func testOmnesisLab() {
         snapshot(
             SettingsView(initialDestination: .lab, previewData: true)
@@ -174,9 +190,16 @@ final class PreviewSnapshotTests: XCTestCase {
         )
         func choice(google: Bool = true, notice: String? = nil, failure: String? = nil) -> some View {
             NavigationStack {
-                AccountSignInChoiceView(googleAvailable: google, notice: notice, failure: failure, onGoogle: {}, onPasskey: {})
-                    .navigationTitle(AccountSignInChoiceView.title)
-                    .navigationBarTitleDisplayMode(.inline)
+                AccountSignInChoiceView(
+                    googleAvailable: google,
+                    notice: notice,
+                    failure: failure,
+                    onApple: google ? {} : nil,
+                    onGoogle: {},
+                    onPasskey: {}
+                )
+                .navigationTitle(AccountSignInChoiceView.title)
+                .navigationBarTitleDisplayMode(.inline)
             }
         }
         snapshot(choice(), name: "sign-in-choice")
@@ -8872,6 +8895,33 @@ final class PreviewSnapshotTests: XCTestCase {
         snapshot(view, name: "111yaa-privacy-spine-drafting", size: CGSize(width: 393, height: 1100))
     }
 
+    /// The answer still being drafted, with its running attempt shown live:
+    /// the attempt open under the draft card, its title carrying the working
+    /// dots, one settled search and one read still in flight.
+    func testPrivacyExchangeDraftingLiveTranscript() {
+        let view = NavigationStack {
+            PrivacyExchangeDetailView(
+                previewExchange: PreviewMocks.privacyRunningExchange,
+                previewLive: PreviewMocks.privacyLiveAnswer
+            )
+        }
+        .environment(AppStore.preview())
+        snapshot(view, name: "111yaa-live-privacy-spine-drafting-live", size: CGSize(width: 393, height: 1300))
+    }
+
+    /// The same attempt before its first tool call: the section is there,
+    /// saying it is waiting, rather than an empty box.
+    func testPrivacyExchangeDraftingLiveTranscriptWaiting() {
+        let view = NavigationStack {
+            PrivacyExchangeDetailView(
+                previewExchange: PreviewMocks.privacyRunningExchange,
+                previewLive: PreviewMocks.privacyLiveAnswerStarting
+            )
+        }
+        .environment(AppStore.preview())
+        snapshot(view, name: "111yaa-live-privacy-spine-drafting-waiting", size: CGSize(width: 393, height: 1100))
+    }
+
     func testPrivacyExchangeHardStopped() {
         let view = NavigationStack {
             PrivacyExchangeDetailView(previewExchange: PreviewMocks.privacyHardStoppedExchange)
@@ -11013,6 +11063,9 @@ final class PreviewSnapshotTests: XCTestCase {
         accessGallery("direct-data-linked") { accessGalleryEditor(.directData, change: PreviewMocks.accessDirectLinked) }
         accessGallery("new-sources") { accessGalleryEditor(.future) }
         accessGallery("release") { accessGalleryEditor(.release) }
+        accessGallery("agent-app") { accessGalleryEditor(.agentApp) }
+        accessGallery("agent-app-off") { accessGalleryEditor(.agentApp, change: PreviewMocks.accessAgentAppOff) }
+        accessGallery("agent-app-link") { accessGalleryEditor(.agentApp, change: PreviewMocks.accessAgentAppLink) }
         accessGallery("direct-choice") {
             accessGalleryEditor(.directChoice, new: true, change: PreviewMocks.accessNewLevel)
         }
@@ -11068,6 +11121,7 @@ final class PreviewSnapshotTests: XCTestCase {
 
     func testAccessGalleryReviews() {
         accessGallery("review-changes") { accessGalleryEditor(.review, change: PreviewMocks.accessNameChange) }
+        accessGallery("review-agent-app") { accessGalleryEditor(.review, change: PreviewMocks.accessAgentAppLink) }
         accessGallery("review-changed-filter", height: 1200) { accessGalleryEditor(.review, change: PreviewMocks.accessFilterChange) }
         accessGallery("review-new-level") { accessGalleryEditor(.review, new: true, change: PreviewMocks.accessNewLevel) }
         accessGallery("review-direct-removed", height: 1600) {

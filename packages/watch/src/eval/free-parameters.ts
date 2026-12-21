@@ -353,6 +353,17 @@ export const LATITUDES: Readonly<Record<string, readonly Latitude[]>> = {
         "'Maya and I message each other often' is one named person; keying on her separates nothing",
     },
   ],
+  "maya-messages-me": [
+    {
+      rule: "extra-facts",
+      because:
+        "'Tell me every time Maya sends me a WhatsApp message' names the occasion and says nothing about what the notice carries",
+    },
+    {
+      rule: "key-vocabulary",
+      because: "'every time Maya sends me' is one named person; keying on her separates nothing",
+    },
+  ],
   "meeting-with-lost-touch": [
     {
       rule: "extra-facts",
@@ -364,6 +375,18 @@ export const LATITUDES: Readonly<Record<string, readonly Latitude[]>> = {
       because: "'the evening before' is one reminder about tomorrow, not one per meeting",
     },
   ],
+  "mentioned-in-a-group": [
+    {
+      rule: "extra-facts",
+      because:
+        "'Let me know when someone mentions me' names the mention, not what the notice should say about it",
+    },
+    {
+      rule: "key-vocabulary",
+      because:
+        "'in a WhatsApp group chat' asks about any group and names no dimension to hold the mentions apart by",
+    },
+  ],
   "mum-call-rhythm-stopped": [
     {
       rule: "extra-facts",
@@ -373,6 +396,33 @@ export const LATITUDES: Readonly<Record<string, readonly Latitude[]>> = {
       rule: "key-vocabulary",
       because:
         "'my mum and I talk roughly every week' is one person's rhythm; there is nothing to hold apart",
+    },
+  ],
+  "distinct-mail-threads": [
+    {
+      rule: "key-vocabulary",
+      because: "'Tell me once' asks for one notification across all threads.",
+    },
+    {
+      rule: "numeric-precision",
+      places: 1,
+      because:
+        "'the number of distinct threads' is a whole count, so one decimal place distinguishes every possible count.",
+    },
+    {
+      rule: "extra-facts",
+      because:
+        "'Include the number of distinct threads' requires the count and leaves room for other facts.",
+    },
+  ],
+  "signature-request": [
+    {
+      rule: "extra-facts",
+      because: "'Tell me when the subject' names the occasion but leaves the notice open",
+    },
+    {
+      rule: "key-vocabulary",
+      because: "'an email from Alice' names one sender and no groups to hold apart",
     },
   ],
   "order-problem-by-number": [

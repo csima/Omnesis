@@ -12,7 +12,7 @@ struct DesktopOnboardingView: View {
     @State private var choosingHome = false
     // Keep both choices when a sign-in window or library picker interrupts the form.
     @State private var home = DesktopHomeChoiceStep.Home.thisMac
-    @State private var collect = true
+    @State private var collect: Bool?
     /// Joining a library elsewhere: how this Mac will use it, before signing in finds it.
     @State private var joining = false
     /// A fresh install leads with creating an account; signing in is one click away.
@@ -24,7 +24,9 @@ struct DesktopOnboardingView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: DesktopDesignTokens.Space.section) {
                         header
-                        step.disabled(store.busy && current != .recovery && store.accountProgress == nil && store.interaction == nil && store.setupProgress == nil)
+                        if current != .welcome || !showsProgress {
+                            step.disabled(store.busy && current != .recovery && store.accountProgress == nil && store.interaction == nil && store.setupProgress == nil)
+                        }
                         // Other work shows its progress in the button that started it.
                         if showsProgress { StartupProgress(step: store.startupStep) }
                     }
@@ -83,6 +85,7 @@ struct DesktopOnboardingView: View {
         if store.backgroundStartupBlock == .ownerMismatch || store.backgroundStartupBlock == .originRequired || store.state.pending != nil {
             return .recovery
         }
+        if store.backgroundStartupBlock == .signedBuildRequired { return .failure }
         if store.startupRepairRequired { return .startupRepair }
         if store.state.needsPairingRepair {
             if let failure = store.failure, failure != store.state.message { return .failure }
@@ -107,17 +110,26 @@ struct DesktopOnboardingView: View {
         case .account:
             guard let progress = store.accountProgress else { return "" }
             if progress.finished { return "You’re connected" }
+            if collect == true {
+                if progress.role == "collector" { return "Step 2 of 2 · Approve background collection" }
+                if progress.role == "interactive" { return "Step 1 of 2 · Approve library access" }
+            }
             if progress.role == "collector" { return "Approve collection from this Mac" }
             if progress.role == "interactive" { return "Approve access to your library" }
             return progress.intent == .find ? "Sign in to find your library" : "Connect your Omnesis account"
-        case .question: return RuntimeInteractionView.title(for: store.interaction)
+        case .question:
+            if store.interaction?.kind == "compareCode", collect == true {
+                if store.interaction?.role == "collector" { return "Step 2 of 2 · Check the collection code" }
+                if store.interaction?.role == "interactive" { return "Step 1 of 2 · Check the library access code" }
+            }
+            return RuntimeInteractionView.title(for: store.interaction)
         case .settingUp: return store.setupProgress?.title ?? ""
         case .recovery:
             if restoring { return "Omnesis is finishing a restore" }
             return store.update?.heldTitle ?? "Omnesis is finishing an update"
         case .startupRepair: return "Let Omnesis open at login"
         case .pairingRepair: return "Reconnect this Mac"
-        case .failure: return "Something didn’t work"
+        case .failure: return store.backgroundStartupBlock == .signedBuildRequired ? "Install a signed copy of Omnesis" : "Omnesis couldn’t start"
         case .welcome: return "Welcome to Omnesis"
         case .home: return "Where should your library live?"
         case .join: return "How will you use Omnesis on this Mac?"
@@ -133,10 +145,20 @@ struct DesktopOnboardingView: View {
         }
     }
 
+    private var approvalExplanation: String? {
+        guard let progress = store.accountProgress, !progress.finished, collect == true else { return nil }
+        switch progress.role {
+        case "interactive": return "This lets you search and manage your library. You’ll approve collection separately next."
+        case "collector": return "Library access approved. Sign in once more so this Mac can sync in the background without administrator access."
+        default: return nil
+        }
+    }
+
     private var subtitle: String? {
         switch current {
         case .welcome: "Keep your information on one computer and use it across your devices."
-        case .home: "Your library stays on the Mac you choose. Your other devices connect to it."
+        case .account: approvalExplanation
+        case .home: "Your library stays on the computer you choose. Your other devices connect to it."
         case .join: "Your library stays on the computer that keeps it. This Mac connects to it through your Omnesis account."
         case .signIn: store.state.signup?.policy == "closed" ? nil
             : "Your account connects your devices. Your private library stays on the computer where you keep it."
@@ -185,7 +207,14 @@ struct DesktopOnboardingView: View {
             })
         case .join:
             if store.failure != nil, !store.launchingRuntime { DesktopOnboardingFailureStep(inline: true) }
-            DesktopJoinStep(collect: $collect) { joining = false }
+            DesktopJoinStep(collect: Binding(
+                get: { collect ?? store.state.collectOnJoinByDefault },
+                set: { collect = $0 }
+            )) { joining = false }
+            .onAppear {
+                // A status refresh must not change the choice while the person signs in.
+                if collect == nil { collect = store.state.collectOnJoinByDefault }
+            }
         case .signIn: DesktopSignInStep(intent: $accountIntent)
         case .preparing: DesktopPreparingStep()
         case .waiting: DesktopWaitingStep()
@@ -210,7 +239,7 @@ struct StartupProgress: View {
                 .accessibilityIdentifier("onboarding-startup-progress")
         } else {
             HStack(spacing: DesktopDesignTokens.Space.small) {
-                ProgressView().controlSize(.small)
+                DesktopActivityIndicator()
                 Text(label).foregroundStyle(DesktopTheme.secondary)
             }.accessibilityElement(children: .combine).accessibilityIdentifier("onboarding-startup-progress")
         }

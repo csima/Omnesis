@@ -34,17 +34,109 @@ final class DesktopLibraryRenderTests: XCTestCase {
 
     // MARK: Search
 
+    func testThumbnailDecodePreservesAspectAndRejectsBrokenImages() async throws {
+        let bitmap = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 160, pixelsHigh: 80,
+                                                   bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
+                                                   isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
+        let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+        let result = await DesktopPreviewDecoder.decode(png, limit: 64)
+        XCTAssertEqual(result?.width, 64)
+        XCTAssertEqual(result?.height, 32)
+        let broken = await DesktopPreviewDecoder.decode(Data(), limit: 64)
+        XCTAssertNil(broken)
+    }
+
+    func testPreviewScopeAndRecapture() async throws {
+        typealias Preview = DesktopPreview<Image, EmptyView>
+        let path = "/documents/doc-1/preview"
+        XCTAssertTrue(Preview.validPath(path))
+        for unsafe in ["https://other.example.org" + path, "/documents/../preview", path + "?x", "/admin/devices"] {
+            XCTAssertFalse(Preview.validPath(unsafe))
+        }
+        let fixture = try PortalFixture { _ in .json("image bytes") }
+        defer { fixture.cleanup() }
+        for capture in ["revision-one", "revision-one", "revision-two"] {
+            let preview = DocumentPreview(url: path, contentType: "image/png", width: 96, height: 48, capturedAt: capture)
+            _ = try await fixture.api.previews.imageData(for: preview)
+        }
+        XCTAssertEqual(fixture.requests.map { $0.url?.path }, [path, path])
+        XCTAssertEqual(fixture.requests.first?.value(forHTTPHeaderField: "Authorization"), "Bearer invented-token")
+    }
+
+    func testSearchManySourcesUsesPicker() async throws {
+        let store = DesktopStore.preview()
+        store.sources = try (0 ..< 56).map { index in
+            try decode(DesktopSource.self, """
+            {"id":"source-\(index)","type":"collection-\(index)","accountId":"a","enabled":true,"deviceId":"d"}
+            """)
+        }
+        let sources = store.sources.map { store.sourceIdentity(type: $0.type) }
+        XCTAssertEqual(DesktopSearchSourcePicker.matches(sources, filter: " COLLECTION-55 ").map(\.type), ["collection-55"])
+        XCTAssertEqual(DesktopSearchSourcePicker.matches(sources, filter: " "), sources)
+        XCTAssertTrue(DesktopSearchSourcePicker.matches(sources, filter: "missing").isEmpty)
+        try await render(DesktopSearchView(), "library-search-many-filters", store: store) { view in
+            _ = try DesktopAccessibilityDriver.element("library-search-sources", in: view)
+        }
+    }
+
     func testSearchPopulated() async throws {
+        let header = #"# Q4 budget review\n\n**Category:** Plan\n**Folder:** Drafts\n\n---\n\n"#
         let results = try decode([SearchResultItem].self, """
         [{"documentId":"doc-1","sourceId":"notes-1","documentType":"note","title":"Q4 budget review","sourceCreatedAt":"2026-11-30T09:15:00Z",
-          "chunkText":"Maya Reeves shared the Q4 budget review with the planning group before Friday.","score":0.9},
+          "chunkText":"\(header)Maya Reeves shared the Q4 budget review with the planning group before Friday.","score":0.9},
          {"documentId":"doc-2","sourceId":"mail-1","documentType":"email","title":"Marathon entry form","sourceCreatedAt":"2026-10-02T18:40:00Z",
           "author":"jamie@example.com","chunkText":"Your entry for the Riverside half marathon budget is confirmed.","score":0.7}]
         """)
-        try await render(DesktopSearchView(initialQuery: "budget", initialCompletedQuery: "budget", initialResults: results), "library-search-results") {
-            XCTAssertTrue(try DesktopAccessibilityDriver.contains("Q4 budget review", in: $0))
-            try self.assertNoRawCopy($0)
+        let store = DesktopStore.preview()
+        var gaps: [CGFloat] = []
+        for name in ["library-search-results", "library-search-one-filter"] {
+            let view = DesktopSearchView(initialQuery: "budget", initialCompletedQuery: "budget", initialResults: results)
+            try await render(view, name, store: store) { hosting in
+                XCTAssertTrue(try DesktopAccessibilityDriver.contains("Q4 budget review", in: hosting))
+                try self.assertNoRawCopy(hosting)
+                let submit = try DesktopAccessibilityDriver.element("library-search-submit", in: hosting)
+                let first = try DesktopAccessibilityDriver.element("search-document-doc-1", in: hosting)
+                let spoken = try XCTUnwrap(first.accessibilityTextValue())
+                XCTAssertTrue(spoken.hasPrefix("Maya Reeves shared the Q4 budget review"))
+                XCTAssertFalse(spoken.contains("**"))
+                gaps.append(submit.accessibilityFrame().minY - first.accessibilityFrame().maxY)
+            }
+            if store.sources.isEmpty {
+                store.sources = try decode([DesktopSource].self, """
+                [{"id":"notes-1","type":"notes","accountId":"a1","enabled":true,"deviceId":"d1"}]
+                """)
+            }
         }
+        XCTAssertEqual(gaps.count, 4)
+        for (plain, filtered) in zip(gaps.prefix(2), gaps.suffix(2)) {
+            XCTAssertGreaterThan(filtered - plain, 0)
+            XCTAssertLessThan(filtered - plain, 90, "A single row of filters should not reserve the full scrolling height.")
+        }
+    }
+
+    func testSearchSnippetPreservesMatchesInTheHeaderAndLeavesOrdinaryTextAlone() {
+        let header = "# Field notes\r\n\r\n**Section:** Garden\r\n**Folder:** Summer\r\n---\r\n"
+        let chunk = header + "The   seeds\nare ready."
+        XCTAssertEqual(DesktopHighlight.snippet(chunk, terms: []), "The seeds are ready.")
+        XCTAssertEqual(DesktopHighlight.snippet(chunk, terms: ["garden", "seeds"]), "Section: Garden · The seeds are ready.")
+        XCTAssertEqual(DesktopHighlight.snippet(chunk, terms: ["notes"]), "Field notes · The seeds are ready.")
+        XCTAssertEqual(DesktopHighlight.snippet(header, terms: []), "Field notes · Section: Garden · Folder: Summer")
+        let plain = "# Example\n**Important:** keep this\nordinary line\n---\nC#  and  #tags"
+        XCTAssertEqual(DesktopHighlight.snippet(plain, terms: []), "# Example **Important:** keep this ordinary line --- C# and #tags")
+        XCTAssertEqual(DesktopHighlight.snippet("  \n  ", terms: ["seeds"]), "")
+    }
+
+    func testSearchSnippetFindsTheLatePhraseAndHighlightsWithTheSameAccentRules() throws {
+        let context = String(repeating: "🌱 Garden notes. ", count: 25)
+        let terms = DesktopHighlight.terms(#""garden cafe" source:example"#)
+        let snippet = DesktopHighlight.snippet(context + "Garden Café opens today. " + context, terms: terms)
+        XCTAssertTrue(snippet.hasPrefix("…"))
+        XCTAssertTrue(snippet.hasSuffix("…"))
+        XCTAssertLessThanOrEqual(snippet.count, 242)
+        XCTAssertTrue(snippet.prefix(80).contains("Garden Café opens today."))
+        let highlighted = DesktopHighlight.attributed(snippet, terms: terms)
+        let match = try XCTUnwrap(highlighted.range(of: "Café"))
+        XCTAssertEqual(highlighted[match].inlinePresentationIntent, .stronglyEmphasized)
     }
 
     func testSearchNoResults() async throws {
@@ -126,7 +218,7 @@ final class DesktopLibraryRenderTests: XCTestCase {
         try await render(DesktopPersonView(selection: DesktopPersonSelection(id: "p0", name: "Alex Example"),
                                            model: DesktopPersonModel(person: person, documents: documents)), "library-person-self") {
             XCTAssertNotNil(try? DesktopAccessibilityDriver.element("person-you", in: $0))
-            XCTAssertTrue(try DesktopAccessibilityDriver.contains("How you appear", in: $0))
+            XCTAssertTrue(try DesktopAccessibilityDriver.contains("Aliases", in: $0))
             XCTAssertFalse(try DesktopAccessibilityDriver.contains("How they appear", in: $0))
             XCTAssertTrue(try DesktopAccessibilityDriver.contains("alex@example.org", in: $0))
             XCTAssertNotNil(try? DesktopAccessibilityDriver.element("person-seen-in", in: $0))
@@ -212,6 +304,9 @@ final class DesktopLibraryRenderTests: XCTestCase {
     func testWhatTheOwnerTypesIsReadAsAnAddressOrANumber() {
         XCTAssertEqual(DesktopOwnerQuestion.Choice.typed(" maya@example.com "), .email("maya@example.com"))
         XCTAssertEqual(DesktopOwnerQuestion.Choice.typed("+1 555 010 0100"), .phone("+1 555 010 0100"))
+        for invalid in ["name@", "@example.org", "a@@example.org", "name@example", "a b@example.org", "Room 42", "1"] {
+            XCTAssertNil(DesktopOwnerQuestion.Choice.typed(invalid))
+        }
         XCTAssertNil(DesktopOwnerQuestion.Choice.typed("Maya"))
         XCTAssertNil(DesktopOwnerQuestion.Choice.typed("  "))
     }
@@ -233,6 +328,13 @@ final class DesktopLibraryRenderTests: XCTestCase {
         ]
         try await render(DesktopNotesView(model: DesktopNotesModel(notes: notes, loaded: true)), "library-notes")
         try await render(DesktopNotesView(model: DesktopNotesModel(loaded: true)), "library-notes-empty")
+        let unavailable = DesktopNotesModel(loaded: true)
+        unavailable.failure = "Your notes could not be loaded."
+        unavailable.draft = "Unfinished draft"
+        try await render(DesktopNotesView(model: unavailable), "library-notes-retry") { view in
+            XCTAssertTrue(try DesktopAccessibilityDriver.contains("Try Again", in: view))
+            XCTAssertTrue(try DesktopAccessibilityDriver.contains("Your notes could not be loaded.", in: view))
+        }
         let history = DesktopNotesModel(notes: notes, loaded: true, nextCursor: "earlier")
         history.draft = "Check the garden gate tomorrow."
         history.saveFailure = "Your library can’t be reached right now."
@@ -244,6 +346,46 @@ final class DesktopLibraryRenderTests: XCTestCase {
     }
 
     // MARK: Devices
+
+    func testDeviceChooserSizesAllFiveCardsEquallyBesideTheSidebar() async throws {
+        // The sidebar consumes about 216 points of the window before the page margins.
+        for (width, columns) in [(1000, 5), (864, 3), (644, 3), (420, 2)] {
+            try await DesktopSnapshotRenderer.render(
+                NavigationStack { DesktopAddDeviceView() }.environment(DesktopStore.preview()),
+                name: "library-device-options-\(width)",
+                size: CGSize(width: CGFloat(width), height: 900)
+            ) { view in
+                let tiles = try DesktopAddDeviceView.offered.map { kind in
+                    try DesktopAccessibilityDriver.element("connect-device-\(kind.rawValue)", in: view).accessibilityFrame()
+                }
+                let first = try XCTUnwrap(tiles.first)
+                XCTAssertGreaterThan(first.height, 0)
+                for (index, tile) in tiles.enumerated() {
+                    XCTAssertEqual(tile.height, first.height, accuracy: 1)
+                    XCTAssertEqual(tile.width, first.width, accuracy: 1)
+                    XCTAssertEqual(tile.minX, tiles[index % columns].minX, accuracy: 1)
+                    XCTAssertEqual(tile.minY, tiles[index / columns * columns].minY, accuracy: 1)
+                    if index % columns > 0 { XCTAssertGreaterThan(tile.minX, tiles[index - 1].maxX) }
+                    if index >= columns { XCTAssertFalse(tile.intersects(tiles[index - columns])) }
+                }
+            }
+        }
+    }
+
+    func testDeviceRenameMatchesGatewayLimits() {
+        let full = String(repeating: "🌱", count: 32)
+        XCTAssertEqual(DesktopDeviceRow.renameValue("  " + full + "  "), full)
+        XCTAssertNil(DesktopDeviceRow.renameValue(full + "x"))
+        XCTAssertNil(DesktopDeviceRow.renameValue("   "))
+        XCTAssertNil(DesktopDeviceRow.renameValue("Desk\u{7}top"))
+        XCTAssertEqual(DesktopDeviceRow.renameValue("Lab 👩‍💻"), "Lab 👩‍💻")
+    }
+
+    func testDocumentRelationshipLabels() {
+        XCTAssertNil(DesktopDocumentConnections.relationship("references"))
+        XCTAssertEqual(DesktopDocumentConnections.relationship("part-of-thread"), "Part of thread")
+        XCTAssertEqual(DesktopDocumentConnections.relationship("related_item"), "Related item")
+    }
 
     func testDevicesPopulatedAndAddDevice() async throws {
         let devices = try decode([DesktopDeviceRow].self, """
@@ -257,7 +399,9 @@ final class DesktopLibraryRenderTests: XCTestCase {
             try self.assertNoRawCopy($0)
         }
         try await render(DesktopAddDeviceView(), "library-add-device") { view in
-            XCTAssertTrue(try DesktopAccessibilityDriver.contains("Other connections", in: view))
+            XCTAssertFalse(try DesktopAccessibilityDriver.contains("Other connections", in: view))
+            XCTAssertFalse(try DesktopAccessibilityDriver.contains("Connect an assistant", in: view))
+            XCTAssertNotNil(try DesktopAccessibilityDriver.element("connect-device-cli", in: view))
             for kind in DesktopAddDeviceView.offered {
                 XCTAssertNoThrow(try DesktopAccessibilityDriver.element("connect-device-\(kind.rawValue)", in: view))
             }
@@ -328,6 +472,21 @@ final class DesktopLibraryRenderTests: XCTestCase {
         XCTAssertEqual(DesktopAssistantKind.shellQuote("it's"), #"'it'\''s'"#)
     }
 
+    func testAuditMenuBoundsLogosWithoutChangingTheSharedImage() throws {
+        let shape = #"<svg xmlns="http://www.w3.org/2000/svg" width="96" height="48"><rect width="96" height="48"/></svg>"#
+        let uri = "data:image/svg+xml;base64," + Data(shape.utf8).base64EncodedString()
+        let original = try XCTUnwrap(DesktopIdentityImageCache.image(for: uri))
+        let size = original.size
+        let menu = try XCTUnwrap(auditMenuImage(DesktopIdentityArt(image: uri, template: true)))
+        XCTAssertEqual(menu.size, NSSize(width: 16, height: 8))
+        XCTAssertTrue(menu.isTemplate)
+        XCTAssertEqual(original.size, size)
+        XCTAssertFalse(menu === original)
+        XCTAssertEqual(DesktopAssistantKind.reported("Claude Code 12")?.mark, .provider("anthropic"))
+        XCTAssertEqual(DesktopAssistantKind.reported("Muse 15")?.mark, .provider("meta"))
+        XCTAssertNil(DesktopAssistantKind.reported("Muse studio"))
+    }
+
     func testAssistantMarksAndAPluginAgentsSteps() async throws {
         let marks = DesktopAssistantMarks.shared
         let shape = ##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" fill="#D97757"/></svg>"##
@@ -373,13 +532,22 @@ final class DesktopLibraryRenderTests: XCTestCase {
             status: .pending, createdAt: now - 120_000, expiresAt: now + 3_000_000, resolvedAt: nil
         )], connections: [AccessPendingRequest(id: "r1", clientName: "Claude", createdAt: now - 60000, expiresAt: now + 540_000)])
         try await render(DesktopAssistantsView(context: nil, connections: connections), "library-assistants", store: store) {
+            XCTAssertNoThrow(try DesktopAccessibilityDriver.element("assistant-connect", in: $0))
+            XCTAssertNoThrow(try DesktopAccessibilityDriver.element("assistant-policies", in: $0))
+            XCTAssertFalse(try DesktopAccessibilityDriver.contains("Developer tools and other assistants", in: $0))
             XCTAssertTrue(try DesktopAccessibilityDriver.contains("Waiting for you", in: $0))
-            XCTAssertTrue(try DesktopAccessibilityDriver.contains("Your assistants", in: $0))
+            XCTAssertTrue(try DesktopAccessibilityDriver.contains("Access levels", in: $0))
+            XCTAssertTrue(try DesktopAccessibilityDriver.contains("Reviewed answers", in: $0))
+            XCTAssertFalse(try DesktopAccessibilityDriver.contains("Your assistants", in: $0))
             try self.assertNoRawCopy($0)
         }
         let empty = DesktopConnections()
         empty.overview = try decode(AccessOverview.self, #"{"principals":[],"sources":[],"policyFamilies":[]}"#)
         try await render(DesktopAssistantsView(context: nil, connections: empty), "library-assistants-empty") { view in
+            XCTAssertNoThrow(try DesktopAccessibilityDriver.element("assistant-connect", in: view))
+            XCTAssertNoThrow(try DesktopAccessibilityDriver.element("assistant-policies", in: view))
+        }
+        try await render(DesktopAssistantPicker(context: nil), "library-assistant-picker", store: store) { view in
             XCTAssertTrue(try DesktopAccessibilityDriver.contains("Developer tools and other assistants", in: view))
             XCTAssertNoThrow(try DesktopAccessibilityDriver.element("connect-assistant-chatgpt", in: view))
             XCTAssertNoThrow(try DesktopAccessibilityDriver.element("connect-assistant-claudeCode", in: view))
@@ -387,12 +555,23 @@ final class DesktopLibraryRenderTests: XCTestCase {
         let detail = PrivacyApprovalDetail(
             id: "ap1", taskId: "t1", workflowId: "w1", conversationId: "c1", workflowName: "Answer", externalAgent: agent, status: .pending,
             createdAt: now - 120_000, expiresAt: now + 3_000_000, resolvedAt: nil, workflowPurpose: "Answer",
-            question: "When is my next dentist appointment?", candidateAnswer: "Your next appointment is on 14 January at 9:30 at Riverside Dental.",
+            question: "When is my next dentist appointment?",
+            candidateAnswer: "Your next appointment is on **14 January at 9:30**. [Directions](https://maps.example.com/riverside).",
+            candidateCitations: [
+                AnswerCitation(documentId: "d1", sourceType: "calendar", title: "Dentist appointment", timestamp: "2026-12-01T10:00:00Z",
+                               sourceUrl: "https://calendar.example.com/event/d1"),
+                AnswerCitation(documentId: "d2", sourceType: "mail"),
+            ],
             review: PrivacyReviewRecord(recipeVersion: "1", provider: nil, model: nil, confidence: nil, policyRevision: "1", findings: [],
                                         rationale: "Mentions a health appointment.")
         )
         try await render(DesktopHeldAnswerView(approval: store.approvals.answers[0], model: DesktopHeldAnswerModel(detail: detail)),
-                         "library-held-answer", store: store)
+                         "library-held-answer", store: store) { view in
+            for shown in ["https://maps.example.com/riverside", "Sources it would receive", "Dentist appointment",
+                          "https://calendar.example.com/event/d1", "Untitled"] {
+                XCTAssertTrue(try DesktopAccessibilityDriver.contains(shown, in: view), shown)
+            }
+        }
         try await render(DesktopPrivacyPoliciesView(model: DesktopPrivacyPoliciesModel(loaded: true)), "library-policies-empty")
     }
 

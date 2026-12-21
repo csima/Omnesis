@@ -47,6 +47,40 @@ class AccessTest {
         }
     }
 
+    @Test fun answer_agent_app_approvals_round_trip_exactly_and_absent_or_unknown_is_never_sent() {
+        val head = """{"capability":"answer","sources":{"mode":"all","sourceIds":[]},"release":{"mode":"unreviewed"}"""
+        fun decode(json: String) = OmnesisJson.decodeFromString<AccessGrantRule>(json)
+        fun encode(rule: AccessGrantRule) = OmnesisJson.parseToJsonElement(OmnesisJson.encodeToString(AccessGrantRule.serializer(), rule))
+        for (cards in listOf(true, false)) for (terminal in listOf(true, false)) for (show in AccessAgentAppShow.entries) {
+            val json = """$head,"agentAppApprovals":{"cards":$cards,"terminal":$terminal,"show":"${show.wire}"}}"""
+            val rule = decode(json)
+            assertEquals(AccessAgentAppApprovals(cards, terminal, show), rule.agentAppApprovals)
+            assertEquals(OmnesisJson.parseToJsonElement(json), encode(rule))
+        }
+        // An older gateway sends nothing: the rule names no choice, reads as the default, and sends nothing back.
+        val absent = decode("$head}")
+        assertNull(absent.agentAppApprovals)
+        assertEquals(AccessAgentAppApprovals(cards = true, terminal = false, show = AccessAgentAppShow.ANSWER), absent.effectiveAgentAppApprovals)
+        assertEquals(OmnesisJson.parseToJsonElement("$head}"), encode(absent))
+        // A field left out reads as its default and is written out with the others.
+        val partial = decode("""$head,"agentAppApprovals":{"cards":false}}""")
+        assertEquals(AccessAgentAppApprovals(cards = false), partial.agentAppApprovals)
+        assertEquals(OmnesisJson.parseToJsonElement("""$head,"agentAppApprovals":{"cards":false,"terminal":false,"show":"answer"}}"""), encode(partial))
+        // The gateway refuses a value it does not know, and keeps the stored ones when the field is omitted.
+        assertEquals(absent, decode("""$head,"agentAppApprovals":{"cards":false,"terminal":true,"show":"later"}}"""))
+        assertThrows(IllegalArgumentException::class.java) {
+            AccessGrantRule(
+                AccessCapability.DIRECT,
+                AccessSourceBoundary(AccessSourceMode.ALL, emptyList()),
+                agentAppApprovals = AccessAgentAppApprovals(),
+            )
+        }
+        assertEquals(
+            OmnesisJson.parseToJsonElement("""{"capability":"direct","sources":{"mode":"all","sourceIds":[]}}"""),
+            encode(AccessGrantRule.direct(AccessSourceBoundary(AccessSourceMode.ALL, emptyList()))),
+        )
+    }
+
     @Test fun a_filtered_rule_reads_its_whole_boundary_from_scope_sources_and_writes_it_as_sources() {
         val policy = """{"sourceId":"files:fictional","audience":{"accessLevel":"level_example","capability":"direct"},"rules":[{"match":[{"capability":"tree","field":"extra.folderId","id":"folder-example"}],"action":"share"}],"otherwise":"hide"}"""
         val whole = AccessSourceBoundary(AccessSourceMode.ALLOWLIST, listOf("notes:fictional", "files:fictional"))

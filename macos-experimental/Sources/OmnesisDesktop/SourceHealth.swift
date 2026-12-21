@@ -12,14 +12,49 @@ struct DesktopSourceHealth: Decodable, Identifiable {
         let percentComplete: Double?
         let message: String?
 
+        let phase: String?
+
+        private var counts: (processed: Double, total: Double)? {
+            guard let total, let processed, total.isFinite, processed.isFinite,
+                  total > 0, (0 ... total).contains(processed) else { return nil }
+            return (processed, total)
+        }
+
         var fraction: Double? {
+            if let counts { return counts.processed / counts.total }
             if let percentComplete, percentComplete.isFinite, (0 ... 100).contains(percentComplete) {
                 return percentComplete / 100
             }
-            if let total, let processed, total.isFinite, processed.isFinite,
-               total > 0, (0 ... total).contains(processed) { return processed / total }
             return nil
         }
+
+        var label: String {
+            let stage = [phase, message].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.first { !$0.isEmpty }
+            let number = FloatingPointFormatStyle<Double>.number.precision(.fractionLength(0))
+            let count: String?
+            if let counts {
+                count = "\(counts.processed.formatted(number)) of \(counts.total.formatted(number))"
+            } else if let fraction {
+                count = fraction.formatted(.percent.precision(.fractionLength(0)))
+            } else if let processed, processed.isFinite, processed > 0, total == nil || total == 0 {
+                count = "\(processed.formatted(number)) so far"
+            } else {
+                count = nil
+            }
+            let text = [stage, count].compactMap { $0 }.joined(separator: " · ")
+            return text.isEmpty ? "Starting…" : text
+        }
+    }
+
+    var collectionProgress: String? {
+        guard state == "syncing" else { return nil }
+        return progress?.label ?? "Starting…"
+    }
+
+    /// A device's pass has its own total. Never present one member's fraction as the whole source's.
+    var collectionReports: [DesktopSourceHealth] {
+        if let members, !members.isEmpty { return members }
+        return [self]
     }
 
     struct Notice: Decodable, Identifiable {
@@ -58,6 +93,7 @@ struct DesktopSourceHealth: Decodable, Identifiable {
     let notices: [Notice]?
     let members: [DesktopSourceHealth]?
     let errorMessage: String?
+    let erroredAt: String?
     let remediation: Remediation?
     /// The provider's noun for one item, as the collecting device reported it.
     let unitName: String?
@@ -72,17 +108,87 @@ struct DesktopSourceHealth: Decodable, Identifiable {
         sourceId + ":" + (deviceId ?? "")
     }
 
+    /// Older Apple collectors sent NSError descriptions, including the request URL and task identifiers.
+    /// Match only a top-level transport error, never a nested cause of a refusal or a provider error.
+    private static func urlErrorCode(_ message: String?) -> Int? {
+        guard let message else { return nil }
+        let prefix = message.hasPrefix("Error Domain=") ? "Error Domain=NSURLErrorDomain Code=" : "NSURLErrorDomain Code="
+        guard message.hasPrefix(prefix) else { return nil }
+        return Int(message.dropFirst(prefix.count).prefix { !$0.isWhitespace })
+    }
+
+    private static let offlineCodes: Set<Int> = [
+        NSURLErrorNotConnectedToInternet, NSURLErrorNetworkConnectionLost, NSURLErrorCannotConnectToHost,
+        NSURLErrorCannotFindHost, NSURLErrorDNSLookupFailed, NSURLErrorTimedOut,
+    ]
+
+    /// Older Android collectors forwarded the socket message, sometimes with its Java class.
+    /// Accept only the whole transport diagnostic, never a provider refusal with a nested cause.
+    private static func isInterruption(_ text: String) -> Bool {
+        if let code = urlErrorCode(text) { return offlineCodes.contains(code) }
+        if text.hasPrefix("java.net.ConnectException: ") || text.hasPrefix("java.net.UnknownHostException: ") {
+            return true
+        }
+        guard text.hasPrefix("Failed to connect to ") else { return false }
+        return text.range(of: #"^Failed to connect to [^\s/]*/[^\s/]+:\d+$"#, options: .regularExpression) != nil
+    }
+
+    private static let connectionGrace: TimeInterval = 30 * 60
+
+    /// A legacy report has no retry count. Give a recent interruption one short window to clear.
+    /// An undated report, structured remedy or independent failure always requires attention.
+    var waitingForConnection: Bool {
+        guard state == "error", remediation == nil, !needsAccessRecovery,
+              let errorMessage, Self.isInterruption(errorMessage),
+              let date = erroredAt.flatMap(DesktopSourceText.date),
+              (0 ..< Self.connectionGrace).contains(Date().timeIntervalSince(date)) else { return false }
+        return !(notices ?? []).contains {
+            $0.severity == "error" && ($0.kind != "error" || $0.detail != errorMessage)
+        }
+    }
+
+    var failed: Bool { state == "stale" || (state == "error" && !waitingForConnection) }
+
+    private static func safeText(_ text: String) -> String {
+        if isInterruption(text) {
+            return "The device couldn’t connect. Check its network and the gateway. Sync will retry automatically."
+        }
+        guard text.contains("NSURLErrorDomain Code=") || text.contains("java.net.") ||
+            text.contains("Failed to connect to ") else { return text }
+        return "The device couldn’t complete the request. Check the connection on that device."
+    }
+
+    var displayError: String? { errorMessage.map(Self.safeText) }
+
     /// Older gateways have structured remedies but no composed notices yet.
     var displayNotices: [Notice] {
-        if let notices { return notices }
+        // An empty list clears old errors. Only older gateways omit the list.
+        if let notices {
+            let retrying = waitingForConnection
+            return notices.map { notice in
+                if retrying, notice.kind == "error", notice.detail == errorMessage {
+                    return Self.retryNotice
+                }
+                return Notice(
+                    kind: notice.kind, severity: notice.severity, title: Self.safeText(notice.title),
+                    detail: notice.detail.map(Self.safeText), steps: notice.steps
+                )
+            }
+        }
+        if waitingForConnection { return [Self.retryNotice] }
         if let remediation {
             return [Notice(kind: "error", severity: "error", title: remediation.summary, detail: nil, steps: remediation.steps)]
         }
-        if let errorMessage, !errorMessage.isEmpty {
+        if let errorMessage = displayError, !errorMessage.isEmpty {
             return [Notice(kind: "error", severity: "error", title: "Collection needs attention", detail: errorMessage, steps: nil)]
         }
         return []
     }
+
+    private static let retryNotice = Notice(
+        kind: "error", severity: "info", title: "Waiting for a connection",
+        detail: "The device couldn’t connect. Sync will retry automatically.", steps: nil
+    )
 
     var title: String {
         switch state {
@@ -98,7 +204,7 @@ struct DesktopSourceHealth: Decodable, Identifiable {
         case "background-access-missing": "Background access needed"
         case "unavailable": "Device unavailable"
         case "stale": "Data feed needs attention"
-        case "error": "Needs attention"
+        case "error": waitingForConnection ? Self.retryNotice.title : "Needs attention"
         default: "Status unavailable"
         }
     }
@@ -108,15 +214,13 @@ struct DesktopSourceHealth: Decodable, Identifiable {
     }
 
     var needsAttention: Bool {
-        ["needs-auth", "auth-expiring", "permission-degraded", "background-access-missing", "stale", "error"]
-            .contains(state) || needsAccessRecovery
+        if needsSignIn || needsAccessRecovery || state == "stale" { return true }
+        if let members, !members.isEmpty { return members.contains(where: \.needsAttention) }
+        return failed
     }
 
     var lastSyncDate: Date? {
-        guard let lastSyncAt else { return nil }
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return formatter.date(from: lastSyncAt) ?? ISO8601DateFormatter().date(from: lastSyncAt)
+        lastSyncAt.flatMap(DesktopSourceText.date)
     }
 }
 
@@ -133,6 +237,8 @@ final class DesktopSourceHealthMonitor {
     private(set) var failure: String?
     private(set) var loaded = false
     private(set) var revision = 0
+    /// A pre-activation snapshot can still be missing a new source or describe it as paused.
+    private(set) var awaitingActivation: Set<String> = []
     var onUpdate: (() -> Void)?
     private var generation = UUID()
     /// The connection the shown reports came from; a refresh on the same one keeps them on screen.
@@ -142,7 +248,12 @@ final class DesktopSourceHealthMonitor {
         loaded = !initialStatuses.isEmpty
     }
 
+    func checkActivatedSources(_ ids: Set<String>) {
+        awaitingActivation.formUnion(ids)
+    }
+
     func invalidate(clear: Bool = false) {
+        awaitingActivation = []
         generation = UUID()
         loaded = false
         reported = nil
@@ -172,6 +283,7 @@ final class DesktopSourceHealthMonitor {
                 let rows = try await api.sourceHealth()
                 guard !Task.isCancelled, generation == requestGeneration else { return }
                 statuses = Dictionary(rows.map { ($0.sourceId, $0) }, uniquingKeysWith: { _, latest in latest })
+                awaitingActivation = []
                 failure = nil
                 loaded = true
                 revision += 1
