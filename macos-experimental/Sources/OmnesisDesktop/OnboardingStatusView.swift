@@ -20,8 +20,7 @@ struct DesktopPreparingStep: View {
                     Text("\(Self.size(downloaded)) of \(Self.size(total))").monospacedDigit()
                         .font(DesktopDesignTokens.Typography.secondary).foregroundStyle(DesktopTheme.secondary)
                 } else {
-                    ProgressView().progressViewStyle(.linear)
-                    Text("Getting ready…").font(DesktopDesignTokens.Typography.secondary).foregroundStyle(DesktopTheme.secondary)
+                    DesktopActivityIndicator("Getting ready…").font(DesktopDesignTokens.Typography.secondary).foregroundStyle(DesktopTheme.secondary)
                 }
             }
             .padding(DesktopDesignTokens.Space.regular)
@@ -45,6 +44,7 @@ struct DesktopPreparingStep: View {
 
 /// Waiting for a library: on this Mac it is starting; elsewhere Omnesis keeps looking by itself.
 struct DesktopWaitingStep: View {
+    var helpDelay: Duration = .seconds(30)
     @Environment(DesktopStore.self) private var store
 
     var body: some View {
@@ -89,11 +89,13 @@ struct DesktopWaitingStep: View {
                     .accessibilityIdentifier("resume-library-sign-in")
             }
         } else if store.state.waitingForLocalLibrary {
-            DesktopStatusCard(
-                kind: .working,
-                title: "Starting your library on this Mac",
-                message: "This usually takes a moment. Your library is safe."
-            )
+            DesktopLocalLibraryWait(delay: helpDelay) {
+                DesktopStatusCard(
+                    kind: .working,
+                    title: "Starting your library on this Mac",
+                    message: "This usually takes a moment. Your library is safe."
+                )
+            }
         } else {
             VStack(alignment: .leading, spacing: DesktopDesignTokens.Space.section) {
                 DesktopStatusCard(
@@ -117,6 +119,35 @@ struct DesktopWaitingStep: View {
                     store.commandAutomatically("connect")
                 }
             }
+        }
+    }
+}
+
+/// Keep the timer with the visible wait across status polls. DesktopStore keeps checking
+/// independently, including while the person reviews macOS background permissions.
+struct DesktopLocalLibraryWait<Initial: View>: View {
+    let delay: Duration
+    @ViewBuilder let initial: () -> Initial
+    @State private var prolonged = false
+
+    var body: some View {
+        VStack(spacing: DesktopDesignTokens.Space.medium) {
+            if prolonged {
+                DesktopStatusCard(
+                    kind: .attention,
+                    title: "Your library is taking longer to start",
+                    message: "Omnesis keeps checking automatically. In Login Items, check that Omnesis is allowed to run in the background."
+                )
+                Button("Open Login Items") { SMAppService.openSystemSettingsLoginItems() }
+                    .buttonStyle(DesktopButtonStyle())
+                    .accessibilityIdentifier("waiting-local-login-items")
+            } else {
+                initial()
+            }
+        }
+        .task {
+            do { try await Task.sleep(for: delay) } catch { return }
+            prolonged = true
         }
     }
 }
@@ -185,7 +216,9 @@ struct DesktopOnboardingFailureStep: View {
                 VStack(alignment: .leading, spacing: DesktopDesignTokens.Space.section) {
                     DesktopStatusCard(kind: .failed, title: DesktopFailureNotice.message(for: failure, libraryOpen: false))
                         .accessibilityIdentifier("runtime-error")
-                    retry.buttonStyle(DesktopButtonStyle(primary: true)).controlSize(.large)
+                    if store.backgroundStartupBlock != .signedBuildRequired {
+                        retry.buttonStyle(DesktopButtonStyle(primary: true)).controlSize(.large)
+                    }
                 }
             }
         }

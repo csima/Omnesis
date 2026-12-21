@@ -18,7 +18,7 @@ final class DesktopNotesModel {
     private var nextCursor: String?
     private var revision = 0
     private var pageDepth = 1
-    private var refreshing = false
+    private(set) var refreshing = false
     private(set) var loadingMore = false
     private(set) var olderFailure: String?
     var canLoadMore: Bool { nextCursor != nil }
@@ -245,9 +245,14 @@ struct DesktopNotesView: View {
     var body: some View {
         DesktopPage(title: "Tell Omnesis", subtitle: "Write down anything you want Omnesis to remember. It becomes part of your library.") {
             composer
-            if let failure = model.failure { DesktopInlineFailure(message: failure) }
-            if !model.loaded {
-                DesktopLoadingRows(count: 3)
+            if let failure = model.failure {
+                DesktopInlineFailure(message: failure, retryTitle: "Try Again") {
+                    context?.run { scope in await model.load(context: scope, refreshOlder: true) }
+                }
+                .disabled(context == nil || model.refreshing || model.loadingMore)
+            }
+            if !model.loaded || (model.refreshing && model.notes.isEmpty && model.failure != nil) {
+                DesktopLoadingRows(count: 3, style: .cards)
             } else if model.notes.isEmpty, model.failure == nil {
                 DesktopEmptyState(
                     symbol: "text.bubble",
@@ -262,6 +267,7 @@ struct DesktopNotesView: View {
                 }
             }
             if let failure = model.olderFailure { DesktopInlineFailure(message: failure) }
+            if model.loadingMore { DesktopLoadingRows(count: 1, style: .cards) }
             if model.canLoadMore {
                 Button(model.loadingMore ? "Loading older notes…" : "Show older notes") {
                     context?.run { scope in await model.loadMore(context: scope) }
@@ -332,7 +338,7 @@ struct DesktopNotesView: View {
                 } label: {
                     if model.saving {
                         HStack(spacing: DesktopDesignTokens.Space.small) {
-                            ProgressView().controlSize(.small)
+                            DesktopActivityIndicator().controlSize(.small)
                             Text("Saving…")
                         }
                     } else {
@@ -415,7 +421,7 @@ struct DesktopNotesView: View {
                         }
                     } label: {
                         HStack(spacing: DesktopDesignTokens.Space.small) {
-                            if saving { ProgressView().controlSize(.small) }
+                            if saving { DesktopActivityIndicator().controlSize(.small) }
                             Text(saving ? "Saving…" : "Save")
                         }
                     }
@@ -484,7 +490,7 @@ struct DesktopNoteRow: View {
             }
             Spacer(minLength: DesktopDesignTokens.Space.small)
             if deleting {
-                ProgressView().controlSize(.small).accessibilityLabel("Deleting")
+                DesktopActivityIndicator().controlSize(.small).accessibilityLabel("Deleting")
             } else {
                 if let status { DesktopStatusBadge(kind: status.0, label: status.1, compact: true) }
                 DesktopRowMenu(label: "Note actions") {

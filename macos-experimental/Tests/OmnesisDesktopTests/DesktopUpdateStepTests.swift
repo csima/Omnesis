@@ -24,6 +24,16 @@ final class DesktopUpdateStepTests: XCTestCase {
         }
     }
 
+    func testAReplacementAtTheSameVersionNeedsAnExplicitSwitch() async throws {
+        let store = try store(#"{"phase":"waiting","mode":"home","pending":"update"}"#)
+        store.update = try update(#"{"phase":"application-replaced","currentVersion":"1.2.2","targetVersion":"1.2.2","message":"Replacement."}"#)
+        try await render(DesktopOnboardingView().environment(store), "update-same-version") { view in
+            XCTAssertEqual(try self.title(in: view), "Switch to this copy of Omnesis 1.2.2")
+            XCTAssertTrue(try DesktopAccessibilityDriver.contains("Updates don’t create a backup", in: view))
+            XCTAssertEqual(try self.buttons(in: view), ["Finish Update"])
+        }
+    }
+
     func testAnOlderAppSaysWhyAndOffersNothingItCannotDo() async throws {
         try await withRuntime { fixture in
             XCTAssertTrue(fixture.store.commandAutomatically("status"))
@@ -48,6 +58,17 @@ final class DesktopUpdateStepTests: XCTestCase {
         try await render(DesktopOnboardingView().environment(store), "update-held-unknown") { view in
             XCTAssertEqual(try self.title(in: view), "Omnesis is finishing an update")
             XCTAssertEqual(try self.buttons(in: view), ["Review Update"])
+        }
+    }
+
+    func testFailedStatusOffersRetryWithoutRepeatingTheLibraryBanner() async throws {
+        let store = try store(#"{"phase":"ready","mode":"home","encrypted":true,"connection":{"url":"https://localhost:18601","token":"fixture-only"}}"#)
+        store.failure = "The background service is unavailable."
+        try await render(NavigationStack { DesktopUpdatesView(loadStatus: false) }.environment(store), "update-unavailable") { view in
+            XCTAssertTrue(try DesktopAccessibilityDriver.contains("Update status unavailable", in: view))
+            XCTAssertFalse(try DesktopAccessibilityDriver.contains("Looking for updates", in: view))
+            XCTAssertFalse(try DesktopAccessibilityDriver.contains("The background service is unavailable.", in: view))
+            XCTAssertEqual(try self.buttons(in: view), ["Try Again"])
         }
     }
 

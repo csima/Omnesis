@@ -31,6 +31,8 @@ import {
 } from "@omnesis/core";
 import {
   CLI_PACKAGE,
+  distributionUpdateHint,
+  isDistribution,
   IMAGE_TAG_KEY,
   normalizeVersion,
   type InstallMethod,
@@ -44,6 +46,7 @@ export {
   IMAGE_TAG_KEY,
   detectDockerInstall,
   detectInstallMethod,
+  detectUpdateInstall,
   isResolvedVersion,
   newestStableTag,
   nodeDetectFs,
@@ -139,11 +142,7 @@ export interface UpdateAssessment {
   readonly target: string;
   /** Human-readable notes to print before the user confirms. */
   readonly notes: string[];
-  /**
-   * True when the transition is unsafe-by-default and the command must refuse
-   * without `--force` — currently a downgrade, which an older binary handles
-   * by resetting any source whose cursor needs a newer schema to read.
-   */
+  /** Historical name. A downgrade is refused even with --force. */
   readonly requiresForce: boolean;
 }
 
@@ -985,6 +984,8 @@ export function planUpdate(detection: InstallMethod, flags: UpdateFlags): Update
       message: `Unknown --channel: ${flags.channel} (expected ${UPDATE_CHANNELS.join(" | ")}).`,
     };
   }
+  if (isDistribution(detection))
+    return { kind: "refuse", message: distributionUpdateHint(detection) };
   if (detection.method === "unknown") return { kind: "manual" };
   if (detection.method === "npm-global") {
     if (flags.edge) {
@@ -1127,6 +1128,8 @@ export interface HostRoles {
 
 /** Where to look. Resolved by the caller so the scan itself stays pure. */
 export interface HostLayout {
+  /** An unsupervised gateway can keep its only database outside configDir. */
+  gatewayDbPath?: string | undefined;
   platform: NodeJS.Platform;
   homeDir: string;
   /** `OMNESIS_CONFIG_DIR` or its default — where daemon state lives. */
@@ -1320,7 +1323,10 @@ export function detectHostRoles(layout: HostLayout, fs: HostScanFs = nodeHostSca
   // install, which reads the old unit's port and passphrase.
   const adminInstalled = hardenedGateway && fs.exists(HARDENED_ADMIN_PATH);
 
-  const detectedGateway = role("gateway", fs.exists(paths.join(configDir, GATEWAY_STORE_FILE)));
+  const detectedGateway = role(
+    "gateway",
+    layout.gatewayDbPath !== undefined || fs.exists(paths.join(configDir, GATEWAY_STORE_FILE)),
+  );
   // The lock only speaks for a gateway using this config directory: a named
   // instance keeps its own, and a dedicated gateway keeps its under root's.
   const gateway =

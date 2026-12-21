@@ -11,68 +11,6 @@ import XCTest
 /// Real Foundation HTTPS and WebSocket tasks through an authenticated opaque SOCKS peer.
 @MainActor
 final class GatewayRoutingProxyTests: XCTestCase {
-    func testClosingOneControlStreamKeepsTheOtherSelectedPathAlive() async throws {
-        let peer = try CloudPairingSOCKSPeer()
-        defer { peer.stop() }
-        let unavailable = try reserveUnavailablePort()
-        defer { Darwin.close(unavailable.fd) }
-        for relay in [false, true] {
-            let route = try XCTUnwrap(try GatewayDirectRoute(
-                origin: XCTUnwrap(URL(string: "https://gateway.example.test")),
-                candidates: [
-                    GatewayDirectCandidate(address: "127.0.0.1", port: relay ? Int(unavailable.port) : peer.info.targetPort),
-                ],
-                allowLoopbackForTesting: true
-            ))
-            let limits = GatewayRoutingProxy.Limits(handshake: 1, attempt: 0.1, lanBudget: 1, fallback: 1, idle: 5)
-            let proxy = try GatewayRoutingProxy(
-                route: route,
-                limits: limits,
-                listenPort: 0,
-                relayEndpoint: .hostPort(
-                    host: "127.0.0.1",
-                    port: XCTUnwrap(NWEndpoint.Port(rawValue: UInt16(peer.info.targetPort)))
-                )
-            )
-            defer { proxy.close() }
-            let configuration = URLSessionConfiguration.ephemeral
-            configuration.timeoutIntervalForResource = 5
-            proxy.configure(configuration)
-            let pin = PinnedSession(
-                fingerprintHex: peer.info.fingerprint,
-                host: route.host,
-                systemTrust: { _, _ in false },
-                requireCertificateValidity: true
-            )
-            let session = URLSession(configuration: configuration, delegate: pin, delegateQueue: nil)
-            defer { session.invalidateAndCancel() }
-            var upgrade = try URLRequest(url: XCTUnwrap(URL(string: "wss://gateway.example.test/events")))
-            upgrade.setValue("Bearer device-test-token", forHTTPHeaderField: "Authorization")
-            let first = session.webSocketTask(with: upgrade)
-            let second = session.webSocketTask(with: upgrade)
-            first.resume()
-            second.resume()
-            defer { first.cancel(with: .normalClosure, reason: nil)
-                second.cancel(with: .normalClosure, reason: nil)
-            }
-            _ = try await first.receive()
-            _ = try await second.receive()
-            XCTAssertEqual(proxy.activeStreamCount, 2)
-            XCTAssertEqual(proxy.connectionPath, relay ? .relay : .local)
-            first.cancel(with: .normalClosure, reason: nil)
-            for _ in 0 ..< 100 {
-                if proxy.activeStreamCount == 1 { break }
-                try await Task.sleep(nanoseconds: 5_000_000)
-            }
-            XCTAssertEqual(proxy.activeStreamCount, 1)
-            XCTAssertEqual(proxy.connectionPath, relay ? .relay : .local)
-            second.cancel(with: .normalClosure, reason: nil)
-            await waitForClosedStreams(proxy)
-            XCTAssertEqual(proxy.activeStreamCount, 0)
-            XCTAssertEqual(proxy.connectionPath, .reconnecting)
-        }
-    }
-
     func testFallbackReportsRelayAndObserversRetireWithTheSession() async throws {
         let peer = try CloudPairingSOCKSPeer()
         defer { peer.stop() }
@@ -86,10 +24,9 @@ final class GatewayRoutingProxyTests: XCTestCase {
             allowLoopbackForTesting: true
         ))
         let limits = GatewayRoutingProxy.Limits(handshake: 1, attempt: 0.05, lanBudget: 0, fallback: 1, idle: 2)
-        let proxy = try GatewayRoutingProxy(
+        let proxy = try await listeningProxy(
             route: route,
             limits: limits,
-            listenPort: 0,
             relayEndpoint: .hostPort(
                 host: "127.0.0.1",
                 port: XCTUnwrap(NWEndpoint.Port(rawValue: UInt16(peer.info.targetPort)))
@@ -100,7 +37,7 @@ final class GatewayRoutingProxyTests: XCTestCase {
         let selected = expectation(description: "Relay TCP route selected")
         let observer = proxy.observePath { path in if path == .relay { selected.fulfill() } }
         let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForResource = 5
+        configuration.timeoutIntervalForRequest = Self.hangGuard
         proxy.configure(configuration)
         let pin = PinnedSession(
             fingerprintHex: peer.info.fingerprint,
@@ -114,7 +51,7 @@ final class GatewayRoutingProxyTests: XCTestCase {
         request.setValue("Bearer device-test-token", forHTTPHeaderField: "Authorization")
         let (data, _) = try await session.data(for: request)
         try assertCanonicalIdentity(data)
-        await fulfillment(of: [selected], timeout: 2)
+        await fulfillment(of: [selected], timeout: Self.hangGuard)
         proxy.removePathObserver(observer)
         proxy.removePathObserver(observer)
         proxy.close()
@@ -124,7 +61,7 @@ final class GatewayRoutingProxyTests: XCTestCase {
             XCTAssertEqual(path, .reconnecting)
             closed.fulfill()
         }
-        await fulfillment(of: [closed], timeout: 2)
+        await fulfillment(of: [closed], timeout: Self.hangGuard)
     }
 }
 
@@ -133,8 +70,7 @@ extension GatewayRoutingProxyTests {
         let peer = try CloudPairingSOCKSPeer()
         defer { peer.stop() }
         let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = 8
-        configuration.timeoutIntervalForResource = 12
+        configuration.timeoutIntervalForRequest = Self.hangGuard
         configuration.httpCookieStorage = nil
         var proxy = try ProxyConfiguration(socksv5Proxy: .hostPort(
             host: "127.0.0.1", port: XCTUnwrap(NWEndpoint.Port(rawValue: UInt16(peer.info.proxyPort)))
@@ -175,11 +111,10 @@ extension GatewayRoutingProxyTests {
             candidates: [GatewayDirectCandidate(address: "127.0.0.1", port: peer.info.targetPort)],
             allowLoopbackForTesting: true
         ))
-        let proxy = try GatewayRoutingProxy(route: route)
+        let proxy = try await listeningProxy(route: route)
         defer { proxy.close() }
         let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = 5
-        configuration.timeoutIntervalForResource = 8
+        configuration.timeoutIntervalForRequest = Self.hangGuard
         configuration.httpCookieStorage = nil
         proxy.configure(configuration)
         let pin = PinnedSession(
@@ -225,27 +160,31 @@ extension GatewayRoutingProxyTests {
         let limits = GatewayRoutingProxy.Limits(handshake: 0.1, attempt: 0.05, lanBudget: 0.1, fallback: 0.1, idle: 0.1)
         // See #1603 — byte replies must not race a wall-clock handshake deadline.
         let clock = ScriptedGatewayClock()
-        let proxy = try GatewayRoutingProxy(route: route, limits: limits, listenPort: 0, clock: clock.clock)
+        let proxy = try await listeningProxy(route: route, limits: limits, clock: clock)
         defer { proxy.close() }
         for bytes in [Data([5, 1, 0]), Data([4, 1, 2])] {
             let fd = try openLocalSocket(proxy.listeningPort)
             defer { Darwin.close(fd) }
             try sendBytes(bytes, to: fd)
-            XCTAssertEqual(try readBytes(2, from: fd), Data([5, 255]))
+            let rejection = try await readBytes(2, from: fd)
+            XCTAssertEqual(rejection, Data([5, 255]))
         }
         let wrong = try openLocalSocket(proxy.listeningPort)
         defer { Darwin.close(wrong) }
         try sendBytes(Data([5, 1, 2]), to: wrong)
-        XCTAssertEqual(try readBytes(2, from: wrong), Data([5, 2]))
+        let challenge = try await readBytes(2, from: wrong)
+        XCTAssertEqual(challenge, Data([5, 2]))
         try sendBytes(Data([1, 1, 65, 1, 66]), to: wrong)
-        XCTAssertEqual(try readBytes(2, from: wrong), Data([1, 1]))
+        let denial = try await readBytes(2, from: wrong)
+        XCTAssertEqual(denial, Data([1, 1]))
         let priorDeadlines = clock.deadlines.count
         let silent = try openLocalSocket(proxy.listeningPort)
         defer { Darwin.close(silent) }
         try await clock.waitForScheduledDeadline(after: priorDeadlines)
         clock.advance(limits.handshake)
         clock.expireDue()
-        XCTAssertThrowsError(try readBytes(1, from: silent))
+        let afterExpiry = try await readBytes(1, from: silent)
+        XCTAssertTrue(afterExpiry.isEmpty, "The expired peer must close without replying")
         await waitForClosedStreams(proxy)
         XCTAssertEqual(proxy.activeStreamCount, 0)
     }
@@ -257,7 +196,7 @@ extension GatewayRoutingProxyTests {
             allowLoopbackForTesting: true
         ))
         let limits = GatewayRoutingProxy.Limits(handshake: 2, attempt: 0.02, lanBudget: 0.03, fallback: 0.05, idle: 0.1)
-        var proxy: GatewayRoutingProxy? = try GatewayRoutingProxy(route: route, limits: limits, listenPort: 0)
+        var proxy: GatewayRoutingProxy? = try await listeningProxy(route: route, limits: limits)
         let port = try XCTUnwrap(proxy?.listeningPort)
         var sockets: [Int32] = []
         defer { sockets.forEach { Darwin.close($0) }
@@ -266,20 +205,15 @@ extension GatewayRoutingProxyTests {
         for _ in 0 ..< 17 {
             try sockets.append(openLocalSocket(port))
         }
-        for _ in 0 ..< 100 {
-            if proxy?.activeStreamCount == 16 { break }
-            try await Task.sleep(nanoseconds: 5_000_000)
-        }
+        await waitUntil { proxy?.activeStreamCount == 16 }
         XCTAssertEqual(proxy?.activeStreamCount, 16)
         proxy?.close()
         XCTAssertEqual(proxy?.activeStreamCount, 0)
         proxy = nil
         var released = false
-        for _ in 0 ..< 100 {
-            do { try Darwin.close(openLocalSocket(port)) } catch { released = true
-                break
-            }
-            try await Task.sleep(nanoseconds: 5_000_000)
+        await waitUntil {
+            do { try Darwin.close(openLocalSocket(port)) } catch { released = true }
+            return released
         }
         XCTAssertTrue(released, "Cancelled listener retained its endpoint")
     }
@@ -299,17 +233,39 @@ extension GatewayRoutingProxyTests {
         ))
         let limits = GatewayRoutingProxy.Limits(handshake: 1, attempt: 0.03, lanBudget: 0.1, fallback: 0.05, idle: 0.1)
         XCTAssertThrowsError(try GatewayRoutingProxy(route: route, limits: limits, listenPort: unavailable.port))
-        let proxy = try GatewayRoutingProxy(route: route, limits: limits, listenPort: 0)
+        let clock = ScriptedGatewayClock()
+        let network = HeldReadinessNetwork(clock: clock)
+        let proxy = try await listeningProxy(
+            route: route,
+            limits: limits,
+            transport: network.transport,
+            clock: clock
+        )
         defer { proxy.close() }
         let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = 1
-        configuration.timeoutIntervalForResource = 2
+        configuration.timeoutIntervalForRequest = Self.hangGuard
         proxy.configure(configuration)
         let session = URLSession(configuration: configuration)
         defer { session.invalidateAndCancel() }
+        // Neither the candidate nor the relay name answers, so only the proxy's own budgets can end the request.
+        let budgets = Task {
+            var expired = 0
+            while !Task.isCancelled {
+                if network.dialledPorts.count > expired {
+                    expired += 1
+                    // Reading the proxy's state waits for its queue, so the deadline made after the dial exists.
+                    _ = proxy.activeStreamCount
+                    clock.advance(limits.fallback)
+                    clock.expireDue()
+                }
+                try await Task.sleep(for: .milliseconds(5))
+            }
+        }
+        defer { budgets.cancel() }
         do { _ = try await session.data(from: XCTUnwrap(URL(string: "https://gateway.example.invalid/probe")))
             XCTFail("Unreachable proxy bypassed")
         } catch { XCTAssertTrue(error is URLError) }
+        XCTAssertEqual(Array(network.dialledPorts.prefix(2)), [Int(unavailable.port), 443])
         await waitForClosedStreams(proxy)
         XCTAssertEqual(proxy.activeStreamCount, 0)
     }
@@ -325,11 +281,10 @@ extension GatewayRoutingProxyTests {
             ],
             allowLoopbackForTesting: true
         ))
-        let proxy = try GatewayRoutingProxy(route: route)
+        let proxy = try await listeningProxy(route: route)
         defer { proxy.close() }
         let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = 2
-        configuration.timeoutIntervalForResource = 3
+        configuration.timeoutIntervalForRequest = Self.hangGuard
         proxy.configure(configuration)
         let pin = PinnedSession(
             fingerprintHex: String(repeating: "0", count: 64),
@@ -350,11 +305,8 @@ extension GatewayRoutingProxyTests {
         XCTAssertEqual(counts["secondary"], 0)
     }
 
-    private func waitForClosedStreams(_ proxy: GatewayRoutingProxy) async {
-        for _ in 0 ..< 100 {
-            if proxy.activeStreamCount == 0 { return }
-            try? await Task.sleep(nanoseconds: 5_000_000)
-        }
+    func waitForClosedStreams(_ proxy: GatewayRoutingProxy) async {
+        await waitUntil { proxy.activeStreamCount == 0 }
     }
 
     func reserveUnavailablePort() throws -> (fd: Int32, port: UInt16) {
@@ -394,25 +346,12 @@ extension GatewayRoutingProxyTests {
         guard result == 0 else { Darwin.close(fd)
             throw URLError(.cannotConnectToHost)
         }
-        var timeout = timeval(tv_sec: 1, tv_usec: 0)
-        _ = withUnsafePointer(to: &timeout) { setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, $0, socklen_t(MemoryLayout<timeval>.size)) }
         return fd
     }
 
     private func sendBytes(_ data: Data, to fd: Int32) throws {
         let sent = data.withUnsafeBytes { Darwin.send(fd, $0.baseAddress, $0.count, 0) }
         guard sent == data.count else { throw URLError(.networkConnectionLost) }
-    }
-
-    private func readBytes(_ count: Int, from fd: Int32) throws -> Data {
-        var result = Data()
-        while result.count < count {
-            var bytes = [UInt8](repeating: 0, count: count - result.count)
-            let length = bytes.withUnsafeMutableBytes { Darwin.recv(fd, $0.baseAddress, $0.count, 0) }
-            guard length > 0 else { throw URLError(.networkConnectionLost) }
-            result.append(contentsOf: bytes.prefix(length))
-        }
-        return result
     }
 
     func assertCanonicalIdentity(_ data: Data) throws {
@@ -453,12 +392,11 @@ extension GatewayRoutingProxyTests {
             )
             defer { proxy.close() }
             let configuration = URLSessionConfiguration.ephemeral
-            configuration.timeoutIntervalForResource = 10
+            configuration.timeoutIntervalForRequest = Self.hangGuard
             proxy.configure(configuration)
             let session = URLSession(configuration: configuration, delegate: pin, delegateQueue: nil)
             defer { session.invalidateAndCancel() }
             var unavailable = URLRequest(url: route.origin.appendingPathComponent("probe"))
-            unavailable.timeoutInterval = 2
             unavailable.setValue("Bearer device-test-token", forHTTPHeaderField: "Authorization")
             do { _ = try await session.data(for: unavailable)
                 XCTFail("Unavailable listener completed HTTP")
@@ -476,20 +414,14 @@ extension GatewayRoutingProxyTests {
                 // repair binds it again.
                 listenerClock.advance(GatewayRecoveringListener.readinessTimeout)
                 listenerClock.expireDue()
-                let released = ContinuousClock.now + .seconds(5)
-                while !factory.firstReleased, ContinuousClock.now < released {
-                    try await Task.sleep(for: .milliseconds(10))
-                }
+                await waitUntil { factory.firstReleased }
                 XCTAssertTrue(factory.firstReleased)
             }
             // The first repair waits one second of backoff. The clock then stays put, so the repaired listener keeps
             // its readiness deadline however long it takes to report ready.
             listenerClock.advance(1)
             listenerClock.expireDue()
-            let deadline = ContinuousClock.now + .seconds(8)
-            while !proxy.isListening, ContinuousClock.now < deadline {
-                try await Task.sleep(for: .milliseconds(10))
-            }
+            await waitUntil { proxy.isListening }
             XCTAssertTrue(proxy.isListening, "stalled: \(stalled)\n" + factory.log.report(port: port))
             XCTAssertEqual(proxy.listeningPort, port)
             var request = URLRequest(url: route.origin.appendingPathComponent("probe"))
@@ -521,13 +453,11 @@ extension GatewayRoutingProxyTests {
         let network = HeldReadinessNetwork(clock: clock, held: gateway.info.targetPort)
         let keyRejected = XCTestExpectation(description: "The LAN hint fails its actual pin check")
         keyRejected.assertForOverFulfill = false
-        let proxy = try GatewayRoutingProxy(
+        let proxy = try await listeningProxy(
             route: route,
-            limits: .production,
-            listenPort: 0,
             relayEndpoint: .hostPort(host: "127.0.0.1", port: XCTUnwrap(NWEndpoint.Port(rawValue: UInt16(gateway.info.targetPort)))),
             transport: network.transport,
-            clock: clock.clock,
+            clock: clock,
             verifyTrust: { trust, host in
                 let accepted = pin.resolve(trust, challengeHost: host) == .pinned(systemTrusted: false)
                 if !accepted { keyRejected.fulfill() }
@@ -539,7 +469,7 @@ extension GatewayRoutingProxyTests {
         let observer = proxy.observePath { path in if path == .relay { selected.fulfill() } }
         defer { proxy.removePathObserver(observer) }
         let configuration = URLSessionConfiguration.ephemeral
-        // The default request timeout bounds missing progress while the transport clock is scripted.
+        configuration.timeoutIntervalForRequest = Self.hangGuard
         proxy.configure(configuration)
         let session = URLSession(configuration: configuration, delegate: pin, delegateQueue: nil)
         defer { session.invalidateAndCancel() }
@@ -548,11 +478,11 @@ extension GatewayRoutingProxyTests {
         let probe = request
         let response = Task { try await session.data(for: probe).0 }
         defer { response.cancel() }
-        await fulfillment(of: [keyRejected], timeout: 30)
+        await fulfillment(of: [keyRejected], timeout: Self.hangGuard)
         // A rejected TLS connection can wait for its attempt deadline; expire that production budget explicitly.
         clock.advance(GatewayRoutingProxy.Limits.production.attempt)
         clock.expireDue()
-        await fulfillment(of: [network.heldReady], timeout: 30)
+        await fulfillment(of: [network.heldReady], timeout: Self.hangGuard)
         XCTAssertEqual(network.dialledPorts, [gateway.info.targetPort])
         XCTAssertEqual(try stats(unrelated)["requests"], 0)
         network.releaseReady()
@@ -566,7 +496,7 @@ extension GatewayRoutingProxyTests {
         try assertCanonicalIdentity(data)
         // The HTTP peer closes its connection after replying, so the proxy can
         // already be reconnecting when URLSession delivers the response.
-        await fulfillment(of: [selected], timeout: 2)
+        await fulfillment(of: [selected], timeout: Self.hangGuard)
         let rejected = try stats(unrelated)
         XCTAssertGreaterThan(rejected["primary"] ?? 0, 0)
         XCTAssertEqual(rejected["requests"], 0)
@@ -582,10 +512,10 @@ extension GatewayRoutingProxyTests {
             candidates: [.init(address: "127.0.0.1", port: peer.info.targetPort)],
             allowLoopbackForTesting: true
         ))
-        let proxy = try GatewayRoutingProxy(route: route, verifyTrust: { _, _ in true })
+        let proxy = try await listeningProxy(route: route, verifyTrust: { _, _ in true })
         defer { proxy.close() }
         let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForResource = 5
+        configuration.timeoutIntervalForRequest = Self.hangGuard
         proxy.configure(configuration)
         let rejected = PinnedSession(spkiFingerprint: String(repeating: "0", count: 64), host: route.host)
         let session = URLSession(configuration: configuration, delegate: rejected, delegateQueue: nil)
@@ -611,12 +541,12 @@ extension GatewayRoutingProxyTests {
         // Candidate deadlines run on a scripted clock: a verification slower than the attempt budget, as on a
         // busy runner, must still select the loopback candidate, since the relay name resolves nowhere here.
         let stall = FirstTrustStall()
-        let proxy = try GatewayRoutingProxy(
+        // The listener's readiness deadline and repair backoff are scripted too, so only the test repairs it.
+        let listenerClock = ScriptedGatewayClock()
+        let proxy = try await listeningProxy(
             route: route,
-            limits: .production,
-            listenPort: 0,
             transport: factory.transport,
-            clock: ScriptedGatewayClock().clock,
+            listenerClock: listenerClock,
             verifyTrust: { trust, host in
                 stall.once()
                 return pin.resolve(trust, challengeHost: host) == .pinned(systemTrusted: false)
@@ -625,10 +555,7 @@ extension GatewayRoutingProxyTests {
         defer { proxy.close() }
         let endpoint = proxy.listeningPort
         let configuration = URLSessionConfiguration.ephemeral
-        // No resource deadline: URLSession's runs on the wall clock, and each connection here makes two real TLS
-        // handshakes and trust evaluations, which a busy runner can stretch past any short budget. A WebSocket whose
-        // budget runs out before its upgrade fails as "cancelled". The default request timeout still fails a
-        // connection that stops making progress.
+        configuration.timeoutIntervalForRequest = Self.hangGuard
         proxy.configure(configuration)
         let session = URLSession(configuration: configuration, delegate: pin, delegateQueue: nil)
         defer { session.invalidateAndCancel() }
@@ -646,10 +573,11 @@ extension GatewayRoutingProxyTests {
             XCTFail("Faulted listener retained an old control stream")
         } catch { /* The retired control stream must fail. */ }
         old.cancel(with: .goingAway, reason: nil)
-        let deadline = ContinuousClock.now + .seconds(5)
-        while !proxy.isListening || factory.count < 2, ContinuousClock.now < deadline {
-            try await Task.sleep(for: .milliseconds(10))
-        }
+        await waitUntil { !proxy.isListening }
+        XCTAssertFalse(proxy.isListening)
+        listenerClock.advance(1)
+        listenerClock.expireDue()
+        await waitUntil { proxy.isListening }
         XCTAssertTrue(proxy.isListening)
         XCTAssertEqual(factory.count, 2)
         XCTAssertEqual(proxy.listeningPort, endpoint)

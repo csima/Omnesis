@@ -8,7 +8,11 @@ import androidx.compose.ui.res.stringResource
 import dev.omnesis.android.R
 import dev.omnesis.android.transport.dto.*
 
-enum class AccessLevelPage { OVERVIEW, NAME, PERMISSIONS, ANSWER_DATA, DIRECT_CHOICE, DIRECT_DATA, FUTURE, RELEASE, WATCHES, REVIEW }
+/**
+ * The screens of the level flow. [AGENT_APP] is never a step of a new level's walk: the level starts at the default
+ * and changes it from the review, as a saved level does from its page.
+ */
+enum class AccessLevelPage { OVERVIEW, NAME, PERMISSIONS, ANSWER_DATA, DIRECT_CHOICE, DIRECT_DATA, FUTURE, RELEASE, WATCHES, AGENT_APP, REVIEW }
 /** The three capabilities in the order every list states them, so a capability keeps its place wherever they are listed. */
 internal val ACCESS_CAPABILITIES = listOf(AccessCapability.ANSWER, AccessCapability.DIRECT, AccessCapability.NOTES)
 /** A capability as an audience and a filter revision name it: "answer". */
@@ -56,12 +60,14 @@ internal fun AccessLevelPage.questionRes(creating: Boolean): Int = when (this) {
     AccessLevelPage.FUTURE -> R.string.access_flow_question_future
     AccessLevelPage.RELEASE -> R.string.access_flow_question_release
     AccessLevelPage.WATCHES -> R.string.access_flow_question_watches
+    AccessLevelPage.AGENT_APP -> R.string.access_flow_question_agent_app
     AccessLevelPage.REVIEW -> if (creating) R.string.access_flow_question_review_create else R.string.access_flow_question_review_edit
 }
 @Composable
 internal fun AccessLevelPage.question(creating: Boolean): String = stringResource(questionRes(creating))
 internal val AccessLevelPage.subtitle: String? @Composable get() = when (this) {
     AccessLevelPage.DIRECT_CHOICE, AccessLevelPage.DIRECT_DATA -> stringResource(R.string.access_flow_direct_subtitle)
+    AccessLevelPage.AGENT_APP -> stringResource(R.string.access_flow_agent_app_detail)
     else -> null
 }
 internal const val NO_PERMISSION_MESSAGE = "Choose at least one permission."
@@ -212,6 +218,18 @@ internal fun watchesReviewSummary(watches: AccessWatchApproval): String = when (
     AccessWatchApproval.POLICY -> "Keeps watches your privacy policy allows."
     AccessWatchApproval.ASK -> "Keeps watches you approve."
 }
+
+/** Where this level's approvals can be decided besides Omnesis, in one line. */
+internal fun agentAppApprovalsSummary(approvals: AccessAgentAppApprovals): String {
+    val places = when {
+        approvals.cards && approvals.terminal -> "Cards in chat apps and questions in the terminal"
+        approvals.cards -> "Cards in chat apps"
+        approvals.terminal -> "Questions in the terminal"
+        else -> return "Only in Omnesis"
+    }
+    return if (approvals.show == AccessAgentAppShow.LINK) "$places, with a link" else places
+}
+internal const val AGENT_APP_APPROVALS_TITLE = "Approve from the agent's app"
 internal val DIRECT_SAME_AS_ANSWER_LABEL: String @Composable get() = stringResource(R.string.access_flow_direct_same_as_answer)
 internal val DIRECT_OWN_LIST_LABEL: String @Composable get() = stringResource(R.string.access_flow_direct_own_list)
 
@@ -264,6 +282,7 @@ internal fun levelDecisions(name: String, rules: List<AccessGrantRule>, overview
     if (answer != null && (showWatches || answer.watches != AccessWatchApproval.OFF)) {
         add(AccessDecision(AccessLevelPage.WATCHES, "Watches", watchesReviewSummary(answer.watches)))
     }
+    answer?.let { add(AccessDecision(AccessLevelPage.AGENT_APP, AGENT_APP_APPROVALS_TITLE, agentAppApprovalsSummary(it.effectiveAgentAppApprovals))) }
 }
 
 /** Whether the draft's Direct uses Answer's sources and filters, now and after later edits of Answer. */
@@ -312,10 +331,14 @@ internal fun AccessLevelDraft.changes(overview: AccessOverview): List<AccessLeve
     // A deliberate switch to or from Off should read "No watches" on the appropriate side.
     val stated = levelDecisions(previous.name, previous.rules, overview, directLinkedIn(previous.rules), showWatches = true) to
         levelDecisions(name.trim(), serializedRules, overview, directLinked, showWatches = true)
+    val oldAnswer = previous.rules.firstOrNull { it.capability == AccessCapability.ANSWER }
+    val newAnswer = rule(AccessCapability.ANSWER)
     return (before + after).map { it.page }.distinct().sortedBy { it.ordinal }.mapNotNull { page ->
-        // Two policies can share a name, so the release is compared as saved and not as stated.
+        // Two policies can share a name, so the release is compared as saved and not as stated. How approvals are
+        // offered changes only on an Answer held before and after; granting or withdrawing Answer is a permission change.
         val changed = page.capability()?.let { changedAccounts(it, overview).isNotEmpty() }
-            ?: if (page == AccessLevelPage.RELEASE) previous.rules.firstOrNull { it.capability == AccessCapability.ANSWER }
+            ?: if (page == AccessLevelPage.AGENT_APP) oldAnswer != null && newAnswer != null && !oldAnswer.effectiveAgentAppApprovals.asksLike(newAnswer.effectiveAgentAppApprovals)
+            else if (page == AccessLevelPage.RELEASE) previous.rules.firstOrNull { it.capability == AccessCapability.ANSWER }
                 .let { it?.release != rule(AccessCapability.ANSWER)?.release }
             else before.firstOrNull { it.page == page }?.value != after.firstOrNull { it.page == page }?.value
         if (!changed) return@mapNotNull null

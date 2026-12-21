@@ -12,6 +12,7 @@ import {
   type VerifiedHostCaller,
 } from "./host-identity.js";
 import { canonicalSourceFilters } from "./scope-policy.js";
+import { commonAgentAppApprovals, DEFAULT_AGENT_APP_APPROVALS } from "./agent-app-approvals.js";
 import type { Db } from "../data/types.js";
 import type { SourceFilter } from "@omnesis/types";
 import type {
@@ -126,7 +127,9 @@ type SourceRule = Pick<AccessGrantCapability, "sourceMode" | "sourceIds">;
  *
  * Answer keeps watches only when every set has them on and the intersected
  * Answer still reads every source without a filter, as watches require; the
- * stricter approval wins, so `ask` from any set beats `policy`.
+ * stricter approval wins, so `ask` from any set beats `policy`. In-chat
+ * approval takes the strictest set's choice too: `disabled` beats `link`,
+ * which beats `form`.
  */
 export function intersectCapabilities(
   sets: readonly (readonly AccessGrantCapability[])[],
@@ -151,6 +154,7 @@ export function intersectCapabilities(
         policyFamilyId: null,
         policyRevision: null,
         watches: "off",
+        agentAppApprovals: DEFAULT_AGENT_APP_APPROVALS,
         privacyPolicy: null,
       });
       continue;
@@ -166,6 +170,7 @@ export function intersectCapabilities(
         ...filters,
         ...release,
         watches: everySource ? commonWatches(present) : "off",
+        agentAppApprovals: commonAgentAppApprovals(present.map((rule) => rule.agentAppApprovals)),
       });
     }
   }

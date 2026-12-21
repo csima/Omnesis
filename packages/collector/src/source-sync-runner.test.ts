@@ -1977,6 +1977,133 @@ describe("SourceSyncRunner — document branch watermarks", () => {
   });
 });
 
+describe("SourceSyncRunner — in-place re-read", () => {
+  function rereads(pending: Set<string>) {
+    const settled: Array<[string, number]> = [];
+    return {
+      settled,
+      gate: {
+        begin: (sourceId: string) => (pending.has(sourceId) ? 7 : undefined),
+        settle: (sourceId: string, token: number) => {
+          settled.push([sourceId, token]);
+          pending.delete(sourceId);
+        },
+      },
+    };
+  }
+
+  test("reads a named source from no cursor, deleting nothing, and settles it", async () => {
+    const { registry } = makeRegistry();
+    const gateway = new RecordingGateway();
+    gateway.syncStates.set("chat-days", {
+      sourceId: SourceId("chat-days"),
+      cursor: { day: "2026-03-09" },
+      lastSyncedAt: "2026-03-09T08:00:00.000Z",
+    });
+    const cursors: Array<SyncCursor | null> = [];
+    const source = makeDocumentSource("chat-days", async (cursor) => {
+      cursors.push(cursor);
+      return {
+        documents: [makeDoc("day-1", "chat-days")],
+        deletedExternalIds: [],
+        cursor: { day: "2026-03-10" },
+        hasMore: false,
+      };
+    });
+    registry.registerProvider(makeProvider(source));
+    const pending = new Set(["chat-days"]);
+    const { gate, settled } = rereads(pending);
+    const runner = new SourceSyncRunner(
+      gateway as unknown as GatewayClient,
+      registry,
+      60_000,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      gate,
+    );
+
+    await runner.runOne(source);
+    expect(cursors).toEqual([null]);
+    expect(settled).toEqual([["chat-days", 7]]);
+
+    // The next run resumes from the cursor the re-read wrote.
+    await runner.runOne(source);
+    expect(cursors).toEqual([null, { day: "2026-03-10" }]);
+    expect(settled).toHaveLength(1);
+  });
+
+  test.each(["structured", "document"])(
+    "resumes a %s re-read interrupted after a committed page",
+    async (kind) => {
+      const { registry } = makeRegistry();
+      const gateway = new RecordingGateway();
+      const cursors: Array<SyncCursor | null> = [];
+      const fetchPage = async (cursor: SyncCursor | null) => {
+        cursors.push(cursor);
+        if (cursors.length === 2) throw new SyncError("network", "upstream unreachable");
+        return {
+          documents: [makeDoc("day-1", "chat-days")],
+          deletedExternalIds: [],
+          analytics: [],
+          cursor: { page: cursors.length },
+          hasMore: cursors.length === 1,
+        };
+      };
+      const source =
+        kind === "structured"
+          ? makeStructuredSource("chat-days", fetchPage)
+          : makeDocumentSource("chat-days", fetchPage);
+      registry.registerProvider(makeProvider(source));
+      const { gate, settled } = rereads(new Set(["chat-days"]));
+      const runner = new SourceSyncRunner(
+        gateway as unknown as GatewayClient,
+        registry,
+        60_000,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        gate,
+      );
+
+      await runner.runOne(source);
+      expect(gateway.syncStates.get("chat-days")?.cursor).toEqual({ page: 1 });
+      await runner.runOne(source);
+      expect(cursors).toEqual([null, { page: 1 }, { page: 1 }]);
+      expect(settled).toEqual([["chat-days", 7]]);
+    },
+  );
+
+  test("leaves the source named when the first page of the re-read fails", async () => {
+    const { registry } = makeRegistry();
+    const gateway = new RecordingGateway();
+    gateway.syncStates.set("chat-days", {
+      sourceId: SourceId("chat-days"),
+      cursor: { day: "2026-03-09" },
+      lastSyncedAt: "2026-03-09T08:00:00.000Z",
+    });
+    const source = makeDocumentSource("chat-days", async () => {
+      throw new SyncError("network", "upstream unreachable");
+    });
+    registry.registerProvider(makeProvider(source));
+    const { gate, settled } = rereads(new Set(["chat-days"]));
+
+    await new SourceSyncRunner(
+      gateway as unknown as GatewayClient,
+      registry,
+      60_000,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      gate,
+    ).runOne(source);
+    expect(settled).toEqual([]);
+  });
+});
+
 describe("SourceSyncRunner — document temporal projection declarations", () => {
   test("forwards declared coverage on an empty document page", async () => {
     const { registry } = makeRegistry();

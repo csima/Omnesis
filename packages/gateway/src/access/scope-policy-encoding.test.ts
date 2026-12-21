@@ -44,6 +44,7 @@ const authorization = createCorpusAuthorization(
       policyRevision: null,
       privacyPolicy: null,
       watches: "off" as const,
+      agentAppApprovals: { cards: true, terminal: false, show: "answer" as const },
       filterRevision: 1,
       scopePolicies: [policy],
     },

@@ -861,6 +861,7 @@
          agent, or run the installer yourself. Each pane is one copyable line
          with a short note; the tabs swap panes without moving the page. */
       .install-card {
+        scroll-margin-top: 88px;
         max-width: 620px;
         margin: 36px auto 0;
         text-align: left;
@@ -939,11 +940,33 @@
         color: var(--text-secondary);
         margin-bottom: 12px;
       }
+      .install-choice {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+      .install-choice select {
+        font: inherit;
+        color: var(--text-primary);
+        background: var(--surface-code);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 6px 8px;
+        max-width: 65%;
+      }
+      .install-choice select:focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 2px;
+      }
       .install-alt {
         margin-top: 10px;
         font-size: 13px;
         line-height: 1.5;
         color: var(--text-secondary);
+      }
+      #install-prerequisite {
+        margin: 0 0 10px;
       }
       .install-alt a {
         color: var(--text-primary);
@@ -971,6 +994,7 @@
         flex: none;
       }
       .install-text {
+        text-wrap: balance;
         flex: 1;
         min-width: 0;
         color: var(--text-primary);
@@ -3498,7 +3522,18 @@
                   data-pane="manual"
                   hidden
                 >
-                  <p class="install-lead">Run this in a terminal on macOS or Linux.</p>
+                  <label class="install-lead install-choice">
+                    Install with
+                    <select id="install-method" data-packages="">
+                      <option value="source">Source</option>
+                      <option value="docker">Docker</option>
+                    </select>
+                  </label>
+                  <div id="install-prerequisite" class="install-alt" hidden>
+                    <strong>1.</strong> <a>Add the signed Omnesis repository</a> and run
+                    <code>sudo apt update</code> once on this computer. <br /><strong>2.</strong>
+                    Install Omnesis and start setup.
+                  </div>
                   <div class="install-code">
                     <span class="install-glyph" aria-hidden="true">&#10095;</span>
                     <code class="install-text">curl -fsSL https://omnesis.dev/install.sh | sh</code>
@@ -3534,8 +3569,8 @@
                     </button>
                   </div>
                   <p class="install-alt">
-                    Or run it in containers:
-                    <a href="/docs/install#docker">install with Docker</a>.
+                    <span id="install-note" aria-live="polite">Build on macOS or Linux.</span>
+                    <a id="install-guide" href="/docs/install">Installation guide</a>.
                   </p>
                 </div>
               </div>
@@ -6664,6 +6699,131 @@
             next.focus();
           });
         });
+        // Only release channels enabled by the site build are selectable.
+        const method = card.querySelector("#install-method");
+        const command = card.querySelector("#install-pane-manual .install-text");
+        const source = command.textContent.trim();
+        const automatic = method.dataset.packageSetup === "automatic";
+        const choices = new Map([
+          [
+            "source",
+            [
+              "Source",
+              method.hasAttribute("data-source-flag") ? source + " -s -- --source" : source,
+              "Build on macOS or Linux.",
+              "/docs/install",
+            ],
+          ],
+          [
+            "docker",
+            [
+              "Docker",
+              source + " -s -- --docker",
+              "Requires Docker Compose.",
+              "/docs/install#docker",
+            ],
+          ],
+          // packages-start
+          [
+            "npm",
+            [
+              "npm",
+              automatic
+                ? source + " -s -- --method npm"
+                : "npm install -g @omnesis/omnesis && omnesis setup",
+              "Requires a supported Node version. Linux needs glibc 2.35 or later.",
+              "/docs/install#packages",
+            ],
+          ],
+          [
+            "apt",
+            [
+              "APT (Debian, Ubuntu)",
+              automatic
+                ? source + " -s -- --method apt"
+                : "sudo apt install omnesis && omnesis setup",
+              automatic
+                ? "The installer verifies the signing key, adds the repository and updates APT before installing."
+                : "Requires sudo on Debian or Ubuntu.",
+              "/docs/install#apt",
+            ],
+          ],
+          [
+            "brew",
+            [
+              "Homebrew",
+              automatic
+                ? source + " -s -- --method brew"
+                : "brew install --formula omnesis-dev/tap/omnesis && omnesis setup",
+              "Includes Node. Runs in the background on macOS or Linux.",
+              "/docs/install#packages",
+            ],
+          ],
+          // packages-end
+        ]);
+        // packages-start
+        const available = new Set(
+          method.dataset.packages.split(",").filter((key) => choices.has(key)),
+        );
+        if (available.size) {
+          // Most Linux browsers omit the distribution. Keep both Linux paths
+          // visible, including when the visitor is setting up another computer.
+          const ua = navigator.userAgent;
+          const mac = /Macintosh/i.test(ua) && navigator.maxTouchPoints < 2;
+          const linux = /Linux/i.test(ua) && !/Android/i.test(ua);
+          const debian = linux && /Ubuntu|Debian/i.test(ua);
+          const preferred = mac ? "brew" : debian ? "apt" : linux ? "npm" : "source";
+          const first = available.has(preferred)
+            ? preferred
+            : (mac || debian) && available.has("npm")
+              ? "npm"
+              : "source";
+          const other = document.createElement("optgroup");
+          other.label = "Other ways to install";
+          const option = (key) => new Option(choices.get(key)[0], key);
+          for (const key of ["npm", "apt", "brew", "source", "docker"]) {
+            if (key !== first && (available.has(key) || key === "source" || key === "docker"))
+              other.append(option(key));
+          }
+          method.replaceChildren(option(first), other);
+          method.value = first;
+          const alternative = first === "npm" && linux && !debian ? "apt" : "npm";
+          if (first !== alternative && available.has(alternative)) {
+            const line = document.createElement("p");
+            line.className = "install-alt";
+            const link = document.createElement("a");
+            link.href = choices.get(alternative)[3];
+            link.textContent = alternative === "apt" ? "Install with APT" : "Install with npm";
+            link.addEventListener("click", (event) => {
+              event.preventDefault();
+              method.value = alternative;
+              method.dispatchEvent(new Event("change"));
+              method.focus();
+            });
+            line.append(
+              alternative === "apt" ? "Using Debian or Ubuntu? " : "Already use Node? ",
+              link,
+              ".",
+            );
+            card.querySelector("#install-pane-manual").append(line);
+            method.addEventListener("change", () => {
+              line.hidden = method.value === alternative;
+            });
+          }
+        }
+        // packages-end
+        const updateCommand = () => {
+          const [, text, note, guide] = choices.get(method.value);
+          const prerequisite = card.querySelector("#install-prerequisite");
+          prerequisite.hidden = automatic || method.value !== "apt";
+          if (!prerequisite.hidden) prerequisite.querySelector("a").href = guide;
+          command.textContent = text;
+          card.querySelector("#install-note").textContent = note;
+          card.querySelector("#install-guide").href = guide;
+          card.querySelector("#install-pane-manual .install-copy").classList.remove("is-copied");
+        };
+        method.addEventListener("change", updateCommand);
+        updateCommand();
         // The Clipboard API exists only in secure contexts, so a plain-HTTP
         // preview falls back to copying from an off-screen textarea.
         const copyText = (value) => {

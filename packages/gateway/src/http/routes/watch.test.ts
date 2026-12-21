@@ -281,6 +281,7 @@ beforeEach(() => {
       ),
     judgeSpend: () => ({ calls: 0, deferrals: 0, errors: 0, byWatch: {} }),
     judgeReadiness: () => judgeReadiness,
+    decisionReadiness: () => ({ loadable: false, reason: "No decision assignment" }),
     judgeBudget: () => ({
       dailyCap: 200,
       perWatchDailyCap: 50,
@@ -538,6 +539,32 @@ describe("the report on a layer that has stopped", () => {
     expect(body.watches.find((watch) => watch.id !== plain)).toMatchObject({
       judgeRequired: true,
       pendingNominations: 0,
+    });
+  });
+
+  test("reports a decision-only Watch independently from the completion model", async () => {
+    const dsl = emailWatch(await fingerprint()) as {
+      watch: { nodes: unknown[]; sink: unknown };
+    };
+    dsl.watch.nodes.push({
+      id: "classify",
+      type: "decision",
+      inputs: { mail: { role: "arm" } },
+      question: "Does the evidence indicate a delay?",
+      labels: ["delayed", "other"],
+      fire_when: "delayed >= 0.8",
+    });
+    dsl.watch.sink = { input: "classify" };
+    const res = await req("/admin/watch/watches", {
+      method: "POST",
+      body: JSON.stringify({ dsl }),
+    });
+    expect(res.status, await res.text()).toBe(201);
+    const report = await req("/admin/watch/report");
+    expect(await report.json()).toMatchObject({
+      judge: { loadable: true },
+      decision: { loadable: false, reason: "No decision assignment" },
+      watches: [{ judgeRequired: false, decisionUse: "required" }],
     });
   });
 
@@ -2663,6 +2690,120 @@ describe("firing a watch by hand", () => {
  * exactly the bug this projection can have: folding two keys' verdicts onto one
  * node and reporting one outcome for a moment that produced two.
  */
+describe("the items a firing was reached through", () => {
+  const ITEM_ID = "chat+g.us:3EB0/1?x=#y 🧾";
+  const FIRED_AT = "2026-05-04T09:15:00.000Z";
+  const itemFiring = (seq: number, items: { id: string; docId: string; at: string }[]) => ({
+    seq,
+    nodeId: "mail",
+    keyHash: "k1:0",
+    firedAt: FIRED_AT,
+    noticedAt: null,
+    payload: {},
+    documentIds: ["doc_day"],
+    forced: false,
+    items,
+  });
+  const ITEM = { id: ITEM_ID, docId: "doc_day", at: "2026-05-04T09:14:00.000Z" };
+  const EARLIER = { id: "m-0", docId: "doc_day", at: "2026-05-04T09:01:00.000Z" };
+
+  function serveWith(firingItems: WatchV2RoutesDeps["firingItems"]): void {
+    app = createServer(db, dbPath, {
+      port: 0,
+      writeGate: directWriteGate(db),
+      watchV2Routes: { ...watchV2Routes, firingItems },
+    } as never);
+  }
+
+  type Rows = { firings: { seq: number; items?: Record<string, unknown>[] }[] };
+
+  test("are served with who wrote each and how it opens, read once for the page", async () => {
+    const id = await addWatch();
+    recordedFirings = [itemFiring(7, [EARLIER, ITEM]), itemFiring(8, []), itemFiring(9, [ITEM])];
+    const reads: unknown[] = [];
+    serveWith((items) => {
+      reads.push(items);
+      return Promise.resolve(
+        items.map((item) => ({
+          ...item,
+          author: item.id === ITEM_ID ? "Maya Reeves" : null,
+          excerpt: item.id === ITEM_ID ? "The invoice is attached." : "",
+        })),
+      );
+    });
+
+    const body = (await (await req(`/admin/watch/watches/${id}/firings`)).json()) as Rows;
+    expect(reads).toEqual([[EARLIER, ITEM, ITEM]]);
+    expect(body.firings.map((firing) => firing.items)).toEqual([
+      [
+        { ...EARLIER, author: null, excerpt: "" },
+        { ...ITEM, author: "Maya Reeves", excerpt: "The invoice is attached." },
+      ],
+      undefined,
+      [{ ...ITEM, author: "Maya Reeves", excerpt: "The invoice is attached." }],
+    ]);
+    // A firing without items carries no `items` member at all.
+    expect(body.firings[1]).not.toHaveProperty("items");
+
+    const all = (await (await req("/admin/watch/firings?since=0")).json()) as Rows;
+    expect(all.firings.find((firing) => firing.seq === 9)?.items).toEqual([
+      { ...ITEM, author: "Maya Reeves", excerpt: "The invoice is attached." },
+    ]);
+    expect(all.firings.find((firing) => firing.seq === 8)).not.toHaveProperty("items");
+  });
+
+  test("are served as recorded when nothing can summarise them, or the read fails", async () => {
+    const id = await addWatch();
+    recordedFirings = [itemFiring(7, [ITEM])];
+    const bare = async (): Promise<unknown> =>
+      ((await (await req(`/admin/watch/watches/${id}/firings`)).json()) as Rows).firings[0]?.items;
+
+    // The fixture wires no reader.
+    expect(await bare()).toEqual([ITEM]);
+    serveWith(() => Promise.reject(new Error("database is locked")));
+    expect(await bare()).toEqual([ITEM]);
+    // A reader that answers for the wrong number of items is not trusted to
+    // line up with them.
+    serveWith(() => []);
+    expect(await bare()).toEqual([ITEM]);
+  });
+
+  test("leave a document firing's row exactly as it was", async () => {
+    const id = await addWatch();
+    const { items: _none, ...plain } = itemFiring(7, []);
+    recordedFirings = [plain];
+    const before = await (await req(`/admin/watch/watches/${id}/firings`)).text();
+    recordedFirings = [itemFiring(7, [])];
+    let reads = 0;
+    serveWith(() => {
+      reads += 1;
+      return [];
+    });
+    expect(await (await req(`/admin/watch/watches/${id}/firings`)).text()).toBe(before);
+    expect(reads).toBe(0);
+  });
+
+  test("ride on the path of the event that fired", async () => {
+    const id = await addWatch();
+    traces.record(
+      {
+        watch: id,
+        records: [{ seq: 7, nodeId: "mail", key: "singleton", transition: "fired" }],
+        firings: [],
+      } as never,
+      FIRED_AT,
+    );
+    recordedFirings = [itemFiring(7, [ITEM])];
+    serveWith((items) => items.map((item) => ({ ...item, author: "Maya Reeves", excerpt: "Hi" })));
+    const body = (await (await req(`/admin/watch/watches/${id}/history`)).json()) as {
+      paths: { seq: number; firings: { items?: unknown[] }[] }[];
+    };
+    expect(body.paths.find((path) => path.seq === 7)?.firings[0]?.items).toEqual([
+      { ...ITEM, author: "Maya Reeves", excerpt: "Hi" },
+    ]);
+  });
+});
+
 describe("projecting the path an event took", () => {
   /** Every record of one event shares an `at`, because the host writes it once. */
   function recordEvent(

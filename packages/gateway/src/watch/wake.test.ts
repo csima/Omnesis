@@ -41,6 +41,7 @@ function anchors(
   overrides: {
     anchor?: { subscriptionId: string; revision: number; evidence: WatchV2EvidenceKind } | null;
     fired?: boolean;
+    durableAccepted?: boolean;
   } = {},
 ): { port: WatchWakeAnchorPort; reported: Parameters<WatchWakeAnchorPort["fire"]>[0][] } {
   const reported: Parameters<WatchWakeAnchorPort["fire"]>[0][] = [];
@@ -53,13 +54,29 @@ function anchors(
           : overrides.anchor,
       fire: (input) => {
         reported.push(input);
-        return Promise.resolve({ fired: overrides.fired ?? true });
+        return Promise.resolve({
+          fired: overrides.fired ?? true,
+          durableAccepted: overrides.durableAccepted ?? true,
+        });
       },
     },
   };
 }
 
 describe("reporting a firing into its anchor", () => {
+  it("reports an item firing exactly as it reports its documents", async () => {
+    const plain = anchors();
+    await agentWakeDelivery(() => plain.port).send(FIRING);
+    const item = anchors();
+    await agentWakeDelivery(() => item.port).send({
+      ...FIRING,
+      items: [{ id: "chat+g.us:3EB0/1", docId: "doc-a", at: "2026-05-04T09:14:00.000Z" }],
+    });
+    // The anchor keeps documents: the wake names the documents the items sit
+    // in, and nothing of an item crosses beside the firing's identity.
+    expect(item.reported).toEqual(plain.reported);
+  });
+
   it("hands over the documents that made it true", async () => {
     // The whole difference between an agent that was woken and one that can
     // act. Without them the answer path has nothing to release but a sentence.
@@ -154,6 +171,31 @@ describe("reporting a firing into its anchor", () => {
     // happened.
     const { port } = anchors({ fired: false });
     expect(await agentWakeDelivery(() => port).send(FIRING)).toMatchObject({ delivered: 0 });
+  });
+
+  it("confirms durable custody of a new firing and its replay without counting a second delivery", async () => {
+    const fresh = anchors();
+    const duplicate = anchors({ fired: false, durableAccepted: true });
+    expect(await agentWakeDelivery(() => fresh.port).send(FIRING)).toEqual({
+      delivered: 1,
+      attempted: 1,
+      durableAccepted: true,
+    });
+    expect(await agentWakeDelivery(() => duplicate.port).send(FIRING)).toEqual({
+      delivered: 0,
+      attempted: 1,
+      durableAccepted: true,
+    });
+  });
+
+  it("does not acknowledge durable custody when anchor insertion was refused", async () => {
+    const { port } = anchors({ fired: false, durableAccepted: false });
+    expect(await agentWakeDelivery(() => port).send(FIRING)).toEqual({
+      delivered: 0,
+      attempted: 1,
+      durableAccepted: false,
+      error: "the watch anchor refused the firing",
+    });
   });
 
   it("carries the firing's own instant, not the moment it was reported", async () => {

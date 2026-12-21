@@ -94,12 +94,13 @@ describe("the world the prefix describes", () => {
     expect(content).toContain("recall.lexical.exact: true");
     expect(content).toContain("mutually contradictory constraints");
     expect(content).toContain("self-authored");
+    expect(content).toContain("filter.author.person");
+    expect(content).toContain("another member writes while the target stays silent");
     expect(content).toContain("Missing or ambiguous evidence means no");
   });
 
-  it("reserves the judge's verdict field and offers no investigation", () => {
+  it("reserves the judge's verdict field", () => {
     expect(content).toContain("`decision` is reserved for the provider's\ncontrol verdict");
-    expect(content).toContain("does not execute\ninvestigation tools");
     expect(content).not.toContain("judge.evidence");
   });
 
@@ -216,6 +217,15 @@ describe("worked examples", () => {
       expect(content, example.name).toContain(example.nlQuery);
       expect(content, example.name).toContain(`"name": "${example.name}"`);
     }
+  });
+
+  it("preserves every example when dropping JSON indentation", () => {
+    const { examples } = context();
+    const content = promptPrefix(context())[0]!.content;
+    const blocks = [...content.matchAll(/Compiled:\n\n```json\n([\s\S]*?)\n```/g)];
+    expect(blocks.map((block) => JSON.parse(block[1]!))).toEqual(
+      examples.map(({ dsl }) => JSON.parse(dsl)),
+    );
   });
 
   it("withholds the one being compiled, so a paired score is not a lookup", () => {
@@ -383,7 +393,7 @@ describe("the judgement refusals the contract names", () => {
       says: "absent from the install",
     },
     {
-      what: "a direction the documents cannot carry",
+      what: "a direction the source cannot carry",
       code: "unsupported_condition",
       says: "needs a per-message sender",
     },
@@ -538,7 +548,7 @@ describe("the judgement refusals the contract names", () => {
     // and the following period admits it. Pinning the categorical close —
     // "at all." — is what makes the sentence unhedgeable.
     expect(flat).toMatch(
-      /the nearest role it does declare is the honest substitute[^.]*\.\s*It is not a substitute for direction[^.]*cannot be written against a source without `sender` at all\.\s*Refuse it/,
+      /the nearest role it does declare is the honest substitute[^.]*\.\s*It is not a substitute for direction[^.]*cannot be written with `source\.document_event` against a source without `sender` at all\.\s*Where that source's items say who wrote each one, write a `source\.document_item` node instead; where they do not, refuse it/,
     );
   });
 
@@ -572,4 +582,38 @@ describe("the judgement refusals the contract names", () => {
       .replace(/\s+/g, " ");
     expect(flat).toContain("Never say how many candidates there were");
   });
+});
+
+it("teaches the compiler how to choose and constrain model nodes", () => {
+  const instructions = promptPrefix(context())[0]!.content;
+  for (const term of [
+    "escalate_below",
+    "shadow",
+    "output_schema",
+    "scope.horizon",
+    "max_documents",
+    "open_document",
+    "supporting_doc_ids",
+    "eight clipped prior inputs",
+  ])
+    expect(instructions).toContain(term);
+});
+
+it("plans future evidence, crossing rules, and replaceable timers", () => {
+  const instructions = promptPrefix({ ...context(), retrieval: ["search_many"] })[0]!.content;
+  for (const fragment of [
+    "filter.title",
+    '"filtered":true',
+    "filter.bind",
+    "$e.binding",
+    "stateful.collection",
+    '"active":".committed"',
+    '"timestamp":".due_at"',
+    "item_author",
+    "directory lookup is empty",
+    "partial search",
+    "plausible channel",
+  ])
+    expect(instructions).toContain(fragment);
+  expect(instructions).not.toContain("rather than as a countdown");
 });

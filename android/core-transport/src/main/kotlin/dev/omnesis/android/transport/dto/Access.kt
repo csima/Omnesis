@@ -62,6 +62,30 @@ object AccessWatchApprovalSerializer : KSerializer<AccessWatchApproval> {
     override fun serialize(encoder: Encoder, value: AccessWatchApproval) = encoder.encodeString(value.wire)
 }
 
+/** What an approval asked in the agent's app puts in front of the owner: the answer itself, or a link to it in Omnesis. */
+enum class AccessAgentAppShow(val wire: String) {
+    ANSWER("answer"),
+    LINK("link"),
+}
+
+/**
+ * Where an Answer rule's connections may ask the owner to decide an approval inside the agent's own app: on [cards] in
+ * chat apps, as questions in the [terminal], in both or in neither, and what such a request [show]s. The defaults are
+ * the gateway's.
+ */
+data class AccessAgentAppApprovals(
+    val cards: Boolean = true,
+    val terminal: Boolean = false,
+    val show: AccessAgentAppShow = AccessAgentAppShow.ANSWER,
+) {
+    /** Whether anything is asked in the agent's app at all; [show] says nothing otherwise. */
+    val asksInApp: Boolean get() = cards || terminal
+
+    /** Whether both ask the owner the same way, which ignores [show] when neither asks in the app. */
+    fun asksLike(other: AccessAgentAppApprovals): Boolean =
+        cards == other.cards && terminal == other.terminal && (!asksInApp || show == other.show)
+}
+
 @Serializable
 enum class AccessAnswerReleaseMode {
     @kotlinx.serialization.SerialName("reviewed") REVIEWED,
@@ -112,7 +136,16 @@ data class AccessGrantRule(
     val watches: AccessWatchApproval = AccessWatchApproval.OFF,
     val filterRevision: Int? = null,
     val scopePolicies: List<SourceFilter> = emptyList(),
+    /**
+     * Answer's approvals in the agent's app, or null while the rule names none: absent on the wire, which is the
+     * default, or showing something this app does not know. Null is not sent, and the gateway then keeps what the level
+     * holds, so a rule carries a value only when the level held a known one or the owner chose one.
+     */
+    val agentAppApprovals: AccessAgentAppApprovals? = null,
 ) {
+    /** How the rule's connections ask for approvals in the agent's app, the default when it names nothing. */
+    val effectiveAgentAppApprovals: AccessAgentAppApprovals get() = agentAppApprovals ?: AccessAgentAppApprovals()
+
     init {
         require(
             (capability == AccessCapability.ANSWER && release != null) ||
@@ -120,6 +153,9 @@ data class AccessGrantRule(
         ) { "Answer rules require a release policy; Direct and Notes rules cannot have one" }
         require(capability == AccessCapability.ANSWER || watches == AccessWatchApproval.OFF) {
             "Only Answer rules can keep watches"
+        }
+        require(capability == AccessCapability.ANSWER || agentAppApprovals == null) {
+            "Only Answer rules offer approvals in the agent's app"
         }
         require(
             capability != AccessCapability.NOTES ||
@@ -141,6 +177,21 @@ data class AccessGrantRule(
     }
 }
 
+/** Every field is nullable so that one the gateway leaves out reads as its default and a written one is always spelled out. */
+@Serializable
+private data class AccessAgentAppApprovalsWire(
+    val cards: Boolean? = null,
+    val terminal: Boolean? = null,
+    val show: String? = null,
+) {
+    /** Null when [show] is a value this app does not know, so the rule never sends it back changed. */
+    fun decoded(): AccessAgentAppApprovals? {
+        val defaults = AccessAgentAppApprovals()
+        val shown = if (show == null) defaults.show else AccessAgentAppShow.entries.firstOrNull { it.wire == show } ?: return null
+        return AccessAgentAppApprovals(cards ?: defaults.cards, terminal ?: defaults.terminal, shown)
+    }
+}
+
 @Serializable
 private data class AccessGrantRuleWire(
     val capability: AccessCapability,
@@ -150,6 +201,7 @@ private data class AccessGrantRuleWire(
     val filterRevision: Int? = null,
     val scopePolicies: List<SourceFilter> = emptyList(),
     val scopeSources: AccessSourceBoundary? = null,
+    val agentAppApprovals: AccessAgentAppApprovalsWire? = null,
 )
 
 object AccessGrantRuleSerializer : KSerializer<AccessGrantRule> {
@@ -164,6 +216,7 @@ object AccessGrantRuleSerializer : KSerializer<AccessGrantRule> {
             wire.watches,
             wire.filterRevision,
             wire.scopePolicies,
+            wire.agentAppApprovals?.decoded(),
         )
     }
 
@@ -177,6 +230,7 @@ object AccessGrantRuleSerializer : KSerializer<AccessGrantRule> {
                 value.watches,
                 value.filterRevision,
                 value.scopePolicies,
+                agentAppApprovals = value.agentAppApprovals?.let { AccessAgentAppApprovalsWire(it.cards, it.terminal, it.show.wire) },
             ),
         )
     }

@@ -23,44 +23,15 @@ struct SourceSetupView: View {
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: DesktopDesignTokens.Space.section) {
-                DesktopPageHeader(
-                    title: title,
-                    subtitle: flow.complete ? nil : flow.descriptor.description,
-                    icon: AnyView(DesktopIdentityIcon(art: flow.descriptor.art, size: 40)),
-                    accessory: { EmptyView() }
-                )
-                if flow.complete {
-                    completed
-                } else {
-                    if flow.advertisedHosts.count > 1, flow.canChooseHost, flow.auth == nil, !flow.descriptor.hasCompanionGuide {
-                        hostPicker
-                    }
-                    step
-                }
-                ForEach(Array(flow.notices.enumerated()), id: \.offset) { _, notice in
-                    DesktopStatusCard(kind: .off, title: notice.title, message: notice.detail)
-                }
-                if flow.error != nil, !flow.complete { failure }
-                if flow.needsDescriptorReview {
-                    Button("Review the updated settings") { Task { await flow.reviewUpdatedSettings() } }
-                        .buttonStyle(DesktopButtonStyle(primary: true)).accessibilityIdentifier("source-review-updated-settings")
-                }
-                if flow.busy, flow.error == nil {
-                    HStack(spacing: DesktopDesignTokens.Space.small) {
-                        ProgressView().controlSize(.small)
-                        Text("Connecting…").font(DesktopDesignTokens.Typography.secondary).foregroundStyle(DesktopTheme.secondary)
-                    }.accessibilityElement(children: .combine).accessibilityIdentifier("source-setup-progress")
-                }
+        // Moving is a step of this setup. Pushing a child page would make the setup disappear
+        // and run its cancellation cleanup, discarding the pending confirmation.
+        VStack(spacing: 0) {
+            if let pending = flow.pendingMove {
+                DesktopSourceMoveConfirmation(flow: flow, pending: pending)
+            } else {
+                setup
             }
-            .frame(maxWidth: DesktopDesignTokens.Layout.formWidth, alignment: .leading)
-            .padding(.horizontal, DesktopDesignTokens.Layout.wideMargin)
-            .padding(.vertical, DesktopDesignTokens.Space.section)
-            .frame(maxWidth: .infinity, alignment: .top)
         }
-        .background(DesktopTheme.canvas)
-        .navigationTitle(flow.descriptor.name)
         .disabled(store.api !== flow.api)
         .onAppear {
             let context = store.apiContext
@@ -87,9 +58,47 @@ struct SourceSetupView: View {
         })
         .onChange(of: flow.complete) { if flow.complete { Task { await store.refresh(reportFailure: false) } } }
         .onDisappear { Task { await flow.cancel() } }
-        .desktopPage(item: Binding(get: { flow.pendingMove }, set: { flow.pendingMove = $0 })) { pending in
-            DesktopSourceMoveConfirmation(flow: flow, pending: pending).environment(store)
+    }
+
+    private var setup: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: DesktopDesignTokens.Space.section) {
+                DesktopPageHeader(
+                    title: title,
+                    subtitle: flow.complete ? nil : flow.descriptor.description,
+                    icon: AnyView(DesktopIdentityIcon(art: flow.descriptor.art, size: 40)),
+                    accessory: { EmptyView() }
+                )
+                if flow.complete {
+                    completed
+                } else {
+                    if flow.advertisedHosts.count > 1, flow.canChooseHost, flow.auth == nil, !flow.descriptor.hasCompanionGuide {
+                        hostPicker
+                    }
+                    step
+                }
+                ForEach(Array(flow.notices.enumerated()), id: \.offset) { _, notice in
+                    DesktopStatusCard(kind: .off, title: notice.title, message: notice.detail)
+                }
+                if flow.error != nil, !flow.complete { failure }
+                if flow.needsDescriptorReview {
+                    Button("Review the updated settings") { Task { await flow.reviewUpdatedSettings() } }
+                        .buttonStyle(DesktopButtonStyle(primary: true)).accessibilityIdentifier("source-review-updated-settings")
+                }
+                if flow.busy, flow.error == nil {
+                    HStack(spacing: DesktopDesignTokens.Space.small) {
+                        DesktopActivityIndicator().controlSize(.small)
+                        Text("Connecting…").font(DesktopDesignTokens.Typography.secondary).foregroundStyle(DesktopTheme.secondary)
+                    }.accessibilityElement(children: .combine).accessibilityIdentifier("source-setup-progress")
+                }
+            }
+            .frame(maxWidth: DesktopDesignTokens.Layout.formWidth, alignment: .leading)
+            .padding(.horizontal, DesktopDesignTokens.Layout.wideMargin)
+            .padding(.vertical, DesktopDesignTokens.Space.section)
+            .frame(maxWidth: .infinity, alignment: .top)
         }
+        .background(DesktopTheme.canvas)
+        .navigationTitle(flow.descriptor.name)
     }
 
     private var title: String {
@@ -148,13 +157,17 @@ struct SourceSetupView: View {
 
     @ViewBuilder private var form: some View {
         let params = flow.descriptor.params ?? []
+        let host = flow.deviceId
         if !params.isEmpty {
             SourceFieldGroup {
                 ForEach(params) { param in
                     SourceParameterField(
                         param: param,
-                        value: binding(flow.params, key: param.name) { flow.params = $0 },
-                        allowsFilePicker: flow.deviceId == flow.api.connection.collectorDeviceId
+                        value: Binding(get: { flow.params[param.name] ?? "" }, set: { value in
+                            if flow.deviceId == host { flow.params[param.name] = value }
+                        }),
+                        allowsFilePicker: host == flow.api.connection.collectorDeviceId,
+                        list: flow.descriptor.listSetting(for: param)
                     )
                 }
             }
@@ -247,13 +260,6 @@ struct SourceSetupView: View {
         }
         .buttonStyle(DesktopButtonStyle(primary: primary))
         .accessibilityIdentifier(action.identifier)
-    }
-
-    private func binding(_ values: [String: String], key: String, update: @escaping ([String: String]) -> Void) -> Binding<String> {
-        Binding(get: { values[key] ?? "" }, set: { value in var next = values
-            next[key] = value
-            update(next)
-        })
     }
 }
 
@@ -506,7 +512,7 @@ struct SourceSignInStep: View {
 
     private func waiting(_ text: String) -> some View {
         HStack(spacing: DesktopDesignTokens.Space.small) {
-            ProgressView().controlSize(.small)
+            DesktopActivityIndicator().controlSize(.small)
             Text(flow.connectionStatus ?? text).font(DesktopDesignTokens.Typography.secondary).foregroundStyle(DesktopTheme.secondary)
         }.accessibilityElement(children: .combine).accessibilityIdentifier("source-auth-waiting")
     }
@@ -528,10 +534,48 @@ struct SourceFieldGroup<Content: View>: View {
     }
 }
 
+/// A local selection stays in the same text form as a manually entered parameter.
+/// Reject the whole selection if the collector would split or trim a chosen path.
+struct SourcePathSelection {
+    let multiple: Bool
+    let mustExist: String?
+    let splitsCommas: Bool
+
+    init?(param: DesktopDescriptor.Param, list: DesktopDescriptor.Setting?, allowsFilePicker: Bool) {
+        guard allowsFilePicker else { return nil }
+        if param.type == "path" {
+            multiple = false
+            mustExist = param.mustExist
+            splitsCommas = false
+        } else if let list, list.of?.kind == "path" {
+            multiple = true
+            mustExist = list.of?.mustExist
+            splitsCommas = list.separator == "comma-or-newline"
+        } else { return nil }
+    }
+
+    func applying(_ paths: [String], to current: String) -> String? {
+        guard multiple else { return paths.first }
+        var value = current
+        var seen = Set(current.components(separatedBy: "\n").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) })
+        for path in paths {
+            guard !path.isEmpty, !path.contains(where: \.isNewline), path == path.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !splitsCommas || !path.contains(",") else { return nil }
+            guard seen.insert(path).inserted else { continue }
+            if !value.isEmpty, !value.hasSuffix("\n") { value += "\n" }
+            value += path
+        }
+        return value
+    }
+}
+
 struct SourceParameterField: View {
     let param: DesktopDescriptor.Param
     @Binding var value: String
     let allowsFilePicker: Bool
+    var list: DesktopDescriptor.Setting?
+    @State private var rejectedSelection = false
+
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(param.label).font(DesktopDesignTokens.Typography.secondary.weight(.medium))
@@ -542,16 +586,33 @@ struct SourceParameterField: View {
                     ForEach(param.options ?? []) { option in Text(option.label).tag(option.value) }
                 }.labelsHidden().fixedSize()
             } else {
-                HStack {
-                    TextField(param.placeholder ?? "", text: $value).accessibilityLabel(param.label)
-                    if param.type == "path", allowsFilePicker {
-                        Button("Choose…") {
-                            let panel = NSOpenPanel()
-                            panel.canChooseDirectories = param.mustExist != "file"
-                            panel.canChooseFiles = param.mustExist != "directory"
-                            if panel.runModal() == .OK, let url = panel.url { value = url.path }
-                        }.buttonStyle(DesktopButtonStyle())
+                HStack(alignment: .top) {
+                    if list != nil {
+                        TextEditor(text: $value)
+                            .font(DesktopDesignTokens.Typography.body)
+                            .frame(height: 80).scrollContentBackground(.hidden)
+                            .overlay(alignment: .topLeading) {
+                                if value.isEmpty, let placeholder = param.placeholder {
+                                    Text(placeholder).font(DesktopDesignTokens.Typography.body).foregroundStyle(DesktopTheme.tertiary)
+                                        .padding(.leading, 5).allowsHitTesting(false).accessibilityHidden(true)
+                                }
+                            }
+                            .padding(4)
+                            .background(DesktopTheme.surface, in: RoundedRectangle(cornerRadius: DesktopDesignTokens.Radius.medium))
+                            .overlay(RoundedRectangle(cornerRadius: DesktopDesignTokens.Radius.medium).strokeBorder(DesktopTheme.border))
+                            .accessibilityLabel(param.label).accessibilityHint("Enter one value per line.")
+                            .accessibilityIdentifier("source-list-\(param.name)")
+                    } else {
+                        TextField(param.placeholder ?? "", text: $value).accessibilityLabel(param.label)
                     }
+                    if let selection = SourcePathSelection(param: param, list: list, allowsFilePicker: allowsFilePicker) {
+                        Button("Choose…") { choose(selection) }.buttonStyle(DesktopButtonStyle())
+                            .accessibilityIdentifier("source-choose-\(param.name)")
+                    }
+                }
+                if rejectedSelection {
+                    Text("A selected path can’t be stored as a single entry. Choose another path.")
+                        .font(DesktopDesignTokens.Typography.metadata).foregroundStyle(DesktopTheme.danger)
                 }
             }
             if let help = param.help {
@@ -559,6 +620,21 @@ struct SourceParameterField: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
         }.textFieldStyle(.roundedBorder)
+            .onChange(of: value) { rejectedSelection = false }
+    }
+
+    private func choose(_ selection: SourcePathSelection) {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = selection.mustExist != "file"
+        panel.canChooseFiles = selection.mustExist != "directory"
+        panel.allowsMultipleSelection = selection.multiple
+        guard panel.runModal() == .OK else { return }
+        guard let updated = selection.applying(panel.urls.map(\.path), to: value) else {
+            rejectedSelection = true
+            return
+        }
+        rejectedSelection = false
+        value = updated
     }
 }
 

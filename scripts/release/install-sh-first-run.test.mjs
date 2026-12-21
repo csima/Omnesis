@@ -1111,6 +1111,17 @@ describe("install.sh wording", () => {
 });
 
 describe("install.sh service registration", () => {
+  test("a gateway-only source host registers no local collector", () => {
+    const run = runInstaller("gateway-only", ["--gateway-only", "--no-tls", "--no-model"], {
+      OMNESIS_TEST_KEYRING: "ready",
+    });
+    expect(run.status, run.output).toBe(0);
+    expect(callStartingWith(run.calls, "service install")).toBe(
+      `service install gateway --exec ${run.wrapper}`,
+    );
+    expect(run.output).toContain("Pair a collector before adding a source.");
+  }, 30_000);
+
   test("registers the units with the wrapper's absolute path and puts the command on PATH", () => {
     const run = runInstaller("exec", ["--no-tls", "--embedder", EMBED_IDS[1]], {
       OMNESIS_TEST_KEYRING: "ready",
@@ -1258,11 +1269,11 @@ describe("install.sh service registration", () => {
         "0.5.5",
       ]);
       const pinned = runInstaller("update-old-pin", ["--version", "0.5.0"], env);
-      expect(pinned.status, pinned.output).toBe(0);
-      expect(updates(pinned)).toEqual(["update --yes --target-version 0.5.0"]);
+      expect(pinned.status, pinned.output).toBe(1);
+      expect(updates(pinned)).toEqual([]);
       const forced = runInstaller("update-old-pin", ["--version", "0.5.0", "--force"], env);
-      expect(forced.status, forced.output).toBe(0);
-      expect(updates(forced)).toEqual(["update --yes --target-version 0.5.0 --force"]);
+      expect(forced.status, forced.output).toBe(1);
+      expect(updates(forced)).toEqual([]);
     }, 90_000);
 
     test("judges an interrupted update by the build it returns to", () => {

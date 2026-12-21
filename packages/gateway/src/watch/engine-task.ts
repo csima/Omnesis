@@ -32,7 +32,10 @@ import {
   WatchStateStore,
   type AnalyticsPort,
   type DocumentTextReader,
+  type FiringItem,
+  type ItemTextReader,
   type JudgeRequest,
+  type Ontology,
   type WatchFailure,
   type WatchLiveState,
 } from "@omnesis/watch";
@@ -59,7 +62,14 @@ import {
 import { WATCH_JOURNAL_FILENAME } from "./journal-path.js";
 import { LiveRecall } from "./recall.js";
 import { WatchTraceStore } from "./traces.js";
+import { createInvestigationTools, type InvestigationReads } from "./investigation-tools.js";
 import { readWatchDocumentText } from "./document-text.js";
+import { readWatchItemText, readWatchItemWords, type ItemWordsRequest } from "./item-text.js";
+import { firstPlainWrite } from "./item-coverage.js";
+import { revertItemRevision } from "./item-recompile.js";
+import { WriteLease } from "./write-lease.js";
+import type { DecisionScorer } from "./decision-scorer.js";
+import type { ReplayClock } from "./replay.js";
 import type { WatchLayerHealth } from "./health.js";
 import type { OntologyCoverage } from "./ontology.js";
 import type { PeopleDirectoryReader } from "./people-directory.js";
@@ -68,7 +78,6 @@ import type { AnalyticsDb } from "../analytics-db.js";
 import type { Db } from "../data/types.js";
 import type { WatchJournalStore } from "./store.js";
 import type { WatchNotificationWakeOutcome } from "../push/queue.js";
-import type { WriteLease } from "./write-lease.js";
 import type { PeriodicTask, TaskOutcome } from "../scheduler/types.js";
 
 const log: Logger = createLogger("gateway").child("watch-v2:engine");
@@ -111,10 +120,14 @@ export interface WatchV2EngineTunables {
   /** How often a watch may interrupt a person. */
   readonly delivery?: Partial<DeliveryCaps>;
   /** How often a watch may wake an agent, budgeted apart from interruptions. */
-  readonly wake?: Partial<DeliveryCaps>;
+  readonly wake?: Partial<DeliveryCaps> & {
+    readonly batchWindowMsByWatch?: Readonly<Record<string, number>>;
+    readonly chargeWindowMsByWatch?: Readonly<Record<string, number>>;
+  };
 }
 
 export interface WatchV2EngineOptions {
+  readonly replay?: ReplayClock;
   readonly enabled?: () => boolean;
   /**
    * The journal, already settled on its path.
@@ -139,6 +152,12 @@ export interface WatchV2EngineOptions {
    */
   readonly journalHistories?: JournalHistoryReader;
   readonly documentText?: DocumentTextReader;
+  readonly investigationReads?: InvestigationReads;
+  readonly investigationExclusions?: () => readonly string[];
+  /** Reads one item's words and context off the main thread. Absent, read on `ontologyDb`. */
+  readonly itemText?: ItemTextReader;
+  /** Reads one item's own words for a semantic score. Absent, read on `ontologyDb`. */
+  readonly itemWords?: (request: ItemWordsRequest) => Promise<string | null>;
   /** The materializer's lease on this file, so the two writers take turns. */
   readonly writes: WriteLease;
   readonly analyticsDb: AnalyticsDb | null;
@@ -153,6 +172,8 @@ export interface WatchV2EngineOptions {
   readonly tunables?: WatchV2EngineTunables;
   readonly getEmbedder: () => { embedQuery(text: string): Promise<number[]> } | null;
   readonly getCompleter: () => CompleteCapability | null;
+  readonly canRunWatchModel?: (watchId: string) => boolean;
+  readonly scoreDecision?: DecisionScorer;
   /** Cheap readiness check used by reports; must not instantiate a local model. */
   readonly completerReadiness?: () => { loadable: boolean; reason: string | null };
   /**
@@ -214,6 +235,8 @@ export interface WatchV2Engine {
   readonly definitions: WatchDefinitionStore;
   readonly traces: WatchTraceStore;
   readonly task: PeriodicTask<unknown, EvaluationResult>;
+  /** The exact items for one subscription event. */
+  firingItems(watchId: string, eventKey: string): FiringItem[];
   /** What a watch has said. Keyed by the definition's id, not its DSL name. */
   firings(
     watchId: string,
@@ -229,6 +252,8 @@ export interface WatchV2Engine {
     payload: unknown;
     /** The documents it was reached through, if any were. */
     documentIds: string[];
+    /** The items it was reached through; empty for a firing about whole documents. */
+    items: FiringItem[];
     /** True when an operator fired the watch by hand rather than the runtime. */
     forced: boolean;
   }[];
@@ -266,6 +291,14 @@ export interface WatchV2Engine {
   forget(watchId: string): void;
   /** How much of the substrate the DSL can address. */
   ontologyCoverage(): OntologyCoverage | null;
+  /** The ontology the next evaluation validates against. */
+  ontology(): Promise<Ontology>;
+  /**
+   * Run `work` while no evaluation pass is running, and hold the next pass
+   * until it has finished. For a change to a watch's plan, which a pass that
+   * began on the plan it replaces must not straddle.
+   */
+  betweenPasses<T>(work: () => Promise<T>): Promise<T>;
   /** Whether the layer is evaluating, and what stopped whatever is not. */
   health(): WatchLayerHealth;
   /** Let a watch run again after it was held. */
@@ -478,17 +511,25 @@ export function startWatchV2Engine(options: WatchV2EngineOptions): WatchV2Engine
   const { db, adminDb, definitions, traces } = options.stores;
   const completer = watchCompleterCache(options.getCompleter, options.getCompleterKey);
   const judge = new LiveJudge({
+    ...(options.replay ? { now: options.replay.now } : {}),
     // Reused while the assignment is unchanged. Resolving per judgement would
     // rebuild a local model repeatedly; pinning it forever would keep a stale
     // provider after an operator switches or disables the role.
     completer: () => null,
     acquireCompleter: completer.acquire,
+    canRunWatchModel: options.canRunWatchModel,
+    ...(options.scoreDecision ? { scoreDecision: options.scoreDecision } : {}),
     budget: {
       dailyCap: options.tunables?.judge?.dailyCap ?? DEFAULT_JUDGE_BUDGET.dailyCap,
       perWatchDailyCap:
         options.tunables?.judge?.perWatchDailyCap ?? DEFAULT_JUDGE_BUDGET.perWatchDailyCap,
     },
     enrichEvidence: createJudgeEvidenceReader(options.ontologyDb),
+    createInvestigationTools: createInvestigationTools(
+      options.ontologyDb,
+      options.investigationReads,
+      options.investigationExclusions,
+    ),
     // Recorded beside the traces, on the admin connection, so a decision
     // outlives the process that made it — and through the same lease as every
     // other write to that file, because the engine and the materializer write
@@ -511,6 +552,7 @@ export function startWatchV2Engine(options: WatchV2EngineOptions): WatchV2Engine
   const analytics: AnalyticsPort = analyticsPortFor(options.analyticsDb);
 
   const host = new WatchEngineHost({
+    ...(options.replay ? { now: options.replay.now, observeFiring: options.replay.observe } : {}),
     ...(options.enabled ? { enabled: options.enabled } : {}),
     db,
     journal: options.journal,
@@ -518,13 +560,41 @@ export function startWatchV2Engine(options: WatchV2EngineOptions): WatchV2Engine
     definitions,
     traces,
     writes: options.writes,
+    itemFallback: {
+      firstPlainWrite: (watch, events) => firstPlainWrite(options.ontologyDb, watch, events),
+      // On the definitions' own connection, where the runtime's state also
+      // lives, so the plan and the state it carries change in one transaction.
+      revert: (stored, ontology) =>
+        options.writes.run(() =>
+          Promise.resolve(
+            revertItemRevision(
+              {
+                definitions,
+                db: adminDb,
+                at: new Date(options.replay?.now() ?? Date.now()).toISOString(),
+              },
+              stored,
+              ontology,
+            ),
+          ),
+        ),
+    },
     analytics,
     judge,
     documentText:
       options.documentText ??
       ((document, terms, match) =>
         Promise.resolve(readWatchDocumentText(options.ontologyDb, document, terms, match))),
-    recall: new LiveRecall({ indexDb: options.indexDb, embedder: options.getEmbedder }),
+    itemText:
+      options.itemText ??
+      ((request) => Promise.resolve(readWatchItemText(options.ontologyDb, request))),
+    recall: new LiveRecall({
+      indexDb: options.indexDb,
+      embedder: options.getEmbedder,
+      itemWords:
+        options.itemWords ??
+        ((request) => Promise.resolve(readWatchItemWords(options.ontologyDb, request))),
+    }),
     ontology: {
       db: options.ontologyDb,
       analyticsDb: options.analyticsDb,
@@ -544,7 +614,16 @@ export function startWatchV2Engine(options: WatchV2EngineOptions): WatchV2Engine
     ...(options.agentIntegration ? { agentIntegration: options.agentIntegration } : {}),
     ...(options.tunables?.delivery ? { deliveryCaps: options.tunables.delivery } : {}),
     ...(options.tunables?.wake ? { wakeCaps: options.tunables.wake } : {}),
+    ...(options.tunables?.wake?.batchWindowMsByWatch
+      ? { wakeBatchWindowMsByWatch: options.tunables.wake.batchWindowMsByWatch }
+      : {}),
+    ...(options.tunables?.wake?.chargeWindowMsByWatch
+      ? { wakeChargeWindowMsByWatch: options.tunables.wake.chargeWindowMsByWatch }
+      : {}),
   });
+
+  // One pass at a time, and never beside work that replaces a watch's plan.
+  const passes = new WriteLease();
 
   const task: PeriodicTask<unknown, EvaluationResult> = {
     name: "watchV2.evaluate.tick",
@@ -571,8 +650,8 @@ export function startWatchV2Engine(options: WatchV2EngineOptions): WatchV2Engine
           },
         };
       try {
-        const result = await host.evaluate(
-          () => (options.enabled && !options.enabled()) || ctx.shouldYield(),
+        const result = await passes.run(() =>
+          host.evaluate(() => (options.enabled && !options.enabled()) || ctx.shouldYield()),
         );
         if (!result.idle) {
           log.debug(
@@ -582,6 +661,7 @@ export function startWatchV2Engine(options: WatchV2EngineOptions): WatchV2Engine
         }
         return { kind: "done", value: result };
       } catch (err) {
+        if (options.replay) throw err;
         log.warn(`watch evaluation failed: ${err instanceof Error ? err.message : String(err)}`);
         return {
           kind: "done",
@@ -612,6 +692,7 @@ export function startWatchV2Engine(options: WatchV2EngineOptions): WatchV2Engine
     definitions,
     traces,
     task,
+    firingItems: (watchId, eventKey) => host.firingItems(watchId, eventKey),
     firings: (watchId, limit) => host.firings(watchId, limit),
     deliveries: (watchId) => host.deliveries(watchId),
     reconcilePushRetryOutcomes: (outcomes) => host.reconcilePushRetryOutcomes(outcomes),
@@ -628,6 +709,8 @@ export function startWatchV2Engine(options: WatchV2EngineOptions): WatchV2Engine
     firingSummary: () => host.firingSummary(),
     latency: () => host.latency(),
     ontologyCoverage: () => host.ontologyCoverage(),
+    ontology: () => host.liveOntology(),
+    betweenPasses: (work) => passes.run(work),
     health: () => host.health(),
     pending: (watchId) => host.pending(watchId),
     forget: (watchId) => host.forget(watchId),
@@ -660,7 +743,7 @@ export function watchCompleterCache(
   key?: () => string,
 ): {
   get: () => CompleteCapability | null;
-  acquire: () => { completer: CompleteCapability; release(): void } | null;
+  acquire: () => { completer: CompleteCapability; isCurrent(): boolean; release(): void } | null;
   dispose: () => Promise<void>;
 } {
   interface Entry {
@@ -769,6 +852,8 @@ export function watchCompleterCache(
       let released = false;
       return {
         completer: facade,
+        isCurrent: () =>
+          !released && !entry.retired && held === entry && (!key || key() === heldKey),
         release: () => {
           if (released) return;
           released = true;

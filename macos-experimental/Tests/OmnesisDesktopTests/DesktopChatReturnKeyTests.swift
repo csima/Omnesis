@@ -15,7 +15,7 @@ final class DesktopChatReturnKeyTests: XCTestCase {
 
     private enum Phase: String {
         case materialize, ownedComposerReady, streamReady, typeDraft, sendEnabled, editorProof, returnDispatch
-        case completedAnswer, presentationRetirement, streamsRetired, finalStatus
+        case sendReceived, completedAnswer, presentationRetirement, streamsRetired, finalStatus
     }
 
     private enum Fact: String, CaseIterable {
@@ -24,9 +24,15 @@ final class DesktopChatReturnKeyTests: XCTestCase {
     }
 
     private var phase = Phase.materialize
-    // Each fact retains its last original read; fields can come from different polls.
+    // Each fact retains its last original read; fields can come from different polls. The server's counts are
+    // read again when the test fails, so the failure line never reports an earlier phase's counts.
     private var facts: [Fact: Bool] = [:]
     private var failureObserved = false
+    private let started = ContinuousClock.now
+    /// Each distinct state the chat passed through while the answer was awaited, with the time since the test began.
+    private var chatStates: [String] = []
+    /// Samples the main thread from outside it if the main actor stops making progress after Return.
+    private let stallSampler = MainThreadStallSampler(label: "return-key")
 
     private func observed(_ fact: Fact, _ value: Bool) -> Bool {
         facts[fact] = value
@@ -42,19 +48,49 @@ final class DesktopChatReturnKeyTests: XCTestCase {
         return status
     }
 
-    private func observeFailure() {
+    private func elapsed() -> String {
+        let duration = ContinuousClock.now - started
+        return String(format: "%.3fs", Double(duration.components.seconds) + Double(duration.components.attoseconds) / 1e18)
+    }
+
+    private func recordChatState(_ chat: DesktopChat) {
+        let state = "busy=\(chat.busy) opening=\(chat.opening) checkingModel=\(chat.checkingModel) " +
+            "needsModel=\(chat.needsModel) model=\(chat.model != nil) session=\(chat.sessionId ?? "none") " +
+            "failure=\(chat.failure ?? "none") inputLength=\(chat.input.count) turns=\(chat.engine.turns.count) " +
+            "answerLength=\(chat.latestAnswerText?.count ?? -1) sendTrace=\(chat.lastSendTrace ?? "none")"
+        guard chatStates.last.map({ !$0.hasSuffix(" " + state) }) ?? true else { return }
+        chatStates.append(elapsed() + " " + state)
+    }
+
+    /// Records the failure with the error the test actually raised, before the window closes: tearing down the
+    /// SwiftUI hierarchy throws and catches errors of its own, which XCTest would otherwise report in its place.
+    private func observeFailure(_ error: Error, fixture: ScriptedAgentFixture, chat: DesktopChat?) async {
         guard !failureObserved else { return }
         failureObserved = true
-        var line = "return-key phase=" + phase.rawValue + " event=failed"
+        stallSampler.stop()
+        let failedPhase = phase
+        for fact in [Fact.streamsZero, .streamsOne, .sendsZero, .sendsOne, .unauthorizedZero] {
+            facts[fact] = nil
+        }
+        var statusRead = "fresh"
+        do { _ = try await observedStatus(fixture.status()) } catch { statusRead = "failed(\(error))" }
+        if let chat { recordChatState(chat) }
+        var line = "return-key phase=" + failedPhase.rawValue + " event=failed at=" + elapsed() + " error=\(error)"
+        line += " status=" + statusRead
         for fact in Fact.allCases {
             line += " " + fact.rawValue + "=" + (facts[fact].map { String($0) } ?? "unobserved")
         }
+        for state in chatStates {
+            line += "\nreturn-key chat " + state
+        }
         try? FileHandle.standardError.write(contentsOf: Data((line + "\n").utf8))
+        XCTFail("Return-key test failed in phase \(failedPhase.rawValue): \(error)")
     }
 
     private func wait(_ condition: @MainActor () async throws -> Bool) async throws {
         let deadline = ContinuousClock.now + .seconds(8)
         while ContinuousClock.now < deadline {
+            stallSampler.beat()
             let ready = try await condition()
             guard ContinuousClock.now < deadline else { throw URLError(.timedOut) }
             if ready { return }
@@ -105,6 +141,9 @@ final class DesktopChatReturnKeyTests: XCTestCase {
         do {
             phase = .materialize
             try await DesktopAccessibilityDriver.materializeOwnedApplication()
+            // Accessibility setup yields to AppKit. Reestablish focus on our own window
+            // before checking ownership and locating the composer.
+            if NSApp.keyWindow !== window { window.makeKeyAndOrderFront(nil) }
             phase = .ownedComposerReady
             try await wait {
                 self.observed(.keyMatches, NSApp.keyWindow === window) && self.observed(.windowKey, window.isKeyWindow) &&
@@ -163,15 +202,29 @@ final class DesktopChatReturnKeyTests: XCTestCase {
                 XCTFail("The local Return event must stay bound to the exact owned composer window")
                 throw FixtureFailure.invalidOwnedEvent
             }
+            stallSampler.start()
             NSApp.sendEvent(event)
             facts[.eventReturned] = true
+            // The fixture acknowledges the POST before streaming the answer. Let the
+            // chat consume the reply before forcing synchronous layout on the main actor.
+            phase = .sendReceived
+            try await wait {
+                let chat = store.askChat(for: context)
+                self.recordChatState(chat)
+                return !chat.busy && chat.latestAnswerText?.contains("Example reference: PROJECT-42") == true
+            }
+            stallSampler.stop()
             phase = .completedAnswer
             try await wait {
-                try DesktopAccessibilityDriver.contains("Example reference: PROJECT-42", in: hosting) &&
-                    (try? DesktopAccessibilityDriver.element("chat-stop", in: hosting)) == nil
+                let elements = try DesktopAccessibilityDriver.elements(in: hosting)
+                let reference = "Example reference: PROJECT-42"
+                return elements.contains {
+                    ($0.accessibilityLabel() ?? "").contains(reference) || ($0.accessibilityTextValue() ?? "").contains(reference)
+                } && !elements.contains { $0.accessibilityIdentifier() == "chat-stop" }
             }
             XCTAssertTrue(try DesktopAccessibilityDriver.contains("The fictional", in: hosting))
             let completed = try await observedStatus(fixture.status())
+            XCTAssertEqual(completed.messages.filter { $0.role == "assistant" }.count, 1)
             XCTAssertEqual(completed.creates, 1)
             XCTAssertEqual(completed.sends, 1)
             XCTAssertEqual(completed.cancels, 0)
@@ -182,9 +235,11 @@ final class DesktopChatReturnKeyTests: XCTestCase {
             XCTAssertTrue(store.apiContext === context && context.isCurrent)
             XCTAssertEqual(store.apiContextEpoch, epoch)
         } catch {
-            observeFailure()
+            // The failure is recorded before the presentation closes; rethrowing afterwards would let XCTest
+            // report an error the SwiftUI teardown raised instead of this one.
+            await observeFailure(error, fixture: fixture, chat: store.askChat(for: context))
             await closePresentation()
-            throw error
+            return
         }
         phase = .presentationRetirement
         await closePresentation()
@@ -197,8 +252,7 @@ final class DesktopChatReturnKeyTests: XCTestCase {
             XCTAssertEqual(final.cancels, 0)
             XCTAssertEqual(final.unauthorized, 0)
         } catch {
-            observeFailure()
-            throw error
+            await observeFailure(error, fixture: fixture, chat: nil)
         }
     }
 }

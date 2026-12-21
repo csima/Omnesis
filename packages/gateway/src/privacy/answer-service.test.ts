@@ -9,6 +9,7 @@ import { waitForAnswerSubmission } from "../mcp/answer-wait.js";
 import { directWriteGate } from "../write-gate.js";
 import { AgentError } from "../agent/service.js";
 import { createCorpusAuthorization } from "../access/corpus-authorization.js";
+import { LiveAnswerTranscripts } from "./answer-live.js";
 import {
   AnswerCapacityError,
   AnswerCandidateLimitError,
@@ -211,7 +212,10 @@ describe("AnswerService", () => {
     const candidate = { answer: "The private shipment detail prevents this watch.", citations: [] };
 
     it("reviews and audits the supplied explanation without another agent turn", async () => {
-      const { service, candidates, reviewer } = makeService([{ decision: "allow" }]);
+      const { service, candidates, reviewer } = makeService([
+        { decision: "allow" },
+        { decision: "allow" },
+      ]);
       const response = await service.answerCandidate(request, candidate);
       expect(response).toMatchObject({ status: "released", answer: candidate.answer });
       expect(candidates).not.toHaveBeenCalled();
@@ -219,11 +223,16 @@ describe("AnswerService", () => {
       const events = listPrivacyAuditEvents(db, response.conversationId, 20)?.events ?? [];
       expect(events.some((event) => event.kind === "candidate_generated")).toBe(true);
       expect(events.some((event) => event.kind === "privacy_review")).toBe(true);
+      const retry = await service.answerCandidate(request, candidate);
+      expect(retry).toEqual(response);
+      expect(reviewer).toHaveBeenCalledOnce();
       const egress = await service.recordEgress(response.taskId, request.ownerId, "/mcp");
       expect(egress?.response).toMatchObject({ status: "released", answer: candidate.answer });
-      const duplicate = await service.answerCandidate(request, candidate);
-      expect(duplicate).toEqual(response);
-      expect(reviewer).toHaveBeenCalledOnce();
+      // Once it was delivered, the same request is reviewed again.
+      const repeat = await service.answerCandidate(request, candidate);
+      expect(repeat.taskId).not.toBe(response.taskId);
+      expect(reviewer).toHaveBeenCalledTimes(2);
+      expect(candidates).not.toHaveBeenCalled();
     });
 
     it("tells the owner's surfaces once, when the answer first leaves", async () => {
@@ -396,6 +405,7 @@ describe("AnswerService", () => {
     expect(reviewer).not.toHaveBeenCalled();
     expect(candidates).toHaveBeenCalledWith(request.question, [], undefined, expect.any(Function), {
       corpusAuthorization: authorization,
+      onStage: expect.any(Function),
     });
     // No policy reviewed this release, so its record names none: a "Reviewed
     // under" line here would be the one place it is actively wrong.
@@ -596,7 +606,7 @@ describe("AnswerService", () => {
       ],
       undefined,
       expect.any(Function),
-      undefined,
+      { onStage: expect.any(Function) },
     );
     expect(reviewer.mock.calls[1]?.[0]).toMatchObject({
       currentQuestion: "A follow-up",
@@ -618,6 +628,7 @@ describe("AnswerService", () => {
 
     expect(candidates).toHaveBeenCalledWith(request.question, [], undefined, expect.any(Function), {
       evidenceDocumentIds: ["doc_fictional_evidence"],
+      onStage: expect.any(Function),
     });
   });
 
@@ -636,6 +647,7 @@ describe("AnswerService", () => {
 
     expect(candidates).toHaveBeenCalledWith(request.question, [], undefined, expect.any(Function), {
       firingEvidence,
+      onStage: expect.any(Function),
     });
     expect(JSON.stringify(candidates.mock.calls[0])).not.toContain("evidenceDocumentIds");
   });
@@ -1179,6 +1191,65 @@ describe("AnswerService", () => {
       reviewGate.resolve();
     }
     await expect(answer).resolves.toMatchObject({ status: "released" });
+  });
+
+  it("holds a live transcript for a running turn and lets it go once the trace is stored", async () => {
+    const liveTranscripts = new LiveAnswerTranscripts();
+    const heldDuringTurn: boolean[] = [];
+    const taskIdOf = () =>
+      db.prepare<[], { id: string }>("SELECT id FROM answer_tasks ORDER BY rowid DESC").get()!.id;
+    const fail = { next: false };
+    const service = new AnswerService({
+      db,
+      writeGate: directWriteGate(db),
+      agent: {
+        generateReadOnlyAnswerCandidate: vi.fn(
+          async (_question, _history, _signal, onTrace, options) => {
+            options?.live?.begin({
+              provider: "synthetic-provider",
+              model: "synthetic-model",
+              read: () => [{ role: "user", parts: [{ kind: "text", text: "Invented question" }] }],
+            });
+            heldDuringTurn.push(liveTranscripts.read(taskIdOf())?.messages.length === 1);
+            onTrace?.({
+              provider: "synthetic-provider",
+              model: "synthetic-model",
+              sessionId: "trace-session",
+              messages: [],
+              subagentEvents: [],
+              terminalStopReason: fail.next ? "error" : "end_turn",
+            });
+            if (fail.next) throw new Error("synthetic model failure");
+            return { answer: "An invented answer.", citations: [] };
+          },
+        ),
+      },
+      reviewer: {
+        review: vi.fn(async () => {
+          // Reviewing starts after the trace is stored: nothing is held live.
+          heldDuringTurn.push(liveTranscripts.read(taskIdOf()) !== null);
+          throw new Error("synthetic reviewer stop");
+        }),
+      },
+      policyStore: {
+        get: async () => ({ policy: "Synthetic policy", revision: "policy-a", updatedAt: 1 }),
+        runIfRevision: async (_revision, operation) => operation(),
+      },
+      liveTranscripts,
+      now: () => 1_000,
+      idGen: (kind) => `${kind}-${++id}`,
+    });
+
+    await service.answer(request).catch(() => undefined);
+    expect(heldDuringTurn).toEqual([true, false]);
+    expect(liveTranscripts.read(taskIdOf())).toBeNull();
+
+    fail.next = true;
+    await expect(
+      service.answer({ ...request, idempotencyKey: "live-transcript-failure" }),
+    ).rejects.toThrow("synthetic model failure");
+    expect(heldDuringTurn).toEqual([true, false, true]);
+    expect(liveTranscripts.read(taskIdOf())).toBeNull();
   });
 
   it("persists a partial trusted trace before marking a failed answer", async () => {
@@ -1987,6 +2058,56 @@ describe("AnswerService", () => {
           now: 1_000,
         }),
       ).toThrow(AnswerStoreError);
+    });
+  });
+  describe("stages", () => {
+    it("tells the asking call and a later wait on the task what the turn is doing", async () => {
+      const gate = Promise.withResolvers<void>();
+      const started = Promise.withResolvers<void>();
+      const { service } = makeService([{ decision: "allow" }], {
+        reviewGate: gate.promise,
+        onReviewStarted: started.resolve,
+      });
+      const asked: string[] = [];
+      const waited: string[] = [];
+      let taskId = "";
+      const answer = service.answer({
+        ...request,
+        onTaskStarted: (id) => (taskId = id),
+        onStage: (stage) => asked.push(stage),
+      });
+      await started.promise;
+      const wait = service.getResponse(taskId, request.ownerId, {
+        waitSeconds: 1,
+        waitForGeneration: true,
+        onStage: (stage) => waited.push(stage),
+      });
+      gate.resolve();
+      await Promise.all([answer, wait]);
+      expect(asked).toEqual(["searching", "reviewing"]);
+      expect(waited).toEqual(["reviewing"]);
+    });
+
+    it("names no review for an answer released without one", async () => {
+      const { service } = makeService([]);
+      const stages: string[] = [];
+      await service.answer({
+        ...request,
+        corpusAuthorization: answerAuthorization("unreviewed"),
+        onStage: (stage) => stages.push(stage),
+      });
+      expect(stages).toEqual(["searching"]);
+    });
+
+    it("names the owner's decision only while a call waits for it", async () => {
+      const { service } = makeService([{ decision: "ask" }]);
+      const held = await service.answer(request);
+      const stages: string[] = [];
+      const onStage = (stage: string) => stages.push(stage);
+      await service.getResponse(held.taskId, request.ownerId, { onStage });
+      expect(stages).toEqual([]);
+      await service.getResponse(held.taskId, request.ownerId, { waitSeconds: 0.01, onStage });
+      expect(stages).toEqual(["awaiting_approval"]);
     });
   });
   describe("bounded approval waits", () => {

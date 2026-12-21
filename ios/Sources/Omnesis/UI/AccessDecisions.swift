@@ -27,6 +27,7 @@ enum AccessDecisionTitle {
     static let newSources = String(localized: "New sources")
     static let release = String(localized: "Answer release")
     static let watches = String(localized: "Watches")
+    static let agentApp = AccessAgentAppCopy.title
 }
 
 /// What a decision reads as when the level does not hold the capability it belongs to.
@@ -169,7 +170,7 @@ struct AccessDraftDecisions {
         case .directData: draft.sourceProblem("direct", overview: overview, original: original)
         case .release: draft.releaseIsValid(overview: overview) ? nil : accessReleaseProblem
         case .watches: watchesProblem
-        case .overview, .name, .directChoice, .future, .review: nil
+        case .overview, .name, .directChoice, .future, .agentApp, .review: nil
         }
     }
 
@@ -198,12 +199,23 @@ struct AccessDraftDecisions {
 extension AccessDraftDecisions {
     /// Who approves the watches Answer's connections keep; `.off` when they keep none or Answer is not held.
     var watches: AccessWatchApproval {
-        if case .answer(_, _, let watches, _, _) = draft.rule("answer") { return watches }
+        if case .answer(_, _, let watches, _, _, _) = draft.rule("answer") { return watches }
         return .off
     }
 
     mutating func setWatches(_ watches: AccessWatchApproval) {
         if let rule = draft.rule("answer") { draft.setRule(rule.replacing(watches: watches)) }
+    }
+
+    /// How Answer's connections may ask for an approval from the agent's own app; the default when the level names no
+    /// setting or Answer is not held.
+    var agentAppApprovals: AccessAgentAppApprovals {
+        draft.rule("answer")?.agentAppApprovals ?? AccessAgentAppApprovals()
+    }
+
+    /// Records the choice on Answer, so the level sends it, the default included.
+    mutating func setAgentAppApprovals(_ approvals: AccessAgentAppApprovals) {
+        if let rule = draft.rule("answer") { draft.setRule(rule.replacing(agentAppApprovals: approvals)) }
     }
 
     /// Whether Answer reads every source without a filter, which keeping watches needs: a watch's agent learns what
@@ -353,11 +365,13 @@ extension AccessDraftDecisions {
         }
     }
 
-    /// Every decision the level holds after its name, in the order the flow asks them.
+    /// Every decision the level holds after its name, in the order the flow asks them, then how approvals are offered
+    /// in the agent's app, which the flow leaves at its default and only the level's page and review change.
     var decisionLines: [AccessDecisionLine] {
         // Direct is changed where the flow last asks about it: on its own list, or on the choice to follow Answer.
         let directStep = draft.creationSteps.last { $0 == .directChoice || $0 == .directData } ?? .directData
-        return draft.creationSteps.compactMap { step -> AccessDecisionLine? in
+        let steps = draft.creationSteps + (holds("answer") ? [.agentApp] : [])
+        return steps.compactMap { step -> AccessDecisionLine? in
             switch step {
             case .permissions:
                 AccessDecisionLine(title: AccessDecisionTitle.permissions, value: "", step: step, holdings: capabilityHoldings)
@@ -366,6 +380,8 @@ extension AccessDraftDecisions {
             case .future: AccessDecisionLine(title: AccessDecisionTitle.newSources, value: newSourcesSummary, step: step)
             case .release: AccessDecisionLine(title: AccessDecisionTitle.release, value: releaseSummary, step: step)
             case .watches: AccessDecisionLine(title: AccessDecisionTitle.watches, value: accessWatchesReviewSummary(watches), step: step)
+            case .agentApp:
+                AccessDecisionLine(title: AccessDecisionTitle.agentApp, value: accessAgentAppSummary(agentAppApprovals), step: step)
             default: nil
             }
         }

@@ -9,6 +9,7 @@ import {
   takePortalHandoff,
 } from "./lib/cloud-pairing-handoff.js";
 import { html, render } from "htm/preact";
+import { Loading } from "./components/loading.js";
 import { Component } from "preact";
 import { useState, useEffect, useLayoutEffect, useRef } from "preact/hooks";
 import { parseRoute, onRouteChange, navigate, replaceUrl } from "./lib/router.js";
@@ -475,6 +476,7 @@ function App() {
       setTaskConversations(supportsTaskConversations(status?.capabilities));
       const nextReleaseUpdate = releaseUpdateFromStatus(status);
       setReleaseUpdate((current) =>
+        current?.packageManaged === nextReleaseUpdate?.packageManaged &&
         current?.currentVersion === nextReleaseUpdate?.currentVersion &&
         current?.latestVersion === nextReleaseUpdate?.latestVersion
           ? current
@@ -800,7 +802,7 @@ function App() {
             ${conversations.length === 0 && !conversationPage.error
               ? html`<div class="sidebar-convos-empty">
                   ${conversationPage.loading
-                    ? conversationQuery ? t("shell.convos.searching") : t("shell.convos.loading")
+                    ? html`<${Loading} variant="compact" label=${conversationQuery ? t("shell.convos.searching") : t("shell.convos.loading")} />`
                     : conversationQuery ? t("shell.convos.noMatch") : t("shell.convos.empty")}
                 </div>`
               : orderSidebarConversations(conversations, conversationQuery).map((c) => {
@@ -879,7 +881,7 @@ function App() {
         />
         <${WaitingApprovals} attention=${attention} route=${route} />
         ${route.view === "document"
-          ? html`<${DocumentView} id=${route.id} />`
+          ? html`<${DocumentView} id=${route.id} itemId=${route.itemId} />`
           : route.view === "document-access"
           ? html`<${DocumentAccessView} id=${route.id} />`
           : route.view === "people"
@@ -1011,6 +1013,12 @@ async function init() {
   if (window.location.pathname === "/portal/approve") {
     const { ApproveView } = await import("./views/approve.js");
     render(html`<${ErrorBoundary}><${ApproveView} /></${ErrorBoundary}>`, document.getElementById("app"));
+    return;
+  }
+  // Nor does an approval an agent's client linked to: the passkey, or a session, decides it.
+  if (window.location.pathname === "/portal/approval-link") {
+    const { ApprovalLinkView } = await import("./views/approval-link.js");
+    render(html`<${ErrorBoundary}><${ApprovalLinkView} /></${ErrorBoundary}>`, document.getElementById("app"));
     return;
   }
   // Nor does confirming an app's change: the app opened this page and collects the result itself.

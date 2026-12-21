@@ -2,10 +2,11 @@
 // Copyright (c) 2026 Adrien Conrath
 
 import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, expect, test, vi } from "vitest";
+import { afterEach, expect, test as vitestTest, vi } from "vitest";
+import { desktopRuntimeHost } from "../test-fixtures/desktop-platform.js";
 import { DesktopUpdateController } from "./update-controller.js";
 import { DesktopUpdateFailure } from "./update-errors.js";
 import { withDesktopInstallLease } from "./bootstrap.js";
@@ -21,6 +22,9 @@ import {
 } from "./update-data-operation.js";
 import type { DesktopUpdateMetadata } from "./update-plan.js";
 import type { DesktopUpdateRelease } from "./update-release.js";
+
+// Desktop runtime suite: reported as skipped outside DESKTOP_RUNTIME_PLATFORMS.
+const test = vitestTest.runIf(desktopRuntimeHost);
 
 const homes: string[] = [];
 afterEach(async () => {
@@ -147,7 +151,6 @@ async function fixture() {
     observe: vi.fn(async () => ({
       mode: "home" as const,
       observed: { mainDbVersion: 4, configVersion: 2 },
-      backupBytes: 1024,
       freeBytes: 1024 ** 3,
     })),
     download: vi.fn(
@@ -212,11 +215,12 @@ test("one action downloads, verifies, prepares, backs up and opens a release wit
     "stageDesktopInstaller",
     "openDesktopInstaller",
   ]);
-  expect(f.stages).toEqual(["download", "download", "verify", "prepare", "backup", "switch"]);
+  expect(f.stages).toEqual(["download", "download", "verify", "prepare", "pause", "switch"]);
   expect(await readDesktopUpdateState(f.profile)).toMatchObject({
     oldEpoch: f.oldEpoch,
     candidateEpoch: f.candidateEpoch,
-    backup: expect.objectContaining({ manifestSha256: expect.any(String) }),
+    handoffVersion: 2,
+    backup: null,
   });
   expect(f.operations.closeTransport).toHaveBeenCalledOnce();
   expect(f.operations.startCurrent).not.toHaveBeenCalled();
@@ -244,13 +248,19 @@ test("a library held for the app in Applications says so, and one action finishe
     message: expect.stringContaining("Omnesis was updated to 1.2.3"),
   });
   const finished = await f.controller.handle("updateApplyCurrent", {}, f.context);
-  expect(finished).toMatchObject({ phase: "complete", targetVersion: "1.2.3" });
+  expect(finished).toMatchObject({ phase: "complete", targetVersion: "1.2.3", recovery: "none" });
+  for (const command of ["updateResume", "updateRestore"] as const) {
+    await expect(
+      f.controller.handle(command, { confirmationId: finished.confirmationId }, f.context),
+    ).rejects.toMatchObject({ code: "UPDATE_ROLLBACK_UNAVAILABLE" });
+  }
+  expect((await readDesktopUpdateState(f.profile))?.phase).toBe("complete");
   expect(f.interactions.filter((kind) => kind !== "desktopUpdateProgress")).toEqual([
     "verifyCurrentDesktopApplication",
     "stageCurrentDesktopApplication",
     "activateCurrentDesktopApplication",
   ]);
-  expect(f.stages).toEqual(["verify", "prepare", "backup", "switch", "start", "finish"]);
+  expect(f.stages).toEqual(["verify", "prepare", "pause", "switch", "start", "finish"]);
   expect(f.operations.discover).not.toHaveBeenCalled();
   expect(f.operations.download).not.toHaveBeenCalled();
   // The old runtime's store versions were observed; no gateway was asked.
@@ -260,9 +270,7 @@ test("a library held for the app in Applications says so, and one action finishe
     expect.objectContaining({ productVersion: "1.2.2" }),
     expect.anything(),
   );
-  expect(await listRetainedDesktopSnapshots(f.profile)).toEqual([
-    expect.objectContaining({ pinned: false, order: 1 }),
-  ]);
+  expect(await listRetainedDesktopSnapshots(f.profile)).toEqual([]);
   expect((await f.controller.handle("updateStatus", {}, f.context)).phase).toBe("complete");
 });
 
@@ -297,6 +305,53 @@ test("a held library whose new runtime is still starting is finished later, not 
   expect(completed.phase).toBe("complete");
 });
 
+test("a same-version app replacement needs an explicit switch without creating a recovery copy", async () => {
+  const f = await fixture();
+  f.setCurrent("1.2.2");
+  const identity = join(f.profile.configDir, "desktop-install.json");
+  const before = await readFile(identity);
+  claimOnStart(f);
+  expect(await f.controller.handle("updateStatus", {}, f.context)).toMatchObject({
+    phase: "application-replaced",
+    currentVersion: "1.2.2",
+    targetVersion: "1.2.2",
+    message: expect.stringContaining("different copy"),
+  });
+  expect(f.interactions).toEqual([]);
+  expect(await f.controller.handle("updateApplyCurrent", {}, f.context)).toMatchObject({
+    phase: "complete",
+    currentVersion: "1.2.2",
+  });
+  expect(f.stages).toEqual(["verify", "prepare", "pause", "switch", "start", "finish"]);
+  expect(await listRetainedDesktopSnapshots(f.profile)).toHaveLength(0);
+  expect(await readFile(identity)).toEqual(before);
+  expect(f.interactions).toContain("verifyCurrentDesktopApplication");
+  expect(f.operations.download).not.toHaveBeenCalled();
+});
+
+test("a same-version app cannot take a released CLI profile", async () => {
+  const f = await fixture();
+  f.setCurrent("1.2.2");
+  const other = join(f.profile.configDir, "headless-setup.json");
+  const released = JSON.stringify({
+    format: 1,
+    role: "both",
+    phase: "released",
+    releasedVersion: "1.2.2",
+    launcher: "/example/bin/omnesis",
+    method: "brew",
+  });
+  await writeFile(other, released);
+  await expect(f.controller.handle("updateApplyCurrent", {}, f.context)).rejects.toMatchObject({
+    code: "UPDATE_FAILED",
+  });
+  expect(f.interactions).toEqual([]);
+  expect(f.operations.observe).not.toHaveBeenCalled();
+  expect(f.operations.closeTransport).not.toHaveBeenCalled();
+  expect(await readDesktopUpdateState(f.profile)).toBeNull();
+  expect(await readFile(other, "utf8")).toBe(released);
+});
+
 test("an older app in Applications is shown as such and never switched to", async () => {
   const f = await fixture();
   f.setCurrent("1.2.1");
@@ -309,6 +364,8 @@ test("an older app in Applications is shown as such and never switched to", asyn
   await expect(f.controller.handle("updateApplyCurrent", {}, f.context)).rejects.toMatchObject({
     code: "UPDATE_OLDER_APPLICATION",
   });
+  expect(f.interactions).toEqual([]);
+  expect(f.operations.observe).not.toHaveBeenCalled();
   expect(await readDesktopUpdateState(f.profile)).toBeNull();
   expect(f.operations.closeTransport).not.toHaveBeenCalled();
 });
@@ -381,9 +438,7 @@ test("a release finishes once the new app has claimed the library and proved it 
     f.context,
   );
   expect(completed.phase).toBe("complete");
-  expect(await listRetainedDesktopSnapshots(f.profile)).toEqual([
-    expect.objectContaining({ pinned: false, order: 1 }),
-  ]);
+  expect(await listRetainedDesktopSnapshots(f.profile)).toEqual([]);
 });
 
 test("a source build or a library never started reports no application update instead of failing", async () => {

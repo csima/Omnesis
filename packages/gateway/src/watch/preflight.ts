@@ -49,21 +49,33 @@
 import { createLogger, type Logger } from "@omnesis/core";
 import {
   CountingJudge,
+  type DocItemEvent,
+  DEFAULT_INVESTIGATION_BUDGET,
   validateWatch,
   WatchEngine,
   type AnalyticsPort,
   type DocumentTextReader,
   type DocEvent,
+  type DocumentItemNode,
+  ITEM_WORDS_UNAVAILABLE,
+  type ItemTextReader,
+  type ItemTextRequest,
   type JournalDocument,
   type JournalEvent,
   type LexicalMatch,
   type Ontology,
+  type OntologyReads,
   type RecallScorer,
   type TraceRecord,
   type WatchDefinition,
   type WatchNode,
 } from "@omnesis/watch";
-import { PrefetchedJournalDocuments, type JournalHistoryReader } from "./journal-document.js";
+import { WATCH_ITEM_EVIDENCE_CHARS } from "./item-text.js";
+import {
+  PrefetchedJournalDocuments,
+  type JournalHistoryReader,
+  type JournalReplayReader,
+} from "./journal-document.js";
 
 const log: Logger = createLogger("gateway").child("watch-v2:preflight");
 
@@ -138,7 +150,6 @@ export interface PreflightDeps {
   /** The live journal — the same events the runtime consumes. */
   readonly journal: {
     head(): number;
-    read(afterSeq: number, limit: number): JournalEvent[];
     /**
      * The most recent `doc.event` for a document at or before a sequence.
      *
@@ -148,9 +159,15 @@ export interface PreflightDeps {
      * the window opened resolves to nothing and its node decides on absence.
      */
     documentAt(docId: string, atSeq: number): JournalDocument | null;
-    /** Where a span-bounded window starts. A read, like everything here. */
-    firstSeqAtOrAfter(observedAtIso: string): number;
   };
+  /**
+   * Reads the replay's slice of the journal off the main thread: where a
+   * span-bounded window starts, and its events, a page at a time. A window is
+   * up to {@link MAX_REPLAY_EVENTS} events, and finding its start can walk the
+   * journal's history; on the thread that serves every request, either one
+   * held the gateway for seconds.
+   */
+  readonly replay: JournalReplayReader;
   /**
    * Reads the revision histories the window's index events ask about off the
    * main thread, before the replay. Absent, every lookup is a `documentAt`.
@@ -161,12 +178,25 @@ export interface PreflightDeps {
    * rather than one it has to wait for.
    */
   readonly now: () => number;
+  /**
+   * How much a replay reads: a span-bounded window's event ceiling, and the
+   * journal rows per page for every window. Absent, {@link MAX_REPLAY_EVENTS} and
+   * {@link REPLAY_PAGE_ROWS}, so a test can bind the ceiling with a journal a
+   * few pages long rather than one the size of the production ceiling.
+   */
+  readonly replayBounds?: ReplayBounds;
   /** This install's ontology, assembled from the running gateway. */
   readonly ontology: () => Promise<Ontology>;
   /** The analytics surface a row predicate is evaluated against. */
   readonly analytics: () => AnalyticsPort;
-  /** The same scorer the runtime nominates on. */
   readonly documentText?: DocumentTextReader;
+  /**
+   * Reads one item's words as they stand now, fenced by the fingerprint its
+   * event carries. Absent, an item node with a recall arm matches nothing, and
+   * its report says so.
+   */
+  readonly itemText?: ItemTextReader;
+  /** The same scorer the runtime nominates on. */
   readonly recall: RecallScorer;
   /**
    * Whether recall can actually score.
@@ -193,6 +223,7 @@ export interface PreflightNode {
    * a judge reports what reached it, and the judge said no to all of them.
    */
   readonly wouldAsk: number;
+  readonly investigationBudget?: { tool_calls: number; tokens: number };
   /** A bounded quotation of what it decided, newest last. */
   readonly samples: readonly PreflightSample[];
   /** What a reader has to know to read the numbers above. */
@@ -207,6 +238,8 @@ export interface PreflightSample {
 }
 
 export interface PreflightReport {
+  /** Only a flag crosses the replay boundary, never sender names or tokens. */
+  readonly ambiguousItemAuthor?: true;
   /** The slice replayed, so a zero can be read against what it was zero of. */
   readonly window: {
     /** Events the engine actually consumed — it may stop before the slice ends. */
@@ -254,6 +287,13 @@ export interface PreflightReport {
   readonly firings: number;
   /** Historical bodies no longer readable at their exact journal revision. */
   readonly unavailableBodyRevisions?: number;
+  /**
+   * Items whose words could not be read as their event saw them: edited or
+   * removed since, or sitting in a body that has changed around them. A
+   * replay reads today's corpus, so each of these was skipped by a recall arm
+   * that may have matched it when it was written.
+   */
+  readonly unavailableItems?: number;
   /**
    * The most firings plus judge reaches the unreadable bodies could have
    * added, had every one of them matched. Present only with
@@ -325,6 +365,52 @@ function observedSpanMs(events: readonly JournalEvent[]): number {
   return Number.isFinite(low) && Number.isFinite(high) ? Math.max(0, high - low) : 0;
 }
 
+/**
+ * Journal rows read per call while assembling a replay's window.
+ *
+ * Small enough that decoding one reply on the main thread is a few
+ * milliseconds; a whole window in one reply is tens of thousands of events
+ * deserialized in one go.
+ */
+export const REPLAY_PAGE_ROWS = 2_000;
+
+/** A span-bounded window's event ceiling, and the rows a replay reads per page. */
+export interface ReplayBounds {
+  readonly maxEvents: number;
+  readonly pageRows: number;
+}
+
+/** The bounds a replay uses when its host names none. */
+export const DEFAULT_REPLAY_BOUNDS: ReplayBounds = {
+  maxEvents: MAX_REPLAY_EVENTS,
+  pageRows: REPLAY_PAGE_ROWS,
+};
+
+/**
+ * Up to `limit` journal rows after `afterSeq`, as events, read a page at a
+ * time: the same events one read of `limit` rows returns, unreadable rows
+ * skipped.
+ */
+async function readWindow(
+  replay: JournalReplayReader,
+  afterSeq: number,
+  limit: number,
+  pageRows: number,
+): Promise<JournalEvent[]> {
+  const events: JournalEvent[] = [];
+  let cursor = afterSeq;
+  let remaining = limit;
+  while (remaining > 0) {
+    const asked = Math.min(pageRows, remaining);
+    const page = await replay.page(cursor, asked);
+    for (const event of page.events) events.push(event);
+    if (page.rows < asked) break;
+    cursor = page.throughSeq;
+    remaining -= page.rows;
+  }
+  return events;
+}
+
 /** Why a probe could not be run at all. */
 export type PreflightRefusal =
   | { readonly reason: "cannot-score" }
@@ -362,7 +448,9 @@ export async function preflight(
   // candidate with no semantic arm never calls it, and refusing that one would
   // withhold the whole feature from an install with no embedder for no reason.
   const scores = watch.nodes.some(
-    (node) => node.type === "source.document_event" && node.recall?.semantic !== undefined,
+    (node) =>
+      (node.type === "source.document_event" || node.type === "source.document_item") &&
+      node.recall?.semantic !== undefined,
   );
   if (scores && !deps.canScore()) {
     return { outcome: "refused", refusal: { reason: "cannot-score" } };
@@ -398,8 +486,9 @@ export async function preflight(
   const asked = opts.days;
   const byDays = asked !== undefined;
   const days = byDays ? Math.min(Math.max(1, Math.floor(asked)), MAX_REPLAY_DAYS) : 0;
+  const bounds = deps.replayBounds ?? DEFAULT_REPLAY_BOUNDS;
   const wanted = byDays
-    ? MAX_REPLAY_EVENTS
+    ? bounds.maxEvents
     : Math.min(
         Math.max(1, Math.floor(opts.events ?? DEFAULT_PREFLIGHT_EVENTS)),
         MAX_PREFLIGHT_EVENTS,
@@ -407,20 +496,20 @@ export async function preflight(
   // For a span, the journal answers where the window starts; for a count,
   // `head - wanted` is arithmetic on a sequence that can have holes, so it is
   // an approximation of "the most recent N" rather than a promise of one. The
-  // read's own LIMIT bounds the work either way, and the window reports what
+  // read's own limit bounds the work either way, and the window reports what
   // actually came back.
-  const spanStart = byDays
-    ? deps.journal.firstSeqAtOrAfter(new Date(deps.now() - days * 86_400_000).toISOString())
-    : Math.max(0, head - wanted);
+  //
   // When the backstop binds it has to cut the OLD end. Reading forward from the
   // start of the span would hand back the oldest 60,000 events and stop — so a
   // ninety-day request on a busy install would cover days 90 to 36 and never
   // see the last five weeks, while reporting a shortfall that reads exactly
   // like a journal that does not go back that far. The recent end is the half
-  // an operator asking "would this have fired" cares about.
-  const afterSeq = byDays ? Math.max(spanStart, head - wanted) : spanStart;
-  const truncated = byDays && afterSeq > spanStart;
-  const journal = deps.journal.read(afterSeq, wanted);
+  // an operator asking "would this have fired" cares about, so the window
+  // never starts before `head - wanted`.
+  const { afterSeq, truncated } = byDays
+    ? await deps.replay.start(new Date(deps.now() - days * 86_400_000).toISOString(), head - wanted)
+    : { afterSeq: Math.max(0, head - wanted), truncated: false };
+  const journal = await readWindow(deps.replay, afterSeq, wanted, bounds.pageRows);
   // An install whose watch layer was only just enabled has an empty journal —
   // the materializer seeds its checkpoint at the newest document rather than
   // replaying the corpus. "Nothing to evaluate" and "this catches nothing" are
@@ -451,8 +540,37 @@ export async function preflight(
 
   const unavailableBodies = new Set<string>();
   let unavailableReads = 0;
+  const unavailableItems = new Set<string>();
   const judge = new CountingJudge();
+  const filters = new Map<string, Map<string, number>>();
+  // A directory merge can make several senders satisfy one author filter.
+  // Compare like identifiers within one source account. A rename on one
+  // handle or several handles bearing the same label alone prove nothing.
+  const senders = new Map<string, { name: string; token: string }>();
+  let ambiguousItemAuthor = false;
+  function observeAuthor(event: DocItemEvent): void {
+    const author = event.item.author;
+    const name = author?.name?.normalize("NFKC").trim().toLowerCase();
+    if (!author?.personId || !name || author.isSelf || !event.bindings) return;
+    const person = ontology.canonicalPersonId(author.personId) ?? author.personId;
+    for (const binding of event.bindings) {
+      if (binding.role !== "item_author") continue;
+      const key = JSON.stringify([event.sourceId, person, binding.kind]);
+      const first = senders.get(key);
+      if (!first) senders.set(key, { name, token: binding.token });
+      else if (first.token !== binding.token && first.name !== name) ambiguousItemAuthor = true;
+    }
+  }
   const engine = new WatchEngine({
+    observeFilter(node, reason, namedItem) {
+      if (namedItem && !ambiguousItemAuthor) observeAuthor(namedItem);
+      let counts = filters.get(node);
+      if (!counts) {
+        counts = new Map();
+        filters.set(node, counts);
+      }
+      counts.set(reason, (counts.get(reason) ?? 0) + 1);
+    },
     watch,
     ontology,
     journal,
@@ -474,6 +592,22 @@ export async function preflight(
             }
             return text;
           },
+        }
+      : {}),
+    ...(deps.itemText
+      ? {
+          itemText: async (request: ItemTextRequest) => {
+            const evidence = await deps.itemText!(request);
+            // A replay reads today's corpus once: words that cannot be read
+            // now are as missing to it as words that are gone.
+            if (evidence === null || evidence === ITEM_WORDS_UNAVAILABLE) {
+              const { sourceId, item } = request.event;
+              unavailableItems.add(`${sourceId}\u0000${item.id}\u0000${item.fingerprint}`);
+              return null;
+            }
+            return evidence;
+          },
+          itemEvidenceChars: WATCH_ITEM_EVIDENCE_CHARS,
         }
       : {}),
     // The same bounded lookup the host gives the engine, read ahead the same
@@ -500,7 +634,12 @@ export async function preflight(
   // window would describe a watch's behaviour over a stretch it never saw.
   const ran = journal.slice(0, engine.eventsConsumed);
   const nodes = watch.nodes.map((node) =>
-    summariseNode(node, trace.records, reaches[node.id] ?? 0, deps.documentText !== undefined),
+    summariseNode(node, trace.records, reaches[node.id] ?? 0, {
+      filters: filters.get(node.id),
+      hasBodyReader: deps.documentText !== undefined,
+      hasItemReader: deps.itemText !== undefined,
+      itemNoun: node.type === "source.document_item" ? itemNounOf(node, ontology) : "item",
+    }),
   );
   // A candidate that BROKE must never read as a candidate that caught nothing.
   // The engine contains a node failure and pauses rather than throwing, so
@@ -520,6 +659,7 @@ export async function preflight(
   return {
     outcome: "probed",
     report: {
+      ...(ambiguousItemAuthor ? { ambiguousItemAuthor: true } : {}),
       window: {
         events: ran.length,
         offered: journal.length,
@@ -543,6 +683,7 @@ export async function preflight(
       ...(unavailableBodies.size > 0 && readCeiling !== null
         ? { unavailableBodyCeiling: unavailableReads * readCeiling }
         : {}),
+      ...(unavailableItems.size > 0 ? { unavailableItems: unavailableItems.size } : {}),
       ...(failures.length > 0 ? { failed: failures } : {}),
       judgeGated: judge.total > 0 && trace.firings.length === 0,
     },
@@ -552,7 +693,9 @@ export async function preflight(
 /**
  * Node types whose decision on one event never depends on an earlier event.
  * An `llm` node is not one: its instances can outlive the event that made
- * them, so a watch with one is treated as keeping state.
+ * them, so a watch with one is treated as keeping state. Nor is a
+ * `source.document_item` node: whether it looks at an item's edit depends on
+ * what it decided about that item before.
  */
 const PER_EVENT_NODE_TYPES: ReadonlySet<WatchNode["type"]> = new Set([
   "source.document_event",
@@ -595,12 +738,40 @@ const LET_IT_PAST: ReadonlySet<TraceRecord["transition"]> = new Set([
   "quarantined",
 ]);
 
+/** What a node's summary needs to know about the host and the source. */
+interface SummaryContext {
+  readonly filters?: ReadonlyMap<string, number> | undefined;
+  readonly hasBodyReader?: boolean;
+  readonly hasItemReader?: boolean;
+  /** What the node's source calls one of its items: a message, a note. */
+  readonly itemNoun?: string;
+}
+
+/**
+ * The word a node's sources use for one item, or `item` when they have none
+ * or disagree. A filter that names a source type covers every account under
+ * it, so the type's accounts are asked as well as the id itself.
+ */
+export function itemNounOf(node: DocumentItemNode, ontology: OntologyReads): string {
+  const named = typeof node.filter.source === "string" ? [node.filter.source] : node.filter.source;
+  const nouns = new Set<string>();
+  for (const id of named) {
+    const ids = [id, ...ontology.sourceIds().filter((known) => known.startsWith(`${id}:`))];
+    for (const sourceId of ids) {
+      const noun = ontology.source(sourceId)?.profile.items?.noun;
+      if (noun !== undefined) nouns.add(noun);
+    }
+  }
+  return nouns.size === 1 ? [...nouns][0]! : "item";
+}
+
 function summariseNode(
   node: WatchNode,
   records: readonly TraceRecord[],
   wouldAsk: number,
-  hasBodyReader = false,
+  context: SummaryContext = {},
 ): PreflightNode {
+  const { hasBodyReader = false, hasItemReader = false, itemNoun = "item" } = context;
   const mine = records.filter((record) => record.nodeId === node.id);
   const matched = mine.filter((record) => TOOK_IT_UP.has(record.transition)).length;
   const declined = mine.filter((record) => LET_IT_PAST.has(record.transition)).length;
@@ -612,10 +783,43 @@ function summariseNode(
       "no event in this window reached this node — its filter admitted nothing, or nothing upstream fired",
     );
   }
-  if (wouldAsk > 0) {
+  if (context.filters?.size) {
+    const rejected = [...context.filters].filter(([reason]) => reason !== "admitted");
     diagnostics.push(
-      `${wouldAsk} document(s) reached the judge; a probe never asks a model, so nothing downstream of this node fired`,
+      `Structural filter admitted ${context.filters.get("admitted") ?? 0} arrival(s)` +
+        (rejected.length
+          ? `. First exclusions: ${rejected.map(([name, n]) => `${name} (${n})`).join(", ")}`
+          : ""),
     );
+  }
+  const investigationBudget =
+    node.type === "llm" && node.mode === "investigation"
+      ? (node.budget ?? DEFAULT_INVESTIGATION_BUDGET)
+      : undefined;
+  if (wouldAsk > 0 && investigationBudget) {
+    diagnostics.push(
+      `${wouldAsk} investigation(s) could use up to ${wouldAsk * investigationBudget.tool_calls} tool calls, ${wouldAsk * (investigationBudget.tool_calls + 1)} model calls and ${wouldAsk * investigationBudget.tokens} tokens. The probe ran none.`,
+    );
+  } else if (wouldAsk > 0 && node.type === "decision") {
+    diagnostics.push(
+      `${wouldAsk} classification(s) reached the decision model. The probe uses no scores and counts independent fallback reviews conservatively.`,
+    );
+  } else if (wouldAsk > 0) {
+    diagnostics.push(
+      `${wouldAsk} ${node.type === "source.document_item" ? itemNoun : "document"}(s) reached the judge; a probe never asks a model, so nothing downstream of this node fired`,
+    );
+  }
+  if (node.type === "source.document_item") {
+    diagnostics.push(
+      `this node is offered one event per ${itemNoun} added, edited or removed, so its counts are ${itemNoun}s, not documents`,
+    );
+    if (node.recall) {
+      diagnostics.push(
+        hasItemReader
+          ? `its recall arm reads each ${itemNoun}'s own words as they stand now; a ${itemNoun} edited or removed since it was written is skipped and counted as unavailable`
+          : `this host cannot read a ${itemNoun}'s words here, so its recall arm matched nothing; that is not evidence the watch would stay silent`,
+      );
+    }
   }
   if (node.type === "source.document_event" && node.recall?.lexical) {
     diagnostics.push(
@@ -632,6 +836,7 @@ function summariseNode(
     matched,
     declined,
     wouldAsk,
+    ...(investigationBudget ? { investigationBudget } : {}),
     samples: mine.slice(-SAMPLES_PER_NODE).map((record) => ({
       seq: record.seq,
       transition: record.transition,

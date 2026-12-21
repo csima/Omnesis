@@ -18,7 +18,8 @@
  */
 
 import { z } from "zod";
-import { PERSON_ROLES } from "@omnesis/types";
+import { DOCUMENT_ITEM_FLAGS, PERSON_ROLES } from "@omnesis/types";
+import { bindingSchema } from "../journal/binding.js";
 
 /** Node ids are snake_case identifiers so they can be spelled in `$n.<id>.…`. */
 const nodeIdSchema = z
@@ -130,7 +131,7 @@ const personPredicateSchema = z
  * arm did the nominating; the judge is the only thing that turns a nomination
  * into a signal, and it is mandatory wherever `recall` appears.
  *
- * Two arms today, and they are blind in opposite places. Embedding similarity
+ * The two text arms are blind in opposite places. Embedding similarity
  * captures meaning and is near-useless on rare tokens — an order number scored
  * 0.066 against a 0.35 floor on a document where a topical phrase fired, which
  * is why identifier requests were refused outright. Literal terms are exact
@@ -138,6 +139,8 @@ const personPredicateSchema = z
  */
 const recallSchema = z
   .object({
+    // Explicitly nominate every record passing a narrow structural filter.
+    filtered: z.literal(true).optional(),
     semantic: z
       .object({
         query: z.string().min(1),
@@ -194,9 +197,15 @@ const recallSchema = z
       .optional(),
   })
   .strict()
-  .refine((recall) => recall.semantic !== undefined || recall.lexical !== undefined, {
-    message: "recall needs at least one arm: semantic, lexical, or both",
-  });
+  .refine(
+    (recall) => {
+      const text = recall.semantic !== undefined || recall.lexical !== undefined;
+      return recall.filtered ? !text : text;
+    },
+    {
+      message: "choose filtered alone or at least one of semantic and lexical",
+    },
+  );
 
 const judgeSchema = z
   .object({
@@ -222,35 +231,163 @@ const nodeBase = {
   output_map: outputMapSchema.optional(),
 };
 
+/**
+ * The document-level half of a filter: which documents a node listens to.
+ *
+ * Shared by the node that fires on a document and the node that fires on one
+ * of its items, because an item is filtered by the document it sits in first
+ * — this chat, this person in it — and by its own facts second.
+ */
+const documentFilterShape = {
+  source: stringOrArray,
+  /** An exact gateway document id, independent of directory or corpus presence. */
+  docId: z.uuid().optional(),
+  /** Exact event-time parent title. Never a unique identifier. */
+  title: z.string().min(1).max(1024).optional(),
+  /** A stable address on an event, optionally resolved when the event arrives. */
+  bind: bindingSchema.optional(),
+  documentType: stringOrArray.optional(),
+  metadata: z.array(metadataPredicateSchema).optional(),
+  people: z.array(personPredicateSchema).optional(),
+};
+
+/** The nomination and judgement blocks a node over text may carry. */
+const recallAndJudgeShape = {
+  recall: recallSchema.optional(),
+  judge: judgeSchema.optional(),
+};
+
+/** A recall nominates and only a judge fires, unless the lexical arm is the whole predicate. */
+function nominationNeedsAJudge(node: {
+  recall?: z.infer<typeof recallSchema> | undefined;
+  judge?: z.infer<typeof judgeSchema> | undefined;
+}): boolean {
+  return (
+    node.recall === undefined || node.judge !== undefined || node.recall.lexical?.exact === true
+  );
+}
+
+const NOMINATION_NEEDS_A_JUDGE = {
+  message: "a source with a recall block needs a judge: nomination is never firing",
+  path: ["judge"],
+};
+
+const JUDGE_NEEDS_A_NOMINATION = {
+  message: "a judge with nothing to judge: add a recall block or drop the judge",
+  path: ["recall"],
+};
+
+function scopedRecall(node: {
+  recall?: z.infer<typeof recallSchema> | undefined;
+  filter: {
+    title?: string | undefined;
+    docId?: string | undefined;
+    bind?: z.infer<typeof bindingSchema> | undefined;
+    people?: z.infer<typeof personPredicateSchema>[] | undefined;
+    author?: { person?: string | string[] | undefined } | undefined;
+  };
+}): boolean {
+  const f = node.filter;
+  return (
+    !node.recall?.filtered ||
+    !!(f.docId || f.title || f.bind?.value || f.author?.person || f.people?.some((p) => p.person))
+  );
+}
+const FILTERED_SCOPE = {
+  message: "filtered recall needs a specific document id, title, address or person",
+  path: ["filter"],
+};
+
 const documentEventSourceSchema = z
   .object({
     ...nodeBase,
     type: z.literal("source.document_event"),
     filter: z
       .object({
-        source: stringOrArray,
+        ...documentFilterShape,
         event: z.array(documentEventOpSchema).min(1),
-        documentType: stringOrArray.optional(),
-        metadata: z.array(metadataPredicateSchema).optional(),
-        people: z.array(personPredicateSchema).optional(),
       })
       .strict(),
-    recall: recallSchema.optional(),
-    judge: judgeSchema.optional(),
+    ...recallAndJudgeShape,
   })
   .strict()
+  .refine(scopedRecall, FILTERED_SCOPE)
+  .refine(nominationNeedsAJudge, NOMINATION_NEEDS_A_JUDGE)
   .refine(
-    (node) =>
-      node.recall === undefined || node.judge !== undefined || node.recall.lexical?.exact === true,
-    {
-      message: "a source with a recall block needs a judge: nomination is never firing",
-      path: ["judge"],
-    },
-  )
-  .refine((node) => node.judge === undefined || node.recall !== undefined, {
-    message: "a judge with nothing to judge: add a recall block or drop the judge",
-    path: ["recall"],
-  });
+    (node) => node.judge === undefined || node.recall !== undefined,
+    JUDGE_NEEDS_A_NOMINATION,
+  );
+
+/**
+ * Who wrote an item. `person` names one human or any of several, by stored
+ * person id; `isSelf` is the direction idiom — `true` is the owner's own item,
+ * `false` is anyone else's. Both given must both hold. An item nobody wrote, or
+ * whose author resolved to no person, matches no `person`.
+ */
+const itemAuthorPredicateSchema = z
+  .object({
+    person: stringOrArray.optional(),
+    isSelf: z.boolean().optional(),
+  })
+  .strict();
+
+const itemFlagSchema = z.enum(DOCUMENT_ITEM_FLAGS);
+
+/**
+ * Which changes to an item a node considers.
+ *
+ * `added` is an item appearing. `edited` is its words or facts changing
+ * afterwards. Whatever is listed, one item fires a node at most once: an edit
+ * to an item that already fired is not news. An item the node looked at and
+ * did not fire on is looked at again when it is edited even where only `added`
+ * is listed, because the words it was declined on are no longer its words;
+ * listing `edited` additionally admits an edit to an item the node never saw
+ * added.
+ */
+const itemChangeSchema = z.enum(["added", "edited"]);
+
+/**
+ * One item of a document — a message of a chat, a note of a day, a turn of a
+ * session — on a source that declares items.
+ *
+ * The recall block and the judge have the shapes the document node's have and
+ * read the item's own words instead of the document's body, so "mentions the
+ * invoice" is asked of the message and never of the day it sits in.
+ */
+const documentItemSourceSchema = z
+  .object({
+    ...nodeBase,
+    type: z.literal("source.document_item"),
+    filter: z
+      .object({
+        ...documentFilterShape,
+        changes: z.array(itemChangeSchema).min(1).default(["added"]),
+        author: itemAuthorPredicateSchema.optional(),
+        flags: z
+          .object({
+            /** Every one of these must be set on the item. */
+            required: z.array(itemFlagSchema).min(1).optional(),
+            /** None of these may be. */
+            forbidden: z.array(itemFlagSchema).min(1).optional(),
+          })
+          .strict()
+          .optional(),
+        /**
+         * `self` is an item answering one the owner wrote; `any` is an item
+         * answering anything. Absent, replies and non-replies both match.
+         */
+        replyTo: z.enum(["self", "any"]).optional(),
+      })
+      .strict(),
+    ...recallAndJudgeShape,
+  })
+  .strict()
+  .refine(scopedRecall, FILTERED_SCOPE)
+  .refine(nominationNeedsAJudge, NOMINATION_NEEDS_A_JUDGE)
+  .refine(
+    (node) => node.judge === undefined || node.recall !== undefined,
+    JUDGE_NEEDS_A_NOMINATION,
+  );
 
 const analyticsRowSourceSchema = z
   .object({
@@ -356,8 +493,17 @@ const waitNodeSchema = z
     ...nodeBase,
     type: z.literal("stateful.wait"),
     inputs: inputsSchema,
-    /** The wait itself is the deadline — its expiry is the fire. */
-    duration: durationSchema,
+    /** Exactly one of a relative delay or an instant on the arriving arm. */
+    duration: durationSchema.optional(),
+    until: z
+      .object({
+        timestamp: z.string().regex(/^\.[a-z][a-z0-9_]*$/, "use .field on the arm payload"),
+        before: durationSchema.optional(),
+        after: durationSchema.optional(),
+        if_past: z.enum(["skip", "fire_now"]).optional(),
+      })
+      .strict()
+      .optional(),
     on_collision: collisionModeSchema,
     max_live_instances: z.number().int().positive().optional(),
   })
@@ -422,6 +568,28 @@ const persistenceNodeSchema = z
   })
   .strict();
 
+/** Every group is a single bounded row, including its withdrawal history. */
+export const MAX_COLLECTION_MEMBERS = 256;
+
+/** One current contribution per member in each group named by the input key. */
+const collectionNodeSchema = z
+  .object({
+    ...nodeBase,
+    type: z.literal("stateful.collection"),
+    inputs: inputsSchema,
+    member: expressionSchema,
+    /** False withdraws the member. Omitted means every update is active. */
+    active: expressionSchema.optional(),
+    /** Supplying a contribution enables the total as well as the count. */
+    value: expressionSchema.optional(),
+    /** Source revision instant, or the event time when omitted. */
+    updated_at: expressionSchema.optional(),
+    /** Rising edge of a predicate over count and, where defined, total. */
+    fire_when: expressionSchema,
+    on_collision: z.literal("accumulate").optional(),
+  })
+  .strict();
+
 const sqlNodeSchema = z
   .object({
     ...nodeBase,
@@ -441,6 +609,35 @@ const sqlNodeSchema = z
   })
   .strict();
 
+const decisionNodeSchema = z
+  .object({
+    ...nodeBase,
+    type: z.literal("decision"),
+    inputs: inputsSchema,
+    question: z.string().trim().min(1),
+    labels: z
+      .array(
+        z
+          .string()
+          .regex(/^[a-z][a-z0-9_]{0,63}$/)
+          .refine(
+            (name) => !["true", "false", "null", "and", "or", "not", "constructor"].includes(name),
+            "Choose a label that is not a reserved word",
+          ),
+      )
+      .min(2)
+      .max(10)
+      .refine((labels) => new Set(labels).size === labels.length, "Labels must be unique"),
+    /** Boolean predicate over the probability assigned to each named label. */
+    fire_when: expressionSchema,
+    /** Shadow and uncertainty routing require an independent downstream judgement. */
+    mode: z.enum(["shadow", "enforce"]).optional(),
+    escalate_below: z.number().positive().max(1).optional(),
+  })
+  .strict();
+
+export const DEFAULT_INVESTIGATION_BUDGET = { tool_calls: 4, tokens: 16000 } as const;
+
 const llmNodeSchema = z
   .object({
     ...nodeBase,
@@ -449,14 +646,31 @@ const llmNodeSchema = z
     /** `judge` sees typed upstream evidence only; `investigation` gets tools. */
     mode: z.enum(["judge", "investigation"]),
     proposition: z.string().min(1),
-    output_schema: typedOutputSchema,
-    /** A predicate over this node's own output. Defaults to `decision`. */
+    output_schema: typedOutputSchema.refine(
+      (fields) => !Object.hasOwn(fields, "because"),
+      "because is reserved for private diagnostics",
+    ),
+    /** A predicate over this node's own output. Omit to accept every match. */
     fire_when: z.string().min(1).optional(),
     /** Investigation mode: how far back the deliberation may look. */
-    scope: z.object({ horizon: durationSchema }).strict().optional(),
-    tools: z.array(z.string().min(1)).optional(),
+    scope: z
+      .object({
+        horizon: durationSchema,
+        sources: z.array(z.string().min(1)).min(1).max(64).optional(),
+        max_documents: z.number().int().min(1).max(100).optional(),
+      })
+      .strict()
+      .optional(),
+    tools: z
+      .array(z.enum(["search", "open_document", "find_people", "related", "analytics"]))
+      .min(1)
+      .max(5)
+      .optional(),
     budget: z
-      .object({ tool_calls: z.number().int().positive(), tokens: z.number().int().positive() })
+      .object({
+        tool_calls: z.number().int().positive().max(32),
+        tokens: z.number().int().positive().max(120000),
+      })
       .strict()
       .optional(),
     deadline: deadlineSchema.optional(),
@@ -467,6 +681,7 @@ const llmNodeSchema = z
 
 export const nodeSchema = z.discriminatedUnion("type", [
   documentEventSourceSchema,
+  documentItemSourceSchema,
   analyticsRowSourceSchema,
   openLoopSourceSchema,
   timeSourceSchema,
@@ -478,7 +693,9 @@ export const nodeSchema = z.discriminatedUnion("type", [
   sequenceNodeSchema,
   cooldownNodeSchema,
   persistenceNodeSchema,
+  collectionNodeSchema,
   sqlNodeSchema,
+  decisionNodeSchema,
   llmNodeSchema,
 ]);
 
@@ -729,7 +946,19 @@ export type WatchConstant = NonNullable<WatchDefinition["constants"]>[string];
 type NodeOfType<T extends WatchNodeType> = Extract<WatchNode, { type: T }>;
 
 type OrNode = NodeOfType<"stateless.or">;
+export type DocumentEventNode = NodeOfType<"source.document_event">;
+export type DocumentItemNode = NodeOfType<"source.document_item">;
+/** A source node whose filter names document sources. */
+export type DocumentSourceNode = DocumentEventNode | DocumentItemNode;
+export type CollectionNode = NodeOfType<"stateful.collection">;
 export type SqlNode = NodeOfType<"sql">;
+export type DecisionNode = NodeOfType<"decision">;
+
+/** An independent judge gets the original evidence, blind to the scorer's answer. */
+export function forwardsDecisionEvidence(node: DecisionNode): boolean {
+  return node.mode === "shadow" || node.escalate_below !== undefined;
+}
+
 export type LlmNode = NodeOfType<"llm">;
 
 export type NodeInput = OrNode["inputs"][string];
@@ -737,6 +966,7 @@ export type NodeInput = OrNode["inputs"][string];
 /** Node types that are trip-wires: no inputs, instantiated by the journal. */
 export const SOURCE_NODE_TYPES = [
   "source.document_event",
+  "source.document_item",
   "source.analytics_row",
   "source.open_loop",
   "source.time",

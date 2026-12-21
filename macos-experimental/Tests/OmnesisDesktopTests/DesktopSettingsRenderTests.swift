@@ -42,6 +42,14 @@ final class DesktopSettingsRenderTests: XCTestCase {
         XCTAssertTrue(DesktopProviderMarkCache.cached("openai")?.isTemplate == true, "Logos are drawn in the page's ink colour")
     }
 
+    func testLibraryLocationDistinguishesRemoteStorageFromThisMac() {
+        XCTAssertNil(DesktopState(phase: .ready, mode: "home").remoteLibraryLabel)
+        XCTAssertNil(DesktopState(phase: .waiting).remoteLibraryLabel)
+        XCTAssertEqual(DesktopState(phase: .ready, mode: "joined").remoteLibraryLabel, "Library on another computer")
+        let remote = DesktopState(phase: .ready, mode: "joined", homeName: "Studio", collecting: true)
+        XCTAssertEqual(remote.remoteLibraryLabel, "Remote library · Studio")
+    }
+
     // MARK: Fixtures
 
     private static func decode<T: Decodable>(_ type: T.Type, _ json: String) throws -> T {
@@ -138,6 +146,136 @@ final class DesktopSettingsRenderTests: XCTestCase {
 
     // MARK: AI
 
+    func testSetupShowsChatGPTAndOtherOptionsTogether() async throws {
+        let store = try store()
+        let overview = try Self.overview(chatGPTSignedIn: false, answering: false)
+        try await render(DesktopSetupChecklist(loadStatus: false, initialOverview: overview), store: store, name: "setup-chatgpt") { view in
+            XCTAssertTrue(try self.text("Sign in with ChatGPT", in: view))
+            XCTAssertTrue(try self.text("Other options", in: view))
+            XCTAssertNotNil(try? DesktopAccessibilityDriver.element("setup-models", in: view))
+            XCTAssertFalse(try self.text("Codex", in: view))
+        }
+    }
+
+    private func exercise<Content: View>(
+        _ page: (DesktopStore) throws -> Content, check: (NSView) async throws -> Void
+    ) async throws {
+        let store = try store()
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [StoreRefreshFixtureProtocol.self]
+        let connection = try Self.decode(DesktopConnection.self, #"{"url":"http://localhost","token":"fixture-token"}"#)
+        let session = URLSession(configuration: config)
+        defer {
+            session.invalidateAndCancel()
+            _ = StoreRefreshFixtureProtocol.take()
+        }
+        store.api = try DesktopAPI(connection: connection, sessionOverride: session)
+        let content = try page(store)
+        let hosting = NSHostingView(rootView: NavigationStack { content }.environment(store))
+        hosting.frame = NSRect(x: 0, y: 0, width: 860, height: 900)
+        let window = NSWindow(contentRect: hosting.frame, styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = hosting
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+        try await DesktopAccessibilityDriver.materializeOwnedApplication()
+        try await check(hosting)
+    }
+
+    private func waitFor(_ condition: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(10)
+        while !condition() {
+            guard ContinuousClock.now < deadline else { throw URLError(.timedOut) }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+    }
+
+    private func next(_ method: String, _ path: String) async throws -> StoreRefreshFixtureProtocol {
+        try await waitFor { StoreRefreshFixtureProtocol.paths.contains(path) }
+        let requests = StoreRefreshFixtureProtocol.take()
+        XCTAssertEqual(requests.count, 1, "Only the expected operation may run")
+        let request = try XCTUnwrap(requests.first)
+        XCTAssertEqual(request.request.url?.path, path)
+        XCTAssertEqual(request.request.httpMethod, method)
+        return request
+    }
+
+    func testSetupSignsInAndAssignsTheRecommendedAnswerModel() async throws {
+        try await signIn(competingChoice: false)
+    }
+
+    func testSetupRespectsAChoiceMadeElsewhereDuringSignIn() async throws {
+        try await signIn(competingChoice: true)
+    }
+
+    func testSetupDoesNotCompleteAnotherDevicesSignIn() async throws {
+        try await signIn(competingChoice: false, replaced: true)
+    }
+
+    private func signIn(competingChoice: Bool, replaced: Bool = false) async throws {
+        let overview = try Self.overview(chatGPTSignedIn: false, answering: false)
+        try await exercise { _ in
+            DesktopSetupChecklist(loadStatus: false, initialOverview: overview)
+        } check: { hosting in
+            try await waitFor { (try? DesktopAccessibilityDriver.element("ai-hero-sign-in", in: hosting)) != nil }
+            let path = "/admin/inference/codex/login"
+            XCTAssertFalse(StoreRefreshFixtureProtocol.paths.contains(path))
+            try DesktopAccessibilityDriver.press("ai-hero-sign-in", in: hosting)
+            try await next("POST", path).reply(#"{"id":"example","status":"pending","userCode":"ABCD-1234"}"#)
+            try await waitFor { (try? self.text("ABCD-1234", in: hosting)) == true }
+            XCTAssertNotNil(try? DesktopAccessibilityDriver.element("chatgpt-cancel", in: hosting))
+            if replaced {
+                try await next("GET", path).reply(#"{"flow":{"id":"elsewhere","status":"complete"}}"#)
+                try await waitFor { (try? self.text("Another sign-in started", in: hosting)) == true }
+                XCTAssertTrue(StoreRefreshFixtureProtocol.paths.isEmpty)
+                return
+            }
+            try await next("GET", path).reply(#"{"flow":{"id":"example","status":"complete"}}"#)
+            try await next("POST", "/admin/inference/codex/refresh").reply(DesktopConnectionsTests.chatGPTStatus)
+            let choice = try await next("POST", "/admin/inference/codex/agent")
+            let body = try DesktopConnectionsTests.body(choice.request)
+            XCTAssertEqual(body["model"] as? String, "fictional-chat")
+            choice.reply("{}", status: competingChoice ? 409 : 200)
+            try await next("GET", "/admin/models").reply(DesktopConnectionsTests.answerOverview(competingChoice ? "local" : "codex"))
+            try await next("GET", "/admin/model-credentials").reply(#"{"items":[]}"#)
+            let expected = competingChoice ? "still fictional-local" : "Answering with fictional-chat"
+            try await waitFor { (try? self.text(expected, in: hosting)) == true }
+            XCTAssertFalse(StoreRefreshFixtureProtocol.paths.contains("/admin/config"))
+        }
+    }
+
+    func testReportingNoticeAndPrivacySwitch() async throws {
+        let store = try store()
+        for enabled in [false, true] {
+            let status = DesktopInstallationReporting.Status(enabled: enabled, acknowledged: false, forcedDisabled: false, runtimeAllowed: true)
+            try await render(DesktopInstallationReporting(context: nil, initial: status), store: store, name: "reporting-\(enabled)") { view in
+                let action = enabled ? "reports-disable" : "reports-toggle"
+                XCTAssertNotNil(try? DesktopAccessibilityDriver.element(action, in: view))
+            }
+        }
+    }
+
+    func testReportingNoticeNeverReenablesReportsDisabledElsewhere() async throws {
+        for disable in [true, false] {
+            try await exercise { store in
+                DesktopInstallationReporting(context: store.apiContext)
+            } check: { hosting in
+                let path = "/admin/telemetry"
+                try await next("GET", path).reply(#"{"enabled":true,"acknowledged":false,"forcedDisabled":false,"runtimeAllowed":true}"#)
+                let action = disable ? "reports-disable" : "reports-allow"
+                try await waitFor { (try? DesktopAccessibilityDriver.element(action, in: hosting)) != nil }
+                try DesktopAccessibilityDriver.press(action, in: hosting)
+                let change = try await next("PATCH", "/admin/config")
+                let body = try DesktopConnectionsTests.body(change.request)
+                let patch = try XCTUnwrap(body["telemetry"] as? [String: Bool])
+                XCTAssertEqual(patch, disable ? ["enabled": false, "acknowledged": true] : ["acknowledged": true])
+                change.reply(#"{"ok":true}"#)
+                try await next("GET", path).reply(#"{"enabled":false,"acknowledged":true,"forcedDisabled":false,"runtimeAllowed":true}"#)
+                try await waitFor { (try? DesktopAccessibilityDriver.element("reports-toggle", in: hosting)) != nil }
+            }
+        }
+    }
+
     func testAIWithNoModelSaysWhatToDoAndOffersTheServicesPeopleHave() async throws {
         let store = try store()
         try await render(
@@ -147,13 +285,31 @@ final class DesktopSettingsRenderTests: XCTestCase {
             ),
             store: store, name: "ai-no-model"
         ) { view in
-            XCTAssertTrue(try self.text("Choose an AI model to get answers", in: view))
-            for tile in ["ai-provider-chatgpt", "ai-provider-credential-anthropic", "ai-provider-preset-openai", "ai-provider-preset-google",
-                         "ai-provider-local", "ai-provider-more"] {
-                XCTAssertNotNil(try? DesktopAccessibilityDriver.element(tile, in: view), tile)
+            XCTAssertTrue(try self.text("Sign in with ChatGPT", in: view))
+            XCTAssertTrue(try self.text("No API key needed", in: view))
+            XCTAssertTrue(try self.text("relevant information from your library", in: view))
+            for action in ["ai-hero-sign-in", "ai-provider-preset-openai", "ai-provider-credential-anthropic",
+                           "ai-provider-preset-google", "ai-provider-more"] {
+                XCTAssertNotNil(try? DesktopAccessibilityDriver.element(action, in: view), action)
             }
+            XCTAssertNil(try? DesktopAccessibilityDriver.element("ai-provider-chatgpt", in: view))
+            XCTAssertTrue(try self.text("OpenAI API key", in: view))
+            XCTAssertNil(try? DesktopAccessibilityDriver.element("ai-provider-local", in: view))
             XCTAssertTrue(try self.text("Not set up", in: view))
             XCTAssertFalse(try self.text("Other model choices", in: view))
+        }
+    }
+
+    func testRestoredServicesKeepTheirChoicesInsteadOfStartingChatGPT() async throws {
+        let store = try store()
+        store.reviewModelsAfterRestore = true
+        try await render(
+            DesktopModelsView(initialOverview: Self.overview(chatGPTSignedIn: false, answering: false), loadModels: false),
+            store: store, name: "ai-restored-options"
+        ) { view in
+            XCTAssertTrue(try self.text("kept after restoring", in: view))
+            XCTAssertNil(try? DesktopAccessibilityDriver.element("ai-hero-sign-in", in: view))
+            XCTAssertNotNil(try? DesktopAccessibilityDriver.element("ai-provider-chatgpt", in: view))
         }
     }
 
@@ -164,6 +320,7 @@ final class DesktopSettingsRenderTests: XCTestCase {
         """)
         try await render(DesktopModelsView(initialOverview: overview, loadModels: false), store: store(), name: "ai-no-services") { view in
             XCTAssertTrue(try self.text("What AI does in Omnesis", in: view))
+            XCTAssertNil(try? DesktopAccessibilityDriver.element("ai-hero-sign-in", in: view))
             XCTAssertFalse(try self.text("Connect a service you already use", in: view))
         }
     }
@@ -190,9 +347,19 @@ final class DesktopSettingsRenderTests: XCTestCase {
         let model = try DesktopAISettingsModel(
             context: nil, overview: Self.overview(chatGPTSignedIn: false, answering: false), credentials: Self.credentials()
         )
+        let others = try DesktopAIProviderCatalog.more(Self.overview(chatGPTSignedIn: false, answering: false),
+                                                   credentials: Self.credentials(), libraryOnThisMac: false)
+        XCTAssertEqual(others.last?.kind, .local)
+        XCTAssertEqual(others.last?.detail, "Run a model on your library computer")
+        try await render(DesktopAIMoreServicesPage(model: model), store: store, name: "ai-other-services") { view in
+            XCTAssertTrue(try self.text("Local inference", in: view))
+            XCTAssertNotNil(try? DesktopAccessibilityDriver.element("ai-provider-local", in: view))
+            XCTAssertNil(try? DesktopAccessibilityDriver.element("ai-provider-preset-openai", in: view))
+        }
         try await render(DesktopAIMoreServicesPage(model: model, includeFeatured: true), store: store, name: "ai-provider-grid") { view in
             XCTAssertNotNil(try? DesktopAccessibilityDriver.element("ai-services-search", in: view))
-            for tile in ["ai-provider-preset-groq", "ai-provider-preset-mistral", "ai-provider-chatgpt"] {
+            for tile in ["ai-provider-preset-groq", "ai-provider-preset-mistral", "ai-provider-chatgpt",
+                         "ai-provider-credential-anthropic", "ai-provider-preset-openai", "ai-provider-preset-google"] {
                 XCTAssertNotNil(try? DesktopAccessibilityDriver.element(tile, in: view), tile)
             }
         }
@@ -327,7 +494,9 @@ final class DesktopSettingsRenderTests: XCTestCase {
             XCTAssertNotNil(try? DesktopAccessibilityDriver.element("model-current-agent", in: view))
             XCTAssertTrue(try self.text("Using fictional-chat-5 · ChatGPT", in: view))
             XCTAssertNotNil(try? DesktopAccessibilityDriver.element("model-choice-agent-none", in: view))
-            // Models are grouped under their service; services not connected yet offer Connect.
+            XCTAssertNotNil(try? DesktopAccessibilityDriver.element("model-backend-agent", in: view))
+            XCTAssertNil(try? DesktopAccessibilityDriver.element("model-group-agent-Private model", in: view))
+            XCTAssertFalse(try self.text("Sends information to", in: view))
             XCTAssertNotNil(try? DesktopAccessibilityDriver.element("model-group-agent-ChatGPT", in: view))
             XCTAssertNotNil(try? DesktopAccessibilityDriver.element("model-choice-agent-codex/fictional-chat-5-mini", in: view))
             XCTAssertTrue(try self.text("Use another AI service", in: view))
@@ -349,6 +518,20 @@ final class DesktopSettingsRenderTests: XCTestCase {
     }
 
     // MARK: Other tabs
+
+    func testConnectedCollectorHidesNearbyDiscovery() async throws {
+        let store = try store(mode: "joined")
+        store.state = DesktopState(
+            phase: .ready, mode: "joined", connection: store.state.connection,
+            encrypted: true, nearby: "finding", collecting: true
+        )
+        XCTAssertTrue(store.state.canOpenLibrary)
+        try await render(DesktopGeneralSettingsView(), store: store, name: "joined-collector") { view in
+            XCTAssertNotNil(try? DesktopAccessibilityDriver.element("settings-collecting", in: view))
+            XCTAssertFalse(try self.text("Nearby connection", in: view))
+            XCTAssertFalse(try self.text("Looking for your library", in: view))
+        }
+    }
 
     func testGeneralTabInsideTheSettingsPage() async throws {
         let store = try store()
@@ -461,17 +644,5 @@ final class DesktopSettingsRenderTests: XCTestCase {
          "catalog":[],"installed":[]}
         """)
         XCTAssertEqual(DesktopPrivacySettingsView.services(hidden).map { $0.detail }, ["Anthropic · Remote AI is off"])
-    }
-
-    func testLabTabListsExperimentalFeatures() async throws {
-        let store = try store()
-        let features = try Self.decode([DesktopLabFeature].self, """
-        [{"id":"brain","name":"Background notes","description":"Reads new information and keeps notes about it.","enabled":true},
-         {"id":"watches","name":"Watches","description":"Tells you when something you care about changes.","enabled":false}]
-        """)
-        try await render(DesktopLabSettingsView(context: nil, initialFeatures: features), store: store, name: "lab") { view in
-            XCTAssertNotNil(try? DesktopAccessibilityDriver.element("lab-brain", in: view))
-            XCTAssertNotNil(try? DesktopAccessibilityDriver.element("lab-watches", in: view))
-        }
     }
 }

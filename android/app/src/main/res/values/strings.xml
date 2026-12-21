@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Omnesis</string>
+    <string name="sign_in_with_apple">Sign in with Apple</string>
     <string name="tile_tell_brain">Omnesis</string>
     <!-- A Quick Settings tile's second line is about ten characters wide; a longer one scrolls. -->
     <string name="tile_subtitle_ready">Speak</string>
@@ -196,6 +197,15 @@
     <string name="access_flow_watch_approval_policy_detail">Each watch is reviewed like an answer: the policy allows it, refuses it, or asks you.</string>
     <string name="access_flow_watch_approval_ask">Ask me for every watch</string>
     <string name="access_flow_watch_approval_ask_detail">Nothing an agent creates starts watching until you approve it.</string>
+    <string name="access_flow_question_agent_app">Approve from the agent\'s app</string>
+    <string name="access_flow_agent_app_detail">You can always approve in the Omnesis app, the portal or your webhook.</string>
+    <string name="access_flow_agent_app_cards">Cards in chat apps</string>
+    <string name="access_flow_agent_app_cards_detail">For apps that can show cards, such as ChatGPT and Claude.</string>
+    <string name="access_flow_agent_app_terminal">Questions in the terminal</string>
+    <string name="access_flow_agent_app_terminal_detail">For terminal agents that support it, such as Claude Code. The agent waits until you answer there.</string>
+    <string name="access_flow_agent_app_show">What to show</string>
+    <string name="access_flow_agent_app_show_answer">The answer, with buttons to share it or not</string>
+    <string name="access_flow_agent_app_show_link">A link to review and approve the answer in Omnesis</string>
     <!-- Access level flow: the name field -->
     <string name="access_flow_level_name_label">Access level name</string>
     <!-- Access level editor -->
@@ -371,6 +381,9 @@
     </plurals>
     <!-- Document: who can read it, and the owner's filter details -->
     <string name="document_access_title">Who can read this?</string>
+    <string name="document_preview_loading">Loading document…</string>
+    <string name="document_preview_unavailable">Preview unavailable</string>
+    <string name="document_connections_loading">Loading connections…</string>
     <string name="document_access_checking">Checking each access level…</string>
     <string name="document_access_unreadable">This page could not be loaded. Try again.</string>
     <string name="document_access_no_levels">There are no access levels, so no agent can read this document.</string>
@@ -411,6 +424,7 @@
 
     <!-- A Claude task an agent supplied as its watch's destination, waiting on an approved watch. -->
     <string name="privacy_watch_task_waiting">Waiting for you to confirm it. Until then it receives nothing.</string>
+    <string name="privacy_live_transcript_waiting">Waiting for the first step…</string>
     <string name="privacy_watch_task_confirm">Confirm task</string>
     <string name="privacy_watch_task_remove">Remove</string>
     <string name="privacy_watch_task_cancel">Cancel</string>
@@ -498,4 +512,43 @@
     <string name="watch_task_request">%1$s wants to send alerts to a Claude task</string>
     <string name="watch_audit">Audit</string>
     <string name="watch_audit_title">Watch audit</string>
+
+    <!-- Document items: the messages, notes, turns or calls a document is made of. -->
+    <string name="document_content_title">Content</string>
+    <string name="document_item_you">You</string>
+    <!-- A quiet marker beside the name of a bot, an integration or an assistant. -->
+    <string name="document_item_automated">Automated</string>
+    <string name="document_item_edited">Edited</string>
+    <string name="document_item_mentions_you">Mentions you</string>
+    <!-- What a screen reader says the author's name does when tapped; %1$s is the name. -->
+    <string name="document_item_open_person">Open %1$s</string>
+    <!-- %1$s is a person's name. -->
+    <string name="document_item_reply_to">In reply to %1$s</string>
+    <!-- %1$s is a person's name, %2$s a document's title. -->
+    <string name="document_item_reply_to_in_document">In reply to %1$s in %2$s</string>
+    <!-- "In reply to an earlier …", one per word a source may call one item; "entry" also stands for a source that names none, or a word not listed here. -->
+    <string name="document_item_reply_to_earlier_message">In reply to an earlier message</string>
+    <string name="document_item_reply_to_earlier_call">In reply to an earlier call</string>
+    <string name="document_item_reply_to_earlier_voicemail">In reply to an earlier voicemail</string>
+    <string name="document_item_reply_to_earlier_turn">In reply to an earlier turn</string>
+    <string name="document_item_reply_to_earlier_comment">In reply to an earlier comment</string>
+    <string name="document_item_reply_to_earlier_entry">In reply to an earlier entry</string>
+    <!-- The same, for an item in another document; %1$s is that document's title. -->
+    <string name="document_item_reply_to_earlier_in_document_message">In reply to an earlier message in %1$s</string>
+    <string name="document_item_reply_to_earlier_in_document_call">In reply to an earlier call in %1$s</string>
+    <string name="document_item_reply_to_earlier_in_document_voicemail">In reply to an earlier voicemail in %1$s</string>
+    <string name="document_item_reply_to_earlier_in_document_turn">In reply to an earlier turn in %1$s</string>
+    <string name="document_item_reply_to_earlier_in_document_comment">In reply to an earlier comment in %1$s</string>
+    <string name="document_item_reply_to_earlier_in_document_entry">In reply to an earlier entry in %1$s</string>
+    <!-- %1$s is one of the "In reply to an earlier …" labels, for an item that cannot be opened from here. -->
+    <string name="document_item_reply_unavailable">%1$s (not available here)</string>
+    <!-- What a screen reader says tapping a reply label does. -->
+    <string name="document_item_reply_show">Show what this replies to</string>
+    <!-- An item's date and time: %1$s is the date, %2$s the time. -->
+    <string name="document_item_date_time">%1$s, %2$s</string>
+    <string name="document_item_reply_open">Open the document</string>
+    <!-- A document too long for one is split into parts; %1$d is this part, %2$d how many there are. -->
+    <string name="document_part_of">Part %1$d of %2$d</string>
+    <string name="document_part_previous">Previous part</string>
+    <string name="document_part_next">Next part</string>
 </resources>

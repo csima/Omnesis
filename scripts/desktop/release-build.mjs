@@ -5,6 +5,7 @@
 import { execFileSync } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import {
+  copyFile,
   cp,
   lstat,
   mkdir,
@@ -16,6 +17,7 @@ import {
   stat,
   writeFile,
 } from "node:fs/promises";
+import { userInfo } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { prepareRuntime } from "./prepare-runtime.mjs";
@@ -117,7 +119,8 @@ export async function buildDesktopRelease({
   const invoke = (command, args, capture = false) =>
     run(command, args, {
       cwd: source,
-      env: releaseToolEnvironment(),
+      // XcodeGen requires USER. Derive it from the runner account without inheriting CI secrets.
+      env: { ...releaseToolEnvironment(), USER: userInfo().username },
       encoding: "utf8",
       stdio: capture ? ["ignore", "pipe", "pipe"] : "inherit",
       maxBuffer: 16 * 1024 * 1024,
@@ -191,7 +194,53 @@ export async function assertReleaseHasTailscaleHelper(runtime) {
   if (manifest.tailscaleHelper !== "present" || !present)
     throw new Error("Desktop release app is missing the Tailscale helper");
 }
-/** Fixed signing tools use an attempt-owned Keychain; no user search-list/default changes. */
+// security prints one quoted path per line. Reject unfamiliar formats before
+// changing the search list. Never pass these paths through a shell.
+function runnerKeychains(output) {
+  const paths = String(output)
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (!paths.length || paths.some((line) => !/^"\/[^"\\\r\n]+"$/u.test(line)))
+    throw new Error("Desktop signing could not read the runner Keychain search list");
+  return paths.map((line) => line.slice(1, -1));
+}
+
+function verifyIdentity(output, input, message) {
+  const matches = String(output)
+    .split("\n")
+    .filter((line) => {
+      const match =
+        /^\s*\d+\)\s+([a-f0-9]{40})\s+"Developer ID Application: .+ \(([A-Z0-9]{10})\)"\s*$/iu.exec(
+          line,
+        );
+      return (
+        match &&
+        match[1].toUpperCase() === input.SIGNING_IDENTITY.toUpperCase() &&
+        match[2] === input.TEAM_ID
+      );
+    });
+  if (matches.length !== 1) throw new Error(message);
+}
+
+// Child process errors can contain credentials, including in their cause.
+function sanitizedSigningError(command, args, stderr) {
+  if (command === "/usr/bin/codesign" && args.includes("--sign")) {
+    // Classify only known tool diagnostics. Never forward stderr or arguments.
+    const diagnostic = String(stderr ?? "");
+    if (/no identity found/i.test(diagnostic))
+      return new Error("Desktop signing probe could not resolve the identity");
+    if (/user interaction is not allowed/i.test(diagnostic))
+      return new Error("Desktop signing probe requires interactive Keychain access");
+    if (/timestamp service/i.test(diagnostic))
+      return new Error("Desktop signing probe could not obtain a timestamp");
+    return new Error("Desktop signing probe failed to sign the disposable executable");
+  }
+  const step = [command.split("/").at(-1), ...args.slice(0, command.endsWith("xcrun") ? 2 : 1)];
+  return new Error(`Desktop signing step "${step.join(" ")}" failed`);
+}
+
+/** Only the disposable hosted runner temporarily adds the attempt Keychain to its search list. */
 export async function signDesktopRelease({
   build,
   artifacts,
@@ -221,6 +270,7 @@ export async function signDesktopRelease({
     password = randomBytes(32).toString("hex"),
     profile = `desktop-${randomUUID()}`;
   let created = false;
+  let originalKeychains;
   // Keychain and credential steps run with their output captured, because a signing tool may echo
   // its arguments. Packaging steps ask to inherit output, so codesign, notarytool and stapler show
   // the submission id and Apple's verdict in the job log.
@@ -235,12 +285,15 @@ export async function signDesktopRelease({
             : ["ignore", "pipe", "pipe"],
         maxBuffer: 16 * 1024 * 1024,
       });
-    } catch {
-      const step = [command.split("/").at(-1), ...args.slice(0, command.endsWith("xcrun") ? 2 : 1)];
-      throw new Error(`Desktop signing step "${step.join(" ")}" failed`);
+    } catch (error) {
+      throw sanitizedSigningError(command, args, error?.stderr);
     }
   };
+  const search = ["list-keychains", "-d", "user"];
+  const find = ["find-identity", "-v", "-p", "codesigning"];
   try {
+    if (environment.RUNNER_ENVIRONMENT === "github-hosted")
+      originalKeychains = runnerKeychains(invoke("/usr/bin/security", search));
     await writeFile(p12, Buffer.from(input.SIGNING_P12_BASE64, "base64"), {
       flag: "wx",
       mode: 0o600,
@@ -269,18 +322,11 @@ export async function signDesktopRelease({
       password,
       keychain,
     ]);
-    const identities = String(
-      invoke("/usr/bin/security", ["find-identity", "-v", "-p", "codesigning", keychain]),
+    verifyIdentity(
+      invoke("/usr/bin/security", [...find, keychain]),
+      input,
+      "Desktop signing identity or team does not match",
     );
-    const matching = identities
-      .split("\n")
-      .filter(
-        (line) =>
-          line.toUpperCase().includes(input.SIGNING_IDENTITY.toUpperCase()) &&
-          line.includes("Developer ID Application:") &&
-          line.includes(`(${input.TEAM_ID})`),
-      );
-    if (matching.length !== 1) throw new Error("Desktop signing identity or team does not match");
     invoke("/usr/bin/xcrun", [
       "notarytool",
       "store-credentials",
@@ -294,6 +340,39 @@ export async function signDesktopRelease({
       "--keychain",
       keychain,
     ]);
+    // codesign still consults the search list for chain construction with
+    // --keychain. Keep the exact selector and the runner's existing trust chain.
+    if (originalKeychains) {
+      invoke("/usr/bin/security", [...search, "-s", keychain, ...originalKeychains]);
+      invoke("/usr/bin/security", ["unlock-keychain", "-p", password, keychain]);
+      verifyIdentity(
+        invoke("/usr/bin/security", find),
+        input,
+        "Desktop signing identity is unavailable through the runner Keychain search list",
+      );
+    }
+    // find-identity can succeed even when codesign cannot use the private key.
+    // Exercise the same flags as a nested executable without touching the bundle.
+    const probe = join(privateRoot, "signing-probe");
+    await copyFile(join(build, "shell/Build/Products/Release/OmnesisRuntimeExec"), probe);
+    invoke("/usr/bin/codesign", [
+      "--keychain",
+      keychain,
+      "--force",
+      "--options",
+      "runtime",
+      "--timestamp",
+      "--sign",
+      input.SIGNING_IDENTITY,
+      probe,
+    ]);
+    try {
+      invoke("/usr/bin/codesign", ["--verify", "--strict", probe]);
+    } catch {
+      throw new Error("Desktop signing probe failed signature verification");
+    }
+    await rm(probe);
+    process.stdout.write("Desktop signing probe signed and verified successfully.\n");
     const output = join(privateRoot, name);
     const result = await packageApp({
       app: join(build, "Omnesis.app"),
@@ -314,7 +393,14 @@ export async function signDesktopRelease({
     return writeDesktopArtifact(artifacts, { architecture, version, sha, notarized: true });
   } finally {
     try {
-      if (created) invoke("/usr/bin/security", ["delete-keychain", keychain]);
+      if (created) {
+        try {
+          if (originalKeychains)
+            invoke("/usr/bin/security", [...search, "-s", ...originalKeychains]);
+        } finally {
+          invoke("/usr/bin/security", ["delete-keychain", keychain]);
+        }
+      }
     } finally {
       await rm(privateRoot, { recursive: true, force: true });
     }

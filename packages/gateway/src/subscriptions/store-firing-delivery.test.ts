@@ -212,6 +212,31 @@ describe("following up firings nobody handled", () => {
     expect(row("nowhere")?.owner_told_at).toBeNull();
   });
 
+  it("keeps genuine delivery failure reasons after custody acceptance and closes blocked evidence quietly", () => {
+    firing("none-accepted", NOW, { route: "none" });
+    firing("gave-up-accepted", NOW, { route: "webhook" });
+    firing("failed-accepted", NOW, { route: "webhook" });
+    firing("blocked-accepted", NOW, { route: "webhook" });
+    for (const id of ["none-accepted", "gave-up-accepted", "failed-accepted", "blocked-accepted"]) {
+      recordFiringHandled(db, id, NOW + 1, "acceptance");
+    }
+    recordFiringGaveUp(db, "gave-up-accepted", NOW + 2);
+    db.prepare(
+      "UPDATE subscription_firings SET status = 'failed' WHERE id = 'failed-accepted'",
+    ).run();
+    db.prepare(
+      "UPDATE subscription_firings SET status = 'blocked' WHERE id = 'blocked-accepted'",
+    ).run();
+    expect(
+      claimFiringFollowUps(db, { now: NOW + 3, limit: 10 }).map((f) => [f.firingId, f.reason]),
+    ).toEqual([
+      ["failed-accepted", "gave_up"],
+      ["gave-up-accepted", "gave_up"],
+      ["none-accepted", "no_route"],
+    ]);
+    expect(row("blocked-accepted")?.followed_up_at).toBe(NOW + 3);
+  });
+
   it("records the owner as told once, when the notification went out", () => {
     firing("nowhere", NOW, { route: "none" });
     claimFiringFollowUps(db, { now: NOW + 1, limit: 10 });
@@ -257,6 +282,28 @@ describe("following up firings nobody handled", () => {
     expect(claimFiringFollowUps(db, { now: later + 1, limit: 10 })).toEqual([]);
     expect(row("handled")?.followed_up_at).toBeNull();
   });
+
+  it.each(["completed", "nothing_to_do", "failed", "deferred"])(
+    "excludes an existing %s outcome without backfilling or starving the worklist",
+    (status) => {
+      firing("reported", NOW, { route: "webhook" });
+      db.prepare(
+        `INSERT INTO subscription_firing_outcomes
+        (firing_id, delivery_id, subscription_id, status, report, runs, first_reported_at, reported_at)
+        VALUES ('reported', 'delivery-reported', 'sub-1', ?, 'Invented report.', 1, ?, ?)`,
+      ).run(status, NOW + 1, NOW + 1);
+      firing("unreported", NOW + 2, { route: "webhook" });
+      expect(claimFiringFollowUps(db, { now: NOW + UNHANDLED_AFTER_MS + 2, limit: 1 })).toEqual([
+        expect.objectContaining({ firingId: "unreported", reason: "unhandled" }),
+      ]);
+      expect(row("reported")).toMatchObject({
+        handled_at: null,
+        followed_up_at: null,
+        owner_told_at: null,
+      });
+      expect(auditTypes("reported")).toEqual([]);
+    },
+  );
 
   it("closes a withdrawn firing without a word", () => {
     firing("withdrawn", NOW, { route: "webhook", status: "blocked" });
@@ -476,5 +523,94 @@ describe("the migration", () => {
     ]) {
       expect(names.filter((n) => n === name)).toHaveLength(1);
     }
+  });
+});
+
+describe("following up firings that wait for a keeper's next poll", () => {
+  const CLOSED = 10 * 60_000;
+
+  function inboxFiring(id: string, at: number, watchId = "watch-1"): void {
+    firing(id, at, { route: "plugin", routedAt: at });
+    db.prepare(
+      `INSERT INTO mcp_events (access_grant_id, event_name, event_id, subscription_id, firing_id, watch_id, data_json, occurred_at, created_at)
+       VALUES ('grant-a', ?, ?, 'sub-1', ?, ?, '{}', ?, ?)`,
+    ).run(WATCH_FIRED_EVENT, `evt_${id}`, id, watchId, at, at);
+  }
+
+  function polled(input: {
+    at: number;
+    id?: string;
+    ticketId?: string | null;
+    watchId?: string | null;
+    agent?: string | null;
+  }): void {
+    db.prepare(
+      `INSERT INTO mcp_event_polls (id, access_grant_id, ticket_id, watch_id, host_issuer, host_person, host_agent, last_polled_at)
+       VALUES (?, 'grant-a', ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      input.id ?? `pl_${Math.random()}`,
+      input.ticketId ?? null,
+      input.watchId ?? null,
+      input.agent ? "https://host.example.com" : null,
+      input.agent ? "person:maya" : null,
+      input.agent ?? null,
+      input.at,
+    );
+  }
+
+  beforeEach(() => {
+    db.prepare(
+      `INSERT INTO subscriptions (id, integration_device_id, owner_id, workflow_id, client_request_id, request_fingerprint, status, created_at, updated_at)
+       VALUES ('sub-1', 'device-1', 'owner-1', 'workflow-1', 'req-1', 'fp-1', 'active', ?, ?)`,
+    ).run(NOW, NOW);
+  });
+
+  it("does not count a keeper that polled within a day as away, and leaves it to the half-hour rule", () => {
+    inboxFiring("f1", NOW);
+    polled({ at: NOW - 60 * 60_000 });
+    expect(claimFiringFollowUps(db, { now: NOW + CLOSED, limit: 10 })).toEqual([]);
+    expect(
+      claimFiringFollowUps(db, { now: NOW + UNHANDLED_AFTER_MS, limit: 10 }).map((f) => f.reason),
+    ).toEqual(["unhandled"]);
+  });
+
+  it("never follows up a firing the poll picked up and an agent asked about", () => {
+    inboxFiring("f1", NOW);
+    polled({ at: NOW });
+    recordFiringDelivered(db, "f1", NOW + 1);
+    recordFiringHandled(db, "f1", NOW + 2);
+    expect(claimFiringFollowUps(db, { now: NOW + 2 * UNHANDLED_AFTER_MS, limit: 10 })).toEqual([]);
+  });
+
+  it("counts a keeper that last polled more than a day ago as away", () => {
+    inboxFiring("f1", NOW);
+    polled({ at: NOW - 24 * 60 * 60_000 });
+    expect(claimFiringFollowUps(db, { now: NOW + CLOSED, limit: 10 }).map((f) => f.reason)).toEqual(
+      ["session_closed"],
+    );
+  });
+
+  it("does not count a poll of another watch, another keeper, or a revoked ticket", () => {
+    inboxFiring("f1", NOW);
+    polled({ at: NOW, watchId: "watch-2", ticketId: "ticket-other" });
+    polled({ at: NOW, agent: "instance:1" });
+    db.prepare(
+      `INSERT INTO mcp_event_tickets (id, token_hash, access_grant_id, watch_id, created_at, revoked_at)
+       VALUES ('ticket-revoked', 'hash-revoked', 'grant-a', 'watch-1', ?, ?)`,
+    ).run(NOW, NOW);
+    polled({ at: NOW, watchId: "watch-1", ticketId: "ticket-revoked" });
+    expect(claimFiringFollowUps(db, { now: NOW + CLOSED, limit: 10 }).map((f) => f.reason)).toEqual(
+      ["session_closed"],
+    );
+  });
+
+  it("counts a live ticket's poll of the watch", () => {
+    inboxFiring("f1", NOW);
+    db.prepare(
+      `INSERT INTO mcp_event_tickets (id, token_hash, access_grant_id, watch_id, created_at)
+       VALUES ('ticket-live', 'hash-live', 'grant-a', 'watch-1', ?)`,
+    ).run(NOW);
+    polled({ at: NOW, watchId: "watch-1", ticketId: "ticket-live" });
+    expect(claimFiringFollowUps(db, { now: NOW + CLOSED, limit: 10 })).toEqual([]);
   });
 });

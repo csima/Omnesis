@@ -265,6 +265,8 @@ interface AccessLevelRuleDto {
   release?: { mode: "reviewed"; policyFamilyId: string } | { mode: "unreviewed" };
   /** Answer only; absent means off. */
   watches?: "off" | "policy" | "ask";
+  /** Answer only: where, besides Omnesis, the owner can decide this rule's approvals, and what is shown there. */
+  agentAppApprovals?: { cards: boolean; terminal: boolean; show: "answer" | "link" };
 }
 
 export interface AccessLevelsOverviewDto {
@@ -299,6 +301,20 @@ function ruleSources(
     boundary.mode === "allowlist" ? named.has(id) : !named.has(id),
   ).length;
   return `${allowed} of ${connected.length} sources`;
+}
+
+/** Where else a rule's approvals can be decided; nothing for the default, cards that show the answer. */
+function agentAppApprovalsText(
+  approvals: AccessLevelsOverviewDto["levels"][number]["rules"][number]["agentAppApprovals"],
+): string {
+  if (!approvals) return "";
+  const { cards, terminal, show } = approvals;
+  if (!cards && !terminal) return " · approvals only in Omnesis";
+  if (cards && !terminal && show === "answer") return "";
+  const where = [cards && "cards in chat apps", terminal && "questions in the terminal"]
+    .filter(Boolean)
+    .join(" and ");
+  return ` · approvals also as ${where}${show === "link" ? ", with a link" : ""}`;
 }
 
 /**
@@ -337,7 +353,9 @@ export function formatAccessLevels(overview: AccessLevelsOverviewDto): string[] 
           : rule.watches === "policy"
             ? " · keeps watches the privacy policy approves"
             : "";
-      lines.push(`  ${rule.capability}${reach}${release}${watches}`);
+      const approvals =
+        rule.capability === "answer" ? agentAppApprovalsText(rule.agentAppApprovals) : "";
+      lines.push(`  ${rule.capability}${reach}${release}${watches}${approvals}`);
     }
     if (devices.length > 0) {
       lines.push(

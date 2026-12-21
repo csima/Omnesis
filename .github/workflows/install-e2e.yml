@@ -331,6 +331,8 @@ jobs:
       # Two image builds (this checkout's, then the sudo install's) fill most
       # of a hosted runner's free disk.
       - uses: ./.github/actions/free-runner-disk
+      - name: Preload public Docker images
+        run: scripts/ci/docker-pull.sh --ci node:24-slim golang:1.27.4-trixie docker:28.5.2-cli
       - name: Install, re-run with this checkout's images, doctor, backups, sudo, uninstall
         run: E2E_WORK="$RUNNER_TEMP/install-e2e" scripts/install-e2e/docker-host.sh linux
       - name: Containers (redacted)
@@ -647,6 +649,14 @@ jobs:
       NODE_NAME: omnesis-ci-col-${{ matrix.node }}-${{ github.run_id }}-${{ github.run_attempt }}
       E2E_GATEWAY_HOST: omnesis-ci-gw-${{ matrix.node }}-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
+      # The collector's service runs at the Background process class, so its
+      # self-update competes for I/O with Spotlight indexing the fresh
+      # checkout, npm cache and build output: with indexing on, T2's source
+      # update to the candidate ran more than twice as long.
+      - name: Turn off Spotlight indexing
+        # Indexing off is only a speed-up: a volume macOS is still bringing up
+        # (kMDConfigSearchLevelTransitioning) must not fail the job.
+        run: sudo mdutil -a -i off || echo "::warning::Spotlight indexing could not be turned off on every volume"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false

@@ -52,13 +52,23 @@ import { getMcpAnswerBoundary, submitAnswerBoundaryWithProfile } from "../answer
 import { BadRequestError, ForbiddenError, HttpError } from "../errors.js";
 import { eventsCapabilities, registerMcpEventsHandlers } from "../../mcp/events/server.js";
 import {
+  registerChatApprovalTools,
+  type ChatApprovalsBinding,
+} from "../../mcp/chat-approval-tools.js";
+import {
   envelopeCapabilities,
   EVENTS_ERROR,
   TEST_FIRING_PREFIX,
   requestEventsDialect,
-  requestReceivesDeliveryTickets,
+  requestIsWatchesPlugin,
   type EventsDialect,
 } from "../../mcp/events/protocol.js";
+import {
+  checkKeeperFirings,
+  KeeperFiringsUnavailable,
+  registerEventPollHandler,
+  type EventPollWriter,
+} from "../../mcp/events/poll.js";
 import {
   registerEventStreamHandler,
   type EventStreamAccess,
@@ -77,8 +87,10 @@ import { watchKeeperLive } from "../../subscriptions/host-watch-agent.js";
 import {
   McpWatchToolError,
   registerWatchMcpTools,
+  WATCHES_HOST_MCP_INSTRUCTIONS,
   WATCHES_MCP_INSTRUCTIONS,
   WATCHES_PLUGIN_MCP_INSTRUCTIONS,
+  WATCHES_POLL_MCP_INSTRUCTIONS,
 } from "../../mcp/watch-tools.js";
 import {
   ConnectionWatchError,
@@ -92,6 +104,10 @@ import {
   DirectMcpRateLimitError,
   type DirectMcpExecutionBoundary,
 } from "../../mcp/direct-execution-boundary.js";
+import {
+  decodeAgentAppApprovals,
+  encodeAgentAppApprovals,
+} from "../../access/agent-app-approvals.js";
 import { HOST_IDENTITY_HEADER } from "../../access/host-identity.js";
 import { AnswerTaskFailedError, type AnswerService } from "../../privacy/answer-service.js";
 import { clientIp } from "./admin/internals.js";
@@ -158,14 +174,26 @@ export interface McpStreamableRoutesDeps {
    * does not run the event log, which then offers no watch tools either.
    */
   mcpEvents?: McpEventsRouteDeps;
+  /**
+   * Approvals the owner decides in the agent's client. Absent, a connection's
+   * approvals are decided in Omnesis only, whatever its access level says.
+   */
+  chatApprovals?: () => Omit<ChatApprovalsBinding, "grantId" | "asks"> | undefined;
+}
+
+/** The approval-scoped identity of a call: its grant, and the host agent it speaks for. */
+function chatApprovalScope(grantId: string, caller: HostAnswerCaller | undefined): string {
+  return caller
+    ? `${grantId}\u0000${caller.issuer}\u0000${caller.person}\u0000${caller.agent}`
+    : grantId;
 }
 
 export interface McpEventsRouteDeps {
-  /** A reader handle for push streams; never written through. */
+  /** A reader handle for push streams and polls; never written through. */
   db: Db;
-  writer: McpEventsWriter & EventStreamWriter;
+  writer: McpEventsWriter & EventStreamWriter & EventPollWriter;
   transport: WebhookTransport;
-  /** How often a push stream looks at the log; the defaults unless a test names less. */
+  /** How often a push stream or a waiting poll looks at the log; the defaults unless a test names less. */
   streamTiming?: EventStreamTiming;
   /** Whether connection watches are switched on (the Watches Lab feature). */
   isEnabled(): boolean;
@@ -311,23 +339,22 @@ export function mountMcpStreamableRoutes(
         );
       }
       const eventsDialect = await declaredEventsDialectOf(c.req.raw);
-      const deliveryTickets = requestReceivesDeliveryTickets(c.req.header("User-Agent"));
+      const watchesPlugin = requestIsWatchesPlugin(c.req.header("User-Agent"));
+      // Where a delivery ticket is used: the MCP resource this request reached.
+      // OAuth's resolver validates configured/local authority and maps
+      // reverse-proxy paths; a bare Host header cannot choose an issuer.
       let ticketResource: string | undefined;
-      if (deliveryTickets) {
-        // OAuth's resolver validates configured/local authority and maps
-        // reverse-proxy paths; a bare Host header cannot choose an issuer.
-        const urls = resolveRequestOAuthUrls(
-          c,
-          deps.publicAddress?.baseUrl(),
-          deps.publicAddress?.mcpResourceUrls(),
-          deps.additionalOAuthIssuerUrls,
-        );
-        const approved = urls && resolveMcpRequestResource(c.req.url, urls.supportedResources);
-        if (approved) {
-          const resource = new URL(approved);
-          resource.search = new URL(c.req.url).search;
-          ticketResource = resource.href;
-        }
+      const urls = resolveRequestOAuthUrls(
+        c,
+        deps.publicAddress?.baseUrl(),
+        deps.publicAddress?.mcpResourceUrls(),
+        deps.additionalOAuthIssuerUrls,
+      );
+      const approved = urls && resolveMcpRequestResource(c.req.url, urls.supportedResources);
+      if (approved) {
+        const resource = new URL(approved);
+        resource.search = new URL(c.req.url).search;
+        ticketResource = resource.href;
       }
       const response = await handler.fetch(c.req.raw, {
         authInfo: authInfo(
@@ -336,7 +363,7 @@ export function mountMcpStreamableRoutes(
           c.get("requestId"),
           host,
           eventsDialect,
-          deliveryTickets,
+          watchesPlugin,
           ticketResource,
         ),
       });
@@ -390,8 +417,9 @@ function streamAccess(
 }
 
 /**
- * The MCP server a delivery ticket reaches: `events/stream` for the ticket's
- * watch and nothing else — no tools, no other method, no other watch.
+ * The MCP server a delivery ticket reaches: `events/stream` and `events/poll`
+ * for the ticket's watch and nothing else — no tools, no other method, no
+ * other watch.
  */
 function createTicketStreamHandler(
   deps: McpStreamableRoutesDeps,
@@ -415,19 +443,21 @@ function createTicketStreamHandler(
         agent: ticket.agent,
         ticket: { id: ticket.id, watchId: ticket.watchId },
       };
-      registerEventStreamHandler(server, {
+      const readDeps = {
         db: events.db,
         writer: events.writer,
         scope,
         access: () => streamAccess(deps, events, scope),
-        keepsWatch: (watchId) =>
+        keepsWatch: (watchId: string) =>
           deps
             .connectionWatches?.()
             ?.keepsStandingWatch({ grantId: ticket.grantId, agent: ticket.agent }, watchId) ??
           false,
         shutdown,
         ...(events.streamTiming ? { timing: events.streamTiming } : {}),
-      });
+      };
+      registerEventStreamHandler(server, readDeps);
+      registerEventPollHandler(server, readDeps);
       return server;
     },
     {
@@ -527,34 +557,58 @@ function createUnifiedHandler(
       // Watches need Answer: a firing tells the agent only that something
       // happened, and asking Answer about it is how it learns what.
       const watchService = hasWatches ? deps.connectionWatches?.() : undefined;
-      // Watches are offered only to a client that can be pushed to: one that
-      // declares MCP Events in this request, or a known client that supports
-      // them without declaring it (see requestEventsDialect). A firing a client must poll for
-      // is a firing nobody hears about in time, so no other client sees them.
-      // The capability itself is advertised to every eligible connection, so a
-      // client that waits to see it before declaring its own support can.
+      // Watches are offered to every connection whose access includes them,
+      // whatever its client supports. A client that declares MCP Events in
+      // this request, or a known client that supports them without declaring
+      // it (see requestEventsDialect), is told to subscribe; any other client
+      // is told to check for firings (check_watch_firings, events/poll), and
+      // its firings wait for its next check. The capability is advertised to
+      // every such connection, so a client that waits to see it before
+      // declaring its own support can.
       const eventsDialect = optionalStringExtra(auth, "eventsDialect") as EventsDialect | null;
-      const deliveryTickets = optionalStringExtra(auth, "deliveryTickets") === "true";
-      const watchesEligible =
+      const watchesPlugin = optionalStringExtra(auth, "watchesPlugin") === "true";
+      // A connection bound to an agent host, whether or not this call carried
+      // the host's identity: only its agents may name a thread for a watch.
+      const watchesHostBound =
+        hostAnswerCallerExtra(auth) !== undefined ||
+        optionalStringExtra(auth, "hostIdentity") === "missing";
+      const watchesAvailable =
         hasWatches &&
         answerAvailable &&
         watchService !== undefined &&
         deps.mcpEvents !== undefined &&
         deps.mcpEvents.isEnabled();
-      const watchesAvailable = watchesEligible && eventsDialect !== null;
+      // How the access level lets this connection's approvals be decided in
+      // its client; a level that turned both ways off, or a gateway without
+      // the service, offers neither.
+      const agentApp = decodeAgentAppApprovals(
+        optionalStringExtra(auth, "agentAppApprovals") ?? undefined,
+      );
+      const chatApprovalDeps = deps.chatApprovals?.();
+      const chatApprovals: ChatApprovalsBinding | undefined =
+        chatApprovalDeps && answerAvailable && (agentApp?.cards || agentApp?.terminal)
+          ? {
+              ...chatApprovalDeps,
+              grantId: chatApprovalScope(stringExtra(auth, "grantId"), hostAnswerCallerExtra(auth)),
+              asks: agentApp,
+            }
+          : undefined;
       const unavailable = [
         hasNotes && !notesAvailable ? "Notes" : null,
-        hasWatches && !watchesEligible ? "Watches" : null,
+        hasWatches && !watchesAvailable ? "Watches" : null,
         hasAnswer && !answerAvailable ? "Answer" : null,
         hasDirect && !directAvailable ? "Direct" : null,
       ].filter((value): value is string => value !== null);
       const instructions = renderUnifiedInstructions({
         hasNotes: notesAvailable,
         hasWatches: watchesAvailable,
-        watchesForPlugin: deliveryTickets,
+        watchesForPlugin: watchesPlugin,
+        watchesPush: eventsDialect !== null,
+        watchesHostBound,
         hasAnswer: answerAvailable,
         hasDirect: directAvailable,
         directInstructions: manifest?.instructions,
+        approvalsInChat: chatApprovals?.asks.cards === true,
         unavailable,
       });
       const server = new McpServer(
@@ -562,7 +616,8 @@ function createUnifiedHandler(
         {
           capabilities: {
             tools: { listChanged: false },
-            ...(watchesEligible ? eventsCapabilities() : {}),
+            ...(chatApprovals?.asks.cards ? { resources: { listChanged: false } } : {}),
+            ...(watchesAvailable ? eventsCapabilities() : {}),
           },
           maxToolInputElements: MCP_TOOL_INPUT_ELEMENTS_LIMIT,
           instructions,
@@ -677,9 +732,9 @@ function createUnifiedHandler(
         if (!answerService || !answerAuthorization) {
           throw new ForbiddenError("Asking about a watch firing requires Answer access.");
         }
-        let authority: ReturnType<ConnectionWatchService["authorizeFiringAnswer"]>;
+        let authority: Awaited<ReturnType<ConnectionWatchService["prepareFiringAnswer"]>>;
         try {
-          authority = service.authorizeFiringAnswer(connectionCaller, firingId);
+          authority = await service.prepareFiringAnswer(connectionCaller, firingId);
         } catch (error) {
           return firingRefusal(error);
         }
@@ -705,9 +760,7 @@ function createUnifiedHandler(
           authority.ownerId,
           {
             subscriptionFiringId: firingId,
-            ...(authority.evidence.kind === "documents"
-              ? { evidenceDocumentIds: authority.evidence.documentIds }
-              : { firingEvidence: authority.evidence.firingEvidence }),
+            firingEvidence: authority.answerEvidence,
             question: input.question,
             clientRequestId: connectionFiringAnswerRequestId({
               firingId,
@@ -720,6 +773,7 @@ function createUnifiedHandler(
             approvalMode: input.approval ?? "never",
             corpusAuthorization: answerAuthorization,
             ...(input.profiling ? { profiling: true as const } : {}),
+            onStage: options?.onStage,
           },
           "/mcp",
           options?.signal,
@@ -772,6 +826,7 @@ function createUnifiedHandler(
                         approvalMode: input.approval ?? "never",
                         corpusAuthorization: answerAuthorization!,
                         ...(input.profiling ? { profiling: true as const } : {}),
+                        onStage: options?.onStage,
                         ...(input.nativeConversationId && activeExecutionDeviceId
                           ? {
                               completionRoute: {
@@ -829,6 +884,7 @@ function createUnifiedHandler(
                       {
                         allowPending: includePending(options?.pendingDeclared),
                         ...(options?.waitSeconds ? { waitSeconds: options.waitSeconds } : {}),
+                        onStage: options?.onStage,
                         ...(citations ? { includeCitations: true } : {}),
                         ...(firingTask && firingService
                           ? {
@@ -862,9 +918,10 @@ function createUnifiedHandler(
               );
             },
           },
-          { firings: firingService !== undefined },
+          { firings: firingService !== undefined, approvals: chatApprovals },
         );
       }
+      if (chatApprovals?.asks.cards) registerChatApprovalTools(server, chatApprovals);
 
       if (directAvailable && manifest && deps.directBoundary) {
         registerDirectMcpTools(
@@ -927,7 +984,7 @@ function createUnifiedHandler(
           manifest,
         );
       }
-      if (watchesAvailable && eventsDialect !== null && watchService && deps.mcpEvents) {
+      if (watchesAvailable && watchService && deps.mcpEvents) {
         /**
          * One watch tool call, recorded on the access ledger.
          *
@@ -978,105 +1035,134 @@ function createUnifiedHandler(
             return ran.value;
           }
         };
-        registerWatchMcpTools(server, {
-          create: (input) =>
-            watchCall(
-              "create_watch",
-              () =>
-                watchService.start(connectionCaller, {
-                  ...(answerService && answerAuthorization
-                    ? (watchRefusalAnswerProjection({
-                        service: answerService,
-                        ownerId,
-                        authorization: answerAuthorization,
-                      }) ?? {})
-                    : {}),
-                  condition: input.condition,
-                  ...(input.label ? { label: input.label } : {}),
-                  ...(input.purpose ? { purpose: input.purpose } : {}),
-                  ...(input.thread ? { thread: input.thread } : {}),
-                  ...(input.deliverTo ? { deliverTo: input.deliverTo } : {}),
-                  ...(input.instructions ? { instructions: input.instructions } : {}),
-                  ...(input.prefer ? { prefer: input.prefer } : {}),
-                  ...(deliveryTickets ? { ticketFollows: true } : {}),
-                  idempotencyKey: input.requestId,
-                }),
-              (started) =>
-                started?.status === "ready"
-                  ? { watchId: started.watch.watchId }
-                  : started?.status === "compiling"
-                    ? { watchId: started.watchId, compiling: true }
-                    : undefined,
-            ),
-          list: () => watchCall("list_watches", async () => watchService.listAll(connectionCaller)),
-          get: (watchId) =>
-            watchCall(
-              "get_watch",
-              async () => watchService.read(connectionCaller, watchId),
-              () => ({ watchId }),
-            ),
-          testRoute: (watchId) =>
-            watchCall(
-              "test_watch_route",
-              () => watchService.testRoute(connectionCaller, watchId),
-              () => ({ watchId }),
-            ),
-          setPaused: (watchId, paused) =>
-            watchCall(
-              "update_watch",
-              () => watchService.setPaused(connectionCaller, watchId, paused),
-              () => ({ watchId, paused }),
-            ),
-          changeInstructions: (watchId, patch) =>
-            watchCall(
-              "update_watch",
-              () => watchService.changeInstructions(connectionCaller, watchId, patch),
-              () => ({ watchId, instructionsChange: true }),
-            ),
-          delete: (watchId) =>
-            watchCall(
-              "delete_watch",
-              () => watchService.delete(connectionCaller, watchId),
-              () => ({ watchId }),
-            ),
-          ...(deliveryTickets
-            ? {
-                issueTicket: async (watchId: string) => {
-                  const resource = optionalStringExtra(auth, "ticketResource");
-                  if (!resource) throw new Error("The ticket's MCP resource is not configured.");
-                  const ticket = await watchCall(
-                    "get_watch_ticket",
-                    () => watchService.issueTicket(connectionCaller, watchId),
-                    () => ({ watchId }),
-                    true,
-                  );
-                  return { ...ticket, resource };
-                },
-              }
-            : {}),
-        });
         const events = deps.mcpEvents;
         const streamScope: EventStreamScope = {
           grantId: connectionCaller.grantId,
           agent: watchAgent ?? null,
           ticket: null,
         };
-        registerEventStreamHandler(server, {
+        const readDeps = {
           db: events.db,
           writer: events.writer,
           scope: streamScope,
           // A bound connection's call without its host's identity reaches no
           // agent's firings, and none of the connection's own either.
-          access: () =>
+          access: (): EventStreamAccess =>
             optionalStringExtra(auth, "hostIdentity") === "missing"
               ? "held"
               : streamAccess(deps, events, streamScope),
-          keepsWatch: (watchId) => watchService.keepsStandingWatch(streamScope, watchId),
+          keepsWatch: (watchId: string) => watchService.keepsStandingWatch(streamScope, watchId),
           shutdown,
           ...(events.streamTiming ? { timing: events.streamTiming } : {}),
-        });
+        };
+        registerWatchMcpTools(
+          server,
+          {
+            plugin: watchesPlugin,
+            create: (input) =>
+              watchCall(
+                "create_watch",
+                () =>
+                  watchService.start(connectionCaller, {
+                    ...(answerService && answerAuthorization
+                      ? (watchRefusalAnswerProjection({
+                          service: answerService,
+                          ownerId,
+                          authorization: answerAuthorization,
+                        }) ?? {})
+                      : {}),
+                    condition: input.condition,
+                    ...(input.label ? { label: input.label } : {}),
+                    ...(input.purpose ? { purpose: input.purpose } : {}),
+                    ...(input.thread ? { thread: input.thread } : {}),
+                    ...(input.deliverTo ? { deliverTo: input.deliverTo } : {}),
+                    ...(input.instructions ? { instructions: input.instructions } : {}),
+                    ...(input.prefer ? { prefer: input.prefer } : {}),
+                    ...(watchesPlugin ? { ticketFollows: true } : {}),
+                    idempotencyKey: input.requestId,
+                  }),
+                (started) =>
+                  started?.status === "ready"
+                    ? { watchId: started.watch.watchId }
+                    : started?.status === "compiling"
+                      ? { watchId: started.watchId, compiling: true }
+                      : undefined,
+              ),
+            list: () =>
+              watchCall("list_watches", async () => watchService.listAll(connectionCaller)),
+            get: (watchId) =>
+              watchCall(
+                "get_watch",
+                async () => watchService.read(connectionCaller, watchId),
+                () => ({ watchId }),
+              ),
+            testRoute: (watchId) =>
+              watchCall(
+                "test_watch_route",
+                () => watchService.testRoute(connectionCaller, watchId),
+                () => ({ watchId }),
+              ),
+            setPaused: (watchId, paused) =>
+              watchCall(
+                "update_watch",
+                () => watchService.setPaused(connectionCaller, watchId, paused),
+                () => ({ watchId, paused }),
+              ),
+            changeInstructions: (watchId, patch) =>
+              watchCall(
+                "update_watch",
+                () => watchService.changeInstructions(connectionCaller, watchId, patch),
+                () => ({ watchId, instructionsChange: true }),
+              ),
+            delete: (watchId) =>
+              watchCall(
+                "delete_watch",
+                () => watchService.delete(connectionCaller, watchId),
+                () => ({ watchId }),
+              ),
+            checkFirings: (watchId) =>
+              watchCall(
+                "check_watch_firings",
+                async () => {
+                  if (
+                    watchId !== undefined &&
+                    !watchService.keepsStandingWatch(streamScope, watchId)
+                  )
+                    throw new McpWatchToolError("No such watch.");
+                  try {
+                    return await checkKeeperFirings(readDeps, watchId ? { watchId } : {});
+                  } catch (error) {
+                    if (error instanceof KeeperFiringsUnavailable) {
+                      throw new McpWatchToolError(
+                        "This connection may not receive watch firings now. Try again later.",
+                      );
+                    }
+                    throw error;
+                  }
+                },
+                () => (watchId ? { watchId } : undefined),
+              ),
+            issueTicket: async (watchId: string) => {
+              const resource = optionalStringExtra(auth, "ticketResource");
+              if (!resource) throw new Error("The ticket's MCP resource is not configured.");
+              const ticket = await watchCall(
+                "get_watch_ticket",
+                () => watchService.issueTicket(connectionCaller, watchId),
+                () => (watchesPlugin ? { watchId } : { watchId, fromModel: true }),
+                true,
+              );
+              return { ...ticket, resource };
+            },
+          },
+          { push: eventsDialect !== null, hostBound: watchesHostBound, approvals: chatApprovals },
+        );
+        registerEventStreamHandler(server, readDeps);
+        registerEventPollHandler(server, readDeps);
+        // A client that declares no Events support but calls the methods the
+        // capability advertises is answered in the published extension's
+        // dialect.
         registerMcpEventsHandlers(server, {
-          dialect: eventsDialect,
+          dialect: eventsDialect ?? "mcp",
           connection: {
             grantId: connectionCaller.grantId,
             principalId: connectionCaller.principalId,
@@ -1195,7 +1281,7 @@ function authInfo(
   requestId: string,
   host: HostCallAuthority = { kind: "unbound" },
   eventsDialect: EventsDialect | null = null,
-  deliveryTickets = false,
+  watchesPlugin = false,
   ticketResource?: string,
 ): AuthInfo {
   if (auth.authMethod === "principal-oauth") {
@@ -1216,6 +1302,9 @@ function authInfo(
     const hasWatches = capabilities.some(
       (rule) => rule.capability === "answer" && rule.watches !== "off",
     );
+    const agentAppApprovals = capabilities.find(
+      (rule) => rule.capability === "answer",
+    )?.agentAppApprovals;
     return {
       token: auth.accessTokenId,
       clientId: auth.principalId,
@@ -1231,10 +1320,13 @@ function authInfo(
         notes: String(hasNotes),
         watches: String(hasWatches),
         ...(eventsDialect ? { eventsDialect } : {}),
-        ...(deliveryTickets ? { deliveryTickets: "true" } : {}),
+        ...(watchesPlugin ? { watchesPlugin: "true" } : {}),
         ...(ticketResource ? { ticketResource } : {}),
         answer: String(answerAuthorization !== null),
         direct: String(directAuthorization !== null),
+        ...(agentAppApprovals
+          ? { agentAppApprovals: encodeAgentAppApprovals(agentAppApprovals) }
+          : {}),
         ...(answerAuthorization
           ? { answerAuthorization: serializeCorpusAuthorization(answerAuthorization) }
           : {}),
@@ -1470,14 +1562,24 @@ function invocationFailureOutcome(
   return "failed";
 }
 
+const CHAT_APPROVALS_MCP_INSTRUCTIONS =
+  "When an Omnesis result names an approvalTicket, call show_approval with it so the user can approve or deny in this conversation; they may also decide in Omnesis. " +
+  "Only the user decides: never approve on their behalf.";
+
 function renderUnifiedInstructions(input: {
   hasNotes?: boolean;
   hasWatches?: boolean;
   /** The session is the Omnesis plugin's, which follows each watch itself. */
   watchesForPlugin?: boolean;
+  /** The client can receive pushed events; one that cannot checks for firings. */
+  watchesPush?: boolean;
+  /** The connection is bound to an agent host, whose agents may name a thread. */
+  watchesHostBound?: boolean;
   hasAnswer: boolean;
   hasDirect: boolean;
   directInstructions?: string;
+  /** The connection may offer its approvals for the user to decide in this client. */
+  approvalsInChat?: boolean;
   unavailable?: string[];
 }): string {
   const answerInstructions = input.hasAnswer
@@ -1499,8 +1601,12 @@ function renderUnifiedInstructions(input: {
     input.hasWatches
       ? input.watchesForPlugin
         ? WATCHES_PLUGIN_MCP_INSTRUCTIONS
-        : WATCHES_MCP_INSTRUCTIONS
+        : input.watchesPush === false
+          ? WATCHES_POLL_MCP_INSTRUCTIONS
+          : WATCHES_MCP_INSTRUCTIONS
       : null,
+    input.hasWatches && input.watchesHostBound ? WATCHES_HOST_MCP_INSTRUCTIONS : null,
+    input.approvalsInChat ? CHAT_APPROVALS_MCP_INSTRUCTIONS : null,
     unavailable,
   ]
     .filter((value): value is string => value !== null)

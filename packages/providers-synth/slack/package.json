@@ -1,14 +1,15 @@
 {
   "name": "@omnesis/provider-slack-synth",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "private": true,
   "license": "AGPL-3.0-or-later",
   "type": "module",
   "main": "src/index.ts",
   "dependencies": {
+    "@omnesis/provider-slack": "*",
     "@omnesis/providers-synth-common": "*",
     "@omnesis/source-sdk": "*",
-    "@omnesis/provider-slack": "*",
+    "@omnesis/types": "*",
     "zod": "^4.0.0"
   },
   "files": [

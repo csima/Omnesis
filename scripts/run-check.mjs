@@ -12,6 +12,7 @@ import { progressArgs, progressEnvironment } from "./lib/check-progress.mjs";
 import { assertTreeFingerprint } from "./nx/tree-state.mjs";
 import { resolveNpmInvocation } from "../packages/core/src/node-command.ts";
 import { isEntryScript } from "./lib/is-entry-script.mjs";
+import { compilerNodeArgs } from "./lib/compiler-heap.mjs";
 
 export function schedulerCommand(env = process.env) {
   if (env.OMNESIS_TEST_SCHEDULER === "0") return null;
@@ -53,6 +54,37 @@ export function unitWorkers(
     return count;
   }
   return Math.max(1, Math.min(4, cpuCount, Math.floor(available / UNIT_WORKER_BYTES)));
+}
+
+/** The lane of `test:unit:raw` that runs the bulk Vitest suite, the one `--part=K/N` splits. */
+const BULK_UNIT_LANE = "npm run test:unit:vitest";
+
+/**
+ * Which part of `unit-all` to run, so CI can spread it across parallel jobs.
+ *
+ * `--part=K/N` runs the K-th of N slices of the bulk Vitest suite. `--part=rest`
+ * runs the release staging tests and every other lane `test:unit:raw` lists.
+ * The N slices and `rest` together run exactly what `unit-all` runs. No
+ * argument means the whole of it.
+ */
+export function unitAllPart(args) {
+  if (args.length === 0) return { whole: true };
+  const match = args.length === 1 && /^--part=(?:(rest)|([1-9]\d*)\/([1-9]\d*))$/.exec(args[0]);
+  if (!match || (match[2] && Number(match[2]) > Number(match[3])))
+    throw new Error(
+      "test:unit takes no arguments except --part=K/N or --part=rest; use test:unit:vitest -- <path> for scoped tests.",
+    );
+  return match[1] ? { rest: true } : { shard: `${match[2]}/${match[3]}` };
+}
+
+/** The lanes of `test:unit:raw` that `--part=rest` runs: all but the bulk Vitest suite. */
+export function restUnitLanes(rawScript) {
+  const lanes = rawScript.split("&&").map((lane) => lane.trim());
+  if (!lanes.includes(BULK_UNIT_LANE) || lanes.some((lane) => !/^npm run [\w:-]+$/.test(lane)))
+    throw new Error(`test:unit:raw must be "npm run" lanes including ${BULK_UNIT_LANE}`);
+  return lanes
+    .filter((lane) => lane !== BULK_UNIT_LANE)
+    .map((lane) => lane.slice("npm run ".length));
 }
 
 export function lintEnv(env = process.env) {
@@ -147,10 +179,7 @@ export async function main(argv = process.argv.slice(2)) {
   if (process.env.OMNESIS_TEST_SCHEDULER_ACTIVE && process.env.OMNESIS_TREE_FINGERPRINT) {
     assertTreeFingerprint(process.env.OMNESIS_TREE_BASE, process.env.OMNESIS_TREE_FINGERPRINT);
   }
-  if (kind === "unit-all" && args.length)
-    throw new Error(
-      "Use test:unit:vitest -- <path> for scoped tests; test:unit takes no arguments.",
-    );
+  const part = kind === "unit-all" ? unitAllPart(args) : null;
   const focused = kind === "unit" && focusedUnit(args);
   const forceAdmission = process.env.OMNESIS_FORCE_TEST_ADMISSION === "1";
   const inspection =
@@ -198,7 +227,10 @@ export async function main(argv = process.argv.slice(2)) {
   const env = ["unit", "smoke"].includes(kind) ? testProcessEnv(process.env) : { ...process.env };
   try {
     let code;
-    if (kind === "unit-all") {
+    if (kind === "unit-all" && part.shard) {
+      // The unit check builds the workspace before Vitest when given no filter.
+      code = await run("npm", ["run", "test:unit:vitest", "--", `--shard=${part.shard}`], env);
+    } else if (kind === "unit-all") {
       // Release staging suites exercise compiled workspace artifacts. Run their
       // cheap validation first so stale dist output fails before the broad suite.
       code = await run(process.execPath, [nodeModule("typescript/bin/tsc"), "--build"], env);
@@ -214,7 +246,14 @@ export async function main(argv = process.argv.slice(2)) {
           ],
           env,
         );
-      if (code === 0) code = await run("npm", ["run", "test:unit:raw"], env);
+      if (code === 0 && part.whole) code = await run("npm", ["run", "test:unit:raw"], env);
+      if (part.rest) {
+        const raw = JSON.parse(readFileSync("package.json", "utf8")).scripts["test:unit:raw"];
+        for (const lane of restUnitLanes(raw)) {
+          if (code !== 0) break;
+          code = await run("npm", ["run", lane], env);
+        }
+      }
     } else if (kind === "unit" || kind === "smoke") {
       const cpus = availableParallelism();
       const available = process.availableMemory();
@@ -279,7 +318,7 @@ export async function main(argv = process.argv.slice(2)) {
     else if (kind === "typecheck")
       code = await run(
         process.execPath,
-        [nodeModule("typescript/bin/tsc"), "--build", ...args],
+        [...compilerNodeArgs(), nodeModule("typescript/bin/tsc"), "--build", ...args],
         env,
       );
     else if (kind === "portal")

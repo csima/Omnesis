@@ -367,6 +367,38 @@ func accessWatchesReviewSummary(_ watches: AccessWatchApproval) -> String {
     }
 }
 
+/// The "Approve from the agent's app" decision: what it is called, what it leaves unchanged, and its controls.
+enum AccessAgentAppCopy {
+    static let title = String(localized: "Approve from the agent's app")
+    static let intro = String(localized: "You can always approve in the Omnesis app, the portal or your webhook.")
+    static let cards = String(localized: "Cards in chat apps")
+    static let cardsDetail = String(localized: "For apps that can show cards, such as ChatGPT and Claude.")
+    static let terminal = String(localized: "Questions in the terminal")
+    static let terminalDetail = String(
+        localized: "For terminal agents that support it, such as Claude Code. The agent waits until you answer there."
+    )
+    static let show = String(localized: "What to show")
+
+    static func showTitle(_ show: AccessAgentAppApprovals.Show) -> String {
+        switch show {
+        case .answer: String(localized: "The answer, with buttons to share it or not")
+        case .link: String(localized: "A link to review and approve the answer in Omnesis")
+        }
+    }
+}
+
+/// What the "Approve from the agent's app" row says on a level's page and in a review.
+func accessAgentAppSummary(_ approvals: AccessAgentAppApprovals) -> String {
+    let ways: String
+    switch (approvals.cards, approvals.terminal) {
+    case (false, false): return String(localized: "Only in Omnesis")
+    case (true, false): ways = AccessAgentAppCopy.cards
+    case (false, true): ways = AccessAgentAppCopy.terminal
+    case (true, true): ways = String(localized: "Cards in chat apps and questions in the terminal")
+    }
+    return approvals.show == .link ? String(localized: "\(ways), with a link") : ways
+}
+
 /// The numbered steps the approval's indicator shows. Data & privacy stands for every screen between Permissions
 /// and the review.
 enum AccessAuthorizationStep: CaseIterable, Hashable {
@@ -380,7 +412,7 @@ enum AccessAuthorizationStep: CaseIterable, Hashable {
         switch step {
         case .name, .overview: self = .connection
         case .permissions: self = .permissions
-        case .answerData, .directChoice, .directData, .future, .release, .watches: self = .data
+        case .answerData, .directChoice, .directData, .future, .release, .watches, .agentApp: self = .data
         case .review: self = .review
         }
     }
@@ -454,12 +486,12 @@ extension AccessLevelDraft {
                 return .notes
             case .direct(let sources, _, _):
                 return .direct(sources: sources, scopePolicies: policies)
-            case .answer(let sources, let release, let watches, _, _):
+            case .answer(let sources, let release, let watches, let approvals, _, _):
                 var kept = release
                 if case .reviewed(let family) = release, !overview.policyFamilies.contains(where: { $0.id == family }) {
                     kept = .reviewed(policyFamilyId: overview.startingPolicyFamilyId)
                 }
-                return .answer(sources: sources, release: kept, watches: watches, scopePolicies: policies)
+                return .answer(sources: sources, release: kept, watches: watches, agentAppApprovals: approvals, scopePolicies: policies)
             }
         }
         directSameAsAnswer = accessDirectMirrorsAnswer(rules)

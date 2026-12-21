@@ -26,7 +26,7 @@
 import { createLogger, experimentalEnabled, type Logger } from "@omnesis/core";
 import { getSourceDocumentProfile } from "../data/repositories/SourceDocumentProfileRepository.js";
 import { Materializer, type DrainResult, type JournalTableSchema } from "./materializer.js";
-import { capture, MaterializerQueue } from "./queue.js";
+import { capture, captureDeclaration, MaterializerQueue } from "./queue.js";
 import { isReplayingHistory, type SyncPhaseSignals } from "./replaying-history.js";
 import { WatchJournalStore } from "./store.js";
 import { WriteLease } from "./write-lease.js";
@@ -52,6 +52,7 @@ export interface WatchV2Tunables {
 }
 
 export interface WatchV2HostOptions {
+  readonly replayNow?: () => number;
   /**
    * The journal, already settled on its path.
    *
@@ -108,6 +109,7 @@ export function startWatchV2(options: WatchV2HostOptions): WatchV2Host | null {
   const schemas = new Map<string, JournalTableSchema | null>();
 
   const materializer = new Materializer({
+    ...(options.replayNow ? { replayNow: options.replayNow } : {}),
     db: options.db,
     indexDb: options.indexDb,
     store,
@@ -153,7 +155,27 @@ export function startWatchV2(options: WatchV2HostOptions): WatchV2Host | null {
       queue.take();
       return;
     }
-    queue.pushDocument(capture(event, Date.now()));
+    queue.pushDocument(
+      capture(
+        event,
+        options.replayNow?.() ?? Date.now(),
+        isReplayingHistory(options.signals, event.after.sourceId),
+      ),
+    );
+    notifyInput();
+  });
+  const unsubscribeDeclarations = options.bus.on("document.items_declared", (event) => {
+    if (!active()) {
+      queue.take();
+      return;
+    }
+    queue.pushDocument(
+      captureDeclaration(
+        event,
+        options.replayNow?.() ?? Date.now(),
+        isReplayingHistory(options.signals, event.document.sourceId),
+      ),
+    );
     notifyInput();
   });
   options.analyticsDb?.enableWatchOutbox(
@@ -166,6 +188,7 @@ export function startWatchV2(options: WatchV2HostOptions): WatchV2Host | null {
   let lastOutboxPrune = 0;
   const idleResult = (): DrainResult => ({
     documents: 0,
+    items: 0,
     rows: 0,
     indexed: 0,
     deleted: 0,
@@ -220,6 +243,7 @@ export function startWatchV2(options: WatchV2HostOptions): WatchV2Host | null {
         });
         if (
           result.documents ||
+          result.items ||
           result.rows ||
           result.indexed ||
           result.deleted ||
@@ -238,7 +262,7 @@ export function startWatchV2(options: WatchV2HostOptions): WatchV2Host | null {
         await pruneOutbox();
         if (!result.idle) {
           log.debug(
-            `materialized ${result.documents} doc, ${result.rows} row, ${result.indexed} indexed, ${result.deleted} deleted ` +
+            `materialized ${result.documents} doc, ${result.items} item, ${result.rows} row, ${result.indexed} indexed, ${result.deleted} deleted ` +
               `(${result.deferred} deferred, ${result.pending} queued, ${result.degraded} degraded, ` +
               `${result.droppedRedeliveries} redelivered) in ${Date.now() - started}ms`,
           );
@@ -261,27 +285,14 @@ export function startWatchV2(options: WatchV2HostOptions): WatchV2Host | null {
         idle = result.idle;
         return { kind: "done", value: result };
       } catch (err) {
+        if (options.replayNow) throw err;
         log.warn(`materializer drain failed: ${err instanceof Error ? err.message : String(err)}`);
         // Idle on failure so a persistent fault backs off instead of spinning
         // the main thread every two seconds, rather than because there is
         // nothing to do — the batch went back to the queue and the next tick
         // will find it. The counts are zero because this drain accomplished
         // nothing, not because nothing was pending.
-        return {
-          kind: "done",
-          value: {
-            documents: 0,
-            rows: 0,
-            indexed: 0,
-            deleted: 0,
-            recovered: 0,
-            deferred: 0,
-            pending: 0,
-            degraded: 0,
-            droppedRedeliveries: 0,
-            idle: true,
-          },
-        };
+        return { kind: "done", value: idleResult() };
       }
     },
   };
@@ -299,6 +310,7 @@ export function startWatchV2(options: WatchV2HostOptions): WatchV2Host | null {
         : Promise.resolve(null),
     stop: () => {
       unsubscribeDocuments();
+      unsubscribeDeclarations();
       options.analyticsDb?.disableWatchOutbox();
       store.close();
     },

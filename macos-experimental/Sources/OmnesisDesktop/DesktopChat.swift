@@ -4,6 +4,7 @@
 import Foundation
 import Observation
 import Omnesis
+import OSLog
 
 /// The Ask page's connection to the library: it owns the event stream, session creation and every request the
 /// person starts, and feeds the shared conversation engine, which turns them into the transcript on screen.
@@ -43,6 +44,9 @@ final class DesktopChat {
     /// The Settings revision the page last asked to have checked. A check running for it already answers it.
     private var checkedRevision: Int?
     private(set) var lastAnswerStopped = false
+    /// Why the latest send or conversation open ended where it did, for logs and test evidence. It changes nothing.
+    @ObservationIgnored private(set) var lastSendTrace: String?
+    private static let log = Logger(subsystem: "dev.omnesis.desktop", category: "chat")
     var needsModel: Bool {
         model.map { !$0.configured || !$0.available } ?? false
     }
@@ -163,7 +167,10 @@ final class DesktopChat {
                 if streamID == id { streamID = nil }
                 if modelCheckID == id { modelCheckID = nil }
             }
-            guard accepts(binding) else { return }
+            guard accepts(binding) else {
+                if kind == .conversation { trace("conversation work did not start: its library binding is no longer current") }
+                return
+            }
             await operation()
         }
         work[id] = Work(task: task, kind: kind, context: binding.context)
@@ -299,7 +306,6 @@ final class DesktopChat {
         launch(.stream, binding: binding) { [self] in await listen(binding) }
         // Until a model is known, Send waits on a check this binding owns.
         if model == nil { startModelCheck(binding) }
-        if let id = requestedConversationId, id != conversationId { requestOpen(id, in: context) }
     }
 
     /// Points the conversation list at `api` without opening the event stream, so the sidebar lists conversations
@@ -318,21 +324,33 @@ final class DesktopChat {
         cursor = nil
     }
 
-    /// The conversation the person chose in the sidebar, until it is the one open. It opens as soon as the Ask page
-    /// is attached, so choosing it from another place works the same as from Ask.
-    private(set) var requestedConversationId: String?
-
-    /// The conversation the sidebar shows as selected: the one asked for, else the one open.
-    var selectedConversationId: String? {
-        requestedConversationId ?? conversationId
+    struct SidebarRequest: Equatable {
+        let id: String
+        let token = UUID()
     }
 
-    /// Opens the saved conversation `id`, now when the page is attached, otherwise once it is.
+    private(set) var sidebarRequest: SidebarRequest?
+    @ObservationIgnored private var openingSelection: UUID?
+
+    var selectedConversationId: String? {
+        sidebarRequest?.id ?? conversationId
+    }
+
+    /// Selection can arrive before Ask is attached, or while its old page is disappearing.
+    /// Revoke the previous open immediately, but let the visible page start the new one.
     func show(conversation id: String, in context: DesktopAPIContext?) {
-        guard !id.isEmpty else { return }
-        if id == conversationId, requestedConversationId == nil { return }
-        requestedConversationId = id
-        if action(in: context) != nil { requestOpen(id, in: context) }
+        guard !id.isEmpty, context === boundContext, context?.isCurrent != false, id != selectedConversationId else { return }
+        openGeneration = UUID()
+        failure = nil
+        sidebarRequest = SidebarRequest(id: id)
+        opening = true
+    }
+
+    func resumeSelection(_ request: SidebarRequest, in context: DesktopAPIContext) {
+        guard !Task.isCancelled, context.isCurrent, boundContext === context, sidebarRequest == request else { return }
+        attach(context.api, context: context)
+        guard openingSelection != request.token, requestOpen(request.id, in: context) != nil else { return }
+        openingSelection = request.token
     }
 
     /// The question asked from Spotlight or Siri that this draft sends once a model can answer it. It stops waiting
@@ -375,7 +393,7 @@ final class DesktopChat {
         for owned in work.values where owned.kind == .conversation {
             owned.task.cancel()
         }
-        requestedConversationId = nil
+        sidebarRequest = nil
         draftGeneration = UUID()
         openGeneration = UUID()
         opening = false
@@ -402,9 +420,15 @@ final class DesktopChat {
     }
 
     @discardableResult private func open(_ snapshot: ActionSnapshot, id: String?) async -> AcceptedSession? {
-        guard accepts(snapshot) else { return nil }
+        guard accepts(snapshot) else {
+            trace("open skipped: \(staleness(of: snapshot))")
+            return nil
+        }
         let binding = snapshot.binding
-        guard id != nil || (!needsModel && !checkingModel && modelCheckFailure == nil) else { return nil }
+        guard id != nil || (!needsModel && !checkingModel && modelCheckFailure == nil) else {
+            trace("open skipped: needsModel=\(needsModel) checkingModel=\(checkingModel) modelCheckFailed=\(modelCheckFailure != nil)")
+            return nil
+        }
         let generation = UUID(), draft = draftGeneration
         openGeneration = generation
         opening = true
@@ -418,11 +442,13 @@ final class DesktopChat {
                     guard acceptsDraft(draft), openGeneration == generation else { throw CancellationError() }
                     return try await api.agent.createSession(resumeFromId: id, transcriptLimit: id == nil ? nil : Self.transcriptPage)
                 }
-                guard accepts(binding), acceptsDraft(draft), openGeneration == generation else { return nil }
+                guard accepts(binding), acceptsDraft(draft), openGeneration == generation else {
+                    trace("open discarded: the binding, draft or open request changed while the library answered")
+                    return nil
+                }
                 if leaving != session.sessionId { saveDraft() }
                 sessionId = session.sessionId
                 conversationId = session.conversationId ?? session.sessionId
-                if requestedConversationId == id { requestedConversationId = nil }
                 terminalFailure = session.terminalFailure.map { Self.terminalSentence($0.code) }
                 lastAnswerStopped = !session.busy && session.lastTurnFailure?.code == "canceled"
                 busy = session.busy
@@ -430,6 +456,7 @@ final class DesktopChat {
                 await engine.applyHostedSession(session)
                 guard accepts(binding), acceptsDraft(draft), openGeneration == generation else { return nil }
                 if id != nil, leaving != session.sessionId, input.isEmpty { input = engine.draft(for: engine.composerDraftKey) }
+                if sidebarRequest?.id == id { sidebarRequest = nil }
                 historyRevision += 1
                 if failure == Self.openFailure { failure = nil }
                 return AcceptedSession(
@@ -437,7 +464,11 @@ final class DesktopChat {
                     draftGeneration: draft, openGeneration: generation, sessionId: session.sessionId
                 )
             } catch {
-                guard accepts(binding), acceptsDraft(draft), openGeneration == generation, !(error is CancellationError) else { return nil }
+                guard accepts(binding), acceptsDraft(draft), openGeneration == generation, !(error is CancellationError) else {
+                    trace("open ended: \(error is CancellationError ? "cancelled" : "superseded after \(error)")")
+                    return nil
+                }
+                trace("open failed, retrying: \(error)")
                 if let id, Self.refusedForModel(error) {
                     // No model can answer, but saved conversations stay readable.
                     await openStored(id, binding: binding, draft: draft, generation: generation)
@@ -452,6 +483,22 @@ final class DesktopChat {
             delay = min(delay * 2, Self.openRetryLongest)
             opening = true
         }
+    }
+
+    /// Records why a send or open ended without changing anything the person sees.
+    private func trace(_ line: String) {
+        lastSendTrace = line
+        Self.log.notice("\(line, privacy: .public)")
+    }
+
+    private func staleness(of snapshot: ActionSnapshot) -> String {
+        "cancelled=\(Task.isCancelled) bound=\(isBound(snapshot.binding)) draftCurrent=\(acceptsDraft(snapshot.draftGeneration)) " +
+            "openCurrent=\(openGeneration == snapshot.openGeneration) sessionCurrent=\(sessionId == snapshot.sessionId)"
+    }
+
+    private func sendBlockers(question: String) -> String {
+        "emptyQuestion=\(question.isEmpty) opening=\(opening) terminal=\(terminalFailure != nil) needsModel=\(needsModel) " +
+            "checkingModel=\(checkingModel) modelCheckFailed=\(modelCheckFailure != nil) busy=\(busy)"
     }
 
     static let openFailure = "This conversation couldn't be opened. Omnesis keeps trying while the connection returns."
@@ -469,11 +516,11 @@ final class DesktopChat {
                 saveDraft()
                 sessionId = nil
                 conversationId = id
-                if requestedConversationId == id { requestedConversationId = nil }
                 busy = false
                 snapshotCursor = nil
                 lastAnswerStopped = false
                 engine.applyHostedStoredTranscript(page, conversationId: id)
+                if sidebarRequest?.id == id { sidebarRequest = nil }
                 if failure == Self.openFailure { failure = nil }
                 return
             } catch {
@@ -536,27 +583,33 @@ final class DesktopChat {
     }
 
     private func send(_ snapshot: ActionSnapshot) async {
-        guard accepts(snapshot) else { return }
+        guard accepts(snapshot) else { return trace("send skipped: \(staleness(of: snapshot))") }
         let binding = snapshot.binding
         let question = snapshot.question.trimmingCharacters(in: .whitespacesAndNewlines)
         let draft = snapshot.draftGeneration
         let deepResearch = deepResearchArmed
         guard !question.isEmpty, !opening, terminalFailure == nil, !needsModel, !checkingModel,
-              modelCheckFailure == nil else { return }
+              modelCheckFailure == nil else { return trace("send skipped: \(sendBlockers(question: question))") }
         if acceptsFollowUp {
+            trace("send handed to follow-up")
             await follow(up: question, deepResearch: deepResearch, interrupt: snapshot.interrupt)
             return
         }
-        guard !busy else { return }
+        guard !busy else { return trace("send skipped: an answer is already being written") }
         let receipt: AcceptedSession? = if let sessionId = snapshot.sessionId {
             AcceptedSession(
                 api: binding.api, context: binding.context, bindingGeneration: binding.generation,
                 draftGeneration: draft, openGeneration: snapshot.openGeneration, sessionId: sessionId
             )
         } else { await open(snapshot, id: conversationId) }
-        guard let receipt, receipt.bindingGeneration == binding.generation, receipt.draftGeneration == draft,
-              accepts(receipt), !busy, !opening, terminalFailure == nil, !needsModel, !checkingModel,
-              modelCheckFailure == nil else { return }
+        guard let receipt else { return trace("send skipped: no conversation was opened (\(lastSendTrace ?? "no reason recorded"))") }
+        guard receipt.bindingGeneration == binding.generation, receipt.draftGeneration == draft, accepts(receipt) else {
+            return trace("send skipped after opening: the binding, draft or session changed")
+        }
+        guard !busy, !opening, terminalFailure == nil, !needsModel, !checkingModel, modelCheckFailure == nil else {
+            return trace("send skipped after opening: \(sendBlockers(question: question))")
+        }
+        trace("send posting to session")
         failure = nil
         busy = true
         lastAnswerStopped = false
@@ -566,7 +619,8 @@ final class DesktopChat {
                 guard accepts(receipt) else { throw CancellationError() }
                 return try await api.agent.sendMessage(sessionId: receipt.sessionId, text: question, deepResearch: deepResearch)
             }
-            guard accepts(receipt) else { return }
+            guard accepts(receipt) else { return trace("send accepted by the library after its session was replaced") }
+            trace("send accepted by the library")
             engine.confirmHostedSend(placeholderId: placeholder, userMessageId: response.userMessageId)
             if input.trimmingCharacters(in: .whitespacesAndNewlines) == question { input = "" }
             engine.saveDraft("", for: engine.composerDraftKey)
@@ -574,7 +628,8 @@ final class DesktopChat {
             editingRestore = nil
             historyRevision += 1
         } catch {
-            guard accepts(receipt) else { return }
+            guard accepts(receipt) else { return trace("send failed after its session was replaced: \(error)") }
+            trace("send failed: \(error)")
             engine.withdrawHostedSend(placeholderId: placeholder)
             // Never resend on the person's behalf: the library may already have the message.
             failure = "Omnesis may not have received your message. Check the conversation, then send it again if it's missing."
@@ -620,6 +675,7 @@ final class DesktopChat {
 
     func detach() {
         attached = false
+        openingSelection = nil
         bindingGeneration = UUID()
         for owned in work.values {
             owned.task.cancel()
@@ -662,7 +718,10 @@ final class DesktopChat {
                 // nothing said between opening the conversation and connecting is lost.
                 let position = cursor ?? snapshotCursor.map(String.init)
                 try await perform(binding) { [self] api in
-                    let subscription = api.agent.eventSubscription(lastEventId: position)
+                    let subscription = api.agent.eventSubscription(lastEventId: position) { [weak self] in
+                        guard let self, self.accepts(binding), self.failure == Self.interrupted else { return }
+                        self.failure = nil
+                    }
                     try await withTaskCancellationHandler {
                         do { try await consume(subscription, binding: binding) }
                         catch {
@@ -727,11 +786,10 @@ final class DesktopChat {
     private func consume(_ subscription: AgentEventSubscription, binding: Binding) async throws {
         for try await item in subscription.stream {
             guard accepts(binding) else { return }
-            if failure == Self.interrupted { failure = nil }
             if let id = item.id { cursor = id }
             if let sequence = item.id.flatMap(Int.init), let snapshotCursor, sequence <= snapshotCursor { continue }
             if case .resync = item.event {
-                if let id = conversationId ?? sessionId { await open(id) }
+                if sidebarRequest == nil, let id = conversationId ?? sessionId { await open(id) }
             } else if item.event.sessionId == sessionId {
                 await reduce(item.event, binding: binding)
             }

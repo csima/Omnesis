@@ -45,6 +45,7 @@ import { bootOmnesisChat } from "../sources/omnesis-chat/index.js";
 import { listSources } from "../data/repositories/SourceRepository.js";
 import { retainOmnesisChatConversation } from "../sources/omnesis-chat/wiring.js";
 import { AnswerService } from "../privacy/answer-service.js";
+import { LiveAnswerTranscripts } from "../privacy/answer-live.js";
 import { PrivacyPolicyStore } from "../privacy/policy-store.js";
 import { PrivacyAdminService } from "../privacy/admin-service.js";
 import { PrivacyReviewer } from "../privacy/reviewer.js";
@@ -929,6 +930,8 @@ export class AgentLifecycle {
   private readonly privacyPolicyStore: PrivacyPolicyStore;
   private readonly privacyReviewer: PrivacyReviewer;
   private privacyReviewerMaxToolIterations: number | undefined;
+  /** One for the gateway: an answer service rebuilt on a model change keeps showing its running turns. */
+  private readonly liveAnswerTranscripts = new LiveAnswerTranscripts();
   /** Stable reference handed to the agent route; mutated in place by swaps. */
   readonly routeDeps: AgentRoutesDeps;
   /**
@@ -983,6 +986,7 @@ export class AgentLifecycle {
       conversationReader,
       conversationReadState: this.conversationReadState,
       answerService: undefined,
+      liveAnswerTranscripts: this.liveAnswerTranscripts,
       privacyReviewer: this.privacyReviewer,
       privacyAdminService: new PrivacyAdminService({
         db: deps.db,
@@ -1015,6 +1019,7 @@ export class AgentLifecycle {
       notifyApproval: this.deps.notifyPrivacyApproval,
       onApprovalHeld: this.deps.onPrivacyApprovalHeld,
       onEgressRecorded: this.deps.onPrivacyEgressRecorded,
+      liveTranscripts: this.liveAnswerTranscripts,
     });
   }
 

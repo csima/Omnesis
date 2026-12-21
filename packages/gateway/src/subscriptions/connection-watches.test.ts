@@ -74,14 +74,23 @@ type Db = Database.Database;
 
 const NOW = 1_800_000_000_000;
 
-/** A watch armed by a clock: its firings carry no documents. */
-function compiledWatch(request: string, name: string): unknown {
+/** A clock by default, or an item watch with document evidence. */
+function compiledWatch(request: string, name: string, onItems = false): unknown {
   return {
     watch: {
       name,
       nl_query: request,
       firing_policy: "stays_active",
-      nodes: [{ id: "tick", type: "source.time", recurring: "0 9 * * *", output_map: {} }],
+      nodes: onItems
+        ? [
+            {
+              id: "tick",
+              type: "source.document_item",
+              filter: { source: "fictional", changes: ["added"] },
+              output_map: {},
+            },
+          ]
+        : [{ id: "tick", type: "source.time", recurring: "0 9 * * *", output_map: {} }],
       sink: { input: "tick", output_map: {} },
     },
   };
@@ -224,6 +233,8 @@ function setup(
   options: {
     noRouteGraceMs?: number;
     ownerWatchSample?: (seq: number) => WatchOwnerSample | null;
+    onItems?: boolean;
+    firingFocus?: ConstructorParameters<typeof ConnectionWatchService>[0]["firingFocus"];
     compileLimits?: { perConnection?: number; total?: number };
   } = {},
 ): Harness {
@@ -348,7 +359,7 @@ function setup(
         };
       return {
         status: "compiled" as const,
-        document: compiledWatch(request, `connection-watch-${++watchSequence}`),
+        document: compiledWatch(request, `connection-watch-${++watchSequence}`, options.onItems),
         diagnostics: [],
         backtest: harness.firingEstimate
           ? {
@@ -380,6 +391,7 @@ function setup(
   });
   harness.service = new ConnectionWatchService({
     ownerWatchSample: options.ownerWatchSample,
+    firingFocus: options.firingFocus,
     db,
     writeGate: directWriteGate(db),
     subscriptions: () => harness.subscriptions,
@@ -432,7 +444,7 @@ function setup(
 /** Fire a watch's anchor the way the wake port does, with the thread its delivery block names. */
 async function fire(h: Harness, watchId: string, key: string, label?: string) {
   const anchor = h.anchors.anchorFor(watchId);
-  if (!anchor) return { fired: false };
+  if (!anchor) return { fired: false, durableAccepted: false };
   const definition = h.definitions.watches.get(watchId);
   const declared = definition ? wakeDelivery(definition.dsl) : null;
   const thread = declared?.kind === "connection" ? declared.thread : null;
@@ -732,10 +744,10 @@ describe("a connected app's watches", () => {
       condition: "A readout lands.",
       idempotencyKey: "k",
     });
-    expect(await fire(h, view.watchId, "1")).toEqual({ fired: true });
+    expect(await fire(h, view.watchId, "1")).toEqual({ fired: true, durableAccepted: true });
     seedEndpoint(h.db, { id: "ep", grantId: "grant-maya", dialect: "mcp" });
     h.now += 1_000;
-    expect(await fire(h, view.watchId, "2")).toEqual({ fired: true });
+    expect(await fire(h, view.watchId, "2")).toEqual({ fired: true, durableAccepted: true });
 
     const delivery = h.service.ownerDelivery(view.watchId);
     expect(delivery?.route).toMatchObject({ kind: "webhook" });
@@ -985,7 +997,10 @@ describe("a connected app's watches", () => {
       .run(NOW - 1);
     seedEndpoint(h.db, { id: "ep-jamie", grantId: "grant-jamie", dialect: "mcp" });
 
-    expect(await fire(h, view.watchId, "1", "Readout")).toEqual({ fired: true });
+    expect(await fire(h, view.watchId, "1", "Readout")).toEqual({
+      fired: true,
+      durableAccepted: true,
+    });
 
     const [event] = events(h, "grant-maya");
     expect(event?.watch_id).toBe(view.watchId);
@@ -1020,8 +1035,64 @@ describe("a connected app's watches", () => {
       lastFiredAt: new Date(NOW).toISOString(),
     });
     // A replay of the same firing writes nothing more.
-    expect(await fire(h, view.watchId, "1", "Readout")).toEqual({ fired: false });
+    expect(await fire(h, view.watchId, "1", "Readout")).toEqual({
+      fired: false,
+      durableAccepted: true,
+    });
     expect(events(h, "grant-maya")).toHaveLength(1);
+  });
+
+  it("focuses Answer on the approved item and rechecks authority after reading it", async () => {
+    const ref = { id: "m2", docId: "d1", at: "2027-02-01T12:00:00Z" };
+    const refs = vi.fn(() => [ref]);
+    const item = { ...ref, author: "Jamie", excerpt: "Join at noon." };
+    const read = vi.fn(() => [item]);
+    const fixture = setup({ onItems: true, firingFocus: { refs, read } });
+    try {
+      const service = fixture.service;
+      const owner = seedConnection(fixture.db, "grant-focus", "Project assistant");
+      const view = await createApproved(fixture, owner, {
+        condition: "New update",
+        idempotencyKey: "update",
+      });
+      const anchor = fixture.anchors.anchorFor(view.watchId)!;
+      fixture.db
+        .prepare(
+          `INSERT INTO documents (id,provider_id,source_id,external_id,title,content,content_hash,source_created_at,source_updated_at,ingested_at,updated_at)
+      VALUES ('d1','fictional','fictional:team','update','Team','Join at noon.','hash',?,?,?,?)`,
+        )
+        .run(ref.at, ref.at, ref.at, ref.at);
+      const eventKey = `${view.watchId}:12:tick:k:0`;
+      await fixture.subscriptions.fireWatchV2Anchor({
+        subscriptionId: anchor.subscriptionId,
+        revision: anchor.revision,
+        eventKey,
+        evidenceDocumentIds: ["d1"],
+        firedAt: NOW,
+      });
+      const firingId = events(fixture, "grant-focus")[0]!.firing_id;
+      await expect(service.prepareFiringAnswer(jamie, firingId)).rejects.toThrow(/No such/);
+      expect(refs).not.toHaveBeenCalled();
+      expect(await service.prepareFiringAnswer(owner, firingId)).toMatchObject({
+        answerEvidence: {
+          matchedItems: [{ author: item.author, excerpt: item.excerpt, at: ref.at, docId: "d1" }],
+        },
+      });
+      expect(refs).toHaveBeenCalledWith(view.watchId, eventKey);
+      expect(read).toHaveBeenCalledWith([ref], { originalDocumentOnly: true });
+      refs.mockReturnValueOnce([{ ...ref, docId: "d2" }]);
+      await expect(service.prepareFiringAnswer(owner, firingId)).rejects.toThrow(/no longer/);
+      expect(read).toHaveBeenCalledTimes(1);
+      read.mockReturnValueOnce([{ ...item, excerpt: "" }]);
+      await expect(service.prepareFiringAnswer(owner, firingId)).rejects.toThrow(/no longer/);
+      read.mockImplementationOnce(() => {
+        fixture.db.prepare("DELETE FROM documents WHERE id='d1'").run();
+        return [item];
+      });
+      await expect(service.prepareFiringAnswer(owner, firingId)).rejects.toThrow(/no longer/);
+    } finally {
+      fixture.db.close();
+    }
   });
 
   it("authorizes an Answer about a firing only for the connection that owns it", async () => {
@@ -1077,7 +1148,7 @@ describe("a connected app's watches", () => {
     h.db.prepare("UPDATE access_grants SET revoked_at = ? WHERE id = 'grant-maya'").run(NOW);
 
     // Fail-closed at use, before any sweep has run.
-    expect(await fire(h, view.watchId, "2")).toEqual({ fired: false });
+    expect(await fire(h, view.watchId, "2")).toEqual({ fired: false, durableAccepted: false });
     expect(events(h, "grant-maya")).toHaveLength(1);
     expect(() => h.service.authorizeFiringAnswer(maya, firingId)).toThrow(
       expect.objectContaining({ code: "unavailable" }),
@@ -1137,7 +1208,7 @@ describe("a connected app's watches", () => {
     setWatches("off");
 
     // Refused at use, before any sweep has run.
-    expect(await fire(h, view.watchId, "1")).toEqual({ fired: false });
+    expect(await fire(h, view.watchId, "1")).toEqual({ fired: false, durableAccepted: false });
     // The sweep retires nothing: the grant stands, and the operator may give
     // the access back.
     expect(await h.service.sweepRevokedConnections()).toBe(0);
@@ -1180,7 +1251,7 @@ describe("a connected app's watches", () => {
       note: null,
     });
     expect(h.service.get(maya, view.watchId).status).toBe("active");
-    expect(await fire(h, view.watchId, "2")).toEqual({ fired: true });
+    expect(await fire(h, view.watchId, "2")).toEqual({ fired: true, durableAccepted: true });
     expect(await h.service.sweepRevokedConnections()).toBe(0);
     expect(h.definitions.watches.get(view.watchId)?.status).toBe("active");
   });
@@ -1203,7 +1274,7 @@ describe("a connected app's watches", () => {
     setWatches("policy");
     expect((await h.service.setPaused(maya, view.watchId, false)).status).toBe("active");
     expect(h.definitions.watches.get(view.watchId)).toMatchObject({ status: "active", note: null });
-    expect(await fire(h, view.watchId, "2")).toEqual({ fired: true });
+    expect(await fire(h, view.watchId, "2")).toEqual({ fired: true, durableAccepted: true });
   });
 
   it("does not resume a watch the connection or the operator paused for another reason", async () => {
@@ -2272,7 +2343,7 @@ describe("watches kept by the agents of an agent host", () => {
 
     grantLevel(agentA, null);
     // Refused at use, before any sweep has run; the other agent's still fires.
-    expect(await fire(h, ofA.watchId, "1")).toEqual({ fired: false });
+    expect(await fire(h, ofA.watchId, "1")).toEqual({ fired: false, durableAccepted: false });
     expect(await fire(h, ofB.watchId, "1")).toMatchObject({ fired: true });
 
     await h.service.sweepRevokedConnections();
@@ -2636,6 +2707,37 @@ describe("delivery tickets for a connection's push stream", () => {
     expect(JSON.stringify(tickets())).not.toContain(ticket.ticket);
   });
 
+  it("counts a watch still compiling as kept, so its ticket is not ended before it starts", async () => {
+    let release!: () => void;
+    h.compileGate = new Promise((resolve) => (release = resolve));
+    const started = await h.service.start(
+      maya,
+      { condition: "A fictional parcel receipt arrives.", idempotencyKey: "compiling-ticket" },
+      10,
+    );
+    expect(started.status).toBe("compiling");
+    if (started.status !== "compiling") throw new Error("expected a running compile");
+    const keeper = { grantId: maya.grantId, agent: null };
+    expect(h.service.keepsStandingWatch(keeper, started.watchId)).toBe(true);
+    expect(
+      h.service.keepsStandingWatch({ grantId: "grant-jamie", agent: null }, started.watchId),
+    ).toBe(false);
+    release();
+    h.compileGate = null;
+  });
+
+  it("no longer counts a watch deleted after its compile settled as kept", async () => {
+    const started = await h.service.start(maya, {
+      condition: "A fictional parcel receipt arrives.",
+      idempotencyKey: "settled-compile-kept",
+    });
+    if (started.status !== "ready") throw new Error("expected completed compilation");
+    const keeper = { grantId: maya.grantId, agent: null };
+    expect(h.service.keepsStandingWatch(keeper, started.watch.watchId)).toBe(true);
+    await h.service.delete(maya, started.watch.watchId);
+    expect(h.service.keepsStandingWatch(keeper, started.watch.watchId)).toBe(false);
+  });
+
   it("does not mint a new ticket from a settled compile after its watch is deleted", async () => {
     const started = await h.service.start(maya, {
       condition: "A fictional parcel receipt arrives.",
@@ -2719,7 +2821,7 @@ describe("delivery tickets for a connection's push stream", () => {
 
   it("routes a firing to the ticket's stream, undelivered until a stream writes it out", async () => {
     const view = await createWithTicket(h, maya, "A readout lands.", "k");
-    expect(await fire(h, view.watchId, "1")).toEqual({ fired: true });
+    expect(await fire(h, view.watchId, "1")).toEqual({ fired: true, durableAccepted: true });
     const firing = h.db
       .prepare<[], { delivery_route: string; delivered_at: number | null }>(
         "SELECT delivery_route, delivered_at FROM subscription_firings",

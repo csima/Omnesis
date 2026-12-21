@@ -87,13 +87,11 @@ describe("the judge contract at authoring time", () => {
         id: "document",
         type: "llm",
         inputs: { tick: { role: "arm" } },
-        mode: "investigation",
-        proposition: "Read a document and find a build needing repair.",
+        mode: "judge",
+        proposition: "A build needs repair.",
         output_schema: { decision: "bool" },
         on_collision: "reset",
         deadline: "1 day",
-        tools: ["document.read"],
-        budget: { tool_calls: 1, tokens: 200 },
       },
     ]);
     expect(validateWatch(raw, ontology).valid).toBe(true);

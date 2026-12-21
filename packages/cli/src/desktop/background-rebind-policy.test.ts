@@ -5,13 +5,17 @@ import { randomUUID } from "node:crypto";
 import { mkdtemp, realpath, mkdir, writeFile, rm, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, expect, test as vitestTest, vi } from "vitest";
+import { desktopRuntimeHost } from "../test-fixtures/desktop-platform.js";
 import { desktopProfile, type DesktopProfile } from "./environment.js";
 import { desktopRootIdentity } from "./retirement.js";
 import { writeDesktopPrivateRecord } from "./private-record.js";
 import { writeDesktopActiveRuntime } from "./update-active.js";
 import { writeDesktopUpdateState, type DesktopUpdateState } from "./update-state.js";
 import { validateDesktopBackgroundHandoff } from "./background-rebind-policy.js";
+
+// Desktop runtime suite: reported as skipped outside DESKTOP_RUNTIME_PLATFORMS.
+const test = vitestTest.runIf(desktopRuntimeHost);
 let home: string, profile: DesktopProfile, state: DesktopUpdateState;
 const old = "a".repeat(64),
   candidate = "b".repeat(64),
@@ -258,4 +262,20 @@ test("origin retry preserves the candidate snapshot policy even after helper sco
     validateDesktopBackgroundHandoff(profile, candidate, observation, signal(), { verifySnapshot }),
   ).rejects.toThrow("backup was removed");
   expect(verifySnapshot).toHaveBeenCalledOnce();
+});
+
+test("the candidate can rebind after a versioned pause without a recovery file", async () => {
+  await writeDesktopUpdateState(profile, {
+    ...state,
+    handoffVersion: 2,
+    phase: "quiesced",
+    backup: null,
+  });
+  const verifySnapshot = vi.fn(async () => {});
+  expect(
+    await validateDesktopBackgroundHandoff(profile, candidate, binding(), signal(), {
+      verifySnapshot,
+    }),
+  ).toEqual({ kind: "candidate", mode: "home" });
+  expect(verifySnapshot).not.toHaveBeenCalled();
 });

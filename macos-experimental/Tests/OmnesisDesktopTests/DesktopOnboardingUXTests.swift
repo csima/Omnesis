@@ -62,6 +62,17 @@ final class DesktopOnboardingUXTests: XCTestCase {
         }
     }
 
+    func testLongHomeWaitOffersBackgroundPermissionCheckWithoutRestartingSetup() async throws {
+        let store = try store(#"{"phase":"waiting","mode":"home"}"#)
+        try await render(DesktopWaitingStep(helpDelay: .zero).environment(store), "waiting-home-delayed") { view in
+            XCTAssertTrue(try DesktopAccessibilityDriver.contains("keeps checking automatically", in: view))
+            let button = try DesktopAccessibilityDriver.element("waiting-local-login-items", in: view)
+            XCTAssertTrue(button.isAccessibilityEnabled())
+            XCTAssertTrue(try DesktopAccessibilityDriver.contains("Open Login Items", in: view))
+            XCTAssertFalse(try DesktopAccessibilityDriver.contains("Change setup choice", in: view))
+        }
+    }
+
     func testUnpreparedWaitingKeepsLookingWithoutACheckButton() async throws {
         let store = try store(#"{"phase":"waiting"}"#)
         try await render(DesktopOnboardingView().environment(store), "waiting-unprepared") { view in
@@ -86,6 +97,18 @@ final class DesktopOnboardingUXTests: XCTestCase {
         XCTAssertNotNil(store.failure, "A request the person made still says why it could not be sent")
     }
 
+    func testUnsignedBuildExplainsWhyRetryCannotHelp() async throws {
+        let store = try store(#"{"phase":"welcome"}"#)
+        store.backgroundStartupBlock = .signedBuildRequired
+        store.failure = DesktopBackgroundObserver.StartupBlock.signedBuildRequired.localizedDescription
+        try await render(DesktopOnboardingView().environment(store), "signed-build-required") { view in
+            XCTAssertEqual(try self.title(in: view), "Install a signed copy of Omnesis")
+            XCTAssertTrue(try DesktopAccessibilityDriver.contains("Apple signature", in: view))
+            let elements = try DesktopAccessibilityDriver.elements(in: view)
+            XCTAssertFalse(elements.contains { $0.accessibilityIdentifier() == "runtime-error-retry" })
+        }
+    }
+
     func testWelcomeOffersCreateAsAButtonAndFindingALibraryAsALink() async throws {
         let store = try store(#"{"phase":"welcome"}"#)
         try await render(DesktopOnboardingView().environment(store), "welcome-choices") { view in
@@ -96,6 +119,19 @@ final class DesktopOnboardingUXTests: XCTestCase {
             let find = try DesktopAccessibilityDriver.element("find-library", in: view)
             XCTAssertEqual(find.accessibilityRole(), .link, "UI tests query the link-styled secondary action as a link")
             XCTAssertTrue(find.isAccessibilityEnabled())
+        }
+    }
+
+    func testCommandLineSetupOffersSignInFirstAndNamesSeparateCreation() async throws {
+        let store = try store(#"{"phase":"welcome","commandLineSetup":true}"#)
+        XCTAssertFalse(store.state.collectOnJoinByDefault)
+        XCTAssertTrue(DesktopState(phase: .welcome).collectOnJoinByDefault)
+        try await render(DesktopOnboardingView().environment(store), "welcome-command-line") { view in
+            XCTAssertTrue(try DesktopAccessibilityDriver.contains("command-line setup", in: view))
+            XCTAssertEqual(try DesktopAccessibilityDriver.element("find-library", in: view).accessibilityRole(), .button)
+            XCTAssertEqual(try DesktopAccessibilityDriver.element("create-library", in: view).accessibilityRole(), .link)
+            XCTAssertTrue(try DesktopAccessibilityDriver.contains("Create a separate library", in: view))
+            XCTAssertFalse(try DesktopAccessibilityDriver.contains("Create my first library", in: view))
         }
     }
 

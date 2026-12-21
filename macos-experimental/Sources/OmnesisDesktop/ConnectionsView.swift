@@ -26,10 +26,12 @@ struct DesktopConnectionChoice: View {
 
 /// One assistant connection as the page lists it.
 struct DesktopAssistantEntry: Identifiable {
-    let id: String
+    let principalId: String
+    let grantId: String
+    var id: String { principalId + "/" + grantId }
     let name: String
     let clientName: String?
-    let level: String?
+    let levelId: String?
     let lastUsed: Date?
     let state: State
 
@@ -51,7 +53,7 @@ struct DesktopAssistantEntry: Identifiable {
         case .signedOut: "Connect it again from the assistant to keep using it"
         case .ended: "It can no longer use your library"
         }
-        return [use, level].compactMap { $0 }.joined(separator: " · ")
+        return "\(use) · \(grantId.prefix(8))"
     }
 
     static func entries(_ overview: AccessOverview, now: Date = Date()) -> [DesktopAssistantEntry] {
@@ -65,30 +67,27 @@ struct DesktopAssistantEntry: Identifiable {
                 else { .signedOut }
                 let used = signIns.compactMap(\.lastUsedAt).max()
                 return DesktopAssistantEntry(
-                    id: principal.id + "/" + grant.id,
+                    principalId: principal.id, grantId: grant.id,
                     name: principal.name,
                     clientName: signIns.compactMap(\.clientName).first ?? grant.credentials.compactMap(\.clientName).first,
-                    level: grant.levelId.flatMap { id in overview.levels.first { $0.id == id }?.name },
+                    levelId: grant.levelId,
                     lastUsed: used.map { Date(timeIntervalSince1970: Double($0) / 1000) },
                     state: state
                 )
             }
         }.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
     }
-
-    var principalId: String {
-        String(id.prefix { $0 != "/" })
-    }
 }
 
 // MARK: - Assistants page
 
-/// The assistant whose permissions page is open, and whether it opened to disconnect it.
+/// A connection action is pinned to the grant that was displayed when the menu opened.
 struct DesktopAssistantEditing: Identifiable, Equatable {
     let principalId: String
+    let grantId: String
     let disconnecting: Bool
     var id: String {
-        principalId + (disconnecting ? "/disconnect" : "")
+        principalId + "/" + grantId + (disconnecting ? "/disconnect" : "")
     }
 }
 
@@ -98,11 +97,12 @@ struct DesktopAssistantsView: View {
     @Environment(DesktopStore.self) private var store
     @Environment(\.scenePhase) private var scenePhase
     @State private var connections: DesktopConnections
-    @State private var connecting: DesktopAssistantKind?
+    @State private var choosingAssistant = false
     @State private var openedAnswer: PrivacyApprovalSummary?
     @State private var openedConnection: AccessPendingRequest?
     @State private var openedWatch: DesktopWatchDecision?
     @State private var showingPolicies = false
+    @State private var editingLevel: DesktopLevelSelection?
     @State private var renaming: DesktopAssistantEntry?
     @State private var newName = ""
     @State private var editing: DesktopAssistantEditing?
@@ -122,43 +122,21 @@ struct DesktopAssistantsView: View {
     }
 
     var body: some View {
-        DesktopPage(title: "Assistants", subtitle: "AI assistants that can ask your library questions.") {
+        DesktopPage(title: "Assistants") {
+            HStack(spacing: DesktopDesignTokens.Space.small) {
+                Button("Privacy policies", systemImage: "hand.raised") { showingPolicies = true }
+                    .buttonStyle(DesktopButtonStyle())
+                    .accessibilityIdentifier("assistant-policies")
+                Button("Connect an assistant", systemImage: "plus") { choosingAssistant = true }
+                    .buttonStyle(DesktopButtonStyle(primary: true))
+                    .accessibilityIdentifier("assistant-connect")
+            }
+        } content: {
             DesktopApprovalsSection(openedAnswer: $openedAnswer, openedConnection: $openedConnection, openedWatch: $openedWatch)
             if let notice { DesktopStatusCard(kind: .ready, title: notice).accessibilityIdentifier("assistant-notice") }
             connected
-            DesktopSection(title: entries.isEmpty ? "Connect an assistant" : "Connect another assistant") {
-                DesktopTileGrid(minimum: 190) {
-                    ForEach(DesktopAssistantKind.allCases.filter(\.isChatApp)) { kind in
-                        DesktopIconTile(title: kind.title, detail: kind.detail, art: marks.art(kind.mark)) { connecting = kind }
-                            .accessibilityIdentifier("connect-assistant-\(kind.rawValue)")
-                    }
-                }
-            }
-            DesktopSection(title: "Developer tools and other assistants") {
-                DesktopRowList(items: DesktopAssistantKind.allCases.filter { !$0.isChatApp }) { kind in
-                    DesktopConnectionChoice(title: kind.title, detail: kind.detail, art: marks.art(kind.mark), action: { connecting = kind })
-                        .accessibilityIdentifier("connect-assistant-\(kind.rawValue)")
-                }
-            }
-            DesktopSection(title: "Privacy") {
-                DesktopRowGroup {
-                    DesktopListRow(
-                        title: "Privacy policies",
-                        detail: "What assistants may learn from reviewed answers",
-                        art: DesktopIdentityArt(symbol: "hand.raised.fill"),
-                        action: { showingPolicies = true }
-                    ).accessibilityIdentifier("assistant-policies")
-                    DesktopRowSeparator()
-                    DesktopListRow(
-                        title: "Audit",
-                        detail: "What assistants asked and what they received",
-                        art: DesktopIdentityArt(symbol: "list.bullet.rectangle"),
-                        action: { store.destination = .audit }
-                    )
-                }
-            }
         }
-        .desktopPage(item: $connecting) { kind in DesktopConnectAssistantView(kind: kind, context: context).environment(store) }
+        .desktopPage(isPresented: $choosingAssistant) { DesktopAssistantPicker(context: context).environment(store) }
         .desktopPage(item: $openedAnswer) { approval in DesktopHeldAnswerView(approval: approval).environment(store) }
         .desktopPage(item: $openedConnection) { request in
             DesktopConnectAssistantView(kind: .other, context: context, waiting: request).environment(store)
@@ -169,10 +147,15 @@ struct DesktopAssistantsView: View {
             case .change(let change): DesktopWatchChangeView(change: change).environment(store)
             }
         }
+        .desktopPage(item: $editingLevel) { selection in
+            DesktopLevelEditor(selection: selection, context: context) {
+                if let context { await connections.load(context: context) }
+            }.environment(store)
+        }
         .desktopPage(isPresented: $showingPolicies) { DesktopPrivacyPoliciesView().environment(store) }
         .desktopPage(item: $editing) { target in
             DesktopAssistantAccessView(
-                principalId: target.principalId,
+                principalId: target.principalId, grantId: target.grantId,
                 context: context,
                 startDisconnecting: target.disconnecting,
                 onDisconnected: { notice = $0 }
@@ -197,7 +180,7 @@ struct DesktopAssistantsView: View {
             }
         }
         .onChange(of: scenePhase) { if scenePhase == .active { reload() } }
-        .onChange(of: connecting) { if connecting == nil { reload() } }
+        .onChange(of: choosingAssistant) { if !choosingAssistant { reload() } }
         .onChange(of: openedConnection) { if openedConnection == nil { reload() } }
         .onChange(of: editing) { if editing == nil { reload() } }
     }
@@ -208,25 +191,29 @@ struct DesktopAssistantsView: View {
             DesktopInlineFailure(message: failure)
         } else if connections.overview == nil {
             DesktopLoadingRows(count: 2)
-        } else if !entries.isEmpty {
-            DesktopSection(title: "Your assistants") {
-                DesktopRowList(items: entries) { entry in
-                    DesktopListRow(
-                        title: entry.name,
-                        detail: rowDetail(entry),
-                        art: DesktopAssistantBrand.art(for: entry.clientName),
-                        status: runner.isWorking(entry.id) ? (.working, "Renaming…") : entry.status,
-                        action: { open(entry, disconnecting: false) }
-                    ) {
-                        DesktopRowMenu(label: "Actions for \(entry.name)") {
-                            Button("Change Access…") { open(entry, disconnecting: false) }
-                            Button("Rename…") {
-                                newName = entry.name
-                                renaming = entry
-                            }
-                            Divider()
-                            Button("Disconnect…", role: .destructive) { open(entry, disconnecting: true) }
+        } else if let overview = connections.overview {
+            DesktopAccessLevels(
+                overview: overview, entries: entries, context: context, reload: reload,
+                edit: { editingLevel = DesktopLevelSelection(level: $0, overview: overview) }
+            ) { entry in
+                DesktopListRow(
+                    title: entry.name,
+                    detail: rowDetail(entry),
+                    art: DesktopAssistantBrand.art(for: entry.clientName),
+                    status: runner.isWorking(entry.id) ? (.working, "Renaming…") : entry.status,
+                    action: { open(entry, disconnecting: false) }
+                ) {
+                    DesktopRowMenu(label: "Actions for connection \(entry.name)") {
+                        Button("Rename…") {
+                            newName = entry.name
+                            renaming = entry
                         }
+                        Button("Copy Connection ID") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(entry.grantId, forType: .string)
+                        }
+                        Divider()
+                        Button("Disconnect…", role: .destructive) { open(entry, disconnecting: true) }
                     }
                 }
             }
@@ -239,7 +226,7 @@ struct DesktopAssistantsView: View {
 
     private func open(_ entry: DesktopAssistantEntry, disconnecting: Bool) {
         notice = nil
-        editing = DesktopAssistantEditing(principalId: entry.principalId, disconnecting: disconnecting)
+        editing = DesktopAssistantEditing(principalId: entry.principalId, grantId: entry.grantId, disconnecting: disconnecting)
     }
 
     /// The row's detail, or why its last rename failed.
@@ -269,7 +256,9 @@ struct DesktopAssistantsView: View {
         guard let context else { return }
         runner.run(entry.id) {
             do {
-                try await context.mutate("PATCH", "admin/access/principals/\(pathPart(entry.principalId))", body: ["name": name])
+                try await context.perform { (api: DesktopAPI) async throws in
+                    try await api.ownerMutate("PATCH", "admin/access/principals/\(pathPart(entry.principalId))", body: ["name": name])
+                }
             } catch {
                 throw DesktopAPIError.message(DesktopPlainFailure.message(
                     error,
@@ -278,6 +267,35 @@ struct DesktopAssistantsView: View {
             }
             await connections.load(context: context)
         }
+    }
+}
+
+struct DesktopAssistantPicker: View {
+    let context: DesktopAPIContext?
+    @Environment(DesktopStore.self) private var store
+    @State private var chatColumns = 2
+    @State private var connecting: DesktopAssistantKind?
+    private let marks = DesktopAssistantMarks.shared
+
+    var body: some View {
+        DesktopPage(title: "Connect an assistant") {
+            DesktopSection(title: "Chat apps") {
+                DesktopTileGrid(uniformText: true, columnCount: chatColumns) {
+                    ForEach(DesktopAssistantKind.allCases.filter(\.isChatApp)) { kind in
+                        DesktopIconTile(title: kind.title, detail: kind.detail, art: marks.art(kind.mark)) { connecting = kind }
+                            .accessibilityIdentifier("connect-assistant-\(kind.rawValue)")
+                    }
+                }
+                .onGeometryChange(for: Int.self) { DesktopTileLayout.columns(for: $0.size.width) } action: { chatColumns = $0 }
+            }
+            DesktopSection(title: "Developer tools and other assistants") {
+                DesktopRowList(items: DesktopAssistantKind.allCases.filter { !$0.isChatApp }) { kind in
+                    DesktopConnectionChoice(title: kind.title, detail: kind.detail, art: marks.art(kind.mark), action: { connecting = kind })
+                        .accessibilityIdentifier("connect-assistant-\(kind.rawValue)")
+                }
+            }
+        }
+        .desktopPage(item: $connecting) { kind in DesktopConnectAssistantView(kind: kind, context: context).environment(store) }
     }
 }
 
@@ -487,6 +505,25 @@ struct DesktopAssistantConsentForm: View {
     @Environment(DesktopStore.self) private var store
     @State private var models = DesktopAnswerModelProbe()
 
+    private func sourcePicker(direct: Bool) -> some View {
+        DesktopAccessSourcePicker(
+            sources: overview.sources.filter(\.available),
+            isAllowed: { authorization[direct: direct].allowed.contains($0) },
+            setAllowed: { authorization[direct: direct].setAllowed($0, $1) },
+            allowsFuture: authorization[direct: direct].includeFuture,
+            setFuture: { authorization[direct: direct].includeFuture = $0 },
+            allowAll: { authorization[direct: direct].allowed = overview.availableSourceIds },
+            blockAll: { authorization[direct: direct].blockAll() },
+            identifier: direct && authorization.separateSources ? "assistant-direct-sources" : "assistant-sources",
+            filters: .init(
+                context: context, levelId: "new", capability: direct ? "direct" : "answer",
+                enabled: overview.sourceFilters?.enabled == true,
+                policy: { authorization[direct: direct].filters.policy(sourceId: $0) },
+                change: { authorization.setFilter($1, sourceId: $0, direct: direct, requestID: requestID) }
+            )
+        )
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: DesktopDesignTokens.Space.section) {
             DesktopStatusCard(
@@ -518,6 +555,12 @@ struct DesktopAssistantConsentForm: View {
                                 ForEach(overview.policyFamilies) { policy in Text(policy.name).tag(policy.id) }
                             }.padding(DesktopDesignTokens.Space.medium)
                         }
+                        DesktopRowSeparator()
+                        DesktopAssistantApprovalPicker(choice: $authorization.agentAppApprovals)
+                        if store.approvals.features.watches {
+                            DesktopRowSeparator()
+                            DesktopAssistantWatchPicker(choice: $authorization.watches)
+                        }
                     }
                     DesktopRowSeparator()
                     toggle(
@@ -528,17 +571,24 @@ struct DesktopAssistantConsentForm: View {
                 }
             }
             DesktopSection(title: "Which sources") {
-                DesktopAccessSourcePicker(
-                    sources: overview.sources.filter(\.available),
-                    isAllowed: { authorization.allowedSources.contains($0) },
-                    setAllowed: { id, allowed in
-                        if allowed { authorization.allowedSources.insert(id) } else { authorization.allowedSources.remove(id) }
-                    },
-                    allowsFuture: authorization.includeFutureSources,
-                    setFuture: { authorization.includeFutureSources = $0 },
-                    allowAll: { authorization.allowAllSources(overview) },
-                    blockAll: { authorization.blockAllSources() }
-                )
+                if authorization.allowAnswers && authorization.allowDirect && overview.sourceFilters?.enabled == true {
+                    Toggle("Choose sources and filters separately for asking and reading", isOn: $authorization.separateSources)
+                    if authorization.separateSources {
+                        Text("Turn this off to apply the same sources and filters to reading as to asking.")
+                            .font(DesktopDesignTokens.Typography.secondary).foregroundStyle(DesktopTheme.secondary)
+                    }
+                }
+                if authorization.allowAnswers && authorization.allowDirect && authorization.separateSources {
+                    Text("For asking questions")
+                    sourcePicker(direct: false)
+                    Text("For reading documents")
+                    sourcePicker(direct: true)
+                } else {
+                    sourcePicker(direct: !authorization.allowAnswers)
+                }
+            }
+            if authorization.needsWatchAccess(in: overview) {
+                DesktopInlineNotice(tone: .error, text: DesktopGrantDraft.watchesNeedAnswerMessage)
             }
             HStack(alignment: .top) {
                 Spacer()
@@ -548,28 +598,28 @@ struct DesktopAssistantConsentForm: View {
                 DesktopActionButton(title: "Allow", workingTitle: "Allowing…", doneTitle: "Allowed", primary: true, showsFailure: false) {
                     try await decide(true)
                 }
-                .disabled(authorization.allowedSources.isEmpty || (!authorization.allowAnswers && !authorization.allowDirect))
+                .disabled(!authorization.hasSelectedSources || authorization.needsWatchAccess(in: overview))
                 .accessibilityIdentifier("assistant-allow")
             }
         }
         .disabled(authorization.busy)
+        .onChange(of: store.approvals.features.watches, initial: true) { _, available in
+            if !available { authorization.watches = .off }
+        }
         .task(id: context?.id) { await models.load(context) }
     }
 
     private func toggle(_ title: String, detail: String, isOn: Binding<Bool>) -> some View {
-        Toggle(isOn: isOn) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(DesktopDesignTokens.Typography.body.weight(.medium))
-                Text(detail).font(DesktopDesignTokens.Typography.metadata).foregroundStyle(DesktopTheme.secondary)
-            }.frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .toggleStyle(.switch).padding(.horizontal, DesktopDesignTokens.Space.medium).padding(.vertical, 10)
+        DesktopPermissionSwitch(title: title, detail: detail, isOn: isOn)
     }
 
     /// Sends the decision; a refusal is shown once, under the form, and marks the button failed.
     private func decide(_ approve: Bool) async throws {
         guard let context else { throw DesktopAPIError.message("Your library isn’t connected. Try again.") }
-        await authorization.decide(approve: approve, requestID: requestID, context: context, overview: overview)
+        await authorization.decide(
+            approve: approve, requestID: requestID, context: context, overview: overview,
+            watchesAvailable: store.approvals.features.watches
+        )
         if let failure = authorization.failure { throw DesktopAPIError.message(failure) }
         await store.approvals.refresh(context: context)
     }

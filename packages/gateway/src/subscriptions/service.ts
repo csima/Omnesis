@@ -56,6 +56,7 @@ import {
   type SubscriptionCompiledPlan,
   subscriptionReactionWorkflowPurpose,
 } from "./store-codecs.js";
+import type { ApprovalDecisionAuthority } from "../privacy/approval-authority.js";
 import type { WatchExistenceReviewer } from "../privacy/watch-existence-review.js";
 import type { WriteGate } from "../write-gate.js";
 import type { Db } from "../data/types.js";
@@ -369,6 +370,27 @@ export class SubscriptionService {
       );
     }
     return result.authority;
+  }
+
+  /** Acknowledge durable custody, separately from the eventual outcome. */
+  async acceptFiring(caller: DeviceSubscriptionCaller, firingId: string): Promise<void> {
+    if (!caller.tokenId) {
+      throw new SubscriptionServiceError(
+        "outcome_authority_unavailable",
+        "This firing authority is unavailable.",
+      );
+    }
+    const result = await this.deps.writeGate.acceptSubscriptionFiring({
+      tokenId: caller.tokenId,
+      firingId,
+      acceptedAt: this.now(),
+    });
+    if (result.outcome !== "accepted") {
+      throw new SubscriptionServiceError(
+        "outcome_authority_unavailable",
+        "This firing authority is unavailable.",
+      );
+    }
   }
 
   /**
@@ -932,7 +954,7 @@ export class SubscriptionService {
     /** The thread an agent host's agent asked from, for the same event. */
     thread?: string;
     firedAt: number;
-  }): Promise<{ fired: boolean }> {
+  }): Promise<{ fired: boolean; durableAccepted: boolean }> {
     const policy = await this.deps.policyStore.get();
     const result = await this.deps.writeGate.fireSubscription({
       firingId: `sf_${this.id()}`,
@@ -947,14 +969,14 @@ export class SubscriptionService {
       firedAt: input.firedAt,
       recordedAt: this.now(),
     });
-    if (result.outcome === "fired") return { fired: true };
-    if (result.outcome === "duplicate") return { fired: false };
+    if (result.outcome === "fired") return { fired: true, durableAccepted: true };
+    if (result.outcome === "duplicate") return { fired: false, durableAccepted: true };
     // Every other outcome is the anchor no longer being able to carry a wake —
     // revoked, expired, its grant withdrawn. Said out loud rather than returned
     // as a bare false, because a watch that goes on firing into a dead anchor
     // looks exactly like a watch nobody is listening to.
     log.warn(`watch anchor ${input.subscriptionId} could not take a firing: ${result.outcome}`);
-    return { fired: false };
+    return { fired: false, durableAccepted: false };
   }
 
   /**
@@ -1334,9 +1356,15 @@ export class SubscriptionService {
     approvalId: string,
     decision: "approve" | "deny",
     snapshot: SubscriptionApprovalHookSnapshot,
+    authority: ApprovalDecisionAuthority = "hook",
   ): Promise<SubscriptionApprovalDetail> {
     this.getDecidableApproval(approvalId);
-    return this.resolve({ kind: "hook" }, approvalId, decision, { hookSnapshot: snapshot });
+    return this.resolve(
+      authority === "hook" ? { kind: "hook" } : { kind: "chat", via: authority },
+      approvalId,
+      decision,
+      { hookSnapshot: snapshot },
+    );
   }
 
   async resolveApproval(

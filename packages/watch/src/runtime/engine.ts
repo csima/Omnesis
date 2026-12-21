@@ -56,32 +56,63 @@
 import { sourceIdAddresses } from "@omnesis/types";
 import { nodeInputs } from "../dsl/schema.js";
 import { durationMs, parseDuration, type Duration } from "../time/duration.js";
+import { waitDueMs } from "../time/wait.js";
 import { nextCronOccurrence, parseCron } from "../time/cron.js";
-import { isKind, type DocEvent, type JournalEvent } from "../journal/event.js";
+import {
+  isKind,
+  parseDocItemEvent,
+  type DocEvent,
+  type DocItemEvent,
+  type JournalEvent,
+} from "../journal/event.js";
+import { resolveBinding } from "../journal/binding.js";
 import { isAnalyticsColumnType } from "../ontology/snapshot.js";
+import { decisionOutcome, decisionRequest } from "./decision.js";
+import { MAX_COLLECTION_GROUPS, updateCollection } from "./collection.js";
 import { VirtualClock } from "./clock.js";
 import { evaluateMap, evaluatePredicate, type EvaluationScope } from "./evaluate.js";
-import { hashKey, WatchStateStore, type NodeCell, type WatchFailure } from "./state.js";
+import {
+  hashKey,
+  WatchStateStore,
+  type CollectionEvidence,
+  type NodeCell,
+  type ItemKey,
+  type PendingItemNomination,
+  type PendingNomination,
+  type WatchFailure,
+} from "./state.js";
 import {
   renderKey,
   SINGLETON_KEY,
   TraceRecorder,
   type FailureClass,
+  type FiringItem,
   type TraceMark,
   type WatchTrace,
 } from "./trace.js";
 import { lexicalHitOffset, scanLexical, type LexicalMatch, type LexicalScan } from "./lexical.js";
+import { accumulatedContext, investigationFor } from "./judgement-context.js";
+import { ITEM_CONTEXT_NOTE } from "./providers.js";
 import type { WatchValueTypes } from "../validator/diagnostics.js";
 import type { ValueType } from "../dsl/value-type.js";
 import type { QueryResult, SqlParameter } from "../universe/analytics.js";
 import type { AnalyticsTableSnapshot, Ontology } from "../ontology/snapshot.js";
-import type { WatchDefinition, WatchNode } from "../dsl/schema.js";
+import type {
+  DocumentEventNode,
+  DocumentItemNode,
+  DocumentSourceNode,
+  WatchDefinition,
+  WatchNode,
+} from "../dsl/schema.js";
 import type {
   JudgeProvider,
   JudgeRequest,
   JudgeVerdict,
   RecallRequest,
   RecallScorer,
+  ItemContextEntry,
+  ItemJudgeEvidence,
+  ItemRecallRequest,
 } from "./providers.js";
 
 /**
@@ -127,7 +158,74 @@ export type DocumentTextReader = (
   match?: LexicalMatch,
 ) => Promise<string | DocumentTextEvidence | null>;
 
+/** Which item's words a host is asked to read. */
+export interface ItemTextRequest {
+  /** The item's event: the document it sits in and the item's own facts. */
+  readonly event: DocItemEvent;
+  /**
+   * How many characters of context are worth returning. A reader may return
+   * less; whatever it returns past this is not shown to a judge.
+   */
+  readonly contextChars: number;
+}
+
+/**
+ * One item's own words, and what surrounds them.
+ *
+ * `text` is the author's words and nothing else — no time, no name, no
+ * reaction or edit marker — and complete, because a literal term is matched
+ * against all of it. `context` is the item it answers and the items just
+ * before it, oldest first, for a judge to read the words against.
+ */
+export interface ItemTextEvidence {
+  readonly text: string;
+  readonly context: readonly ItemContextEntry[];
+}
+
+/**
+ * What a reader answers when an item's words cannot be read now and nothing
+ * says they are gone: the document that holds the item stores no layout to
+ * place them in, as when a replica that does not declare items re-sent it.
+ */
+export const ITEM_WORDS_UNAVAILABLE = "unavailable";
+
+/** One reading of an item's words: the words, gone (`null`), or not readable now. */
+export type ItemTextReading = ItemTextEvidence | null | typeof ITEM_WORDS_UNAVAILABLE;
+
+/**
+ * Reads one item's words outside any write transaction.
+ *
+ * Null says the item, or the words the event's `fingerprint` names, are no
+ * longer there: the item was removed, or edited since. A node treats that as
+ * an item that does not match; an edit that follows arrives as its own event.
+ * {@link ITEM_WORDS_UNAVAILABLE} says they cannot be read now and may be
+ * again: the node waits for them, within {@link ITEM_WORDS_WAIT_MS}.
+ */
+export type ItemTextReader = (
+  request: ItemTextRequest,
+) => ItemTextReading | Promise<ItemTextReading>;
+
+/**
+ * How long an item node waits for words that cannot be read now before it
+ * settles the item as not matching. As long as an item stays news to the
+ * journal that announces it.
+ */
+export const ITEM_WORDS_WAIT_MS = 7 * 24 * 60 * 60_000;
+
+/** The longest gap between two readings of words an item node is waiting for. */
+const ITEM_WORDS_RETRY_MAX_MS = 60 * 60_000;
+
+/**
+ * How much of an item and its context a judge is shown when a host does not
+ * say: the same budget a document's body excerpt is given.
+ */
+export const DEFAULT_ITEM_EVIDENCE_CHARS = 8000;
+
 export interface EngineOptions {
+  /** Preflight only. Count first structural exclusions without retaining document data. */
+  readonly observeFilter?: (nodeId: string, reason: string, namedItem?: DocItemEvent) => void;
+  /** Opt-in durable sink batching on the host clock; stateless document graphs only. */
+  readonly sinkBatchWindowMs?: number;
   readonly watch: WatchDefinition;
   /**
    * The identity every piece of durable state is kept under. Defaults to the
@@ -197,6 +295,16 @@ export interface EngineOptions {
   readonly lookupDocument?: (docId: string, atSeq: number) => JournalDocument | null;
   /** Read exact-revision document text outside any write transaction. */
   readonly documentText?: DocumentTextReader;
+  /**
+   * Read one item's words and context, for an item node's lexical arm and
+   * judge. Absent, no item's words can be read and such a node matches nothing.
+   */
+  readonly itemText?: ItemTextReader;
+  /**
+   * The most characters of one item — its words, then its context — a judge
+   * request may carry. Defaults to {@link DEFAULT_ITEM_EVIDENCE_CHARS}.
+   */
+  readonly itemEvidenceChars?: number;
   readonly judge: JudgeProvider;
   readonly recall: RecallScorer;
   readonly store?: WatchStateStore;
@@ -237,9 +345,14 @@ export interface EngineOptions {
    * to arrive and drag the clock past its deadline, so whether a daily digest
    * fires depends on whether anything else happened that morning.
    *
-   * Supplied, it is the instant timers are drained through at the end of a run.
+   * Supplied, it is the instant timers are drained through at the journal head.
    */
   readonly timeReachedMs?: number;
+  /**
+   * First unread event when a host delivers a bounded slice. It participates
+   * only in the deadline tie check. The next pass owns its dispatch and cursor.
+   */
+  readonly nextEvent?: Pick<JournalEvent, "occurredAt" | "observedAt">;
 }
 
 /** An edge, as the engine walks it. */
@@ -260,6 +373,7 @@ interface Edge {
  * produced *this* signal, not against whatever that node did most recently.
  */
 interface Provenance {
+  readonly journalDocument?: JournalDocument;
   readonly payload: Record<string, unknown>;
   readonly key: Record<string, unknown>;
   readonly firedBy?: unknown;
@@ -274,6 +388,10 @@ interface Provenance {
    * include the document at all.
    */
   readonly documentId?: string;
+  /** The item this link of the chain fired on, when it fired on one. */
+  readonly item?: FiringItem;
+  /** Active members' latest documents and items on a collection crossing. */
+  readonly contributors?: readonly CollectionEvidence[];
 }
 
 interface Signal {
@@ -319,7 +437,22 @@ type OffHostNeed =
         terms: readonly string[];
         match: LexicalMatch;
       };
+    }
+  | {
+      readonly kind: "item-text";
+      readonly cacheKey: string;
+      readonly request: { nodeId: string } & ItemTextRequest;
+    }
+  | {
+      readonly kind: "item-recall";
+      readonly cacheKey: string;
+      readonly request: ItemRecallRequest;
     };
+
+/** A parked nomination of either kind, in the one queue they drain from. */
+type ParkedNomination =
+  | { readonly kind: "document"; readonly row: PendingNomination }
+  | { readonly kind: "item"; readonly row: PendingItemNomination };
 
 const DAY_MS = 86_400_000;
 
@@ -390,15 +523,18 @@ export class WatchEngine {
    * whose document had not landed yet, including the ones that never score an
    * embedding.
    */
-  private readonly waitingNodes: readonly Extract<WatchNode, { type: "source.document_event" }>[];
+  private readonly waitingNodes: readonly DocumentEventNode[];
   /**
    * The nominating nodes a `doc.event` reaches directly, and whether any node
    * reads analytics rows or loop events — what {@link canPassOver} asks to
    * decide that an event concerns nothing in this watch.
    */
-  private readonly docEventNodes: readonly Extract<WatchNode, { type: "source.document_event" }>[];
+  private readonly docEventNodes: readonly DocumentEventNode[];
+  /** The nodes a `doc.item` event reaches. */
+  private readonly itemNodes: readonly DocumentItemNode[];
   private readonly hasAnalyticsNodes: boolean;
   private readonly hasLoopNodes: boolean;
+  private readonly hasDeadlineWaits: boolean;
   private readonly edges: readonly Edge[];
   private readonly outgoing: ReadonlyMap<string, readonly Edge[]>;
   private readonly store: WatchStateStore;
@@ -425,7 +561,7 @@ export class WatchEngine {
    */
   private readonly offHost = new Map<
     string,
-    JudgeVerdict | number | string | DocumentTextEvidence | null
+    JudgeVerdict | number | string | DocumentTextEvidence | ItemTextEvidence | null
   >();
   /**
    * What the pass currently being applied asked for and did not have.
@@ -468,6 +604,8 @@ export class WatchEngine {
    * off the event rather than off a clock, because this package reads none.
    */
   private currentObservedAt: string | null = null;
+  private readonly accumulatesJudgements: boolean;
+  private readonly pendingAssessments = new Set<string>();
   /**
    * How much of the journal this run actually took in.
    *
@@ -481,14 +619,23 @@ export class WatchEngine {
 
   constructor(private readonly options: EngineOptions) {
     this.watchId = options.watchId ?? options.watch.name;
+    this.accumulatesJudgements = options.watch.nodes.some(
+      (node) => node.type === "llm" && node.on_collision === "accumulate",
+    );
+    this.hasDeadlineWaits = options.watch.nodes.some(
+      (node) => node.type === "stateful.wait" && node.until !== undefined,
+    );
     this.nodes = new Map(options.watch.nodes.map((node) => [node.id, node]));
     this.waitingNodes = options.watch.nodes.filter(
-      (node): node is Extract<WatchNode, { type: "source.document_event" }> =>
+      (node): node is DocumentEventNode =>
         node.type === "source.document_event" && waitsForTheIndex(node),
     );
     this.docEventNodes = options.watch.nodes.filter(
-      (node): node is Extract<WatchNode, { type: "source.document_event" }> =>
+      (node): node is DocumentEventNode =>
         node.type === "source.document_event" && !waitsForTheIndex(node),
+    );
+    this.itemNodes = options.watch.nodes.filter(
+      (node): node is DocumentItemNode => node.type === "source.document_item",
     );
     this.hasAnalyticsNodes = options.watch.nodes.some(
       (node) => node.type === "source.analytics_row",
@@ -566,7 +713,16 @@ export class WatchEngine {
       // every other write, so it takes the host's turn rather than reaching
       // SQLite while another writer holds the lock.
       await this.transact(() => {
-        this.armTimeSources();
+        // Backfills can carry instants from before this watch was installed.
+        const from = Math.max(this.clock.nowMs, this.options.timeReachedMs ?? this.clock.nowMs);
+        WatchEngine.armTimeSources(
+          this.store,
+          this.watchId,
+          this.options.watch,
+          from,
+          "evaluate",
+          this.tz,
+        );
         return Promise.resolve("continue");
       });
 
@@ -627,7 +783,7 @@ export class WatchEngine {
         this.currentSeq = event.seq;
         this.currentObservedAt = event.observedAt;
         this.consumed = index + 1;
-        const atMs = Date.parse(event.occurredAt);
+        const atMs = this.sweepInstantMs(event);
         // The horizon is read on the clock that only moves forward. `occurredAt`
         // is the event's *semantic* time and a backfill can carry one years out;
         // retiring on it would let a single forward-dated document — a save-the-
@@ -635,6 +791,30 @@ export class WatchEngine {
         // months of question left, permanently and durably.
         const expired = this.hasExpired(Date.parse(event.observedAt));
 
+        // Observe each arrival once, before the fast path and outside the
+        // speculative transaction that can be replayed after provider reads.
+        if (!expired && this.options.observeFilter) {
+          if (isKind(event, "doc.event")) {
+            for (const node of this.nodes.values()) {
+              if (node.type !== "source.document_event") continue;
+              this.options.observeFilter(
+                node.id,
+                this.documentExclusion(node, event.payload) ?? "admitted",
+              );
+            }
+          } else if (isKind(event, "doc.item") && event.payload.item.change !== "removed") {
+            for (const node of this.itemNodes) {
+              const reason = this.itemExclusion(node, event.payload);
+              const person = node.filter.author?.person;
+              const single = typeof person === "string" || person?.length === 1;
+              this.options.observeFilter(
+                node.id,
+                reason ?? "admitted",
+                !reason && single && !node.filter.bind?.value ? event.payload : undefined,
+              );
+            }
+          }
+        }
         if (this.canPassOver(event, atMs, expired, nextDueMs)) {
           this.clock.advanceTo(clockInstantMs(event));
           pendingSkipSeq = event.seq;
@@ -657,9 +837,13 @@ export class WatchEngine {
         // message sharing the timestamp fire the deadline before the cancel
         // behind it was ever dispatched, so whether a watch cancelled or fired
         // would turn on what else happened to be recorded at the same second.
-        const nextAtMs = this.options.journal[index + 1]?.occurredAt;
-        const instantExhausted = nextAtMs === undefined || Date.parse(nextAtMs) !== atMs;
+        const next = this.options.journal[index + 1] ?? this.options.nextEvent;
+        const instantExhausted = next === undefined || this.sweepInstantMs(next) !== atMs;
 
+        if (this.accumulatesJudgements && nextDueMs !== null && nextDueMs < atMs) {
+          await this.catchUpAssessments(this.drainThrough(atMs - 1));
+          if (this.paused || !this.store.isActive(this.watchId)) break;
+        }
         // One event, one unit of work: its effects and its cursor advance
         // commit together, so a crash leaves the event untouched rather than
         // half-applied and marked consumed. The timer drains are inside that
@@ -713,16 +897,24 @@ export class WatchEngine {
         await flushPendingSkip();
       }
 
+      // Catch up to the wall clock and retire on it only at the journal head.
+      // The next slice can still carry a cancellation before a due timer, or
+      // a match before the horizon. Parked work still runs on every pass.
+      if (this.options.nextEvent !== undefined) return this.trace.finish();
+
       // Where time has got to. A live host says so outright; for a replay it is
       // the journal's own end, because a deadline beyond the last observed
       // instant has not come due, it simply has not been reached.
       const end = this.options.journal.at(-1);
       const reachedMs = this.options.timeReachedMs ?? (end ? Date.parse(end.occurredAt) : null);
       if (reachedMs !== null && !this.paused && this.store.isActive(this.watchId)) {
-        await this.transact(async () => {
-          await this.drainTimers(reachedMs);
-          return this.paused ? "stop" : "continue";
-        });
+        if (this.accumulatesJudgements) await this.catchUpAssessments(reachedMs);
+        else
+          await this.transact(async () => {
+            await this.drainTimers(reachedMs);
+            this.flushSinkBatches(reachedMs);
+            return this.paused ? "stop" : "continue";
+          });
       }
 
       // The horizon is a fact about time passing, not about the journal, so a
@@ -774,8 +966,9 @@ export class WatchEngine {
       return;
     }
     // A consumed index needs nothing rebuilt: the look it represents is in the
-    // store, written in the same transaction as the decision it made.
-    if (isKind(event, "doc.indexed")) return;
+    // store, written in the same transaction as the decision it made. The same
+    // holds for a consumed item.
+    if (isKind(event, "doc.indexed") || isKind(event, "doc.item")) return;
     if (!isKind(event, "analytics.row")) return;
     const apply = this.options.analytics.applyRow?.bind(this.options.analytics);
     const table = apply ? this.options.ontology.table(event.payload.table) : null;
@@ -855,6 +1048,7 @@ export class WatchEngine {
         // stall back to whatever else writes this file.
         const attempt = await serialize(async () => {
           this.needed.clear();
+          this.pendingAssessments.clear();
           this.store.begin();
           try {
             const outcome = await work();
@@ -988,17 +1182,7 @@ export class WatchEngine {
   /** Fetch one answer and hold it, with no transaction open. */
   private async resolve(need: OffHostNeed): Promise<void> {
     try {
-      const answer =
-        need.kind === "judge"
-          ? await this.options.judge.judge(need.request)
-          : need.kind === "recall"
-            ? await this.options.recall.score(need.request)
-            : await this.options.documentText!(
-                need.request.document,
-                need.request.terms,
-                need.request.match,
-              );
-      this.offHost.set(need.cacheKey, answer);
+      this.offHost.set(need.cacheKey, await this.ask(need));
     } catch (error) {
       // Attributed to the node that asked. A provider outage recorded against
       // the watch as a whole reads like a defect in the definition, and the
@@ -1010,6 +1194,33 @@ export class WatchEngine {
         error,
         "provider",
       );
+    }
+  }
+
+  /** Ask the provider a need names. */
+  private async ask(
+    need: OffHostNeed,
+  ): Promise<JudgeVerdict | number | string | DocumentTextEvidence | ItemTextReading> {
+    switch (need.kind) {
+      case "judge":
+        return this.options.judge.judge(need.request);
+      case "recall":
+        return this.options.recall.score(need.request);
+      case "text":
+        return this.options.documentText!(
+          need.request.document,
+          need.request.terms,
+          need.request.match,
+        );
+      case "item-text":
+        return this.options.itemText!({
+          event: need.request.event,
+          contextChars: need.request.contextChars,
+        });
+      case "item-recall":
+        return this.options.recall.scoreItem!(need.request);
+      default:
+        return assertNever(need);
     }
   }
 
@@ -1030,9 +1241,43 @@ export class WatchEngine {
     return SPECULATIVE_VERDICT;
   }
 
+  /**
+   * One item's words and context, or null when they cannot be had: the host
+   * reads none, or says the item or those words are gone. Null is also what a
+   * pass that is still finding out what to fetch is given.
+   * {@link ITEM_WORDS_UNAVAILABLE} when the host says they may return.
+   */
+  private itemText(node: DocumentItemNode, event: DocItemEvent): ItemTextReading {
+    if (!this.options.itemText) return null;
+    const cacheKey = `item-text:${event.sourceId}:${event.docId}:${event.item.id}:${event.item.fingerprint}`;
+    if (this.offHost.has(cacheKey)) return this.offHost.get(cacheKey) as ItemTextReading;
+    this.needed.set(cacheKey, {
+      kind: "item-text",
+      cacheKey,
+      request: { nodeId: node.id, event, contextChars: this.itemEvidenceChars },
+    });
+    return null;
+  }
+
+  /** How close an item's words are to a query, or null when they cannot be scored. */
+  private itemRecallScore(request: ItemRecallRequest): number | null {
+    if (!this.options.recall.scoreItem) return null;
+    const cacheKey = `item-recall:${JSON.stringify(request)}`;
+    if (this.offHost.has(cacheKey)) return this.offHost.get(cacheKey) as number | null;
+    this.needed.set(cacheKey, { kind: "item-recall", cacheKey, request });
+    return SPECULATIVE_SCORE;
+  }
+
+  private get itemEvidenceChars(): number {
+    const configured = this.options.itemEvidenceChars;
+    return configured !== undefined && Number.isSafeInteger(configured) && configured > 0
+      ? configured
+      : DEFAULT_ITEM_EVIDENCE_CHARS;
+  }
+
   /** The host reads text after the speculative transaction has rolled back. */
   private documentText(
-    node: Extract<WatchNode, { type: "source.document_event" }>,
+    node: DocumentEventNode,
     document: DocEvent,
   ): string | DocumentTextEvidence | null {
     if (!this.options.documentText) return null;
@@ -1067,9 +1312,19 @@ export class WatchEngine {
    * Returns whether the run should continue.
    */
   private async drainParked(): Promise<boolean> {
-    for (const parked of this.store.pendingNominations(this.watchId, PENDING_DRAIN_LIMIT)) {
+    for (const entry of this.parkedQueue()) {
       if (this.paused || !this.store.isActive(this.watchId)) return false;
       const reached = this.options.timeReachedMs ?? this.clock.nowMs;
+      if (entry.kind === "item") {
+        const drained = await this.drainParkedItem(entry.row, reached);
+        if (drained === "wait") return true;
+        if (drained === "stop") {
+          this.currentObservedAt = null;
+          return !this.paused;
+        }
+        continue;
+      }
+      const parked = entry.row;
       const node = this.nodes.get(parked.nodeId);
       const held = this.documentFor(parked.docId, parked.seq);
       // The node was edited out of the watch, or the document is out of the
@@ -1127,49 +1382,174 @@ export class WatchEngine {
     return true;
   }
 
+  /**
+   * Parked nominations of both kinds, oldest first, as one queue.
+   *
+   * A document's and an item's share the judge that could not answer them, so
+   * they share the order they are asked again in: whichever was parked
+   * earlier in the journal goes first, whatever it is about.
+   */
+  private parkedQueue(): ParkedNomination[] {
+    const queue: ParkedNomination[] = [
+      ...this.store
+        .pendingNominations(this.watchId, PENDING_DRAIN_LIMIT)
+        .map((row) => ({ kind: "document" as const, row })),
+      ...this.store
+        .pendingItemNominations(this.watchId, PENDING_DRAIN_LIMIT)
+        .map((row) => ({ kind: "item" as const, row })),
+    ];
+    return queue
+      .sort(
+        (a, b) =>
+          a.row.seq - b.row.seq ||
+          (a.row.nodeId < b.row.nodeId ? -1 : a.row.nodeId > b.row.nodeId ? 1 : 0),
+      )
+      .slice(0, PENDING_DRAIN_LIMIT);
+  }
+
+  /**
+   * Ask the judge again about one parked item.
+   *
+   * `wait` says the queue's head is not due yet, so the drain ends and the run
+   * goes on; `stop` says the judge still cannot answer, or the watch paused.
+   */
+  private async drainParkedItem(
+    parked: PendingItemNomination,
+    reached: number,
+  ): Promise<"next" | "wait" | "stop"> {
+    const node = this.nodes.get(parked.nodeId);
+    const event = parseDocItemEvent(parked.event);
+    const clear = (): void =>
+      this.store.clearItemNomination(this.watchId, parked.nodeId, parked.item);
+    // The node was edited out of the watch, or the row is one this build
+    // cannot read. Neither is a nomination any more. An item waiting for its
+    // words may be decided without a judge; one waiting for a judge may not.
+    const awaiting = parked.awaitingWordsSince !== null;
+    if (
+      !node ||
+      node.type !== "source.document_item" ||
+      node.recall === undefined ||
+      (node.judge === undefined && !awaiting) ||
+      event === null
+    ) {
+      await this.transact(() => {
+        clear();
+        return Promise.resolve("continue");
+      });
+      return "next";
+    }
+    // An item waiting for its words holds no judge's place in the queue: it
+    // is passed over until it is due, and the nominations behind it are not.
+    if (parked.retryAtMs > reached) return awaiting ? "next" : "wait";
+
+    this.currentSeq = parked.seq;
+    this.currentObservedAt = parked.observedAt;
+    const outcome = await this.transact(async () => {
+      const evidence = this.itemText(node, event);
+      if (evidence === ITEM_WORDS_UNAVAILABLE) {
+        const since = parked.awaitingWordsSince ?? reached;
+        if (reached - since < ITEM_WORDS_WAIT_MS) {
+          this.awaitItemWords(node, event, parked.seq, parked.atMs, since);
+          return "continue";
+        }
+        clear();
+        this.noteItemLook(node, event, parked.seq, false);
+        this.trace.record(
+          parked.seq,
+          node.id,
+          SINGLETON_KEY,
+          "ignored",
+          "the item's words did not become readable again",
+        );
+        return "continue";
+      }
+      // The words the nomination was about are gone: the item was removed or
+      // edited while it waited. An edit arrives as its own event and is looked
+      // at then, so this one settles as an item that did not match.
+      if (evidence === null) {
+        clear();
+        this.noteItemLook(node, event, parked.seq, false);
+        this.trace.record(
+          parked.seq,
+          node.id,
+          SINGLETON_KEY,
+          "ignored",
+          "the item's words are no longer available",
+        );
+        return "continue";
+      }
+      // The words are back: the item is decided as it would have been on its
+      // own event, recall included, since recall may have needed them too.
+      if (awaiting) {
+        const decided = await this.runItemRecall(node, event, parked.seq, parked.atMs);
+        return decided === "unanswered" || this.paused ? "stop" : "continue";
+      }
+      const verdict = this.judgeVerdict(this.itemJudgeRequest(node, event, evidence));
+      if (verdict.unanswered) {
+        this.store.rescheduleItemNomination(
+          this.watchId,
+          parked.nodeId,
+          parked.item,
+          normalizedRetryAt(verdict.unanswered.retryAtMs, reached),
+        );
+        return "stop";
+      }
+      clear();
+      await this.guarded(() => this.settleItem(node, event, verdict, parked.seq, parked.atMs));
+      return this.paused ? "stop" : "continue";
+    });
+    return outcome === "stop" ? "stop" : "next";
+  }
+
   // -------------------------------------------------------------------------
   // Sources
   // -------------------------------------------------------------------------
 
-  /** Give every recurring time source its first due-gate. */
-  private armTimeSources(): void {
-    // Never behind real time, where a host has told us what real time is. The
-    // semantic clock starts at the first event in the slice, and a source
-    // backfilling carries instants from years ago — arming a daily boundary
-    // back there would make the first drain fire every boundary since, for a
-    // watch that did not exist for any of them.
-    const from = Math.max(this.clock.nowMs, this.options.timeReachedMs ?? this.clock.nowMs);
-    for (const node of this.nodes.values()) {
+  /** Ordinary passes preserve missed ticks. A deliberate resume starts at its own instant. */
+  static armTimeSources(
+    store: WatchStateStore,
+    watchId: string,
+    watch: WatchDefinition,
+    from: number,
+    mode: "evaluate" | "resume",
+    timeZoneOffsetMinutes = 0,
+  ): void {
+    for (const node of watch.nodes) {
       if (node.type !== "source.time") continue;
-      const due = this.nextTick(node, from);
-      if (due !== null) {
-        // Only if the store is not already holding a tick for this source. A
-        // crash before the first event commits leaves fired boundaries behind
-        // with the cursor still at zero, so a resumed run re-enters this path;
-        // overwriting the tick would wind it back and fire them all again.
-        this.store.setTimerIfAbsent({
-          watchId: this.watchId,
-          nodeId: node.id,
-          keyHash: hashKey({}),
-          instance: 0,
-          key: {},
-          dueAtMs: due,
-          kind: "tick",
-        });
+      const due = WatchEngine.nextTick(node, from, timeZoneOffsetMinutes);
+      if (due === null) {
+        // An expired one-off has no future occurrence to replace it.
+        if (mode === "resume") store.clearTimer(watchId, node.id, hashKey({}), 0, "tick");
+        continue;
       }
+      const timer = {
+        watchId,
+        nodeId: node.id,
+        keyHash: hashKey({}),
+        instance: 0,
+        key: {},
+        dueAtMs: due,
+        kind: "tick" as const,
+      };
+      // Replace a paused schedule immediately. A delay before the next pass
+      // still owes every occurrence after resume. Ordinary recovery keeps
+      // the original boundary even when a crash left the cursor at zero.
+      if (mode === "resume") store.setTimer(timer);
+      else store.setTimerIfAbsent(timer);
     }
   }
 
-  private nextTick(
+  private static nextTick(
     node: Extract<WatchNode, { type: "source.time" }>,
     afterMs: number,
+    timeZoneOffsetMinutes: number,
   ): number | null {
     if (node.one_off !== undefined) {
       const at = Date.parse(node.one_off);
       return at > afterMs ? at : null;
     }
     const cron = node.recurring === undefined ? null : parseCron(node.recurring);
-    return cron ? nextCronOccurrence(cron, afterMs, this.tz) : null;
+    return cron ? nextCronOccurrence(cron, afterMs, timeZoneOffsetMinutes) : null;
   }
 
   /** The document a `doc.indexed` event is about, from wherever it is held. */
@@ -1236,7 +1616,7 @@ export class WatchEngine {
    * the same episode.
    */
   private revisionOwed(
-    node: Extract<WatchNode, { type: "source.document_event" }>,
+    node: DocumentEventNode,
     held: JournalDocument,
     seq: number,
   ): JournalDocument | null {
@@ -1299,6 +1679,13 @@ export class WatchEngine {
           event.seq,
           Date.parse(event.occurredAt),
         );
+      }
+      return;
+    }
+
+    if (isKind(event, "doc.item")) {
+      for (const node of this.itemNodes) {
+        await this.considerItem(node, event.payload, event.seq);
       }
       return;
     }
@@ -1401,10 +1788,7 @@ export class WatchEngine {
    * storm is locally correct, and only a person noticing the repetition can
    * tell the watch has stopped saying anything new.
    */
-  private looksNew(
-    node: Extract<WatchNode, { type: "source.document_event" }>,
-    held: JournalDocument,
-  ): boolean {
+  private looksNew(node: DocumentEventNode, held: JournalDocument): boolean {
     if (node.recall?.lexical && this.store.hasMatched(this.watchId, node.id, held.event.docId))
       return false;
     const last = this.store.lookedOn(this.watchId, node.id, held.event.docId);
@@ -1430,10 +1814,7 @@ export class WatchEngine {
    * is parked — and recording a look for it would be the runtime forgetting a
    * question it never asked.
    */
-  private noteLook(
-    node: Extract<WatchNode, { type: "source.document_event" }>,
-    held: JournalDocument,
-  ): void {
+  private noteLook(node: DocumentEventNode, held: JournalDocument): void {
     if (this.store.lookedOn(this.watchId, node.id, held.event.docId) === held.seq) return;
     this.store.recordLook(this.watchId, node.id, held.event.docId, held.seq);
   }
@@ -1449,7 +1830,10 @@ export class WatchEngine {
    * and a live host answers document lookups, because otherwise dispatching it
    * feeds the in-run document memo or settles an index event parked for it.
    * An `analytics.row` is passed over only when nothing applies rows, because
-   * a replay's store is built from them. Any other kind is dispatched.
+   * a replay's store is built from them. A `doc.item` is passed over when no
+   * item node would consider it: for a removal, none listening to its source,
+   * since any of those may hold state about the item. Any other kind is
+   * dispatched.
    */
   private canPassOver(
     event: JournalEvent,
@@ -1464,6 +1848,14 @@ export class WatchEngine {
       return !this.hasAnalyticsNodes && this.options.analytics.applyRow === undefined;
     }
     if (isKind(event, "loop.event")) return !this.hasLoopNodes;
+    if (isKind(event, "doc.item")) {
+      const removed = event.payload.item.change === "removed";
+      return !this.itemNodes.some((node) =>
+        removed
+          ? listensToSource(node, event.payload.sourceId)
+          : this.itemMatches(node, event.payload),
+      );
+    }
     if (isKind(event, "doc.event")) {
       if (!this.options.lookupDocument || this.waitingNodes.length > 0) return false;
       return !this.docEventNodes.some((node) => this.documentMatches(node, event.payload));
@@ -1484,14 +1876,25 @@ export class WatchEngine {
   }
 
   /** Whether a document event satisfies a source node's structural filter. */
-  private documentMatches(
-    node: Extract<WatchNode, { type: "source.document_event" }>,
-    document: DocEvent,
-  ): boolean {
-    const sources =
-      typeof node.filter.source === "string" ? [node.filter.source] : node.filter.source;
-    if (!sources.some((named) => sourceMatches(named, document.sourceId))) return false;
-    if (!(node.filter.event as readonly string[]).includes(document.op)) return false;
+  private documentMatches(node: DocumentEventNode, document: DocEvent): boolean {
+    return this.documentExclusion(node, document) === null;
+  }
+
+  private documentExclusion(node: DocumentEventNode, document: DocEvent): string | null {
+    if (!(node.filter.event as readonly string[]).includes(document.op)) return "event";
+    return this.filterExclusion(node, document);
+  }
+
+  /**
+   * Whether a document satisfies the document-level half of a filter: its
+   * source, its type, the people on it and its metadata. Shared by the node
+   * that fires on the document and the node that fires on one of its items.
+   */
+  private filterExclusion(
+    node: DocumentSourceNode,
+    document: DocEvent | DocItemEvent,
+  ): string | null {
+    if (!listensToSource(node, document.sourceId)) return "source";
 
     if (node.filter.documentType !== undefined) {
       const types =
@@ -1501,10 +1904,17 @@ export class WatchEngine {
       // A document whose source declared no type matches no type filter. Not
       // the same as matching every one: the watch asked for a kind of thing,
       // and this is a document nobody said the kind of.
-      if (document.documentType === null) return false;
-      if (!types.includes(document.documentType)) return false;
+      if (document.documentType === null) return "missing document type";
+      if (!types.includes(document.documentType)) return "document type";
     }
 
+    if (node.filter.docId !== undefined && node.filter.docId !== document.docId)
+      return "document id";
+    if (node.filter.title !== undefined && node.filter.title !== document.title) return "title";
+    if (node.filter.bind && "item" in document && document.item.author?.kind !== "person")
+      return "missing item author";
+    if (node.filter.bind && !resolveBinding(node.filter.bind, document.bindings, document.sourceId))
+      return "identity binding";
     for (const predicate of node.filter.people ?? []) {
       const matched = document.people.some((mention) => {
         if (mention.role !== predicate.role) return false;
@@ -1512,24 +1922,414 @@ export class WatchEngine {
         if (predicate.person !== undefined) {
           // Re-canonicalize: a person merged after this watch was compiled is
           // still the same human, and a watch keyed on them must not split.
-          const wanted =
-            this.options.ontology.canonicalPersonId(predicate.person) ?? predicate.person;
-          const actual =
-            mention.personId === null
-              ? null
-              : (this.options.ontology.canonicalPersonId(mention.personId) ?? mention.personId);
+          const wanted = this.canonicalPerson(predicate.person);
+          const actual = mention.personId === null ? null : this.canonicalPerson(mention.personId);
           if (actual !== wanted) return false;
         }
         return true;
       });
-      if (!matched) return false;
+      if (!matched) return "participant";
     }
 
     for (const predicate of node.filter.metadata ?? []) {
-      if (!metadataMatches(document.metadata, predicate)) return false;
+      if (!metadataMatches(document.metadata, predicate)) return "metadata";
     }
 
-    return true;
+    return null;
+  }
+
+  /**
+   * The surviving id of a person, so one merged after a watch was compiled is
+   * still the same human on both sides of a comparison.
+   */
+  private canonicalPerson(personId: string): string {
+    return this.options.ontology.canonicalPersonId(personId) ?? personId;
+  }
+
+  // -------------------------------------------------------------------------
+  // Items
+  // -------------------------------------------------------------------------
+
+  /**
+   * Whether an item satisfies an item node's structural filter: the document
+   * it sits in, then who wrote it, what the source says about it, and what it
+   * answers.
+   */
+  private itemMatches(node: DocumentItemNode, event: DocItemEvent): boolean {
+    return this.itemExclusion(node, event) === null;
+  }
+
+  private itemExclusion(node: DocumentItemNode, event: DocItemEvent): string | null {
+    const rejected = this.filterExclusion(node, event);
+    if (rejected) return rejected;
+    const item = event.item;
+    const filter = node.filter;
+
+    if (filter.author !== undefined) {
+      // An author condition needs an author: a line the platform wrote, which
+      // nobody did, is neither the owner's nor anyone else's.
+      const author = item.author;
+      if (author === null) return "missing author";
+      if (filter.author.isSelf !== undefined && author.isSelf !== filter.author.isSelf) {
+        return "author direction";
+      }
+      if (filter.author.person !== undefined) {
+        // An author who resolved to nobody is not any named person.
+        if (author.personId === null) return "unresolved author";
+        const actual = this.canonicalPerson(author.personId);
+        const wanted = [filter.author.person].flat();
+        if (!wanted.some((personId) => this.canonicalPerson(personId) === actual)) return "author";
+      }
+    }
+
+    for (const flag of filter.flags?.required ?? []) {
+      if (!item.flags.includes(flag)) return "required flag";
+    }
+    for (const flag of filter.flags?.forbidden ?? []) {
+      if (item.flags.includes(flag)) return "forbidden flag";
+    }
+
+    if (filter.replyTo === "any" && item.parent === undefined) return "missing reply";
+    if (
+      filter.replyTo === "self" &&
+      item.parent?.authorIsSelf !== true &&
+      !item.flags.includes("repliesToSelf")
+    ) {
+      return "reply direction";
+    }
+
+    return null;
+  }
+
+  /**
+   * Let one item node consider one item change.
+   *
+   * One item fires a node at most once. An added item is looked at once; the
+   * same item delivered again, unchanged, is not looked at again. An edited
+   * item is looked at again when the node did not fire on it before — or, for
+   * an item the node never saw added, when the node lists `edited`. A removed
+   * item only has what the node holds about it dropped.
+   */
+  private async considerItem(
+    node: DocumentItemNode,
+    event: DocItemEvent,
+    seq: number,
+  ): Promise<void> {
+    const item = event.item;
+    if (item.change === "removed") {
+      if (listensToSource(node, event.sourceId)) {
+        this.store.forgetItem(this.watchId, node.id, itemKeyOf(event));
+      }
+      return;
+    }
+    if (!this.itemMatches(node, event)) return;
+
+    const look = this.store.itemLook(this.watchId, node.id, itemKeyOf(event));
+    if (look?.matched === true) return;
+    if (look !== null && look.revision === itemRevision(event, node)) return;
+
+    const changes = itemChangesOf(node);
+    if (item.change === "added" && !changes.includes("added")) return;
+    if (
+      item.change === "edited" &&
+      !changes.includes("edited") &&
+      look === null &&
+      !this.store.itemNominationParked(this.watchId, node.id, itemKeyOf(event))
+    ) {
+      return;
+    }
+
+    // The item's own time, not the moment the journal saw it change: a firing
+    // about a message is dated when the message was written.
+    const atMs = Date.parse(item.at);
+    if (node.recall === undefined) {
+      await this.settleItem(node, event, { fired: true, output: {} }, seq, atMs);
+      return;
+    }
+    await this.runItemRecall(node, event, seq, atMs);
+  }
+
+  /** Record that this node has considered this item as it now stands. */
+  private noteItemLook(
+    node: DocumentItemNode,
+    event: DocItemEvent,
+    seq: number,
+    matched: boolean,
+  ): void {
+    this.store.recordItemLook({
+      watchId: this.watchId,
+      nodeId: node.id,
+      item: itemKeyOf(event),
+      docId: event.docId,
+      revision: itemRevision(event, node),
+      seq,
+      matched,
+    });
+  }
+
+  /**
+   * Nominate an item on its own words, and judge it where the node asks.
+   *
+   * The arms and their composition are the document node's; what they read is
+   * the item's words rather than a body. Nothing waits for an index: the words
+   * exist as soon as the item is journalled, so a semantic arm is answered on
+   * the item's own event, in journal order.
+   */
+  private async runItemRecall(
+    node: DocumentItemNode,
+    event: DocItemEvent,
+    seq: number,
+    atMs: number,
+  ): Promise<"settled" | "unanswered" | "awaiting"> {
+    const item = event.item;
+    const recall = node.recall!;
+    const decline = (detail: string): "settled" => {
+      this.noteItemLook(node, event, seq, false);
+      this.store.clearItemNomination(this.watchId, node.id, itemKeyOf(event));
+      this.trace.record(seq, node.id, SINGLETON_KEY, "ignored", detail);
+      return "settled";
+    };
+
+    // An item with no words of its own — a line the platform wrote, a bare
+    // attachment — has nothing for a condition about what it says to read.
+    if (!item.hasText) return decline("the item has no words of its own");
+
+    const reasons: string[] = [];
+    let nominated: boolean = recall.filtered === true;
+    let literalMatch = false;
+    let unscored = false;
+
+    if (recall.semantic) {
+      const score = this.itemRecallScore({
+        nodeId: node.id,
+        sourceId: event.sourceId,
+        ...(event.streamId === undefined ? {} : { streamId: event.streamId }),
+        documentId: event.docId,
+        itemId: item.id,
+        fingerprint: item.fingerprint,
+        query: recall.semantic.query,
+      });
+      if (score === null) {
+        unscored = true;
+        reasons.push("the item's words could not be scored");
+      } else if (score >= recall.semantic.threshold) nominated = true;
+      else
+        reasons.push(
+          `semantic ${displayScore(score, recall.semantic.threshold)} below ${recall.semantic.threshold}`,
+        );
+    }
+
+    // A score that could not be taken may be words that cannot be read now:
+    // the reading tells the two apart.
+    const needsWords =
+      (recall.lexical !== undefined && (!nominated || recall.lexical.exact === true)) ||
+      (nominated && node.judge !== undefined) ||
+      unscored;
+    const reading = needsWords ? this.itemText(node, event) : null;
+    // Nothing says the words are gone, and the decision needs them: it waits
+    // for them rather than settle on their absence.
+    if (reading === ITEM_WORDS_UNAVAILABLE) {
+      this.awaitItemWords(node, event, seq, atMs, this.options.timeReachedMs ?? this.clock.nowMs);
+      return "awaiting";
+    }
+    const evidence = reading;
+
+    if (recall.lexical && (!nominated || recall.lexical.exact)) {
+      if (evidence === null) {
+        reasons.push("the item's words are no longer available");
+      } else {
+        const scan = scanLexical(recall.lexical, evidence.text);
+        if (scan.terms.length > 0) {
+          nominated = true;
+          literalMatch = true;
+        } else {
+          reasons.push(`no lexical term of ${recall.lexical.terms.length} matched`);
+          if (scan.exhausted.length > 0) {
+            reasons.push(
+              `${scan.exhausted.length} pattern(s) stopped at their step limit before the end of the text`,
+            );
+          }
+        }
+      }
+    }
+
+    if (!nominated) return decline(reasons.join("; "));
+
+    if (recall.lexical?.exact && literalMatch) {
+      this.store.clearItemNomination(this.watchId, node.id, itemKeyOf(event));
+      await this.settleItem(node, event, { fired: true, output: {} }, seq, atMs);
+      return "settled";
+    }
+
+    // Nominated on a score alone, and the words a judge would read are gone.
+    if (evidence === null) return decline("the item's words are no longer available");
+
+    const verdict = this.judgeVerdict(this.itemJudgeRequest(node, event, evidence));
+    // Not answered: parked with the look unrecorded, exactly as a document's
+    // nomination is, so an outage never retires an item nobody judged.
+    if (verdict.unanswered) {
+      this.store.parkItemNomination({
+        watchId: this.watchId,
+        nodeId: node.id,
+        item: itemKeyOf(event),
+        seq,
+        atMs,
+        observedAt: this.currentObservedAt,
+        retryAtMs: normalizedRetryAt(
+          verdict.unanswered.retryAtMs,
+          this.options.timeReachedMs ?? this.clock.nowMs,
+        ),
+        event,
+      });
+      this.trace.unanswered(
+        seq,
+        node.id,
+        SINGLETON_KEY,
+        verdict.unanswered.failure,
+        `${verdict.unanswered.reason}; parked`,
+      );
+      return "unanswered";
+    }
+
+    this.store.clearItemNomination(this.watchId, node.id, itemKeyOf(event));
+    await this.settleItem(node, event, verdict, seq, atMs);
+    return "settled";
+  }
+
+  /**
+   * Hold an item whose words cannot be read now, to be read again later.
+   *
+   * The look stays unrecorded, as it does for an item a judge could not
+   * answer, so the item is decided once its words return. The readings space
+   * out as the wait grows, from the ordinary retry to an hour.
+   */
+  private awaitItemWords(
+    node: DocumentItemNode,
+    event: DocItemEvent,
+    seq: number,
+    atMs: number,
+    since: number,
+  ): void {
+    const reached = this.options.timeReachedMs ?? this.clock.nowMs;
+    const gap = Math.min(
+      ITEM_WORDS_RETRY_MAX_MS,
+      Math.max(DEFAULT_UNANSWERED_RETRY_MS, reached - since),
+    );
+    this.store.parkItemNomination({
+      watchId: this.watchId,
+      nodeId: node.id,
+      item: itemKeyOf(event),
+      seq,
+      atMs,
+      observedAt: this.currentObservedAt,
+      retryAtMs: reached + gap,
+      event,
+      awaitingWordsSince: since,
+    });
+    this.trace.record(
+      seq,
+      node.id,
+      SINGLETON_KEY,
+      "held",
+      "the item's words cannot be read now; waiting for them",
+    );
+  }
+
+  /**
+   * What the judge is asked about a nominated item.
+   *
+   * The item's words are the thing judged and take the evidence budget first;
+   * context gets what is left, the item it answers before the items that
+   * merely came before it, and of those the nearest first.
+   */
+  private itemJudgeRequest(
+    node: DocumentItemNode,
+    event: DocItemEvent,
+    evidence: ItemTextEvidence,
+  ): JudgeRequest {
+    const item = event.item;
+    const budget = this.itemEvidenceChars;
+    const words = evidence.text.normalize("NFC");
+    const arm = node.recall?.lexical;
+    const position = arm ? (lexicalHitOffset(arm, words) ?? 0) : 0;
+    const start = Math.max(0, Math.min(position - Math.floor(budget / 4), words.length - budget));
+    const text = sliceWhole(words, start, start + budget);
+    const context = boundedItemContext(evidence.context, budget - text.length);
+
+    const itemEvidence: ItemJudgeEvidence = {
+      judged: "item",
+      docId: event.docId,
+      documentType: event.documentType,
+      title: event.title,
+      item: {
+        id: item.id,
+        at: item.at,
+        author:
+          item.author === null
+            ? null
+            : {
+                name: item.author.name ?? null,
+                isSelf: item.author.isSelf,
+                kind: item.author.kind,
+              },
+        flags: item.flags,
+        isReply: item.parent !== undefined,
+        text,
+        textIsExcerpt: text.length < words.length,
+      },
+      contextOnly: {
+        note: ITEM_CONTEXT_NOTE,
+        entries: context.entries,
+        truncated: context.truncated,
+      },
+      people: boundedPersonRoles(event.people),
+    };
+
+    return {
+      watch: this.watchId,
+      nodeId: node.id,
+      key: SINGLETON_KEY,
+      proposition: node.judge!.proposition,
+      documentIds: [event.docId],
+      ...(event.contentHash ? { documentRevision: event.contentHash } : {}),
+      item: { id: item.id, fingerprint: item.fingerprint },
+      evidence: { ...itemEvidence },
+      outputSchema: node.judge!.output_schema,
+    };
+  }
+
+  /**
+   * Act on what was decided about an item: record the look, and fire once.
+   *
+   * The look and the firing are written together, so an item is never marked
+   * as having fired without the firing, nor fired without the mark that stops
+   * it firing again.
+   */
+  private async settleItem(
+    node: DocumentItemNode,
+    event: DocItemEvent,
+    verdict: JudgeVerdict,
+    seq: number,
+    atMs: number,
+  ): Promise<void> {
+    this.noteItemLook(node, event, seq, verdict.fired);
+    if (!verdict.fired) {
+      this.trace.record(seq, node.id, SINGLETON_KEY, "held", declineDetail(verdict));
+      return;
+    }
+    await this.fireSource(
+      node,
+      seq,
+      atMs,
+      { event, judge: verdict.output },
+      {
+        id: event.item.id,
+        docId: event.docId,
+        at: event.item.at,
+        sourceId: event.sourceId,
+        ...(event.streamId === undefined ? {} : { streamId: event.streamId }),
+      },
+    );
   }
 
   private async rowMatches(
@@ -1599,7 +2399,7 @@ export class WatchEngine {
   }
 
   private async runRecall(
-    node: Extract<WatchNode, { type: "source.document_event" }>,
+    node: DocumentEventNode,
     held: JournalDocument,
     seq: number,
     atMs: number,
@@ -1607,7 +2407,7 @@ export class WatchEngine {
     const document = held.event;
     const recall = node.recall!;
     const reasons: string[] = [];
-    let nominated = false;
+    let nominated: boolean = recall.filtered === true;
     let literalMatch = false;
 
     // The arms are OR-composed: the first that nominates ends the question,
@@ -1622,7 +2422,10 @@ export class WatchEngine {
         query: recall.semantic.query,
       });
       if (score >= recall.semantic.threshold) nominated = true;
-      else reasons.push(`semantic ${score.toFixed(2)} below ${recall.semantic.threshold}`);
+      else
+        reasons.push(
+          `semantic ${displayScore(score, recall.semantic.threshold)} below ${recall.semantic.threshold}`,
+        );
     }
 
     if (recall.lexical && (!nominated || recall.lexical.exact)) {
@@ -1709,10 +2512,7 @@ export class WatchEngine {
   }
 
   /** What the judge is asked about a nominated document. */
-  private judgeRequestFor(
-    node: Extract<WatchNode, { type: "source.document_event" }>,
-    document: DocEvent,
-  ): JudgeRequest {
+  private judgeRequestFor(node: DocumentEventNode, document: DocEvent): JudgeRequest {
     const text = this.documentText(node, document);
     // Composed, as a reader's excerpt is, so a pattern's offset into the
     // composed text points at the same place in the body it slices.
@@ -1751,7 +2551,7 @@ export class WatchEngine {
 
   /** Act on a settled verdict — the one path a nomination and a parked one share. */
   private async settleNomination(
-    node: Extract<WatchNode, { type: "source.document_event" }>,
+    node: DocumentEventNode,
     document: DocEvent,
     verdict: JudgeVerdict,
     seq: number,
@@ -1770,11 +2570,26 @@ export class WatchEngine {
     seq: number,
     atMs: number,
     scope: Pick<EvaluationScope, "event" | "judge">,
+    /** The item fired on, for a node that fires on one. */
+    item?: FiringItem,
   ): Promise<void> {
+    let event = scope.event;
+    if (node.type === "source.document_event" || node.type === "source.document_item") {
+      // Bind only the selected role. The underlying journal tokens are not
+      // fields a projection, judge or firing payload can read.
+      const { bindings, ...document } = event as DocEvent | DocItemEvent;
+      event = document;
+      if (node.filter.bind) {
+        const binding = resolveBinding(node.filter.bind, bindings, document.sourceId);
+        if (!binding) return;
+        event = { ...document, binding };
+      }
+    }
     const payload = evaluateMap(node.output_map, {
       ...scope,
+      event,
       constants: this.constants,
-      native: scope.event,
+      native: event,
     });
     this.trace.record(seq, node.id, SINGLETON_KEY, "fired");
     // A document source knows which document it fired on even when the author's
@@ -1801,6 +2616,10 @@ export class WatchEngine {
             payload,
             key: {},
             ...(typeof documentId === "string" ? { documentId } : {}),
+            ...(item === undefined ? {} : { item }),
+            ...(this.options.sinkBatchWindowMs && node.type === "source.document_event"
+              ? { journalDocument: { seq, event: scope.event as DocEvent } }
+              : {}),
           },
         ],
       ]),
@@ -1947,16 +2766,50 @@ export class WatchEngine {
     // firing rather than only traced, because the trace is bounded and rolls
     // off while the firing is kept: a firing whose evidence lived only in the
     // trace becomes unexplainable the week after it happened.
+    const links = [...signal.provenance.values()];
+    const evidence = [...links.flatMap((entry) => entry.contributors ?? []), ...links];
     const documentIds = [
       ...new Set(
-        [...signal.provenance.values()]
+        evidence
           .map((entry) => entry.documentId)
           .filter((id): id is string => typeof id === "string"),
       ),
     ];
 
+    // Every item, on the same terms: "three messages within ten minutes" was
+    // reached through three of them, and each is part of the answer.
+    const seenItems = new Set<string>();
+    const items: FiringItem[] = [];
+    for (const entry of evidence) {
+      const item = entry.item;
+      if (item === undefined) continue;
+      const identity = `${item.docId}\u0000${item.id}`;
+      if (seenItems.has(identity)) continue;
+      seenItems.add(identity);
+      items.push(item);
+    }
+
     // A replayed event re-attempts the same firing; the store discards it.
     const keyHash = `${hashKey(signal.key)}:${signal.instance ?? 0}`;
+    const windowMs = this.options.sinkBatchWindowMs ?? 0;
+    if (windowMs > 0) {
+      const now = this.options.timeReachedMs ?? Date.parse(this.currentObservedAt ?? firedAt);
+      this.flushSinkBatches(now);
+      const revisions = [...signal.provenance.values()].flatMap((p) =>
+        p.journalDocument ? [p.journalDocument] : [],
+      );
+      if (revisions.length === 0)
+        throw new Error("A batched firing must retain its journal revision");
+      this.store.sinkBatches.append(this.watchId, now, windowMs, {
+        seq: signal.seq,
+        nodeId: fromId,
+        keyHash,
+        noticedAt: this.currentObservedAt,
+        payload,
+        revisions,
+      });
+      return;
+    }
     const isNew = this.store.recordFiring(
       this.watchId,
       signal.seq,
@@ -1966,6 +2819,8 @@ export class WatchEngine {
       payload,
       this.currentObservedAt,
       documentIds,
+      false,
+      items,
     );
     if (!isNew) return;
 
@@ -1977,10 +2832,38 @@ export class WatchEngine {
       firedAt,
       payload,
       documentIds,
+      items,
     );
     if (this.options.watch.firing_policy === "once_ever") {
       this.store.setActive(this.watchId, false);
       this.trace.end("fired");
+    }
+  }
+
+  private flushSinkBatches(now: number): void {
+    for (const batch of this.store.sinkBatches.due(this.watchId, now)) {
+      const last = batch.entries.at(-1);
+      if (!last) throw new Error("An empty sink batch cannot fire");
+      const keyHash = `batch:${batch.id}`;
+      const firedAt = new Date(batch.dueAt).toISOString();
+      // The immutable batch carries its own revision evidence. Current-document
+      // references would misrepresent earlier versions and fail after deletion.
+      // The owner-authorized bridge reader resolves this exact firing's batch.
+      const documentIds: string[] = [];
+      const payload = { journalBatch: { version: 1, ...batch } };
+      const isNew = this.store.recordFiring(
+        this.watchId,
+        last.seq,
+        last.nodeId,
+        keyHash,
+        firedAt,
+        payload,
+        firedAt,
+        documentIds,
+      );
+      this.store.sinkBatches.emitted(this.watchId, batch.id);
+      if (isNew)
+        this.trace.fire(last.seq, last.nodeId, keyHash, "singleton", firedAt, payload, documentIds);
     }
   }
 
@@ -2044,6 +2927,7 @@ export class WatchEngine {
 
     switch (node.type) {
       case "source.document_event":
+      case "source.document_item":
       case "source.analytics_row":
       case "source.open_loop":
       case "source.time":
@@ -2089,8 +2973,16 @@ export class WatchEngine {
         await this.armPersistence(node, signal, keyHash, rendered);
         return;
 
+      case "stateful.collection":
+        await this.armCollection(node, signal, keyHash, rendered);
+        return;
+
       case "sql":
         await this.armSql(node, signal, keyHash, rendered, broadcastInstance);
+        return;
+
+      case "decision":
+        await this.armDecision(node, signal, keyHash, rendered);
         return;
 
       case "llm":
@@ -2117,6 +3009,7 @@ export class WatchEngine {
     keyHash: string,
     rendered: string,
     seq: number,
+    revisionMs?: number,
   ): number | null {
     const live = this.store.cellsForKey(this.watchId, node.id, keyHash);
 
@@ -2143,6 +3036,16 @@ export class WatchEngine {
     }
 
     if (mode === "reset") {
+      if (revisionMs !== undefined && live.some((cell) => cell.armedAtMs > revisionMs)) {
+        this.trace.record(
+          seq,
+          node.id,
+          rendered,
+          "ignored",
+          "older than the current deadline revision",
+        );
+        return null;
+      }
       // A real reset: the old instance and its deadline go, and the new arm
       // starts the lifecycle over.
       for (const cell of live) this.store.dropCell(this.watchId, node.id, keyHash, cell.instance);
@@ -2154,20 +3057,75 @@ export class WatchEngine {
     return live[0]!.instance;
   }
 
+  // A reminder can precede the event it describes. Sweeping through a future
+  // booking's date would skip cancellations observed later in the same batch.
+  // Timers share one queue, so apply the same boundary throughout this graph.
+  private sweepInstantMs(event: {
+    readonly occurredAt: string;
+    readonly observedAt: string;
+  }): number {
+    return this.hasDeadlineWaits ? clockInstantMs(event) : Date.parse(event.occurredAt);
+  }
+
+  private signalObservationMs(signal: Signal): number {
+    return signal.seq > 0 && this.currentObservedAt
+      ? Date.parse(this.currentObservedAt)
+      : signal.atMs;
+  }
+
   private armWait(
     node: Extract<WatchNode, { type: "stateful.wait" }>,
     signal: Signal,
     keyHash: string,
     rendered: string,
   ): void {
-    const instance = this.resolveCollision(node, node.on_collision, keyHash, rendered, signal.seq);
+    // Validate the new evidence before reset is allowed to discard a good timer.
+    // Relative waits keep their event anchor. An absolute reminder may precede
+    // the source event itself (e.g. a booking dated at check-in).
+    const observed = node.until ? this.signalObservationMs(signal) : signal.atMs;
+    const armedAt = node.until
+      ? Math.min(signal.atMs, observed)
+      : Math.max(signal.atMs, this.clock.nowMs);
+    const absolute = node.until ? waitDueMs(node.until, signal.payload) : undefined;
+    const duration = node.duration === undefined ? null : parseDuration(node.duration);
+    if (absolute === null || (absolute === undefined && !duration)) {
+      this.trace.record(
+        signal.seq,
+        node.id,
+        rendered,
+        "quarantined",
+        "missing or invalid wait deadline",
+      );
+      return;
+    }
+    const instance = this.resolveCollision(
+      node,
+      node.on_collision,
+      keyHash,
+      rendered,
+      signal.seq,
+      node.until ? armedAt : undefined,
+    );
     if (instance === null) return;
 
-    const duration = parseDuration(node.duration);
-    // Anchored to the clock, not to the event: a source backfilling a
-    // month-old email must not pull a live deadline into the past.
-    const armedAt = Math.max(signal.atMs, this.clock.nowMs);
-    const dueAt = duration ? this.addDuration(armedAt, duration) : armedAt;
+    // The observed instant comes from the journal, never the replay host.
+    // A valid but past amendment supersedes the old deadline even if skipped.
+    let dueAt = absolute ?? this.addDuration(armedAt, duration!);
+    const reached = Math.max(observed, this.clock.nowMs);
+    if (node.until && dueAt < reached) {
+      if (node.until.if_past !== "fire_now") {
+        this.trace.record(
+          signal.seq,
+          node.id,
+          rendered,
+          "expired",
+          "wait deadline already passed",
+          instance,
+        );
+        return;
+      }
+      dueAt = reached;
+    }
 
     this.saveCell(node.id, keyHash, instance, signal.key, {
       state: "live",
@@ -2190,7 +3148,14 @@ export class WatchEngine {
       dueAtMs: dueAt,
       kind: "wait",
     });
-    this.trace.record(signal.seq, node.id, rendered, "armed", undefined, instance);
+    this.trace.record(
+      signal.seq,
+      node.id,
+      rendered,
+      "armed",
+      node.until ? `wait due ${new Date(dueAt).toISOString()}` : undefined,
+      instance,
+    );
   }
 
   private async armMultiInput(
@@ -2399,6 +3364,54 @@ export class WatchEngine {
     await this.propagate(node.id, this.emit(node, signal, payload));
   }
 
+  private async armCollection(
+    node: Extract<WatchNode, { type: "stateful.collection" }>,
+    signal: Signal,
+    keyHash: string,
+    rendered: string,
+  ): Promise<void> {
+    const existing = this.store.cell(this.watchId, node.id, keyHash);
+    const next = updateCollection(node, existing, signal, this.scopeFor(signal));
+    if (next.kind !== "updated") {
+      // Losing a member would make every subsequent aggregate suspect. Stop
+      // before advancing the cursor instead of evicting a live contribution.
+      if (next.kind === "full") throw new InstanceFailure(node.id, rendered, next.detail, "budget");
+      this.trace.record(signal.seq, node.id, rendered, next.kind, next.detail);
+      return;
+    }
+    if (!existing && this.store.atCellLimit(this.watchId, node.id, MAX_COLLECTION_GROUPS)) {
+      throw new InstanceFailure(node.id, rendered, "collection group limit reached", "budget");
+    }
+    this.saveCell(node.id, keyHash, 0, signal.key, {
+      state: "accumulating",
+      armedAtMs: existing?.armedAtMs ?? signal.atMs,
+      deadlineAtMs: null,
+      level: next.level,
+      slots: next.slots,
+      payload: next.aggregate,
+      lastFiredAtMs: next.fired ? signal.atMs : (existing?.lastFiredAtMs ?? null),
+      arrivals: [],
+      provenance: {},
+      heldSinceMs: null,
+    });
+    this.trace.record(
+      signal.seq,
+      node.id,
+      rendered,
+      next.fired ? "fired" : "held",
+      `collection count ${next.aggregate.count}, predicate ${next.level}`,
+    );
+    if (!next.fired) return;
+    const payload = evaluateMap(
+      node.output_map,
+      { ...this.scopeFor(signal), native: next.aggregate },
+      next.aggregate,
+    );
+    const provenance = new Map(signal.provenance);
+    provenance.set(node.id, { payload, key: signal.key, contributors: next.contributors });
+    await this.propagate(node.id, { ...signal, payload, provenance });
+  }
+
   private async armPersistence(
     node: Extract<WatchNode, { type: "stateful.persistence" }>,
     signal: Signal,
@@ -2603,6 +3616,91 @@ export class WatchEngine {
     await this.propagate(node.id, this.emit(node, signal, payload, undefined, instance));
   }
 
+  private async armDecision(
+    node: Extract<WatchNode, { type: "decision" }>,
+    signal: Signal,
+    keyHash: string,
+    rendered: string,
+    retry?: NodeCell,
+  ): Promise<void> {
+    const verdict = this.judgeVerdict({
+      watch: this.watchId,
+      nodeId: node.id,
+      key: rendered,
+      documentIds: collectDocumentIds(signal.payload),
+      evidence: signal.payload,
+      ...decisionRequest(node),
+    });
+    // Wait for a score before scheduling a downstream review. A speculative
+    // pass must never spend a real judge call on a candidate about to be held.
+    if (verdict === SPECULATIVE_VERDICT) return;
+    const outcome = decisionOutcome(node, verdict);
+    if (verdict.unanswered && !outcome.fired) {
+      // An enforcing classifier with no fallback must not turn a provider
+      // outage into a decline. Park each arrival separately, even on a shared
+      // key. Retry within a fixed window so an outage cannot retain it forever.
+      const reached = this.options.timeReachedMs ?? this.clock.nowMs;
+      if (!retry && this.store.atCellLimit(this.watchId, node.id, PENDING_DRAIN_LIMIT)) {
+        this.trace.record(signal.seq, node.id, rendered, "refused", "decision retry queue full");
+        return;
+      }
+      const armedAtMs = retry?.armedAtMs ?? reached;
+      const deadlineAtMs = armedAtMs + MAX_UNANSWERED_RETRY_MS;
+      const dueAtMs = normalizedTimerRetryAt(verdict.unanswered.retryAtMs, reached);
+      const instance =
+        retry?.instance ?? Math.max(1, this.store.nextInstance(this.watchId, node.id, keyHash));
+      this.trace.unanswered(
+        signal.seq,
+        node.id,
+        rendered,
+        verdict.unanswered.failure,
+        verdict.unanswered.reason,
+        instance,
+      );
+      this.saveCell(node.id, keyHash, instance, signal.key, {
+        state: "live",
+        armedAtMs,
+        deadlineAtMs,
+        level: null,
+        slots: {},
+        payload: signal.payload,
+        lastFiredAtMs: null,
+        arrivals: [],
+        provenance: Object.fromEntries(signal.provenance),
+        heldSinceMs: null,
+      });
+      this.store.setTimer({
+        watchId: this.watchId,
+        nodeId: node.id,
+        keyHash,
+        instance,
+        key: signal.key,
+        dueAtMs: Math.min(dueAtMs, deadlineAtMs),
+        kind: dueAtMs < deadlineAtMs ? "poll" : "deadline",
+      });
+      return;
+    }
+    if (retry) this.store.dropCell(this.watchId, node.id, keyHash, retry.instance);
+    this.trace.record(
+      signal.seq,
+      node.id,
+      rendered,
+      outcome.fired ? "fired" : "held",
+      outcome.detail,
+      retry?.instance,
+    );
+    if (!outcome.fired) return;
+
+    const payload = outcome.scores
+      ? evaluateMap(
+          node.output_map,
+          { ...this.scopeFor(signal), native: outcome.scores },
+          outcome.scores,
+        )
+      : signal.payload;
+    await this.propagate(node.id, this.emit(node, signal, payload, undefined, retry?.instance));
+  }
+
   private async armLlm(
     node: Extract<WatchNode, { type: "llm" }>,
     signal: Signal,
@@ -2621,13 +3719,31 @@ export class WatchEngine {
       .cellsForKey(this.watchId, node.id, keyHash)
       .find((c) => c.instance === instance);
 
-    // An accumulate cell gathers evidence across evaluations, so the judge sees
-    // what earlier arms contributed rather than only the latest.
-    const evidence = { ...(mode === "accumulate" ? existing?.payload : {}), ...signal.payload };
-    const documentIds = collectDocumentIds(evidence);
+    // A journal event can arrive after its semantic date. Use its observation
+    // to include the triggering revision. Timers retain their own boundary.
+    const observed =
+      signal.seq > 0 && this.currentObservedAt ? Date.parse(this.currentObservedAt) : signal.atMs;
+    const assessmentKey = JSON.stringify([node.id, keyHash, instance]);
+    if (mode === "accumulate" && this.pendingAssessments.has(assessmentKey)) return;
+    const investigation = investigationFor(node, this.drainThrough(observed), this.tz);
+    const memory =
+      mode === "accumulate"
+        ? accumulatedContext(
+            existing,
+            signal.payload,
+            signal.atMs,
+            signal.seq,
+            reevaluating !== undefined,
+            investigation?.sinceMs,
+          )
+        : undefined;
+    const evidence = memory?.evidence ?? signal.payload;
+    const documentIds = collectDocumentIds(signal.payload);
 
     const verdict = this.judgeVerdict({
       watch: this.watchId,
+      investigation,
+      accumulated: memory ? true : undefined,
       nodeId: node.id,
       key: rendered,
       proposition: node.proposition,
@@ -2636,6 +3752,17 @@ export class WatchEngine {
       outputSchema: node.output_schema,
     });
 
+    if (verdict === SPECULATIVE_VERDICT) {
+      if (memory) this.pendingAssessments.add(assessmentKey);
+      return;
+    }
+    // A fresh answer supersedes a pending retry for this exact cell, even
+    // when the accumulating cell survives the firing.
+    if (existing) this.store.clearTimer(this.watchId, node.id, keyHash, instance, "poll");
+    const output =
+      !verdict.unanswered && Object.hasOwn(node.output_schema, "decision")
+        ? { ...verdict.output, decision: verdict.fired }
+        : verdict.output;
     // A question the judge never answered is not a judgement. The instance
     // keeps its cell either way — an unfired one is live — so the next arm or
     // poll asks again; what must not happen is the trace calling it a decline,
@@ -2644,7 +3771,7 @@ export class WatchEngine {
     const fired =
       unanswered === undefined &&
       verdict.fired &&
-      (node.fire_when === undefined || evaluatePredicate(node.fire_when, verdict.output));
+      (node.fire_when === undefined || evaluatePredicate(node.fire_when, output));
 
     const deadline =
       node.deadline === undefined || node.deadline === "infinite"
@@ -2674,8 +3801,8 @@ export class WatchEngine {
         armedAtMs: anchorMs,
         deadlineAtMs,
         level: null,
-        slots: {},
-        payload: { ...evidence, ...verdict.output },
+        slots: memory?.save(unanswered ? undefined : output) ?? {},
+        payload: signal.payload,
         lastFiredAtMs: fired ? signal.atMs : (existing?.lastFiredAtMs ?? null),
         arrivals: [],
         provenance: Object.fromEntries(signal.provenance),
@@ -2733,8 +3860,8 @@ export class WatchEngine {
     if (mode !== "accumulate") this.store.dropCell(this.watchId, node.id, keyHash, instance);
     const payload = evaluateMap(
       node.output_map,
-      { ...this.scopeFor(signal), native: verdict.output },
-      verdict.output,
+      { ...this.scopeFor(signal), native: output },
+      output,
     );
     await this.propagate(node.id, this.emit(node, signal, payload, undefined, instance));
   }
@@ -2761,8 +3888,23 @@ export class WatchEngine {
     const keyHash = hashKey(signal.key);
     const cells = this.store.cellsForKey(this.watchId, node.id, keyHash);
     if (cells.length === 0) return;
-    // A cancel for a key ends every instance armed under it.
+    // A cancel for a key ends every instance armed under it. A backfilled
+    // cancellation preceding an amended absolute deadline belongs to the old revision.
     for (const cell of cells) {
+      if (
+        node.type === "stateful.wait" &&
+        node.until &&
+        Math.min(signal.atMs, this.signalObservationMs(signal)) < cell.armedAtMs
+      ) {
+        this.trace.record(
+          signal.seq,
+          node.id,
+          renderKey(signal.key),
+          "ignored",
+          "older than the current deadline revision",
+        );
+        continue;
+      }
       this.store.dropCell(this.watchId, node.id, keyHash, cell.instance);
       this.trace.record(
         signal.seq,
@@ -2804,6 +3946,25 @@ export class WatchEngine {
   private drainThrough(semanticMs: number): number {
     const reached = this.options.timeReachedMs;
     return reached === undefined ? semanticMs : Math.min(semanticMs, reached);
+  }
+
+  /**
+   * Each overdue boundary can depend on the preceding model answer. Commit
+   * timer-only work one boundary at a time to avoid paying for speculative
+   * histories or exhausting the graph-depth limit during a long catch-up.
+   * Timers at an event's own instant still commit with that event.
+   */
+  private async catchUpAssessments(untilMs: number): Promise<void> {
+    const end = Math.min(this.horizonMs ?? Infinity, untilMs);
+    while (!this.paused && this.store.isActive(this.watchId)) {
+      const due = this.store.nextTimerDueAt(this.watchId);
+      if (due === null || due > end) return;
+      const result = await this.transact(async () => {
+        await this.drainTimers(due);
+        return this.paused ? "stop" : "continue";
+      });
+      if (result === "stop") return;
+    }
   }
 
   /**
@@ -2875,13 +4036,15 @@ export class WatchEngine {
       if (timer.kind === "tick" && node.type === "source.time") {
         consume();
         this.trace.record(seq, node.id, SINGLETON_KEY, "fired");
-        await this.propagate(
-          node.id,
-          this.emit(node, signal, { timerId: node.id, dueAt: signal.payload.dueAt as string }),
+        const payload = evaluateMap(
+          node.output_map,
+          { event: signal.payload, native: signal.payload, constants: this.constants },
+          signal.payload,
         );
+        await this.propagate(node.id, this.emit(node, signal, payload));
         // Catch-up re-arms from the boundary, so an outage produces the
         // boundaries it missed in order rather than a burst at the resume.
-        const next = this.nextTick(node, timer.dueAtMs);
+        const next = WatchEngine.nextTick(node, timer.dueAtMs, this.tz);
         if (next !== null) this.store.setTimer({ ...timer, dueAtMs: next });
         continue;
       }
@@ -2919,6 +4082,17 @@ export class WatchEngine {
         // Re-run the query without an arm. The cell already holds the payload
         // the original arm carried, so bindings stay the ones it was armed on.
         await this.armSql(node, cellSignal, timer.keyHash, rendered, timer.instance);
+        continue;
+      }
+
+      if (
+        timer.kind === "poll" &&
+        node.type === "decision" &&
+        (cell.deadlineAtMs === null ||
+          (this.options.timeReachedMs ?? this.clock.nowMs) < cell.deadlineAtMs)
+      ) {
+        consume();
+        await this.armDecision(node, cellSignal, timer.keyHash, rendered, cell);
         continue;
       }
 
@@ -3088,6 +4262,106 @@ function sourceMatches(named: string, documentSourceId: string): boolean {
   return sourceIdAddresses(named, documentSourceId);
 }
 
+/** The item an event is about, as the store keys what a node holds on it. */
+function itemKeyOf(event: DocItemEvent): ItemKey {
+  return { sourceId: event.sourceId, streamId: event.streamId ?? "", itemId: event.item.id };
+}
+
+/** Whether any source a node's filter names covers the source an event came from. */
+function listensToSource(node: DocumentSourceNode, sourceId: string): boolean {
+  const sources =
+    typeof node.filter.source === "string" ? [node.filter.source] : node.filter.source;
+  return sources.some((named) => sourceMatches(named, sourceId));
+}
+
+/** The item changes a node considers; an item node listens to additions unless it says otherwise. */
+function itemChangesOf(node: DocumentItemNode): readonly ("added" | "edited")[] {
+  return (node.filter as { changes?: readonly ("added" | "edited")[] }).changes ?? ["added"];
+}
+
+/**
+ * An item as a node last saw it, digested: its words and every fact a filter
+ * reads. Two events with the same digest are the same item delivered twice.
+ */
+function itemRevision(event: DocItemEvent, node: DocumentItemNode): string {
+  const item = event.item;
+  return hashKey({
+    fingerprint: item.fingerprint,
+    hasText: item.hasText,
+    ...(node.filter.bind
+      ? { binding: resolveBinding(node.filter.bind, event.bindings, event.sourceId) }
+      : {}),
+    flags: [...item.flags].sort(),
+    author:
+      item.author === null ? null : [item.author.personId, item.author.isSelf, item.author.kind],
+    parent: item.parent === undefined ? null : [item.parent.itemId, item.parent.authorIsSelf],
+  });
+}
+
+/**
+ * A slice that never ends or begins inside a surrogate pair: half an emoji is
+ * not a character, and a lone surrogate does not survive being written as JSON.
+ */
+function sliceWhole(text: string, start: number, end: number): string {
+  let from = Math.max(0, start);
+  let to = Math.min(text.length, end);
+  if (from > 0 && isLowSurrogate(text.charCodeAt(from))) from += 1;
+  if (to < text.length && to > from && isHighSurrogate(text.charCodeAt(to - 1))) to -= 1;
+  return text.slice(from, to);
+}
+
+function isHighSurrogate(code: number): boolean {
+  return code >= 0xd800 && code <= 0xdbff;
+}
+
+function isLowSurrogate(code: number): boolean {
+  return code >= 0xdc00 && code <= 0xdfff;
+}
+
+/**
+ * The context a judge is shown beside an item, within what is left of the
+ * evidence budget.
+ *
+ * The item answered comes first in priority, then the items before it from
+ * the nearest back. An entry that does not fit whole is cut to what fits and
+ * anything after it is left out, so the context shown is always a contiguous
+ * run ending at the item — a gap in the middle would read as a conversation
+ * that never happened. Returned oldest first, the parent ahead of the rest.
+ */
+function boundedItemContext(
+  context: readonly ItemContextEntry[],
+  budget: number,
+): { entries: ItemContextEntry[]; truncated: boolean } {
+  let remaining = Math.max(0, budget);
+  let truncated = false;
+  const take = (entry: ItemContextEntry): ItemContextEntry | null => {
+    const text = entry.text.normalize("NFC");
+    if (remaining === 0) {
+      truncated = true;
+      return null;
+    }
+    const kept = sliceWhole(text, 0, remaining);
+    if (kept.length < text.length) truncated = true;
+    remaining -= kept.length;
+    return { relation: entry.relation, author: entry.author, at: entry.at, text: kept };
+  };
+
+  const parents: ItemContextEntry[] = [];
+  for (const entry of context) {
+    if (entry.relation !== "parent") continue;
+    const kept = take(entry);
+    if (kept !== null) parents.push(kept);
+  }
+  const before: ItemContextEntry[] = [];
+  const earlier = context.filter((entry) => entry.relation === "before");
+  for (let index = earlier.length - 1; index >= 0; index -= 1) {
+    const kept = take(earlier[index]!);
+    if (kept === null) break;
+    before.unshift(kept);
+  }
+  return { entries: [...parents, ...before], truncated };
+}
+
 /**
  * Whether a nominating source has to wait for the document to be indexed.
  *
@@ -3105,8 +4379,17 @@ function sourceMatches(named: string, documentSourceId: string): boolean {
  * faithfully reported that. Evaluated on `doc.event`, the journal's order is
  * the order, which is the only order that means anything.
  */
-function waitsForTheIndex(node: Extract<WatchNode, { type: "source.document_event" }>): boolean {
+function waitsForTheIndex(node: DocumentEventNode): boolean {
   return node.recall?.semantic !== undefined;
+}
+
+/**
+ * Whether any node of this watch fires on items — the only nodes a `doc.item`
+ * event reaches. A host can skip offering item events, and the ports that read
+ * an item's words, to a watch this returns false for.
+ */
+export function watchReadsItems(watch: WatchDefinition): boolean {
+  return watch.nodes.some((node) => node.type === "source.document_item");
 }
 
 /**
@@ -3280,4 +4563,10 @@ function normalizedTimerRetryAt(candidate: number | undefined, reachedMs: number
     return fallback;
   }
   return candidate;
+}
+
+/** Retain precision when rounding would appear to reverse a comparison. */
+function displayScore(score: number, threshold: number): string {
+  const compact = score.toFixed(2);
+  return Number(compact) >= threshold ? String(score) : compact;
 }

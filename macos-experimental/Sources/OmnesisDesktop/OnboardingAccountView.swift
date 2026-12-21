@@ -93,7 +93,7 @@ struct DesktopSignInStep: View {
                 } label: {
                     // Progress lives in the button that started it.
                     HStack(spacing: DesktopDesignTokens.Space.small) {
-                        if store.busy { ProgressView().controlSize(.small).accessibilityLabel("Working") }
+                        if store.busy { DesktopActivityIndicator().controlSize(.small).accessibilityLabel("Working") }
                         Text(primaryTitle)
                     }.frame(minWidth: 160)
                 }
@@ -156,7 +156,7 @@ struct DesktopAccountProgressView: View {
                     }
                 } else if progress.finished, store.busy {
                     HStack(spacing: DesktopDesignTokens.Space.small) {
-                        ProgressView().controlSize(.small)
+                        DesktopActivityIndicator().controlSize(.small)
                         Text("Getting search ready on this Mac…").foregroundStyle(DesktopTheme.secondary)
                     }
                 }
@@ -165,7 +165,7 @@ struct DesktopAccountProgressView: View {
                 otherDevice(code: code, url: other)
             }
             if !progress.finished {
-                Button("Cancel") { store.cancelAccountConnection() }.buttonStyle(.link).foregroundStyle(DesktopTheme.accent)
+                Button("Cancel") { store.cancelAccountConnection(progress.id) }.buttonStyle(.link).foregroundStyle(DesktopTheme.accent)
                     .font(DesktopDesignTokens.Typography.secondary)
                     .accessibilityIdentifier("account-step-cancel")
             }
@@ -202,7 +202,7 @@ struct DesktopAccountProgressView: View {
     @ViewBuilder private func stepMark(_ state: DesktopAccountProgress.StepState) -> some View {
         switch state {
         case .done: Image(systemName: "checkmark.circle.fill").font(.system(size: 16)).foregroundStyle(DesktopTheme.success)
-        case .current: ProgressView().controlSize(.small)
+        case .current: DesktopActivityIndicator().controlSize(.small)
         case .upcoming: Image(systemName: "circle").font(.system(size: 16)).foregroundStyle(DesktopTheme.decorative)
         }
     }

@@ -43,12 +43,16 @@ const SEED_EXAMPLES = [
 
 /** Watches added to exercise node types the seed examples do not reach. */
 const NODE_COVERAGE_EXAMPLES = [
+  "distinct-mail-threads",
   "invoice-and-receipt-both-arrived",
   "maya-conversation-lapsed",
   "large-card-spending-streak",
   "quote-accepted-then-invoiced",
   "same-topic-across-two-channels",
   "order-problem-by-number",
+  "maya-messages-me",
+  "mentioned-in-a-group",
+  "signature-request",
 ];
 
 const ALL_EXAMPLES = [...SEED_EXAMPLES, ...NODE_COVERAGE_EXAMPLES].sort();

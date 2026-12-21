@@ -50,7 +50,6 @@ struct OmnesisDesktopApp: App {
 
 struct DesktopRootView: View {
     @Environment(DesktopStore.self) private var store
-    @State private var columns = NavigationSplitViewVisibility.all
     /// The person asked not to be reminded on every page that this Mac sleeps; Setup still says so.
     @AppStorage(DesktopSetupRepair.powerReminderKey) private var powerReminderOff = false
     private var accessHealth: DesktopSourceHealthMonitor {
@@ -70,7 +69,25 @@ struct DesktopRootView: View {
     var body: some View {
         @Bindable var store = store
         Group {
-            if store.state.canOpenLibrary { libraryNavigation }
+            if store.awaitingUpdateRelaunch {
+                VStack {
+                    Text("Restart Omnesis to finish the update").font(.title2)
+                    Button("Restart Omnesis") { store.reopenAsNewVersion() }
+                        .buttonStyle(DesktopButtonStyle(primary: true))
+                        .disabled(store.reopeningUpdate)
+                        .accessibilityIdentifier("update-relaunch")
+                    if let failure = store.failure { DesktopInlineNotice(tone: .error, text: failure) }
+                }.padding()
+            } else if store.installingAutomatically {
+                VStack {
+                    Text("Updating Omnesis").font(.title2)
+                    DesktopUpdateProgressRow()
+                }.frame(maxWidth: DesktopDesignTokens.Layout.readingWidth).padding()
+            } else if let restore = store.activeRestore {
+                NavigationStack {
+                    DesktopRestoreBackupView(flow: restore, atRoot: true)
+                }.id(ObjectIdentifier(restore))
+            } else if store.state.canOpenLibrary { libraryNavigation }
             else if store.showsStartingScreen { DesktopStartingView() }
             else {
                 NavigationStack {
@@ -90,6 +107,12 @@ struct DesktopRootView: View {
             store.destination = .settings
         } }
         .omnesisTheme().omnesisWindowChrome()
+    }
+
+    private var availableUpdate: String? {
+        guard store.destination != .setup, store.destination != .settings || store.settingsTab != "updates",
+              store.failure == nil, !store.busy else { return nil }
+        return store.updateSchedule?.notice(store.update)
     }
 
     /// At most one calm strip above a page, and only when something needs the person. Setup itself
@@ -118,37 +141,47 @@ struct DesktopRootView: View {
                         store.presentAccess = true
                     } else { store.destination = .sources }
                 }
+            } else if let version = availableUpdate {
+                DesktopStatusStrip(
+                    kind: .attention,
+                    text: "Omnesis \(version) is available.",
+                    actionTitle: "Review Update",
+                    identifier: "available-update",
+                    dismissTitle: "Dismiss",
+                    dismiss: { store.updateSchedule?.acknowledge(version) }
+                ) {
+                    store.updateSchedule?.acknowledge(version)
+                    store.openSettings("updates")
+                }
             }
         }
     }
 
     private var libraryNavigation: some View {
-        NavigationSplitView(columnVisibility: $columns) {
+        DesktopLibrarySplit(place: store.destination ?? DesktopStore.Destination.ask) {
             DesktopSidebar()
                 .navigationSplitViewColumnWidth(min: 180, ideal: 216, max: 276)
                 .background(DesktopTheme.sidebar)
         } detail: {
-            DesktopLibraryStack(place: store.destination ?? .ask) {
+            VStack(spacing: 0) {
+                // The strips have a row of their own above the page, so no column of a page ever starts or
+                // scrolls under them.
                 VStack(spacing: 0) {
-                    // The strips have a row of their own above the page, so no column of a page ever starts or
-                    // scrolls under them.
-                    VStack(spacing: 0) {
-                        prerequisiteBanners
-                        DesktopApprovalStrip()
-                        failureBanner
-                    }
-                    .padding(.bottom, showsStrips ? DesktopDesignTokens.Space.medium : 0)
-                    .zIndex(1)
-                    page.frame(maxWidth: .infinity, maxHeight: .infinity).clipped()
-                }.frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(DesktopTheme.canvas)
-                    .modifier(DesktopRootPages())
-                    // Choosing another sidebar place starts that place fresh: its root is a new page,
-                    // and the pages pushed over the previous place go with it. The stack itself, the
-                    // split view's detail column, stays the same.
-                    .id(store.destination ?? .ask)
-            }
-        }.navigationSplitViewStyle(.balanced).navigationTitle("Omnesis")
+                    prerequisiteBanners
+                    DesktopApprovalStrip()
+                    failureBanner
+                }
+                .padding(.bottom, showsStrips ? DesktopDesignTokens.Space.medium : 0)
+                .zIndex(1)
+                page.frame(maxWidth: .infinity, maxHeight: .infinity).clipped()
+            }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(DesktopTheme.canvas)
+                .modifier(DesktopRootPages())
+                // Choosing another sidebar place starts that place fresh: its root is a new page,
+                // and the pages pushed over the previous place go with it. The stack itself, the
+                // split view's detail column, stays the same.
+                .id(store.destination ?? .ask)
+        }.navigationTitle("Omnesis")
     }
 
     /// Whether any strip shows above the page.
@@ -156,7 +189,7 @@ struct DesktopRootView: View {
         guard store.state.canOpenLibrary else { return false }
         let destination = store.destination ?? .ask
         let setup = destination != .setup && (store.requiredSetupNeedsAction && !store.requiredSetupReady || !accessIssues.isEmpty)
-        return setup || store.failure != nil || store.approvals.waiting.contains { $0.kind.destination != destination }
+        return setup || availableUpdate != nil || store.failure != nil || store.approvals.waiting.contains { $0.kind.destination != destination }
     }
 
     /// The page of the place in front; a missing place shows Ask.
@@ -190,22 +223,23 @@ struct DesktopRootView: View {
     }
 }
 
-/// A sidebar place in neutral colours, like Finder's and Mail's: the label in the primary text colour and
-/// the symbol in the secondary one. Selection is the list's own highlight, which turns both white when it
-/// is emphasised.
+/// Keep native list selection and keyboard navigation, drawing the same highlight with or without focus.
 struct DesktopSidebarLabel: View {
-    @Environment(\.backgroundProminence) private var prominence
     let title: String
     let symbol: String
+    let selected: Bool
 
     var body: some View {
-        let selected = prominence == .increased
-        Label {
-            Text(title).foregroundStyle(selected ? Color.white : Color(nsColor: .labelColor))
-        } icon: {
-            Image(systemName: symbol).foregroundStyle(selected ? Color.white : Color(nsColor: .secondaryLabelColor))
+        HStack(spacing: 12) {
+            Image(systemName: symbol).frame(width: 18)
+                .foregroundStyle(selected ? DesktopTheme.accent : DesktopTheme.tertiary)
+                .accessibilityHidden(true)
+            Text(title).fontWeight(selected ? .semibold : .regular)
+                .foregroundStyle(selected ? DesktopTheme.ink : DesktopTheme.secondary)
+            Spacer(minLength: 0)
         }
-        .font(DesktopDesignTokens.Typography.navigation)
+        .font(DesktopDesignTokens.Typography.body)
+        .padding(.horizontal, 11)
     }
 }
 
@@ -216,9 +250,10 @@ private struct DesktopRootPages: ViewModifier {
     func body(content: Content) -> some View {
         @Bindable var store = store
         content
-            .desktopPage(isPresented: $store.presentAccess, onDismiss: { store.accessFocus = nil }) {
+            .desktopPage(isPresented: $store.presentAccess) {
                 DesktopAccessCoach().environment(store)
             }
+            .onChange(of: store.presentAccess) { if !store.presentAccess { store.accessFocus = nil } }
             .desktopPage(isPresented: $store.presentRecovery) { DesktopRecoveryView().environment(store) }
             .desktopPage(isPresented: $store.presentRemoval) { DesktopRemovalView().environment(store) }
             // Setup shows its questions on the page; only an open library asks on a page of its own.

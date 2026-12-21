@@ -9,11 +9,14 @@ import {
   realpathSync,
   renameSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { desktopRuntimeHost } from "../test-fixtures/desktop-platform.js";
+import { hasCommandLineSetup } from "./coordinator-runtime.js";
 import { withDesktopInstallLease } from "./bootstrap.js";
 import {
   desktopComponentLog,
@@ -32,6 +35,35 @@ const home = () => {
 };
 afterEach(() => {
   for (const dir of homes.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+describe("desktop setup hints", () => {
+  it.each(["omnesis.db", "collector-token", "headless-setup.json"])(
+    "recognizes a regular %s in the default profile",
+    async (file) => {
+      const user = home();
+      const root = join(user, ".config", "omnesis");
+      expect(await hasCommandLineSetup(user)).toBe(false);
+      expect(existsSync(root)).toBe(false);
+      mkdirSync(root, { recursive: true });
+      writeFileSync(join(root, "omnesis.json"), "invalid");
+      expect(await hasCommandLineSetup(user)).toBe(false);
+      writeFileSync(join(root, file), "invented");
+      expect(await hasCommandLineSetup(user)).toBe(true);
+    },
+  );
+  it.skipIf(process.platform === "win32")("ignores aliases to another installation", async () => {
+    const user = home();
+    const config = join(user, ".config");
+    const root = join(config, "omnesis");
+    mkdirSync(root, { recursive: true });
+    writeFileSync(join(user, "omnesis.db"), "invented");
+    symlinkSync(join(user, "omnesis.db"), join(root, "omnesis.db"));
+    expect(await hasCommandLineSetup(user)).toBe(false);
+    renameSync(root, join(user, "previous"));
+    symlinkSync(user, root);
+    expect(await hasCommandLineSetup(user)).toBe(false);
+  });
 });
 
 describe("desktop private logs", () => {
@@ -86,7 +118,9 @@ describe("desktop child environment", () => {
   });
 });
 
-describe("desktop library location", () => {
+// Desktop runtime suite: the library record and its folders rest on POSIX owner
+// and mode bits, so it is reported as skipped outside DESKTOP_RUNTIME_PLATFORMS.
+describe.runIf(desktopRuntimeHost)("desktop library location", () => {
   it("routes every child to the selected profile and refuses a missing or substituted disk", async () => {
     const user = realpathSync(home());
     const local = desktopProfile(user);

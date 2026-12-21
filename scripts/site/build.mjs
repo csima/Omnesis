@@ -41,6 +41,7 @@ import {
 import { dirname, isAbsolute, join, posix, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { resolveNewestStableTag, STABLE_TAG } from "./stable-tag.mjs";
+import { compareStableVersions } from "../release/highest-version.mjs";
 import { isEntryScript } from "../lib/is-entry-script.mjs";
 
 /**
@@ -133,6 +134,44 @@ export function buildSite({ repo, out, tag = null, env = process.env, log = () =
   }
   log(`Published ${RELEASE_BOUND.join(", ")} from ${release} (${releaseCommit})`);
   log(`Published docs-edge from the checkout (${edgeCommit})`);
+
+  // Main deploys ahead of stable docs. Never advertise unpublished channels
+  // or send users to setup instructions missing from the tagged release.
+  const configured = (env.OMNESIS_SITE_PACKAGES ?? "")
+    .split(",")
+    .map((name) => name.trim())
+    .filter(Boolean);
+  for (const name of configured) {
+    if (!["npm", "apt", "brew", "cask"].includes(name))
+      throw new Error("Unknown OMNESIS_SITE_PACKAGES channel");
+  }
+  // Ignore a stale cask switch until the app has passed private QA.
+  const channels = configured.filter((name) => name !== "cask");
+  const landing = join(outDir, "index.html");
+  const html = readFileSync(landing, "utf8");
+  const installer = readFileSync(join(outDir, "install.sh"), "utf8");
+  const enabled =
+    channels.length > 0 &&
+    compareStableVersions(version, "0.10.0") >= 0 &&
+    installer.includes("--method npm|brew|apt");
+  // Strip unreleased commands even from view-source. An early switch on a
+  // maintenance release must never make the package picker appear.
+  // The first package installer needed a preconfigured repository and tap.
+  const automatic = installer.includes("configure_omnesis_apt() (");
+  const rendered = enabled
+    ? html.replace(
+        'data-packages=""',
+        `data-packages="${[...new Set(channels)].join(",")}" data-package-setup="${automatic ? "automatic" : "manual"}"`,
+      )
+    : html.replace(/ *\/\/ packages-start[\s\S]*?\/\/ packages-end/gu, "");
+  if (!enabled && /@omnesis\/omnesis|omnesis-dev\/tap\/omnesis|apt install omnesis/u.test(rendered))
+    throw new Error("Unreleased package commands in the homepage");
+  writeFileSync(
+    landing,
+    installer.includes("choose_install_method() {")
+      ? rendered.replace('id="install-method"', 'id="install-method" data-source-flag')
+      : rendered,
+  );
 
   const stamp = (tree, fields) =>
     writeFileSync(join(outDir, tree, "release.json"), `${JSON.stringify(fields)}\n`);

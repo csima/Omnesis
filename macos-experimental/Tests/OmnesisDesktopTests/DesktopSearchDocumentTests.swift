@@ -4,12 +4,23 @@
 import AppKit
 import DesktopCore
 import Foundation
+import Omnesis
 @testable import OmnesisDesktop
 import SwiftUI
 import XCTest
 
 @MainActor
 final class DesktopSearchDocumentTests: XCTestCase {
+    func testBusyLibraryExplainsWhenToRetryWithoutExposingResponseBodies() {
+        let expected = "Too many requests. Wait a little before trying again."
+        let limited = GatewayClient.Error.serverError(status: 429, body: "diagnostic")
+        let refused = DesktopAPIError.refusal(status: 429, code: "limited", message: "diagnostic")
+        XCTAssertEqual(DesktopPlainFailure.message(limited, fallback: "Failed"), expected)
+        XCTAssertEqual(DesktopPlainFailure.message(refused, fallback: "Failed"), expected)
+        let other = GatewayClient.Error.serverError(status: 500, body: "diagnostic")
+        XCTAssertEqual(DesktopPlainFailure.message(other, fallback: "Failed"), "Failed")
+    }
+
     func testSearchResultWithoutOriginalLinkOpensTheCompleteIndexedDocument() async throws {
         let fixture = try await ScriptedAgentFixture.start()
         defer { fixture.stop() }
@@ -47,6 +58,9 @@ final class DesktopSearchDocumentTests: XCTestCase {
         }
         try await DesktopAccessibilityDriver.materializeOwnedApplication()
         try await wait { (try? DesktopAccessibilityDriver.element("library-search-input", in: hosting)) != nil }
+        try DesktopAccessibilityDriver.press("search-guide-toggle", in: hosting)
+        try await wait { try DesktopAccessibilityDriver.contains("from:Maya", in: hosting) }
+        try DesktopAccessibilityDriver.press("search-guide-toggle", in: hosting)
         try DesktopAccessibilityDriver.type("Fictional outline", into: "library-search-input", in: hosting)
         try await wait { try DesktopAccessibilityDriver.element("library-search-submit", in: hosting).isAccessibilityEnabled() }
         try DesktopAccessibilityDriver.press("library-search-submit", in: hosting)

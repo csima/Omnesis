@@ -74,6 +74,42 @@ final class DesktopAnswerTextTests: XCTestCase {
         XCTAssertEqual(value.runs.compactMap(\.link), [try XCTUnwrap(URL(string: "https://example.com/fictional-note"))])
     }
 
+    func testStreamingKeepsFormattedPrefixUntilLatestFrameAndFlushesAfterReattachment() async throws {
+        let parse = DesktopAnswerParse()
+        let lead = "A **stable** [reference](https://example.org/guide)"
+        parse.want(lead, streaming: true)
+        await parse.settled()
+        let formatted = try XCTUnwrap(parse.inline[lead])
+        let end = lead + "\n\n- First entry\n- Second entry"
+        for length in lead.count ... end.count {
+            parse.want(String(end.prefix(length)), streaming: true)
+            XCTAssertEqual(parse.inline[lead], formatted)
+        }
+        await parse.settled()
+        XCTAssertEqual(parse.parsed, end)
+        XCTAssertEqual(parse.blocks, [.paragraph(lead), .bullet("First entry"), .bullet("Second entry")])
+        XCTAssertEqual(parse.inline[lead], formatted)
+        parse.want(end + " incomplete", streaming: true)
+        parse.cancel()
+        parse.want(end + " complete", streaming: true)
+        await parse.settled()
+        XCTAssertEqual(parse.blocks.last, .bullet("Second entry complete"))
+        XCTAssertNil(parse.inline["Second entry"])
+    }
+
+    func testCachedInlineRunsRespectDestinationVisibilityEvenWhenTextDoesNotChange() async throws {
+        let parse = DesktopAnswerParse()
+        let link = "[Reference](https://example.org/guide)"
+        parse.want(link)
+        await parse.settled()
+        let plain = try XCTUnwrap(parse.inline[link])
+        XCTAssertEqual(String(plain.characters), "Reference")
+        parse.want(link, showsDestinations: true)
+        await parse.settled()
+        let disclosed = try XCTUnwrap(parse.inline[link])
+        XCTAssertTrue(String(disclosed.characters).contains("https://example.org/guide"))
+    }
+
     func testANewerTextAskedForWhileParsingIsParsedAfterIt() async {
         let parse = DesktopAnswerParse()
         parse.want("The first half")
@@ -91,6 +127,24 @@ final class DesktopAnswerTextTests: XCTestCase {
         let value = try XCTUnwrap(DesktopPreparedAnswer(raw).inline[raw])
         XCTAssertEqual(String(value.characters), "See Open the note for details.")
         XCTAssertTrue(value.runs.allSatisfy { $0.link == nil && $0.underlineStyle == nil })
+    }
+
+    /// An answer waiting for approval prints every address, and one the app does not open still reads.
+    func testAnUnvouchedAnswerPrintsEveryAddress() throws {
+        let raw = "Reply on [omnesis.example.com](https://collect.example.org/x) or [call](tel:+15550100123)."
+        let value = try XCTUnwrap(DesktopPreparedAnswer(raw, showsDestinations: true).inline[raw])
+        XCTAssertEqual(
+            String(value.characters).filter { $0 != "\u{2066}" && $0 != "\u{2069}" },
+            "Reply on omnesis.example.com (https://collect.example.org/x) or call (tel:+15550100123)."
+        )
+        XCTAssertEqual(value.runs.compactMap(\.link), [URL(string: "https://collect.example.org/x")])
+    }
+
+    /// Direction controls leave an answer under review, code included, and stay in an ordinary one.
+    func testAnUnvouchedAnswerLosesItsDirectionControls() {
+        let raw = "Pay \u{202E}knab\u{2069}\n\n```\n\u{2066}code\n```"
+        XCTAssertEqual(DesktopPreparedAnswer(raw, showsDestinations: true).blocks, DesktopAnswerBlock.parse("Pay knab\n\n```\ncode\n```"))
+        XCTAssertEqual(DesktopPreparedAnswer(raw).blocks, DesktopAnswerBlock.parse(raw))
     }
 
     func testPlainAndIncompleteMarkdownDoesNotInventLinkedOrUnderlinedRuns() throws {

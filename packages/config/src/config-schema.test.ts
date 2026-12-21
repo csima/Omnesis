@@ -1633,3 +1633,26 @@ test("speech is an optional independent assignment and has no chat behavior sett
     }).ok,
   ).toBe(false);
 });
+
+describe("validateConfig — per-watch wake charge windows", () => {
+  test("accepts disabled and five-minute windows without changing default config", () => {
+    expect(
+      validateConfig({
+        gateway: {
+          watch: { wake: { chargeWindowMsByWatch: { "fixture-watch": 300_000, disabled: 0 } } },
+        },
+      }).ok,
+    ).toBe(true);
+    expect(validateConfig({ gateway: { watch: { wake: {} } } })).toMatchObject({
+      ok: true,
+      config: { gateway: { watch: { wake: {} } } },
+    });
+  });
+  test.each([-1, 1.5, 300_001, "300000"])("rejects invalid window %s", (value) => {
+    expect(
+      validateConfig({
+        gateway: { watch: { wake: { chargeWindowMsByWatch: { "fixture-watch": value } } } },
+      }).ok,
+    ).toBe(false);
+  });
+});

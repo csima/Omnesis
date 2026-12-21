@@ -79,6 +79,7 @@ function fixture(mode?: "home" | "joined", options: { collect?: false } = {}) {
     remoteProtection: vi.fn<NonNullable<Dependencies["remoteProtection"]>>(async () => "encrypted"),
     updateBlocked: vi.fn(async () => false),
     restoreBlocked: vi.fn(async () => false),
+    hasCommandLineSetup: vi.fn(async () => false),
     readInstall: vi.fn(async () => install),
     prepareInstall: vi.fn<NonNullable<Dependencies["prepareInstall"]>>(
       async (_profile, options) => {
@@ -242,6 +243,26 @@ function fixture(mode?: "home" | "joined", options: { collect?: false } = {}) {
   };
 }
 
+test("a command-line installation only changes first-run guidance and is never adopted", async () => {
+  const first = fixture();
+  first.deps.hasCommandLineSetup.mockResolvedValueOnce(true);
+  expect(await first.run("status")).toEqual({ phase: "welcome", commandLineSetup: true });
+  expect(await first.run("status")).toEqual({ phase: "welcome" });
+  expect(first.deps.prepareInstall).not.toHaveBeenCalled();
+  expect(first.deps.discover).not.toHaveBeenCalled();
+  expect(first.deps.startDaemon).not.toHaveBeenCalled();
+  first.deps.hasCommandLineSetup.mockResolvedValue(true);
+  expect(await first.run("connect")).toMatchObject({ phase: "chooseHome", commandLineSetup: true });
+  expect(await first.run("dismissHomeChoice")).toEqual({
+    phase: "welcome",
+    commandLineSetup: true,
+  });
+  expect(first.deps.prepareInstall).not.toHaveBeenCalled();
+  const existing = fixture("home");
+  await existing.run("status");
+  expect(existing.deps.hasCommandLineSetup).not.toHaveBeenCalled();
+});
+
 test("welcome has no runtime, connection or relay side effects", async () => {
   const f = fixture();
   expect(await f.run("status")).toEqual({ phase: "welcome" });
@@ -266,6 +287,30 @@ test("home preparation protects first, starts only owned runtime and waits for v
     expect.objectContaining({ start: true }),
   );
   expect(state.connection).toBeUndefined();
+});
+
+test("a slow home continues checking automatically after setup without replaying installation", async () => {
+  const f = fixture();
+  const deadline = new AbortController();
+  const timer = vi.spyOn(AbortSignal, "timeout").mockReturnValueOnce(deadline.signal);
+  try {
+    f.deps.request.mockRejectedValueOnce(new Error("still starting"));
+    f.deps.sleep.mockImplementationOnce(async () => {
+      deadline.abort();
+      throw new Error("interrupted sleep");
+    });
+    expect(await f.run("prepare", { mode: "home" })).toMatchObject({
+      phase: "waiting",
+      mode: "home",
+    });
+    expect(f.prompts.at(-1)).toMatchObject({ kind: "ended" });
+    expect(f.deps.searchModel).not.toHaveBeenCalled();
+    expect(await f.run("status")).toMatchObject({ phase: "accountRequired" });
+    expect(f.deps.prepareInstall).toHaveBeenCalledOnce();
+    expect(f.deps.startDaemon).toHaveBeenCalledOnce();
+  } finally {
+    timer.mockRestore();
+  }
 });
 
 test("home preparation shows each setup stage as it starts and takes the progress down", async () => {

@@ -127,6 +127,7 @@
               <a href="install" aria-current="page">Install</a>
               <ul class="side-sub">
                 <li><a href="#requirements">Requirements</a></li>
+                <li><a href="#packages">Install a package</a></li>
                 <li><a href="#guided-install">Guided install</a></li>
                 <li><a href="#one-command-install">One-command install</a></li>
                 <li><a href="#first-run">First run</a></li>
@@ -162,7 +163,11 @@
           downloads an embedding model. A second machine that only collects, or one running an agent
           harness, uses the same installer with a <a href="#roles">role flag</a>.
         </p>
-        <p>The installer can deliver Omnesis in two ways:</p>
+        <p>
+          Already running Omnesis? Use <a href="updating">omnesis update</a> or
+          <a href="updating#switch-method">change the installation method</a> on that computer. For
+          a new installation, choose how you want to get the software.
+        </p>
         <div class="table-wrap">
           <table>
             <thead>
@@ -182,6 +187,14 @@
                   of memory; a C/C++ toolchain on Linux and Intel macOS
                 </td>
                 <td>You want the default: a checkout of the release, built on the machine.</td>
+              </tr>
+              <tr>
+                <td><a href="#packages">Package</a></td>
+                <td>
+                  <code>--method brew</code>, <code>--method apt</code> or <code>--method npm</code>
+                </td>
+                <td>A configured package manager with an Omnesis release for your computer</td>
+                <td>You want a prebuilt copy. Homebrew and APT include Node.</td>
               </tr>
               <tr>
                 <td>Docker</td>
@@ -205,6 +218,189 @@
           <a href="operating#installation-telemetry">Installation telemetry</a>.
         </p>
 
+        <h2 id="packages">Install a package</h2>
+        <p>
+          One package includes the gateway, collector and command line. Choose a package for each
+          computer, then choose what it runs. Check the
+          <a href="https://github.com/omnesis-dev/Omnesis/releases">release downloads</a>
+          for the channels available for your version. A missing channel does not prevent you from
+          using the <a href="#one-command-install">source installer</a>.
+        </p>
+        <ul>
+          <li>
+            <strong>Mac.</strong> Use Homebrew on Apple Silicon or Intel. Run
+            <code>brew install --formula omnesis-dev/tap/omnesis</code> to install from the
+            <a href="https://github.com/omnesis-dev/homebrew-tap">official tap</a>. Homebrew
+            includes Node and also works on supported Linux systems.
+          </li>
+          <li>
+            <strong>Debian or Ubuntu.</strong> Use APT with administrator access. It includes Node.
+            <a href="#apt">Add the signed repository</a>, then run
+            <code>sudo apt install omnesis</code>. You can also download the matching
+            <code>.deb</code> and run <code>sudo apt install ./filename.deb</code>. A local file
+            alone does not subscribe you to updates.
+          </li>
+          <li>
+            <strong>Other Linux distributions.</strong> Use npm. Linux packages require glibc 2.35
+            or later. On Alpine, use <a href="#docker">Docker</a>.
+          </li>
+        </ul>
+        <h3 id="other-methods">Other ways to install</h3>
+        <ul>
+          <li>
+            <strong>Already use Node?</strong> Install with npm on macOS or Linux, including Macs
+            without Homebrew and Linux machines without administrator access. With a supported Node
+            version and a writable global prefix, run <code>npm install -g @omnesis/omnesis</code>.
+            The first run of <code>omnesis</code> downloads the matching runtime from GitHub and
+            checks its size and SHA-256 digest. For offline setup, set
+            <code>OMNESIS_RUNTIME_ARCHIVE</code> to the absolute path of that same release archive
+            before that first run. The launcher stores the runtime in
+            <code>~/.local/share/omnesis/npm</code>. If your <code>~/.local</code> or
+            <code>~/.local/share</code> allows group writes, the launcher creates and keeps using
+            <code>~/.omnesis-npm</code> instead. The launcher leaves existing permissions alone. If
+            it reports an unsafe directory, check that you own it and only you can write to it.
+            Avoid changing permissions recursively on a shared directory.
+          </li>
+          <li>
+            <strong>Archive.</strong> Extract the matching macOS or Linux archive into a permanent
+            directory. Use its <code>bin/omnesis</code> for the commands below. Keep the whole
+            directory in place so services can restart.
+          </li>
+        </ul>
+        <p>
+          On a new computer, run <code>curl -fsSL https://omnesis.dev/install.sh | sh</code>
+          in a terminal to choose an installation method. Enter a number or a name from the menu.
+          Press Enter without a choice to cancel. To see suggestions without installing, run
+          <code>curl -fsSL https://omnesis.dev/install.sh | sh -s -- --recommend</code>. This checks
+          the local environment without contacting package registries or making changes. It cannot
+          tell you whether the package has been published.
+        </p>
+        <p>
+          On a fresh computer, choose one command. The installer runs the package manager and starts
+          setup as your regular user. To run the package manager yourself, use the direct commands
+          above instead.
+        </p>
+        <ul>
+          <li>
+            <strong>Debian or Ubuntu.</strong>
+            <code>curl -fsSL https://omnesis.dev/install.sh | sh -s -- --method apt</code>
+            verifies the signing key, adds the <a href="#apt">signed repository</a>, refreshes
+            package lists and installs Omnesis. These system changes require administrator access.
+          </li>
+          <li>
+            <strong>Homebrew.</strong>
+            <code>curl -fsSL https://omnesis.dev/install.sh | sh -s -- --method brew</code>
+            installs the formula from the official tap. Install Homebrew first.
+          </li>
+          <li>
+            <strong>npm.</strong>
+            <code>curl -fsSL https://omnesis.dev/install.sh | sh -s -- --method npm</code>
+            requires a supported Node version and a writable global prefix.
+          </li>
+        </ul>
+        <p>
+          On a server without a keyring or interactive terminal, use
+          <code>--keyring-passphrase-file</code> with an absolute path to a private passphrase file.
+        </p>
+        <p>
+          The default role runs both services. Add <code>--gateway-only</code> or
+          <code>--collector --gateway-url https://gateway.example.org</code> to run just one. With
+          these package methods, <code>--dry-run</code> previews the choice without installing. If
+          the script finds a command or configuration, it stops before installing another package.
+        </p>
+        <p>
+          If you installed the package directly, run <code>omnesis setup</code> as your own user,
+          without sudo. On a single computer, choose <code>both</code>. For a server with a separate
+          laptop, run <code>omnesis setup --role gateway</code> on the server and
+          <code>omnesis setup --role collector</code> on the laptop. Confirm the gateway identity
+          and enter a <a href="setup">pairing code</a>. Either computer can use a different
+          installation method. The gateway stores the library.
+        </p>
+        <p>
+          Preview a role with <code>omnesis setup --role both --dry-run</code>. Use
+          <code>--no-model</code> to skip the embedding model download and
+          <code>--no-service</code> to start the daemons yourself. Repeating setup with the same
+          package and role can repair missing service registrations.
+        </p>
+        <p>
+          With Homebrew, APT or global npm, run
+          <a href="updating#package-update"><code>omnesis update</code></a>
+          on each computer that runs user services. The package manager that installed Omnesis
+          handles its upgrade.
+        </p>
+        <h3 id="apt">Add the signed APT repository</h3>
+        <p>
+          For a manual APT install on Debian or Ubuntu (amd64 or arm64), add this repository once
+          per computer. Skip this step if you used <code>--method apt</code>. You need
+          <code>curl</code>, <code>gpg</code> and <code>sudo</code>. If you already run Omnesis,
+          read <a href="updating#switch-method">how to switch methods</a> before installing.
+        </p>
+        <p>
+          The next block downloads the public signing key and compares its full fingerprint with the
+          one in this guide. It stops before using sudo if the key differs. If that happens, stop
+          and check the release instructions. APT will trust this key only for the Omnesis
+          repository.
+        </p>
+        <div class="term">
+          <div class="term-bar"><span></span><span></span><span></span></div>
+          <div class="term-body">
+            <pre id="apt-setup">
+(
+  set -eu
+  repo=https://packages.omnesis.dev/apt
+  expected=30DB5803413C8067391EAA2C627DB0372D90AE81
+  keyring=/etc/apt/keyrings/omnesis-archive-keyring.gpg
+  tmp=$(mktemp -d)
+  trap 'rm -rf -- "$tmp"' EXIT
+  export GNUPGHOME="$tmp"
+  curl -fsS "$repo/omnesis-archive-keyring.gpg" -o "$tmp/key"
+  gpg --batch --import "$tmp/key"
+  gpg --batch --with-colons --list-keys > "$tmp/list"
+  actual=$(awk -F: '$1=="pub" {primary=1} $1=="fpr" &amp;&amp; primary {print $10; primary=0}' "$tmp/list")
+  if [ "$actual" != "$expected" ]; then
+    echo "Unexpected Omnesis signing key" >&amp;2
+    exit 1
+  fi
+  gpg --batch --export "$expected" > "$tmp/verified.gpg"
+  test -s "$tmp/verified.gpg"
+  printf '%s\n' 'Types: deb' "URIs: $repo" 'Suites: stable' \
+    'Components: main' 'Architectures: amd64 arm64' \
+    "Signed-By: $keyring" > "$tmp/omnesis.sources"
+  sudo install -d -m 0755 /etc/apt/keyrings
+  sudo install -m 0644 "$tmp/verified.gpg" "$keyring"
+  sudo install -m 0644 "$tmp/omnesis.sources" /etc/apt/sources.list.d/omnesis.sources
+  sudo apt-get update --error-on=any
+)</pre>
+          </div>
+        </div>
+        <p>
+          After the refresh succeeds, check <code>apt-cache policy omnesis</code> for the expected
+          version from <code>https://packages.omnesis.dev/apt</code>. On a fresh machine run
+          <code>sudo apt install omnesis</code>, then <code>omnesis setup</code> as your own user.
+        </p>
+        <h3 id="switch-package">Switch packages on the same computer</h3>
+        <p>
+          For source, Homebrew, APT or npm services, use
+          <a href="updating#switch-method"><code>omnesis update --method</code></a
+          >. Keep the original installation in place until you have verified the switch.
+        </p>
+        <h4>Manual transfer between prebuilt copies</h4>
+        <p>
+          For a library set up as user services by a formula, npm package, Debian package or
+          archive, first <a href="updating">make a backup</a>. Use the original command to run
+          <code>omnesis uninstall</code> without <code>--purge</code>. This removes the services and
+          keeps your data. Remove the old package through its manager and install the same Omnesis
+          version through the new one.
+        </p>
+        <p>
+          Run <code>omnesis setup --adopt --role both</code>, substituting your original role. Use
+          the same account, directory, port and keyring settings. Check
+          <code>omnesis service status</code> before removing your backup. A different version, a
+          changed role or an incomplete service removal blocks the transfer. This procedure only
+          covers these prebuilt packages. Source, Docker and application-managed libraries keep
+          their own lifecycle.
+        </p>
+
         <h2 id="requirements">Requirements</h2>
         <ul>
           <li>
@@ -214,11 +410,13 @@
             engine and builds it locally when its bundled binary is incompatible.
           </li>
           <li>
-            <strong>Linux</strong>, amd64 or arm64. Source installs need glibc 2.35 or newer; Docker
-            hosts do not. Cloud and cross-platform sources work; the Apple, Things and Screen Time
-            sources need a Mac, which can run a <a href="setup#collector">collector</a> for a Linux
-            gateway. Local embeddings use a CUDA or Vulkan GPU when one is present and the CPU
-            otherwise; <code>OMNESIS_LLAMA_GPU=false</code> forces the CPU.
+            <strong>Linux</strong>, amd64 or arm64. Source and prebuilt installs need glibc 2.35 or
+            newer. The prebuilt packages also need the GCC 12 version of libstdc++ or newer. Docker
+            supplies its own libraries. Cloud and cross-platform sources work; the Apple, Things and
+            Screen Time sources need a Mac, which can run a
+            <a href="setup#collector">collector</a> for a Linux gateway. Local embeddings use a CUDA
+            or Vulkan GPU when one is present and the CPU otherwise;
+            <code>OMNESIS_LLAMA_GPU=false</code> forces the CPU.
           </li>
           <li>
             <strong>Windows x64</strong> runs <a href="#windows-source">manually from source</a>.
@@ -323,15 +521,17 @@ Help me install Omnesis across the devices I choose. Read https://omnesis.dev/in
           <div class="term-body">
             <p>
               <span class="t-prompt">❯</span>
-              <span class="t-cmd">curl -fsSL https://omnesis.dev/install.sh | sh</span>
+              <span class="t-cmd"
+                >curl -fsSL https://omnesis.dev/install.sh | sh -s -- --source</span
+              >
             </p>
           </div>
         </div>
         <p>
-          The script runs as your user. It uses sudo only for Linux prerequisites (Node, git and
-          build tools) when they are missing, and on Linux to make you the machine's Tailscale
-          operator when <code>tailscale cert</code> refuses your user. Before it changes anything,
-          it prints the role, delivery method and release it is about to install;
+          The source installation runs as your user. It uses sudo only for Linux prerequisites
+          (Node, git and build tools) when they are missing, and on Linux to make you the machine's
+          Tailscale operator when <code>tailscale cert</code> refuses your user. Before it changes
+          anything, it prints the role, delivery method and release it is about to install;
           <code>--dry-run</code> stops there. Then it:
         </p>
         <ol>
@@ -427,6 +627,10 @@ Help me install Omnesis across the devices I choose. Read https://omnesis.dev/in
                 </td>
               </tr>
               <tr>
+                <td><code>--gateway-only</code></td>
+                <td>Run a gateway here and pair collectors on other machines.</td>
+              </tr>
+              <tr>
                 <td><code>--collector</code></td>
                 <td>
                   A collector for a gateway on another machine: the CLI, a pairing with that
@@ -501,6 +705,31 @@ Help me install Omnesis across the devices I choose. Read https://omnesis.dev/in
               </tr>
             </thead>
             <tbody>
+              <tr>
+                <td><code>--recommend</code></td>
+                <td>Run this flag by itself to see local installation options.</td>
+              </tr>
+              <tr>
+                <td><code>--source</code> or <code>--method source</code></td>
+                <td>
+                  Build from a source release without the method menu. Existing unattended commands
+                  that omit a method continue to use source.
+                </td>
+              </tr>
+              <tr>
+                <td><code>--method brew|apt|npm</code></td>
+                <td>
+                  Use one of the <a href="#packages">prebuilt packages</a> for a new installation.
+                </td>
+              </tr>
+              <tr>
+                <td><code>--prepare-source</code></td>
+                <td>
+                  Use as the first flag to build a new checkout for
+                  <a href="updating#switch-method">switching to source</a>. It leaves the current
+                  services in place.
+                </td>
+              </tr>
               <tr>
                 <td><code>--version X.Y.Z</code></td>
                 <td>Install an exact release (source tag or Docker image).</td>
@@ -1641,6 +1870,10 @@ Share /Users/maya/Documents/Vault with the collector, read-only? [Y/n]</pre>
             <p><span class="t-prompt">❯</span> <span class="t-cmd">npm run cli -- status</span></p>
           </div>
         </div>
+        <p>
+          On Linux, use <code>CFLAGS="${CFLAGS:+$CFLAGS }-D_GNU_SOURCE" npm install</code> for a
+          manual checkout with local transcription. The source installer sets this flag for you.
+        </p>
         <p>
           <code>npm run gateway</code> and <code>npm run collector</code> are the checkout's
           equivalents of <code>omnesis gateway serve</code> and <code>omnesis collector run</code>.

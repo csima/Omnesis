@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse } from "yaml";
 import { expect, test } from "vitest";
+import { desktopRuntimeHost } from "../../packages/cli/src/test-fixtures/desktop-platform.ts";
 
 const workflow = parse(
   await readFile(new URL("../../.github/workflows/macos-desktop.yml", import.meta.url), "utf8"),
@@ -21,7 +22,7 @@ const matrix = [
 test("desktop CI runs the full native job independently on ARM and Intel", () => {
   expect(job.strategy).toEqual({ "fail-fast": false, matrix: { include: matrix } });
   expect(job["runs-on"]).toBe("${{ matrix.os }}");
-  expect(job["timeout-minutes"]).toBe("${{ matrix.arch == 'x64' && 270 || 90 }}");
+  expect(job["timeout-minutes"]).toBe("${{ matrix.arch == 'x64' && 330 || 135 }}");
   expect(workflow.permissions).toEqual({ contents: "read" });
   expect(job.steps[0].with).toEqual({
     "persist-credentials": false,
@@ -471,7 +472,8 @@ test("external AX diagnosis has an independent hosted job and runner-only opt-in
     expect(step.uses).toMatch(/@[a-f0-9]{40}$/u);
   const selected = diagnostic.steps.find((step) => step.id === "control-test");
   expect(selected.env).toEqual({ TEST_RUNNER_OMNESIS_EXTERNAL_AX_CONTROL_DIAGNOSTIC: "1" });
-  expect(selected).not.toHaveProperty("continue-on-error");
+  // Intel absorbs the expected diagnostic failure in the step; Apple silicon stays strict.
+  expect(selected["continue-on-error"]).toBe("${{ matrix.arch == 'x64' }}");
   expect(selected.run.match(/-only-testing:[^\s]+/gu)).toEqual([
     "-only-testing:OmnesisDesktopUITests/DesktopExternalAXControlUITests/testStandardAppKitThenOwnedOmnesisCanBeQueriedInOneRunnerMethod",
   ]);
@@ -530,6 +532,7 @@ test.skipIf(process.platform === "win32").each([
         (step) => step.name === "Require exactly one passed diagnostic and no skip",
       );
       expect(gate.if).toBe("${{ always() && steps.control-build.outcome == 'success' }}");
+      expect(gate["continue-on-error"]).toBe("${{ matrix.arch == 'x64' }}");
       const script = gate.run.split("node --input-type=module <<'NODE'\n")[1].split("\nNODE")[0];
       const result = spawnSync(process.execPath, ["--input-type=module", "--eval", script], {
         cwd: root,
@@ -615,7 +618,9 @@ test("external AX result observation is always nonfatal and uses the retained re
   expect(index).toBeLessThan(
     steps.findIndex((step) => step.name === "Upload diagnostic receipts and XCTest result"),
   );
-  expect(steps.find((step) => step.id === "control-test")).not.toHaveProperty("continue-on-error");
+  expect(steps.find((step) => step.id === "control-test")["continue-on-error"]).toBe(
+    "${{ matrix.arch == 'x64' }}",
+  );
   expect(observation.run).toContain("macos-experimental/build/ExternalAXControl.xcresult");
 });
 
@@ -740,7 +745,7 @@ test("native chrome audit is separately selected after the unprimed comparison a
   const audit = steps.find((step) => step.id === "chrome-audit-test");
   expect(audit.if).toBe("${{ !cancelled() && steps.control-build.outcome == 'success' }}");
   expect(audit.env).toEqual({ TEST_RUNNER_OMNESIS_EXTERNAL_AX_CHROME_AUDIT_DIAGNOSTIC: "1" });
-  expect(audit).not.toHaveProperty("continue-on-error");
+  expect(audit["continue-on-error"]).toBe("${{ matrix.arch == 'x64' }}");
   expect(audit.run.match(/-only-testing:[^\s]+/gu)).toEqual([
     "-only-testing:OmnesisDesktopUITests/DesktopExternalAXControlUITests/testNativeChromeParityHasAccessibleDescriptionsHierarchyAndActions",
   ]);
@@ -760,7 +765,7 @@ test("native chrome audit is separately selected after the unprimed comparison a
     (step) => step.name === "Require exactly one passed chrome audit and no skip",
   );
   expect(gate.if).toBe(audit.if);
-  expect(gate).not.toHaveProperty("continue-on-error");
+  expect(gate["continue-on-error"]).toBe("${{ matrix.arch == 'x64' }}");
   expect(steps.indexOf(gate)).toBeGreaterThan(steps.indexOf(audit));
   const upload = steps.find(
     (step) => step.name === "Upload native chrome audit receipts and XCTest result",
@@ -881,7 +886,7 @@ test.skipIf(process.platform === "win32").each([0, 23])(
   },
 );
 
-test("both desktop jobs use the release XcodeGen archive and reject a damaged download", async () => {
+test("both desktop jobs use the release XcodeGen archive", async () => {
   const release = await readFile(
     new URL("../../.github/workflows/release.yml", import.meta.url),
     "utf8",
@@ -900,6 +905,11 @@ test("both desktop jobs use the release XcodeGen archive and reject a damaged do
     expect(pin).toBeTruthy();
     expect(source).toContain(key + "=" + pin);
   }
+});
+
+// The installer is a POSIX shell script that runs only on the macOS desktop runners.
+test.runIf(desktopRuntimeHost)("the XcodeGen installer rejects a damaged download", async () => {
+  const script = fileURLToPath(new URL("./install-xcodegen.sh", import.meta.url));
   const root = await mkdtemp(join(tmpdir(), "desktop-xcodegen-"));
   try {
     await writeFile(

@@ -37,6 +37,7 @@ import { createSourceFilterIndexingTable } from "../access/filter-indexing.js";
 import { removeUnusedLegacyScopeFloor } from "../access/scope-storage-floor.js";
 import { createAnswerScopeSchema } from "../privacy/answer-scope-schema.js";
 import { addFilterListEquivalence } from "./migration-filter-list-equivalence.js";
+import { addAnswerAgentAppApprovalsColumn } from "./migration-agent-app-approvals.js";
 import { invalidateFilterIdentifierProjections } from "./migration-filter-identifier-projection.js";
 import { addRetainedSyncCursor } from "./migration-retained-sync-cursor.js";
 import { migrateWatchLifecycle } from "./migration-watch-lifecycle.js";
@@ -49,6 +50,7 @@ import { migrateWatchFiringDelivery } from "./migration-watch-firing-delivery.js
 import { addWatchAgentHostColumns } from "./migration-watch-agent-hosts.js";
 import { addWatchHookColumns } from "./migration-watch-hooks.js";
 import { createMcpEventStreamTables } from "./migration-mcp-event-streams.js";
+import { createMcpEventPollTable } from "./migration-mcp-event-polls.js";
 import { createWatchInstructionsTable } from "./migration-watch-instructions.js";
 import { createWatchDecisionAuditIndex } from "./migration-watch-decision-audit.js";
 import { addSourceVersionDeclarations } from "./migration-source-version-declarations.js";
@@ -58,6 +60,7 @@ import { addInventoryFullRead } from "./migration-inventory-full-read.js";
 import { createWatchActivityByWatchIndexes } from "./migration-watch-activity-by-watch.js";
 import { KEYED_SCHEMA_VERSION } from "./schema-version.js";
 import { createDocumentDeletionsTable } from "./document-deletions.js";
+import { createDocumentItemTables } from "./document-items.js";
 import type { Db } from "./types.js";
 
 export interface KeyedMigration {
@@ -363,6 +366,35 @@ export const KEYED_MIGRATIONS: readonly KeyedMigration[] = [
       "retain one pre-reset cursor for a source's identity bootstrap until a new page commits",
     invalidatesSourceCursors: false,
     up: addRetainedSyncCursor,
+  },
+  {
+    key: "2026-12-14-document-items",
+    description:
+      "store the separately authored items a document declares, and the parts of a split document",
+    invalidatesSourceCursors: false,
+    up(db) {
+      createDocumentItemTables(db);
+    },
+  },
+  {
+    key: "2026-12-16-mcp-event-polls",
+    description: "record when each keeper of connection watches last polled for its firings",
+    invalidatesSourceCursors: false,
+    up: createMcpEventPollTable,
+  },
+  {
+    key: "2026-12-18-mcp-elicitation",
+    description:
+      "no-op: the option it stored is the agent_app_approvals column of 2026-12-20-agent-app-approvals",
+    invalidatesSourceCursors: false,
+    up() {},
+  },
+  {
+    key: "2026-12-20-agent-app-approvals",
+    description:
+      "store where each Answer rule's connections may ask for an approval inside the agent's app",
+    invalidatesSourceCursors: false,
+    up: addAnswerAgentAppApprovalsColumn,
   },
 ];
 

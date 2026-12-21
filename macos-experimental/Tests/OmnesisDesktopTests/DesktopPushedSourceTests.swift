@@ -120,6 +120,120 @@ final class DesktopPushedSourceTests: XCTestCase {
 
     // MARK: - Problems
 
+    private func interruption(
+        code: Int = -1004, stamp: String? = Date(timeIntervalSinceNow: -60).ISO8601Format(), extra: String = "", withNotice: Bool = true
+    ) -> String {
+        let message = "Error Domain=NSURLErrorDomain Code=\(code) UserInfo={Task=PrivateTask}"
+        let time = stamp.map { #","erroredAt":"\#($0)""# } ?? ""
+        let notice = withNotice
+            ? #","notices":[{"kind":"error","severity":"error","title":"The last sync failed","detail":"\#(message)"}]"# : ""
+        return #"{"sourceId":"apple-health:phone","deviceId":"phone","state":"error","errorMessage":"\#(message)"\#(time)\#(notice)\#(extra)}"#
+    }
+
+    func testRecentConnectionFailuresWaitWithoutDisplayingNetworkDiagnostics() throws {
+        let source = try decode(DesktopSource.self, Self.phoneSource)
+        for code in [-1001, -1003, -1004, -1005, -1006, -1009] {
+            let health = try decode(DesktopSourceHealth.self, interruption(code: code, withNotice: code != -1009))
+            let status = try XCTUnwrap(DesktopSourceStatus.make(source: source, health: health, devices: []))
+            XCTAssertEqual(status.kind, .working)
+            XCTAssertFalse(status.needsPerson)
+            XCTAssertFalse(health.needsAttention)
+            XCTAssertNil(DesktopSourceProblem.of(health, source: source))
+            XCTAssertEqual(health.displayNotices.first?.severity, "info")
+            XCTAssertFalse(health.displayNotices.first?.detail?.contains("PrivateTask") == true)
+            XCTAssertEqual(DesktopSourceStatus.summary([status], reachable: true).kind, .working)
+        }
+    }
+
+    func testLegacyAndroidInterruptionHasTheSameGracePeriodWithoutExposingAddresses() throws {
+        let original = "Error Domain=NSURLErrorDomain Code=-1004 UserInfo={Task=PrivateTask}"
+        for message in [
+            "java.net.ConnectException: Failed to connect to host.example.org/192.0.2.1:443",
+            "Failed to connect to host.example.org/192.0.2.1:443",
+            "java.net.UnknownHostException: host.example.org",
+        ] {
+            let report = interruption().replacingOccurrences(of: original, with: message)
+            let recent = try decode(DesktopSourceHealth.self, report)
+            XCTAssertTrue(recent.waitingForConnection)
+            XCTAssertFalse(recent.needsAttention)
+            XCTAssertEqual(recent.displayNotices.first?.severity, "info")
+            let expired = interruption(stamp: Date(timeIntervalSinceNow: -1900).ISO8601Format())
+            for failed in [
+                expired.replacingOccurrences(of: original, with: message),
+                report.replacingOccurrences(of: message, with: "Upload refused. " + message),
+            ] {
+                let health = try decode(DesktopSourceHealth.self, failed)
+                XCTAssertTrue(health.needsAttention)
+                XCTAssertFalse(health.displayError?.contains("host.example.org") == true)
+                XCTAssertFalse(health.displayNotices.first?.detail?.contains("host.example.org") == true)
+            }
+        }
+    }
+
+    func testExpiredUndatedOrNonTransientReportsRemainFailuresWithoutDiagnostics() throws {
+        let source = try decode(DesktopSource.self, Self.phoneSource)
+        for report in [
+            interruption(stamp: Date(timeIntervalSinceNow: -1900).ISO8601Format()),
+            interruption(stamp: nil, withNotice: false),
+            interruption(stamp: "invalid"),
+            interruption(code: -1200),
+            interruption(code: -1013),
+            interruption(code: -10040),
+            interruption().replacingOccurrences(of: "Error Domain=", with: "Upload refused. Error Domain="),
+            interruption(extra: #","remediation":{"summary":"Review access","steps":["Open Settings"]}"#),
+        ] {
+            let health = try decode(DesktopSourceHealth.self, report)
+            XCTAssertTrue(health.needsAttention)
+            XCTAssertEqual(DesktopSourceStatus.make(source: source, health: health, devices: [])?.kind, .failed)
+            let problem = try XCTUnwrap(DesktopSourceProblem.of(health, source: source))
+            XCTAssertFalse(problem.summary(device: nil).contains("NSURLErrorDomain"))
+            XCTAssertFalse(problem.summary(device: nil).contains("PrivateTask"))
+        }
+    }
+
+    func testRepeatedConnectionFailureFromNewerPhonesIsImmediatelyActionable() throws {
+        let report = interruption().replacingOccurrences(
+            of: "Error Domain=NSURLErrorDomain Code=-1004 UserInfo={Task=PrivateTask}",
+            with: "This phone still can’t reach Omnesis. Check the gateway and network. Sync will retry automatically."
+        )
+        let health = try decode(DesktopSourceHealth.self, report)
+        XCTAssertTrue(health.needsAttention)
+        XCTAssertTrue(health.displayNotices.first?.detail?.contains("Check the gateway") == true)
+    }
+
+    func testWaitingDeviceDoesNotHideAnotherMembersFailure() throws {
+        let source = try decode(DesktopSource.self, Self.phoneSource)
+        for state in ["synced", "needs-auth", "permission-degraded", "error"] {
+            let member = #"{"sourceId":"apple-health:phone","deviceId":"other","state":"\#(state)","errorMessage":"Server refused the upload."}"#
+            let report = #"{"sourceId":"apple-health:phone","state":"error","members":[\#(interruption()),\#(member)]}"#
+            let health = try decode(DesktopSourceHealth.self, report)
+            let status = try XCTUnwrap(DesktopSourceStatus.make(source: source, health: health, devices: []))
+            XCTAssertEqual(health.needsAttention, state != "synced")
+            XCTAssertEqual(status.kind, state == "synced" ? .working : state == "error" ? .failed : .attention)
+            if state == "error" {
+                XCTAssertEqual(DesktopSourceProblem.of(health, source: source)?.deviceId, "other")
+            }
+        }
+    }
+
+    func testSourcesPageShowsTemporaryConnectionLossWithoutAProblemCard() async throws {
+        let library = try phoneLibrary()
+        defer { library.close() }
+        let store = await store(library.api)
+        let health = try DesktopSourceHealthMonitor(initialStatuses: [decode(DesktopSourceHealth.self, interruption())])
+        try await DesktopSnapshotRenderer.render(
+            NavigationStack {
+                DesktopSourcesView(initialHealth: health, observeHealth: false)
+            }.environment(store),
+            name: "sources-phone-retrying",
+            size: CGSize(width: 1000, height: 720)
+        ) { hosting in
+            XCTAssertTrue(try DesktopAccessibilityDriver.contains("Retrying soon", in: hosting))
+            XCTAssertFalse(try DesktopAccessibilityDriver.contains("stopped collecting", in: hosting))
+            XCTAssertFalse(try DesktopAccessibilityDriver.contains("NSURLErrorDomain", in: hosting))
+        }
+    }
+
     func testProblemNamesTheDeviceAndItsOwnWords() throws {
         let health = try decode(DesktopSourceHealth.self, Self.phoneHealth)
         let problem = try XCTUnwrap(DesktopSourceProblem.of(health, source: decode(DesktopSource.self, Self.phoneSource)))
@@ -127,8 +241,9 @@ final class DesktopPushedSourceTests: XCTestCase {
         XCTAssertEqual(problem.steps.count, 2)
         XCTAssertEqual(
             problem.summary(device: "Maya’s iPhone"),
-            "On Maya’s iPhone: Health access was turned off. Turn it back on in the Health app."
+            "On Maya’s iPhone: Health access was turned off."
         )
+        XCTAssertEqual(problem.detail, "Turn it back on in the Health app.")
     }
 
     func testProblemFromAStructuredRemedyListsItsStepsProgramAndRestart() throws {
@@ -139,9 +254,34 @@ final class DesktopPushedSourceTests: XCTestCase {
         let source = try decode(DesktopSource.self, #"{"id":"files:projects","type":"files","accountId":"Projects","enabled":true,"deviceId":"studio"}"#)
         let problem = try XCTUnwrap(DesktopSourceProblem.of(health, source: source))
         XCTAssertEqual(problem.title, "Allow Omnesis to read this folder.")
+        XCTAssertEqual(problem.detail, "Operation not permitted")
+        XCTAssertFalse(problem.summary(device: "Studio").contains("Operation not permitted"))
         XCTAssertEqual(problem.executable, "/usr/local/bin/node")
         XCTAssertEqual(problem.steps.last, "Then restart Omnesis on that computer.")
         XCTAssertEqual(problem.deviceId, "studio")
+    }
+
+    func testOneRemedyPerComputerKeepsEachSourceAndSeparateSignInActions() throws {
+        func row(_ id: String, _ device: String, signIn: Bool = false) throws -> DesktopSourceRow {
+            let source = try decode(
+                DesktopSource.self,
+                #"{"id":"\#(id)","type":"files","accountId":"work","enabled":true,"deviceId":"\#(device)"}"#
+            )
+            let health = try decode(
+                DesktopSourceHealth.self,
+                #"{"sourceId":"\#(id)","state":"error","errorMessage":"\#(id) failed","remediation":{"summary":"Grant access","steps":["Open Settings"]}}"#
+            )
+            return DesktopSourceRow(
+                source: source, account: nil, identity: DesktopSourceIdentity(type: "files", name: "Files", art: DesktopIdentityArt()),
+                status: DesktopSourceStatus(kind: .failed, label: "Error", problem: signIn ? .signIn(deviceId: device) : .failed),
+                health: health
+            )
+        }
+        let groups = try DesktopSourceProblemGroup.groups([
+            row("one", "desk"), row("two", "laptop"), row("three", "desk"), row("four", "desk", signIn: true),
+        ])
+        XCTAssertEqual(groups.map(\.id), ["one", "two", "four"])
+        XCTAssertEqual(groups.first?.others.map(\.id), ["three"])
     }
 
     func testHealthySourceHasNoProblem() throws {
@@ -203,19 +343,58 @@ final class DesktopPushedSourceTests: XCTestCase {
         XCTAssertEqual(store.sourceIdentity("apple-health:phone").name, "Apple Health")
         XCTAssertEqual(store.sourceIdentity("apple-health:phone").art.color, "#FF2D55")
         let statuses = try [decode(DesktopSourceHealth.self, Self.phoneHealth)]
-        try await DesktopSnapshotRenderer.render(
+        try await DesktopSnapshotRenderer.renderVisibleWindow(
             NavigationStack {
                 DesktopSourcesView(initialHealth: DesktopSourceHealthMonitor(initialStatuses: statuses), observeHealth: false)
-            }.environment(store),
+            }.environment(store).background(DesktopTheme.canvas),
             name: "sources-phone-problem",
-            size: CGSize(width: 1000, height: 720)
+            size: CGSize(width: 900, height: 600)
         ) { hosting in
-            XCTAssertNoThrow(try DesktopAccessibilityDriver.element("source-problem-apple-health:phone", in: hosting))
-            XCTAssertTrue(try DesktopAccessibilityDriver.contains("Apple Health stopped collecting", in: hosting))
+            let card = try DesktopAccessibilityDriver.element("source-problem-apple-health:phone", in: hosting)
+            XCTAssertLessThanOrEqual(card.accessibilityFrame().height, 48)
+            XCTAssertFalse(try DesktopAccessibilityDriver.contains("Open Settings on the iPhone", in: hosting))
             XCTAssertTrue(try DesktopAccessibilityDriver.contains("On Maya’s iPhone: Health access was turned off.", in: hosting))
-            XCTAssertNoThrow(try DesktopAccessibilityDriver.element("source-details-apple-health:phone", in: hosting))
+            XCTAssertFalse(try DesktopAccessibilityDriver.contains("Turn it back on in the Health app.", in: hosting))
             XCTAssertFalse(try DesktopAccessibilityDriver.contains("Apple-health", in: hosting), "No raw type is shown")
+            for expanded in [true, false] {
+                try DesktopAccessibilityDriver.press("source-problem-toggle", in: hosting)
+                try await Task.sleep(for: .milliseconds(100))
+                XCTAssertEqual(try DesktopAccessibilityDriver.contains("Open Settings on the iPhone", in: hosting), expanded)
+            }
         }
+    }
+
+    func testBrowserWithCatalogGuideDoesNotRequestCollectorSettingsOrWaitForSync() async throws {
+        let row = #"{"id":"web:local","type":"web","accountId":"local","enabled":true,"deviceId":"browser","pushBased":true,"config":{}}"#
+        let revision = String(repeating: "a", count: 64)
+        let library = try SourceRenderFixtures.library(
+            sources: "[\(row)]",
+            devices: #"[{"id":"browser","name":"Example browser","kind":"browser"}]"#,
+            routes: ["/admin/sources/web:local": #"{"source":\#(row),"revision":"\#(revision)"}"#]
+        )
+        defer { library.close() }
+        let host = try XCTUnwrap(library.api.connection.url.host)
+        let descriptors = try decode([DesktopDescriptor].self, SourceRenderFixtures.descriptorsJSON())
+        let descriptor = try XCTUnwrap(DesktopAddSourceCatalog.browserCapture(descriptors))
+        let source = try decode(DesktopSource.self, row)
+        let flow = DesktopSourceSettingsFlow(source: source, descriptor: descriptor, api: library.api)
+        await flow.load()
+        XCTAssertNil(flow.error)
+        XCTAssertNotNil(flow.snapshot)
+        XCTAssertFalse(flow.canEditSelectedHost)
+        XCTAssertFalse(SourceRenderLibrary.received(host).contains { $0.path == "/admin/sources/descriptors" })
+        let idle = try decode(DesktopSourceHealth.self, #"{"sourceId":"web:local","state":"idle"}"#)
+        let status = DesktopSourceStatus.make(source: source, health: idle, devices: flow.devices)
+        XCTAssertEqual(status?.label, "Automatic")
+        XCTAssertEqual(status?.kind, .ready)
+        let failed = try decode(DesktopSourceHealth.self, #"{"sourceId":"web:local","state":"error"}"#)
+        XCTAssertEqual(DesktopSourceStatus.make(source: source, health: failed, devices: flow.devices)?.kind, .failed)
+    }
+
+    func testAnIdleCollectorStillWaitsForItsFirstSync() throws {
+        let row = try source(#""members":["local"]"#)
+        let idle = try decode(DesktopSourceHealth.self, #"{"sourceId":"notes:shared","state":"idle"}"#)
+        XCTAssertEqual(DesktopSourceStatus.make(source: row, health: idle, devices: [])?.label, "Awaiting sync")
     }
 
     func testPhoneSourcePageOpensWithoutACollectorDescriptionAndEveryRequestCarriesCredentials() async throws {
@@ -245,6 +424,8 @@ final class DesktopPushedSourceTests: XCTestCase {
             XCTAssertNoThrow(try DesktopAccessibilityDriver.element("source-settings-problem", in: hosting))
             XCTAssertTrue(try DesktopAccessibilityDriver.contains("On Maya’s iPhone: Health access was turned off.", in: hosting))
             XCTAssertNoThrow(try DesktopAccessibilityDriver.element("source-settings-steps", in: hosting))
+            XCTAssertTrue(try DesktopAccessibilityDriver.contains("Open Settings on the iPhone", in: hosting))
+            XCTAssertFalse(try DesktopAccessibilityDriver.contains("Turn it back on in the Health app.", in: hosting))
             XCTAssertNoThrow(try DesktopAccessibilityDriver.element("source-settings-remove", in: hosting))
             XCTAssertNil(
                 try DesktopAccessibilityDriver.elements(in: hosting).first { $0.accessibilityIdentifier() == "source-settings-collect" },

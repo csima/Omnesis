@@ -23,6 +23,7 @@
  * doing the interpretation the runtime already did.
  */
 
+import { formatNumber } from "../../lib/locale-format.js";
 import { html } from "htm/preact";
 
 import {
@@ -285,6 +286,12 @@ function cellKeyText(cell) {
 /** The cell as its own node type means it. */
 function CellDetail({ cell, node }) {
   switch (cell.detail.kind) {
+    case "collection":
+      return html`<p class="watch-cell-line">
+        ${t("debug.watchState.memberCount",{count:formatNumber(cell.detail.count)})}
+        ${cell.detail.total == null ? null : t("debug.watchState.memberTotal",{total:formatNumber(cell.detail.total,{maximumSignificantDigits:17})})}
+        ${cell.detail.level ? t("debug.watchState.above") : t("debug.watchState.below")}
+      </p>`;
     case "wait":
       return html`<${Countdown}
         fromIso=${cell.armedAt}
@@ -403,9 +410,12 @@ function CellDetail({ cell, node }) {
         />
       `;
 
+    case "decision":
     case "llm":
       return html`
-        <p class="watch-cell-line">${t("debug.watchState.llmDeliberating", { mode: cell.detail.mode })}</p>
+        <p class="watch-cell-line">${cell.detail.kind === "decision"
+          ? t("debug.watchState.decisionWaiting")
+          : t("debug.watchState.llmDeliberating", { mode: cell.detail.mode })}</p>
         <${Countdown}
           fromIso=${cell.armedAt}
           toIso=${cell.deadlineAt}
@@ -517,7 +527,7 @@ export function WatchWatchStateSection({ state, onSelectKey }) {
             <p class="watch-pane-note">${t("debug.watchState.parkedNote")}</p>
             <ul class="watch-pane-list">
               ${state.parked.map(
-                (nomination) => html`<li key=${`${nomination.nodeId}:${nomination.docId}`}>
+                (nomination) => html`<li key=${`${nomination.nodeId}:${nomination.docId}:${nomination.itemId ?? ""}`}>
                   <code>${nomination.nodeId}</code>
                   <span class=${`watch-parked-class ${nomination.failure ?? "unknown"}`}>
                     ${nomination.failure ?? t("debug.watchState.parkedMissingClass")}

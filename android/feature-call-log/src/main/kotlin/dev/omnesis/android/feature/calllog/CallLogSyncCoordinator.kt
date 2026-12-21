@@ -12,7 +12,7 @@ import dev.omnesis.android.transport.RetryOutcome
 import dev.omnesis.android.transport.SyncPassReporter
 import dev.omnesis.android.transport.classifyGatewayFailure
 import dev.omnesis.android.transport.countOf
-import dev.omnesis.android.transport.gatewayRefusalMessage
+import dev.omnesis.android.transport.gatewayConnectionAdvice
 import dev.omnesis.android.transport.readableMoment
 import dev.omnesis.android.transport.client.AnalyticsClient
 import dev.omnesis.android.transport.client.DocumentsClient
@@ -32,6 +32,8 @@ import kotlinx.serialization.json.JsonObject
  * [AnalyticsClient].
  *
  * Explicit registration is owned by the membership coordinator.
+ * A pass first lets `publishProfile` declare what the day documents can be
+ * asked about; that never fails the pass.
  * [syncNow] runs one [CallLogSource.sync] pass, pushes its analytics rows,
  *     pushes its rebuilt day documents, reconciles the full external-id
  *     snapshot (deletes any day-document whose calls are all gone — a real
@@ -55,6 +57,7 @@ class CallLogSyncCoordinator(
     private val sourceFactory: () -> CallLogSource,
     private val analytics: AnalyticsClient,
     private val documents: DocumentsClient,
+    private val publishProfile: suspend () -> Unit,
     private val settings: CallLogSettings,
     private val hasPermission: () -> Boolean,
     private val sendEvent: (String, JsonObject) -> Unit,
@@ -186,6 +189,7 @@ class CallLogSyncCoordinator(
             return SyncResult.Skipped("READ_CALL_LOG permission not granted")
         }
 
+        publishProfile()
         reporter.begin()
 
         // The window this pass is pushing, held while the pushes are in flight
@@ -346,7 +350,7 @@ class CallLogSyncCoordinator(
     }
 
     private fun emitError(e: Exception) {
-        reporter.failed(gatewayRefusalMessage(e) ?: e.message ?: "Call Log sync failed")
+        reporter.failed(e, e.message ?: "Call Log sync failed")
     }
 
     /**
@@ -361,6 +365,6 @@ class CallLogSyncCoordinator(
         GatewayFailureKind.PERMANENT ->
             SyncResult.Failed(cause.message ?: "sync failed", retryable = false)
         GatewayFailureKind.TRANSIENT ->
-            SyncResult.Failed(cause.message ?: "sync failed", retryable = true)
+            SyncResult.Failed(gatewayConnectionAdvice(cause) ?: cause.message ?: "sync failed", retryable = true)
     }
 }

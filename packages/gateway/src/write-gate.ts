@@ -155,6 +155,7 @@ import {
  */
 
 import { advanceOccWatermark } from "./data/occ-materialized.js";
+import { deleteSourceItemsStep, type SourceItemsCursor } from "./data/document-items.js";
 import type { PairingGenerationFence } from "./data/pairing-generation-fence.js";
 import { withPairingGenerationFence } from "./data/pairing-generation-fence.js";
 type Db = Database.Database;
@@ -271,9 +272,10 @@ import {
   type AnalyticsSweepVerdict,
   reclaimStaleAbsences,
   acknowledgeAbsenceCascade,
-  deleteDocumentsByIds,
+  deleteWholeDocumentsByIds,
   sweepDueAbsences,
   type SourceStatsAggregation,
+  type AbsenceCascade,
   type AbsenceSweepBatch,
   type SnapshotAbsenceApplied,
   type SnapshotAbsencePlan,
@@ -446,6 +448,7 @@ import {
   type CommitPrivacyPolicyResult,
 } from "./privacy/policy-history.js";
 import {
+  acceptSubscriptionFiring,
   issueSubscriptionFiringOutcomeAuthority,
   recordSubscriptionFiringOutcome,
 } from "./subscriptions/store-outcome-mutations.js";
@@ -515,6 +518,7 @@ import {
   closeEventStream,
   issueEventTicket,
   openEventStream,
+  recordEventPoll,
   recordStreamDeliveries,
   revokeEventTickets,
   type IssuedEventTicket,
@@ -533,6 +537,8 @@ import type {
   IssueSubscriptionFiringAnswerAuthorityMutation,
   IssueSubscriptionFiringOutcomeAuthorityMutation,
   IssueSubscriptionFiringOutcomeAuthorityMutationResult,
+  AcceptSubscriptionFiringMutation,
+  AcceptSubscriptionFiringMutationResult,
   RecordSubscriptionFiringOutcomeMutation,
   RecordSubscriptionFiringOutcomeMutationResult,
   IssueSubscriptionFiringAnswerAuthorityMutationResult,
@@ -922,6 +928,14 @@ export interface WriteGate extends KnowledgeWriteGate {
     ignoredReplicaDocuments: Array<{ sourceId: string; externalId: string }>;
     /** Rows refused because the user deleted them for good. */
     suppressedDocuments: Array<{ sourceId: string; externalId: string }>;
+    /**
+     * Cleanup owed outside the main database for parts of split documents the
+     * write removed because their whole now needs fewer. Each entry is queued
+     * durably; finishing it here only does sooner what the absence sweep would.
+     */
+    stalePartCascades?: AbsenceCascade[];
+    /** Ids of the documents whose stored item declaration the write changed. */
+    itemDeclarationChanges?: string[];
   }>;
   /**
    * Returns the document_ids that were deleted so the caller can cascade
@@ -1023,6 +1037,10 @@ export interface WriteGate extends KnowledgeWriteGate {
     },
   ): Promise<AbsenceSweepBatch>;
   acknowledgeAbsenceCascade(id: number, part: "index" | "cognition"): Promise<void>;
+  /**
+   * Delete every document of a source. The source's item rows go first, in
+   * bounded writer operations, so the delete that follows does not carry them.
+   */
   deleteAllBySource(sourceId: string): Promise<number>;
   /**
    * Delete one device stream of a partitioned source — its documents,
@@ -2235,6 +2253,9 @@ export interface WriteGate extends KnowledgeWriteGate {
   issueSubscriptionFiringOutcomeAuthority(
     input: IssueSubscriptionFiringOutcomeAuthorityMutation,
   ): Promise<IssueSubscriptionFiringOutcomeAuthorityMutationResult>;
+  acceptSubscriptionFiring(
+    input: AcceptSubscriptionFiringMutation,
+  ): Promise<AcceptSubscriptionFiringMutationResult>;
   recordSubscriptionFiringOutcome(
     input: RecordSubscriptionFiringOutcomeMutation,
   ): Promise<RecordSubscriptionFiringOutcomeMutationResult>;
@@ -2319,6 +2340,8 @@ export interface WriteGate extends KnowledgeWriteGate {
   closeAllMcpEventStreams(now: number): Promise<number>;
   /** Firings a push stream wrote out, each delivered the first time. */
   recordMcpStreamDeliveries(input: { firingIds: readonly string[]; now: number }): Promise<void>;
+  /** A poll for firings: when its poller polled, and the firings it returned. */
+  recordMcpEventPoll(input: Parameters<typeof recordEventPoll>[1]): Promise<void>;
   claimFiringFollowUps(input: {
     now: number;
     limit: number;
@@ -2855,6 +2878,16 @@ export function maintenanceCanonicalWriteGate(
     },
   );
 }
+/**
+ * Run a source's item rows out a step at a time, each step its own writer
+ * operation, until a step reports there are no more documents to look at.
+ */
+async function eachSourceItemsStep(
+  step: (after: number) => Promise<SourceItemsCursor>,
+): Promise<void> {
+  for (let after: SourceItemsCursor = 0; after !== null;) after = await step(after);
+}
+
 export function writeGateFromCall(call: WriterCallFn): WriteGate {
   const gate: WriteGate = {
     ...knowledgeGateFromCall(call),
@@ -2913,8 +2946,16 @@ export function writeGateFromCall(call: WriterCallFn): WriteGate {
     reclaimStaleAbsences: (candidates) => call("db.reclaimStaleAbsences", [[...candidates]]),
     sweepDueAbsences: (documentIds, opts) => call("db.sweepDueAbsences", [documentIds, opts]),
     acknowledgeAbsenceCascade: (id, part) => call("db.acknowledgeAbsenceCascade", [id, part]),
-    deleteAllBySource: (sourceId) => call("db.deleteAllBySource", [sourceId]),
-    deleteAllByStream: (sourceId, streamId) => call("db.deleteAllByStream", [sourceId, streamId]),
+    deleteAllBySource: async (sourceId) => {
+      await eachSourceItemsStep((after) => call("db.deleteSourceItemsStep", [{ sourceId }, after]));
+      return call("db.deleteAllBySource", [sourceId]);
+    },
+    deleteAllByStream: async (sourceId, streamId) => {
+      await eachSourceItemsStep((after) =>
+        call("db.deleteSourceItemsStep", [{ sourceId, streamId }, after]),
+      );
+      return call("db.deleteAllByStream", [sourceId, streamId]);
+    },
     deleteAllByProvider: (providerId) => call("db.deleteAllByProvider", [providerId]),
     markSourceStatsDirty: (sourceId) => call("db.markSourceStatsDirty", [sourceId]),
     refreshSourceStatsRow: (sourceId) => call("db.refreshSourceStatsRow", [sourceId]),
@@ -3342,6 +3383,7 @@ export function writeGateFromCall(call: WriterCallFn): WriteGate {
       call("subscriptions.answerAuthorityIssue", [input]),
     issueSubscriptionFiringOutcomeAuthority: (input) =>
       call("subscriptions.outcomeAuthorityIssue", [input]),
+    acceptSubscriptionFiring: (input) => call("subscriptions.firingAccept", [input]),
     recordSubscriptionFiringOutcome: (input) => call("subscriptions.outcomeRecord", [input]),
     useSubscriptionFiringAnswerAuthority: (input) =>
       call("subscriptions.answerAuthorityUse", [input]),
@@ -3378,6 +3420,7 @@ export function writeGateFromCall(call: WriterCallFn): WriteGate {
     closeMcpEventStream: (input) => call("mcpEvents.closeStream", [input]),
     closeAllMcpEventStreams: (now) => call("mcpEvents.closeAllStreams", [now]),
     recordMcpStreamDeliveries: (input) => call("mcpEvents.recordStreamDeliveries", [input]),
+    recordMcpEventPoll: (input) => call("mcpEvents.recordPoll", [input]),
     claimFiringFollowUps: (input) => call("subscriptions.claimFiringFollowUps", [input]),
     recordFiringOwnerTold: (input) => call("subscriptions.recordFiringOwnerTold", [input]),
     reconcileSubscriptionsPolicy: (policyRevision, reconciledAt) =>
@@ -3546,6 +3589,10 @@ export function directWriteGate(db: Db): WriteGate {
         rejectedSourceIds: result.rejectedSourceIds,
         ignoredReplicaDocuments: result.ignoredReplicaDocuments,
         suppressedDocuments: result.suppressedDocuments,
+        ...(result.stalePartCascades ? { stalePartCascades: result.stalePartCascades } : {}),
+        ...(result.itemDeclarationChanges
+          ? { itemDeclarationChanges: result.itemDeclarationChanges }
+          : {}),
       };
     },
     deleteDocuments: async (
@@ -3603,10 +3650,21 @@ export function directWriteGate(db: Db): WriteGate {
     },
     reclaimStaleAbsences: async (candidates) => reclaimStaleAbsences(db, candidates),
     sweepDueAbsences: async (documentIds, opts) =>
-      sweepDueAbsences(db, documentIds, { ...opts, deleteDocumentsByIds }),
+      sweepDueAbsences(db, documentIds, {
+        ...opts,
+        deleteDocumentsByIds: deleteWholeDocumentsByIds,
+      }),
     acknowledgeAbsenceCascade: async (id, part) => acknowledgeAbsenceCascade(db, id, part),
-    deleteAllBySource: async (sourceId) => deleteAllBySource(db, sourceId),
-    deleteAllByStream: async (sourceId, streamId) => deleteAllByStream(db, sourceId, streamId),
+    deleteAllBySource: async (sourceId) => {
+      await eachSourceItemsStep(async (after) => deleteSourceItemsStep(db, { sourceId }, after));
+      return deleteAllBySource(db, sourceId);
+    },
+    deleteAllByStream: async (sourceId, streamId) => {
+      await eachSourceItemsStep(async (after) =>
+        deleteSourceItemsStep(db, { sourceId, streamId }, after),
+      );
+      return deleteAllByStream(db, sourceId, streamId);
+    },
     deleteAllByProvider: async (providerId) => deleteAllByProvider(db, providerId),
     markSourceStatsDirty: async (sourceId) => markSourceStatsDirty(db, sourceId),
     refreshSourceStatsRow: async (sourceId) => refreshSourceStatsRow(db, sourceId),
@@ -4194,6 +4252,7 @@ export function directWriteGate(db: Db): WriteGate {
       issueSubscriptionFiringAnswerAuthority(db, input),
     issueSubscriptionFiringOutcomeAuthority: async (input) =>
       issueSubscriptionFiringOutcomeAuthority(db, input),
+    acceptSubscriptionFiring: async (input) => acceptSubscriptionFiring(db, input),
     recordSubscriptionFiringOutcome: async (input) => recordSubscriptionFiringOutcome(db, input),
     useSubscriptionFiringAnswerAuthority: async (input) =>
       useSubscriptionFiringAnswerAuthority(db, input),
@@ -4230,6 +4289,7 @@ export function directWriteGate(db: Db): WriteGate {
     closeMcpEventStream: async (input) => closeEventStream(db, input),
     closeAllMcpEventStreams: async (now) => closeAllEventStreams(db, now),
     recordMcpStreamDeliveries: async (input) => recordStreamDeliveries(db, input),
+    recordMcpEventPoll: async (input) => recordEventPoll(db, input),
     claimFiringFollowUps: async (input) => claimFiringFollowUps(db, input),
     recordFiringOwnerTold: async (input) => recordFiringOwnerTold(db, input),
     reconcileSubscriptionsPolicy: async (policyRevision, reconciledAt) =>

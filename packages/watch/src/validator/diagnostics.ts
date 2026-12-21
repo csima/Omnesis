@@ -25,8 +25,6 @@ import type { ValueType } from "../dsl/value-type.js";
 export const COMPILER_ONLY_DIAGNOSTIC_CODES = [
   /** New compilations cannot shadow the judge provider's control verdict. */
   "JUDGE_OUTPUT_RESERVED",
-  /** New compilations cannot rely on investigation tools the runtime does not execute. */
-  "LLM_INVESTIGATION_UNSUPPORTED",
 ] as const;
 
 /** Shared vocabulary used by validation and compiler feedback. */
@@ -39,6 +37,8 @@ export const WATCH_DIAGNOSTIC_CODES = [
   "CONSTANT_VALUE_TYPE_MISMATCH",
   "PERSON_PREDICATE_UNBOUND",
   "JUDGE_MODE_HAS_INVESTIGATION_FIELDS",
+  "INVESTIGATION_SCOPE_INVALID",
+  "DECISION_REQUIRES_INDEPENDENT_JUDGE",
 
   // --- Graph -------------------------------------------------------------
   "NODE_ID_DUPLICATE",
@@ -86,10 +86,12 @@ export const WATCH_DIAGNOSTIC_CODES = [
   "MAX_LIVE_INSTANCES_WITHOUT_SPAWN",
   "DEADLINE_REQUIRED",
   "DURATION_INVALID",
+  "WAIT_DEADLINE_INVALID",
   "CRON_INVALID",
   "TIME_SOURCE_AMBIGUOUS",
   "INSTANT_INVALID",
   "SEQUENCE_ORDER_MISMATCH",
+  "COLLECTION_INPUT_INVALID",
   "THRESHOLD_N_EXCEEDS_INPUTS",
   "INITIAL_LEVEL_WITHOUT_EDGE_DETECTION",
 
@@ -101,10 +103,23 @@ export const WATCH_DIAGNOSTIC_CODES = [
   "METADATA_FIELD_UNDECLARED",
   "METADATA_VALUE_NOT_ALLOWED",
   "METADATA_PREDICATE_VALUE_INVALID",
+  "IDENTITY_BINDING_INVALID",
   "PERSON_ROLE_UNDECLARED",
   "PERSON_UNKNOWN",
   "PERSON_NOT_CANONICAL",
   "EVENT_OP_UNSUPPORTED",
+  /** A `source.document_item` node on a source whose documents declare no items. */
+  "ITEM_SOURCE_WITHOUT_ITEMS",
+  /** An author predicate on a source whose items do not name their author. */
+  "ITEM_AUTHOR_UNDECLARED",
+  /** An author predicate that names neither a person nor an isSelf stance. */
+  "ITEM_AUTHOR_UNBOUND",
+  /** A `replyTo` predicate on a source whose items do not name what they answer. */
+  "ITEM_REPLY_UNDECLARED",
+  /** A flag predicate naming a flag the source's items never carry. */
+  "ITEM_FLAG_UNDECLARED",
+  /** Predicates no single item can satisfy together. */
+  "ITEM_PREDICATE_CONTRADICTION",
   "ANALYTICS_TABLE_UNKNOWN",
   "ANALYTICS_COLUMN_UNKNOWN",
 

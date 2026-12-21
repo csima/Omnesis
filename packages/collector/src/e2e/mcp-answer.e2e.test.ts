@@ -27,6 +27,7 @@ import { afterAll, beforeAll, describe, expect, test, vi } from "vitest";
 
 import { createFakeOpenClawHost } from "../../../../scripts/test-fixtures/openclaw-host-fixture.mjs";
 import { prepareHermesRuntimeAssets } from "../../../cli/src/commands/integration-runtime.js";
+import { ANSWER_TOOL_NAMES } from "./mcp-tool-names.js";
 import { hermesProbeAdapter } from "./hermes-runtime-fixture.js";
 import { waitForMessageMatching, waitForOpen } from "./helpers.js";
 import {
@@ -100,10 +101,9 @@ describe("privacy-brokered MCP OAuth — spawned replay gateway", () => {
         access_token: expect.stringMatching(/^omn_oat_/),
         refresh_token: expect.stringMatching(/^omn_ort_/),
       });
-      expect((await authorized.client.listTools()).tools.map((tool) => tool.name)).toEqual([
-        "ask_omnesis",
-        "get_answer_status",
-      ]);
+      expect((await authorized.client.listTools()).tools.map((tool) => tool.name)).toEqual(
+        ANSWER_TOOL_NAMES,
+      );
 
       const released = await askReleased(authorized, "short_code");
       const status = await authorized.client.callTool({
@@ -167,6 +167,40 @@ describe("privacy-brokered MCP OAuth — spawned replay gateway", () => {
       } finally {
         db.close();
       }
+    } finally {
+      await closeAuthorized(authorized);
+    }
+  }, 60_000);
+
+  test("reports the stages of an answer to a client that asks for progress, and nothing else", async () => {
+    const authorized = await oauthClient({
+      principalName: "Progress-watching assistant",
+      grantName: "Answers with progress",
+      credentialLabel: "Fictional progress desktop",
+      capabilities: ["answer"],
+    });
+    try {
+      const updates: Array<{ progress: number; message?: string | undefined }> = [];
+      const response = await authorized.client.callTool(
+        {
+          name: "ask_omnesis",
+          arguments: { question: QUESTION, requestId: `mcp_answer_progress_${randomUUID()}` },
+        },
+        { onprogress: ({ progress, message }) => updates.push({ progress, message }) },
+      );
+      expect(response.isError).not.toBe(true);
+      expect(updates.map(({ progress }) => progress)).toEqual(updates.map((_, index) => index + 1));
+      const messages = updates.map(({ message }) => message);
+      expect(messages[0]).toBe("Searching your data");
+      expect(messages.at(-1)).toBe("Checking your privacy policy");
+      // Progress leaves before the privacy review, so only fixed phrases may.
+      for (const message of messages)
+        expect([
+          "Searching your data",
+          "Reading documents",
+          "Writing the answer",
+          "Checking your privacy policy",
+        ]).toContain(message);
     } finally {
       await closeAuthorized(authorized);
     }
@@ -351,10 +385,9 @@ describe("privacy-brokered MCP OAuth — spawned replay gateway", () => {
       approval: "authenticated-popup",
     });
     try {
-      expect((await authorized.client.listTools()).tools.map((tool) => tool.name)).toEqual([
-        "ask_omnesis",
-        "get_answer_status",
-      ]);
+      expect((await authorized.client.listTools()).tools.map((tool) => tool.name)).toEqual(
+        ANSWER_TOOL_NAMES,
+      );
       await askReleased(authorized, "popup");
     } finally {
       await closeAuthorized(authorized);
@@ -432,10 +465,7 @@ describe("privacy-brokered MCP OAuth — spawned replay gateway", () => {
       expect(authorized.provider.savedTokens?.access_token).not.toBe(oldAccessToken);
       expect(authorized.provider.savedTokens?.refresh_token).toMatch(/^omn_ort_/);
       expect(authorized.provider.savedTokens?.refresh_token).not.toBe(refreshToken);
-      expect((await client.listTools()).tools.map((tool) => tool.name)).toEqual([
-        "ask_omnesis",
-        "get_answer_status",
-      ]);
+      expect((await client.listTools()).tools.map((tool) => tool.name)).toEqual(ANSWER_TOOL_NAMES);
     } finally {
       await Promise.allSettled([client.close(), transport.close()]);
     }
@@ -468,7 +498,7 @@ describe("privacy-brokered MCP OAuth — spawned replay gateway", () => {
       ).rejects.toBeDefined();
       expect(
         (await second.client.listTools(undefined, { cacheMode: "refresh" })).tools,
-      ).toHaveLength(2);
+      ).toHaveLength(ANSWER_TOOL_NAMES.length);
     } finally {
       await Promise.all([closeAuthorized(first), closeAuthorized(second)]);
     }
@@ -663,6 +693,186 @@ describe("privacy-brokered MCP OAuth — spawned replay gateway", () => {
       expect(delivered).toBe(true);
     } finally {
       ws.close();
+      await closeAuthorized(authorized);
+    }
+  }, 120_000);
+
+  test("never stops a terminal agent at a question once the owner approved in Omnesis", async () => {
+    const heldAnswer = "The Northstar Club member reference is NS-4827-ALPHA.";
+    // These are a terminal agent's capabilities: it can ask its user, and shows no cards. A question there
+    // holds the agent until someone answers it, so an access level nobody changed must ask none.
+    const authorized = await oauthClient({
+      principalName: "Fictional terminal agent",
+      grantName: "Reviewed answers in a terminal",
+      credentialLabel: "Fictional terminal client",
+      capabilities: ["answer"],
+      clientCapabilities: { elicitation: { form: {}, url: {} } },
+    });
+    const questions: unknown[] = [];
+    authorized.client.setRequestHandler("elicitation/create", async (request) => {
+      questions.push(request.params);
+      return { action: "cancel" };
+    });
+    try {
+      const held = await authorized.client.callTool({
+        name: "ask_omnesis",
+        arguments: {
+          question: "What is the Northstar Club member reference?",
+          requestId: `terminal_${randomUUID()}`,
+        },
+      });
+      expect(held.structuredContent).toMatchObject({ status: "approval_required" });
+      const { taskId, approvalId } = held.structuredContent as {
+        taskId: string;
+        approvalId: string;
+      };
+      // The agent waits on the status call while the owner approves somewhere else.
+      const waiting = authorized.client.callTool({
+        name: "get_answer_status",
+        arguments: { taskId, waitSeconds: 30 },
+      });
+      await harness.gatewayJson(
+        `/admin/privacy/approvals/${encodeURIComponent(approvalId)}/approve`,
+        { method: "POST" },
+      );
+      expect((await waiting).structuredContent).toMatchObject({
+        status: "released",
+        answer: heldAnswer,
+      });
+      expect(questions).toEqual([]);
+    } finally {
+      await closeAuthorized(authorized);
+    }
+  }, 120_000);
+
+  test("shows a held answer in the approval card only, and releases it once approved there", async () => {
+    const heldAnswer = "The Northstar Club member reference is NS-4827-ALPHA.";
+    const authorized = await oauthClient({
+      principalName: "Fictional chat agent",
+      grantName: "Reviewed answers in chat",
+      credentialLabel: "Fictional chat client",
+      capabilities: ["answer"],
+      clientCapabilities: {
+        elicitation: { form: {} },
+        extensions: { "io.modelcontextprotocol/ui": { mimeTypes: ["text/html;profile=mcp-app"] } },
+      },
+    });
+    try {
+      const held = await authorized.client.callTool({
+        name: "ask_omnesis",
+        arguments: {
+          question: "What is the Northstar Club member reference?",
+          requestId: `chat_card_${randomUUID()}`,
+        },
+      });
+      expect(held.structuredContent).toMatchObject({ status: "approval_required" });
+      expect(JSON.stringify(held)).not.toContain("NS-4827-ALPHA");
+      const { taskId } = held.structuredContent as { taskId: string };
+      const approvalTicket = /approvalTicket "([^"]+)"/.exec(
+        (held.content as Array<{ text?: string }>).map((part) => part.text ?? "").join("\n"),
+      )?.[1];
+      expect(approvalTicket).toBeTruthy();
+
+      const shown = await authorized.client.callTool({
+        name: "show_approval",
+        arguments: { approvalTicket },
+      });
+      const card = shown._meta?.["dev.omnesis/approval"] as {
+        heldAnswer: string | null;
+        heldSources: Array<{ title: string | null; url: string | null }>;
+        decisionNonce: string | null;
+        view: { revision: string };
+      };
+      expect(card.heldAnswer).toBe(heldAnswer);
+      // What the model reads of the same result never quotes the answer.
+      expect(JSON.stringify([shown.content, shown.structuredContent])).not.toContain(
+        "NS-4827-ALPHA",
+      );
+
+      const decided = await authorized.client.callTool({
+        name: "decide_approval",
+        arguments: {
+          approvalTicket,
+          decisionNonce: card.decisionNonce,
+          revision: card.view.revision,
+          decision: "approve",
+        },
+      });
+      expect(decided.structuredContent).toMatchObject({ outcome: "resolved" });
+      const released = await authorized.client.callTool({
+        name: "get_answer_status",
+        arguments: { taskId },
+      });
+      expect(released.structuredContent).toMatchObject({
+        status: "released",
+        taskId,
+        answer: heldAnswer,
+      });
+      // The card named exactly the sources that went out with the answer.
+      const { citations = [] } = released.structuredContent as {
+        citations?: Array<{ title?: string; sourceUrl?: string }>;
+      };
+      expect(card.heldSources.map(({ title, url }) => ({ title, url }))).toEqual(
+        citations.map(({ title, sourceUrl }) => ({
+          title: title ?? null,
+          url: sourceUrl ?? null,
+        })),
+      );
+    } finally {
+      await closeAuthorized(authorized);
+    }
+  }, 120_000);
+
+  test("asks for approval again each time an agent repeats a question under the same request id", async () => {
+    const heldAnswer = "The Northstar Club member reference is NS-4827-ALPHA.";
+    const authorized = await oauthClient({
+      principalName: "Fictional repeating agent",
+      grantName: "Reviewed answers asked again",
+      credentialLabel: "Fictional repeating client",
+      capabilities: ["answer"],
+    });
+    // An agent's model names its own request ids, and two chats can pick the same one.
+    const ask = () =>
+      authorized.client.callTool({
+        name: "ask_omnesis",
+        arguments: {
+          question: "What is the Northstar Club member reference?",
+          requestId: "member-reference-01",
+        },
+      });
+    try {
+      const tasks = new Set<string>();
+      for (let round = 0; round < 3; round++) {
+        const held = await ask();
+        expect(held.structuredContent).toMatchObject({ status: "approval_required" });
+        expect(JSON.stringify(held)).not.toContain("NS-4827-ALPHA");
+        const { taskId, approvalId } = held.structuredContent as {
+          taskId: string;
+          approvalId: string;
+        };
+        tasks.add(taskId);
+        await harness.gatewayJson(
+          `/admin/privacy/approvals/${encodeURIComponent(approvalId)}/approve`,
+          { method: "POST" },
+        );
+        // In the last round the approved answer is left uncollected: asking still asks.
+        if (round < 2) {
+          const released = await authorized.client.callTool({
+            name: "get_answer_status",
+            arguments: { taskId },
+          });
+          expect(released.structuredContent).toMatchObject({
+            status: "released",
+            answer: heldAnswer,
+          });
+        }
+      }
+      const afterUncollected = await ask();
+      expect(afterUncollected.structuredContent).toMatchObject({ status: "approval_required" });
+      expect(JSON.stringify(afterUncollected)).not.toContain("NS-4827-ALPHA");
+      tasks.add((afterUncollected.structuredContent as { taskId: string }).taskId);
+      expect(tasks.size).toBe(4);
+    } finally {
       await closeAuthorized(authorized);
     }
   }, 120_000);

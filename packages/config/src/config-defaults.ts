@@ -610,6 +610,10 @@ export const NO_STATIC_DEFAULT_PATHS: readonly string[] = [
  * inherited, automatic, or simply not configured.
  */
 const CONFIG_UNSET_DESCRIPTIONS: Readonly<Record<string, string>> = {
+  "/gateway/watch/wake/batchWindowMsByWatch/*":
+    "No batching: each qualifying change fires separately.",
+  "/gateway/watch/wake/chargeWindowMsByWatch/*":
+    "No charge window: this watch is charged per firing.",
   "/gateway/storage/maxBytes": "No gateway size limit; disk capacity safeguards still apply.",
   "/self/name": "No display name is configured.",
   "/self/emails": "No self email addresses are configured.",
@@ -665,7 +669,7 @@ const SOURCE_UNSET_DESCRIPTIONS: Readonly<Record<string, string>> = {
   attachmentTypes:
     "Effective precedence: account setting, source-type setting, sources.default.attachmentTypes, then the extractor's built-in document and image types (plus audio when transcription is enabled).",
   attachmentMaxTextLength:
-    "Effective precedence: account setting, source-type setting, sources.default.attachmentMaxTextLength, then 512000 characters.",
+    "Effective precedence: account setting, source-type setting, sources.default.attachmentMaxTextLength, then 33554432 characters. Text within the limit that is longer than one document carries continues in further documents.",
   documentPreviews:
     "Effective precedence: account setting, source-type setting, sources.default.documentPreviews, then on for a source that makes previews.",
   maxAge:

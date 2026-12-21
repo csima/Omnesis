@@ -19,8 +19,11 @@
 
 import { SCOPE_SUBSCRIPTIONS_OUTCOME } from "@omnesis/types";
 import { audit } from "./store-mutation-helpers.js";
+import { recordFiringHandled } from "./store-firing-delivery.js";
 import type { Db } from "../data/types.js";
 import type {
+  AcceptSubscriptionFiringMutation,
+  AcceptSubscriptionFiringMutationResult,
   IssueSubscriptionFiringOutcomeAuthorityMutation,
   IssueSubscriptionFiringOutcomeAuthorityMutationResult,
   RecordSubscriptionFiringOutcomeMutation,
@@ -174,6 +177,10 @@ export function recordSubscriptionFiringOutcome(
       existing?.first_reported_at ?? input.reportedAt,
       input.reportedAt,
     );
+    // A firing-bound report proves that the receiver addressed the firing,
+    // even when it deferred or failed. Commit acknowledgment with the report;
+    // keep its outcome status distinct from successful workflow completion.
+    recordFiringHandled(db, input.firingId, input.reportedAt, "outcome");
     audit(db, {
       subscriptionId: authority.subscription_id,
       revision: authority.revision,
@@ -187,5 +194,46 @@ export function recordSubscriptionFiringOutcome(
       createdAt: input.reportedAt,
     });
     return { outcome: "recorded", runs: (existing?.runs ?? 0) + 1 } as const;
+  })();
+}
+
+/** Durable custody acknowledgment; never creates or changes a workflow result. */
+export function acceptSubscriptionFiring(
+  db: Db,
+  input: AcceptSubscriptionFiringMutation,
+): AcceptSubscriptionFiringMutationResult {
+  return db.transaction(() => {
+    // Recheck the firing-bound bearer inside the writer transaction, including
+    // token deletion/expiry that may race the HTTP authentication middleware.
+    const authority = db
+      .prepare<
+        [string, string],
+        {
+          expires_at: number;
+          revoked_at: number | null;
+          token_expires_at: number | null;
+          scopes: string;
+        }
+      >(
+        `SELECT a.expires_at, a.revoked_at, t.expires_at AS token_expires_at, t.scopes
+          FROM subscription_firing_outcome_authorities a
+          JOIN tokens t ON t.id = a.token_id
+         WHERE a.token_id = ? AND a.firing_id = ?`,
+      )
+      .get(input.tokenId, input.firingId);
+    if (!authority) return { outcome: "not_found" } as const;
+    if (authority.revoked_at !== null) return { outcome: "revoked" } as const;
+    if (
+      authority.expires_at <= input.acceptedAt ||
+      authority.token_expires_at === null ||
+      authority.token_expires_at <= input.acceptedAt
+    ) {
+      return { outcome: "expired" } as const;
+    }
+    if (authority.scopes !== JSON.stringify([SCOPE_SUBSCRIPTIONS_OUTCOME])) {
+      return { outcome: "revoked" } as const;
+    }
+    recordFiringHandled(db, input.firingId, input.acceptedAt, "acceptance");
+    return { outcome: "accepted" } as const;
   })();
 }

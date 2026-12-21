@@ -120,6 +120,7 @@ const id='c'.repeat(64), image='sha256:'+'d'.repeat(64);
 let content;try{content=fs.readFileSync(asset)}catch{}
 const record=(command)=>fs.appendFileSync(calls,JSON.stringify({command, args,sha256:content?crypto.createHash('sha256').update(content).digest('hex'):null})+'\\n');
 record(command);
+if(command==='pull' && mode==='ci-limited') process.exit(1);
 if(mode==='observation-failure')fs.writeFileSync(base+'/observation-failed','fail');
 if(command==='image') process.stdout.write(JSON.stringify([{Id:image}]));
 else if(command==='create') {
@@ -185,12 +186,13 @@ else if(command==='create') {
         }),
       );
     };
-    const launch = (repository, mode) =>
-      execute(process.execPath, [join(scripts, "test-account-container.mjs")], {
+    const launch = (repository, mode, ...args) =>
+      execute(process.execPath, [join(scripts, "test-account-container.mjs"), ...args], {
         cwd: root,
         env: {
           ...process.env,
           CI: "true",
+          GITHUB_ACTIONS: String(mode?.startsWith("ci-") === true),
           TMPDIR: temporary,
           DOCKER_HOST: "",
           DOCKER_CONTEXT: "",
@@ -260,6 +262,33 @@ test.skipIf(process.platform === "win32")(
         );
       },
     );
+  },
+);
+
+test.skipIf(process.platform === "win32").each(["ci-ok", "ci-limited"])(
+  "account build keeps the pinned Node digest when selecting the registry (%s)",
+  async (mode) => {
+    await fixture(async ({ bytes, asset, configure, launch, recorded }) => {
+      const repository = "http://127.0.0.1:1";
+      await configure(repository);
+      await mkdir(dirname(asset), { recursive: true });
+      await writeFile(asset, bytes);
+      await launch(repository, mode);
+      const [pull, build] = await recorded();
+      expect(pull.args).toEqual([
+        "pull",
+        "--quiet",
+        expect.stringMatching(/^node:[\w.-]+@sha256:[a-f0-9]{64}$/u),
+      ]);
+      expect(build.command).toBe("build");
+      expect(build.args).toContain(
+        mode === "ci-limited"
+          ? "NODE_REPOSITORY=mirror.gcr.io/library/node"
+          : "NODE_REPOSITORY=node",
+      );
+      const file = await readFile(new URL("./account-test.Dockerfile", import.meta.url), "utf8");
+      expect(file).toContain("FROM ${NODE_REPOSITORY}" + pull.args[2].slice(4));
+    });
   },
 );
 
@@ -613,6 +642,49 @@ test.skipIf(process.platform === "win32")(
       expect(await present(join(root, "attach-term"))).toBe(false);
       expect((await recorded()).some(({ command }) => command === "rm")).toBe(true);
       expect(await readdir(temporary)).toEqual([]);
+    });
+  },
+);
+
+test.skipIf(process.platform === "win32")(
+  "the account container uses only the matching read-only package peer",
+  async () => {
+    await fixture(async ({ root, temporary, bytes, serve, configure, launch, recorded }) => {
+      const repository = await serve(bytes);
+      await configure(repository);
+      const peer = join(temporary, "installed");
+      await mkdir(peer);
+      await mkdir(join(root, "packages/cli"));
+      await writeFile(
+        join(root, "packages/cli/package.json"),
+        JSON.stringify({ version: "1.0.0" }),
+      );
+      const metadata = {
+        format: 1,
+        platform: "linux",
+        architecture: process.arch,
+        productVersion: "1.0.0",
+      };
+      await writeFile(
+        join(peer, "omnesis-distribution.json"),
+        JSON.stringify({ format: 1, method: "archive" }),
+      );
+      await writeFile(
+        join(peer, "runtime.json"),
+        JSON.stringify({ ...metadata, productVersion: "1.0.1" }),
+      );
+      await expect(launch(repository, "normal", "--headless-peer", peer)).rejects.toThrow(
+        /Expected a native Linux archive/,
+      );
+      expect(await recorded()).toHaveLength(0);
+      await writeFile(join(peer, "runtime.json"), JSON.stringify(metadata));
+      await launch(repository, "normal", "--headless-peer", peer);
+      const create = (await recorded()).find(({ command }) => command === "create");
+      expect(create.args).toContain(
+        `type=bind,source=${peer},target=/run/omnesis-headless,readonly`,
+      );
+      expect(create.args).toContain("OMNESIS_DESKTOP_ACCOUNT_HEADLESS=1");
+      expect(create.args[create.args.indexOf("--network") + 1]).toEqual("none");
     });
   },
 );

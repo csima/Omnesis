@@ -2,10 +2,10 @@
 // Copyright (c) 2026 Adrien Conrath
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { parse } from "yaml";
-import { tmpdir } from "node:os";
+import { tmpdir, userInfo } from "node:os";
 import { dirname, join } from "node:path";
 import { helperProgram } from "../tailnet-helper/outputs.mjs";
 import { afterEach, expect, test, vi } from "vitest";
@@ -30,6 +30,13 @@ async function scratch() {
   const root = await realpath(await mkdtemp(join(tmpdir(), "desktop-sign-test-")));
   roots.push(root);
   return root;
+}
+async function signingBuild() {
+  const build = await scratch();
+  const shell = join(build, "shell/Build/Products/Release");
+  await mkdir(shell, { recursive: true });
+  await writeFile(join(shell, "OmnesisRuntimeExec"), "unsigned");
+  return build;
 }
 function environment() {
   return {
@@ -110,7 +117,7 @@ test("missing or malformed signing input refuses without leaking values or invok
   expect(releaseToolEnvironment(env)).toEqual({ PATH: "/usr/bin:/bin" });
 });
 test("signing uses only its private Keychain and publishes only finalized notarized bytes", async () => {
-  const build = await scratch(),
+  const build = await signingBuild(),
     artifacts = join(build, "artifacts"),
     commands = [];
   const packageApp = vi.fn(async (options) => {
@@ -148,10 +155,112 @@ test("signing uses only its private Keychain and publishes only finalized notari
     expect(command.options.env.OMNESIS_DESKTOP_NOTARY_PRIVATE_KEY).toBeUndefined();
   }
 });
+test.each([
+  "success",
+  "sign",
+  "lookup",
+  "verify",
+  "missing",
+  "packaging",
+  "malformed",
+  "register",
+  "wrong-team",
+  "ambiguous",
+])("hosted signing confines Keychain lookup and restores the runner after %s", async (scenario) => {
+  const build = await signingBuild();
+  const artifacts = join(build, "artifacts");
+  const original = ["/example/first keychain.keychain-db", "/example/login.keychain-db"];
+  let search = [...original];
+  let temporary;
+  const commands = [];
+  const record = security(commands);
+  const run = (command, args, options) => {
+    const result = record(command, args, options);
+    if (command === "/usr/bin/codesign") {
+      if (scenario === "lookup" && args.includes("--sign"))
+        throw Object.assign(new Error("private fixture"), {
+          stderr: "private fixture: no identity found",
+        });
+      if (scenario === "sign" && args.includes("--sign")) throw new Error("private fixture");
+      if (scenario === "verify" && args.includes("--verify")) throw new Error("private fixture");
+    }
+    if (args[0] === "create-keychain") temporary = args.at(-1);
+    if (args[0] === "list-keychains") {
+      expect(args.slice(1, 3)).toEqual(["-d", "user"]);
+      if (args[3] === "-s") {
+        search = args.slice(4);
+        if (scenario === "register" && search.includes(temporary))
+          throw new Error("private fixture");
+      } else if (scenario === "malformed") return '  "unterminated';
+      return search.map((path) => '    "' + path + '"').join("\n");
+    }
+    if (args[0] === "find-identity" && !args.includes(temporary)) {
+      if (scenario === "missing" || search[0] !== temporary) return "0 valid identities found";
+      if (scenario === "wrong-team") return result.replace("A1B2C3D4E5", "Z9Y8X7W6V5");
+      if (scenario === "ambiguous") return [result, result].join("\n");
+    }
+    return result;
+  };
+  const packageApp = vi.fn(async (options) => {
+    expect(search).toEqual([options.keychain, ...original]);
+    expect(options.identity).toBe(identity);
+    const probe = join(dirname(temporary), "signing-probe");
+    expect(commands.slice(-3).map((c) => c.args)).toEqual([
+      ["find-identity", "-v", "-p", "codesigning"],
+      [
+        "--keychain",
+        temporary,
+        "--force",
+        "--options",
+        "runtime",
+        "--timestamp",
+        "--sign",
+        identity,
+        probe,
+      ],
+      ["--verify", "--strict", probe],
+    ]);
+    await expect(readFile(probe)).rejects.toMatchObject({ code: "ENOENT" });
+    if (scenario === "packaging") throw new Error("Desktop packaging failed");
+    await writeFile(options.output, "fixture");
+    return { output: options.output, notarized: true };
+  });
+  const signing = signDesktopRelease({
+    build,
+    artifacts,
+    architecture: "arm64",
+    version: "1.2.3",
+    sha,
+    platform: "darwin",
+    environment: { ...environment(), RUNNER_ENVIRONMENT: "github-hosted" },
+    run,
+    packageApp,
+  });
+  if (scenario === "success") await signing;
+  else if (scenario === "lookup")
+    await expect(signing).rejects.toThrow(/^Desktop signing probe could not resolve the identity$/);
+  else if (scenario === "sign")
+    await expect(signing).rejects.toThrow(
+      /^Desktop signing probe failed to sign the disposable executable$/,
+    );
+  else if (scenario === "verify")
+    await expect(signing).rejects.toThrow(/^Desktop signing probe failed signature verification$/);
+  else await expect(signing).rejects.toThrow(/Desktop/);
+  expect(
+    await readFile(join(build, "shell/Build/Products/Release/OmnesisRuntimeExec"), "utf8"),
+  ).toBe("unsigned");
+  expect(search).toEqual(original);
+  expect(commands.some((c) => c.args.includes("default-keychain"))).toBe(false);
+  if (scenario === "malformed") expect(temporary).toBeUndefined();
+  else expect(commands.at(-1).args[0]).toBe("delete-keychain");
+  if (scenario === "success" || scenario === "packaging") expect(packageApp).toHaveBeenCalledOnce();
+  else expect(packageApp).not.toHaveBeenCalled();
+  if (scenario !== "success") expect(await readdir(build)).toEqual(["shell"]);
+});
 test.each(["tool-failure", "not-notarized", "wrong-identity"])(
   "failed signing cannot emit a release manifest and cleans up its private credentials: %s",
   async (failure) => {
-    const build = await scratch(),
+    const build = await signingBuild(),
       artifacts = join(build, "artifacts"),
       commands = [];
     const record = security(commands);
@@ -177,7 +286,7 @@ test.each(["tool-failure", "not-notarized", "wrong-identity"])(
         packageApp,
       }),
     ).rejects.toThrow(/Desktop/);
-    expect(await readdir(build)).toEqual([]);
+    expect(await readdir(build)).toEqual(["shell"]);
     expect(commands.at(-1).args[0]).toBe("delete-keychain");
     if (failure !== "not-notarized") expect(packageApp).not.toHaveBeenCalled();
   },
@@ -188,8 +297,8 @@ test("native build preserves the exact Release shell → runtime qualifier → a
     events = [];
   await mkdir(join(source, "packages/core"), { recursive: true });
   await writeFile(join(source, "packages/core/package.json"), '{"version":"1.2.3"}');
-  const run = (command, args) => {
-    events.push([command, args]);
+  const run = (command, args, options) => {
+    events.push([command, args, options]);
     if (command === "git") return sha;
     if (args[0] === "-version") return "Xcode 26.3\nBuild version invented";
     return "";
@@ -217,6 +326,8 @@ test("native build preserves the exact Release shell → runtime qualifier → a
     prepare,
     assemble,
   });
+  const generation = events.find(([command]) => command === "xcodegen");
+  expect(generation[2].env).toEqual({ ...releaseToolEnvironment(), USER: userInfo().username });
   const release = events.findIndex(
       (e) => e[0] === "/usr/bin/xcodebuild" && e[1].includes("Release"),
     ),
@@ -227,7 +338,7 @@ test("native build preserves the exact Release shell → runtime qualifier → a
   expect(
     events.filter((e) => Array.isArray(e[1]) && e[1][0]?.endsWith("smoke-runtime.mjs")),
   ).toHaveLength(2);
-  expect(prepare.mock.calls[0][0].runtimeExec).toContain("Release/OmnesisRuntimeExec");
+  expect(prepare.mock.calls[0][0].runtimeExec).toContain(join("Release", "OmnesisRuntimeExec"));
   await expect(
     buildDesktopRelease({
       output: join(source, "wrong"),
@@ -290,6 +401,7 @@ test("release workflow executes strict enablement and gates headless publication
     { arch: "x64", os: "macos-26-intel" },
   ]);
   expect(workflow.jobs.desktop.environment).toBe("desktop-release");
+  expect(workflow.jobs.desktop["timeout-minutes"]).toBe(180);
   const buildStep = workflow.jobs.desktop.steps.find((step) => step.id === "build");
   expect(
     Object.keys(buildStep.env).some((key) => key.includes("SIGNING") || key.includes("NOTARY")),
@@ -403,3 +515,205 @@ test("a release app without the Tailscale helper is refused", async () => {
   await writeFile(join(runtime, helperProgram(false)), "helper");
   await expect(assertReleaseHasTailscaleHelper(runtime)).resolves.toBeUndefined();
 });
+
+test("desktop preview dispatch binds main, keeps both validation gates and cannot publish the product", async () => {
+  const workflow = parse(
+    readFileSync(new URL("../../.github/workflows/release.yml", import.meta.url), "utf8"),
+  );
+  const jobs = workflow.jobs;
+  const cwd = await scratch();
+  const git = (...args) =>
+    execFileSync("git", args, { cwd, encoding: "utf8", stdio: "pipe" }).trim();
+  git("init", "-q");
+  await mkdir(join(cwd, "packages/core"), { recursive: true });
+  await mkdir(join(cwd, "scripts/release"), { recursive: true });
+  await writeFile(
+    join(cwd, "scripts/release/check-product-version.mjs"),
+    "if(process.argv[2] !== 'v1.2.3') process.exit(1);",
+  );
+  await writeFile(join(cwd, "packages/core/package.json"), JSON.stringify({ version: "1.2.3" }));
+  git("add", ".");
+  const commit = () =>
+    git(
+      "-c",
+      "user.name=Fixture",
+      "-c",
+      "user.email=test@example.org",
+      "-c",
+      "commit.gpgsign=false",
+      "commit",
+      "--allow-empty",
+      "-qm",
+      "Revision",
+    );
+  commit();
+  const ancestor = git("rev-parse", "HEAD");
+  commit();
+  const revision = git("rev-parse", "HEAD");
+  const output = join(await scratch(), "outputs");
+  const run = (id, override = {}) =>
+    execFileSync("bash", ["-eu", "-c", jobs.verify.steps.find((step) => step.id === id).run], {
+      cwd,
+      stdio: "pipe",
+      env: {
+        PATH: process.env.PATH,
+        GITHUB_SHA: revision,
+        GITHUB_REF: "refs/heads/main",
+        GITHUB_EVENT_NAME: "workflow_dispatch",
+        GITHUB_OUTPUT: output,
+        RELEASE_TAG: "desktop-preview",
+        ARMED: "true",
+        ...override,
+      },
+    });
+  for (const change of [
+    { GITHUB_REF: "refs/heads/other" },
+    { GITHUB_EVENT_NAME: "push" },
+    { GITHUB_SHA: "invalid" },
+    { PREVIEW_SHA: "refs/heads/feature" },
+    { PREVIEW_SHA: "0".repeat(40) },
+  ])
+    expect(() => run("version", change)).toThrow();
+  run("version");
+  expect(await readFile(output, "utf8")).toContain("sha=" + revision);
+  await writeFile(output, "");
+  run("version", { PREVIEW_SHA: ancestor });
+  expect(git("rev-parse", "HEAD")).toBe(ancestor);
+  run("arming", { DISTRIBUTION_RELEASE: "1", IMAGE_PUBLISH: "1" });
+  const fields = Object.fromEntries(
+    (await readFile(output, "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) => line.split("=")),
+  );
+  expect(fields).toMatchObject({
+    sha: ancestor,
+    preview: "true",
+    distribution: "false",
+    desktop: "true",
+    images: "false",
+    version: JSON.parse(readFileSync(join(cwd, "packages/core/package.json"), "utf8")).version,
+  });
+  for (const gate of ["ci-verdict.mjs", "upgrade-compat-gate.mjs"]) {
+    const step = jobs.verify.steps.find((s) => s.run?.includes(gate));
+    expect(step.env.TARGET_SHA).toBe("${{ steps.version.outputs.sha }}");
+    expect(step.if).toBeUndefined();
+  }
+  expect(jobs.desktop.env.RELEASE_TAG).toBe("v${{ needs.verify.outputs.version }}");
+  expect(jobs.runtimes.if).toContain("needs.verify.outputs.distribution == 'true'");
+  expect(jobs.launcher.if).toContain("needs.packages.result == 'success'");
+  expect(jobs.packages.if).toContain("needs.verify.outputs.preview == 'false'");
+  expect(jobs["github-release"].if).toContain("needs.packages.result == 'success'");
+});
+
+test("private qualification builds both installers without enabling a public DMG or cask", async () => {
+  const { jobs } = parse(
+    readFileSync(new URL("../../.github/workflows/release.yml", import.meta.url), "utf8"),
+  );
+  const arming = jobs.verify.steps.find((step) => step.id === "arming");
+  const root = await scratch();
+  const output = join(root, "outputs");
+  const run = (tag, mode) =>
+    execFileSync("bash", ["-eu", "-c", arming.run], {
+      cwd: fileURLToPath(new URL("../..", import.meta.url)),
+      env: {
+        ...environment(),
+        PATH: process.env.PATH,
+        GITHUB_OUTPUT: output,
+        ARMED: "false",
+        IMAGE_PUBLISH: "0",
+        GITHUB_REF: "refs/tags/" + tag,
+        GITHUB_WORKFLOW_REF: "omnesis-dev/Omnesis/.github/workflows/release.yml@refs/tags/" + tag,
+        RELEASE_TAG: tag,
+        OMNESIS_DESKTOP_RELEASE: mode,
+        DISTRIBUTION_RELEASE: "1",
+      },
+      stdio: "pipe",
+    });
+  for (const [tag, mode, publish] of [
+    ["v0.10.0", "qa", false],
+    ["v0.10.1", "qa", false],
+    ["v1.2.3", "1", true],
+    ["desktop-preview", "1", false],
+  ]) {
+    await writeFile(output, "");
+    run(tag, mode);
+    const lines = (await readFile(output, "utf8")).trim().split("\n");
+    expect(lines).toContain("desktop=true");
+    expect(lines).toContain("publish_desktop=" + publish);
+  }
+  expect(() => run("v0.10.0", "1")).toThrow();
+  expect(jobs.verify.outputs.desktop_armed).toContain("steps.arming.outputs.publish_desktop");
+  expect(jobs.verify.outputs.desktop_build).toContain("steps.arming.outputs.desktop");
+  expect(jobs.desktop.if).toContain("desktop_build == 'true'");
+  expect(jobs.packages.if).toContain(
+    "desktop_build == 'false' && needs.desktop.result == 'skipped'",
+  );
+  const uploads = jobs.desktop.steps.filter((step) =>
+    step.uses?.startsWith("actions/upload-artifact"),
+  );
+  expect(uploads).toHaveLength(2);
+  const [qa, release] = uploads;
+  expect(qa.if).toBe(
+    "steps.qa.outputs.encrypted == 'true' && needs.verify.outputs.desktop_armed == 'false'",
+  );
+  expect(qa.with.path).toBe("${{ runner.temp }}/desktop-qa/*.dmg.gpg");
+  expect(release.if).toBe("needs.verify.outputs.desktop_armed == 'true'");
+  expect(release.with.path).toBe("${{ runner.temp }}/desktop-artifacts/*");
+});
+
+test.skipIf(process.platform !== "linux" || !existsSync("/usr/bin/gpg"))(
+  "QA upload round trips with a disposable recipient and fails closed without it",
+  async () => {
+    const { jobs } = parse(
+      readFileSync(new URL("../../.github/workflows/release.yml", import.meta.url), "utf8"),
+    );
+    const step = jobs.desktop.steps.find((s) => s.id === "qa");
+    const root = await scratch();
+    const input = join(root, "desktop-artifacts");
+    await mkdir(input);
+    const file = "Omnesis-0.10.0-macos-arm64.dmg";
+    await writeFile(join(input, file), "synthetic installer");
+    const output = join(root, "output");
+    const preflight = jobs.desktop.steps.find((s) => s.id === "recipient");
+    expect(preflight.env.QA_KEY).toBe("${{ secrets.OMNESIS_DESKTOP_QA_PUBLIC_KEY }}");
+    expect(step.env.QA_KEY).toBe(preflight.env.QA_KEY);
+    const run = (key, preview = "false", script = step.run) =>
+      execFileSync("bash", ["-eu", "-c", script], {
+        env: {
+          PATH: process.env.PATH,
+          QA_KEY: key,
+          RUNNER_TEMP: root,
+          DESKTOP_ARCH: "arm64",
+          PREVIEW: preview,
+          RELEASE_TAG: "v0.10.0",
+          GITHUB_OUTPUT: output,
+        },
+        stdio: "pipe",
+      });
+    expect(() => run("invalid", "false", preflight.run)).toThrow();
+    expect(() => run("", "false", preflight.run)).toThrow();
+    run("", "true", preflight.run);
+    run("", "true");
+    expect(() => run("")).toThrow();
+    expect(existsSync(output)).toBe(false);
+    const home = join(root, "recipient");
+    await mkdir(home, { mode: 0o700 });
+    const gpg = (...args) =>
+      execFileSync("gpg", ["--batch", "--homedir", home, ...args], {
+        stdio: "pipe",
+        encoding: "utf8",
+      });
+    try {
+      gpg("--passphrase", "", "--quick-gen-key", "QA <qa@example.org>", "rsa2048", "encr", "1d");
+      run(gpg("--armor", "--export"), "false", preflight.run);
+      run(gpg("--armor", "--export"));
+      expect(await readFile(output, "utf8")).toBe("encrypted=true\n");
+      const encrypted = join(root, "desktop-qa", file + ".gpg");
+      expect(await readdir(join(root, "desktop-qa"))).toEqual([file + ".gpg"]);
+      expect(gpg("--decrypt", encrypted)).toBe("synthetic installer");
+    } finally {
+      execFileSync("gpgconf", ["--homedir", home, "--kill", "gpg-agent"]);
+    }
+  },
+);

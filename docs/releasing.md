@@ -14,11 +14,14 @@ GitHub Release, builds signed macOS installers when desktop publication is enabl
 publishes the container images and, once npm publication is
 armed, the packages (§ [The tag-triggered workflow](#the-tag-triggered-workflow)).
 
+For the optional archive, Debian, Brew and scoped npm channels, see
+[Prebuilt distributions](#prebuilt-distributions).
+
 A release is an annotated `vX.Y.Z` tag. It may be cut on `main` or on a release branch. A
 [frozen release candidate](#frozen-release-candidates) starts at a chosen main
 commit; a [patch release](#patch-releases) starts at an earlier release tag. Whatever installs "the newest release"
-resolves the highest stable version, never the most recently tagged one. Both
-distribution channels resolve from a release tag: a source install checks out
+resolves the highest stable version, never the most recently tagged one. The two
+historical installer channels resolve from a release tag. A source install checks out
 the tag and builds it, and a package install resolves the matching npm
 dist-tag. `install.sh --method auto`
 prefers the package when the registry serves it and falls back to source
@@ -747,7 +750,7 @@ the GitHub Release as Latest under the same rule; and moves the images'
 `X.Y.Z` and `sha-*` tags are always written. The site, the installer's source
 and Docker resolution, and `omnesis update` for source, package and Docker
 installs all choose the numerically highest `vX.Y.Z`; an update that would
-lower the installed version is refused without `--force`. A host on the patch
+lower the installed version is refused even with `--force`. A host on the patch
 that later updates to a release from `main` moves forward by version, and the
 update names only the patch's commits whose change the target lacks: a
 cherry-picked fix is not reported as left behind.
@@ -826,7 +829,9 @@ release, its recorded CLI surface is its own line's latest release.
 ## The tag-triggered workflow
 
 `.github/workflows/release.yml` fires on a pushed `v*` tag (and on manual
-dispatch against an existing tag). In order:
+dispatch against an existing tag). This sequence describes the default workflow.
+[Prebuilt distributions](#prebuilt-distributions) adds native qualification,
+changes which npm package publishes and moves its publication after GitHub.
 
 - **verify** — the tag equals the checked-in product version
   (`check-product-version.mjs`), a `full-validation` run started by the
@@ -840,7 +845,7 @@ dispatch against an existing tag). In order:
   Each job that moves one decides it again from the remote's tags
   (`pointers --remote`) right before the write, so a rerun after a higher
   release, or two releases pushed close together, never moves one backwards.
-- **desktop**, when `OMNESIS_DESKTOP_RELEASE=1` — both native architecture jobs
+- **desktop**, when `OMNESIS_DESKTOP_RELEASE` is `qa` or `1` — both native architecture jobs
   build, qualify, sign and notarize their complete apps and canonical DMGs.
   Missing credentials or either failed architecture blocks subsequent publication.
   Disabled desktop jobs leave the headless release path unchanged.
@@ -912,11 +917,239 @@ credential and override are never exposed to it. In both cases, publication
 still requires the exact `OMNESIS_RELEASE_PUBLISH=1`. That switch controls npm packages only. For a package-registry rehearsal, also set
 `OMNESIS_IMAGE_PUBLISH=0` if images must not be published.
 
+## Prebuilt distributions
+
+Set the repository variable `OMNESIS_DISTRIBUTION_RELEASE=1` on a release that
+contains the distribution tooling. Unset or `0` preserves the historical workflow.
+Before enabling it, confirm who controls the `@omnesis/omnesis` npm name, where to host
+the Homebrew tap and APT repository, and how users will verify the APT key.
+The following switches are independent.
+
+| Distribution | `OMNESIS_RELEASE_PUBLISH` | GitHub Release                                     | Remote npm              |
+| ------------ | ------------------------- | -------------------------------------------------- | ----------------------- |
+| Off          | Off                       | Installer and checksums                            | None                    |
+| Off          | `1`                       | Installer and checksums                            | Legacy `omnesis` graph  |
+| `1`          | Off                       | Installer, checksums and eight distribution assets | None                    |
+| `1`          | `1`                       | Same eight assets plus installer and checksums     | Only `@omnesis/omnesis` |
+
+`OMNESIS_DESKTOP_RELEASE=1` additionally attaches both signed DMGs. With both
+Desktop and distribution enabled, the tap includes the cask. Image publication
+keeps its existing switch. Enabling distribution alone publishes GitHub assets.
+To rehearse without publishing anything, dispatch `distribution.yml` directly.
+
+### Activate installation instructions one channel at a time
+
+The homepage offers only source and Docker before 0.10.0, even with package switches set. Keep
+`OMNESIS_SITE_PACKAGES` empty through the first rehearsal. After the stable
+installer supports the method, test a fresh install with the public package
+source on a clean machine. Verify the running version and a real paired
+collector. Add only verified methods to this repository variable as a
+comma-separated list, for example `npm,brew,apt`, then deploy the site
+through its normal workflow. Removing a name hides its shortcut on the next
+site build. This switch grants no publication authority.
+
+| Name   | Before advertising                                                                               |
+| ------ | ------------------------------------------------------------------------------------------------ |
+| `npm`  | The scoped launcher is public and can fetch the matching verified archives.                      |
+| `brew` | The tap contains the headless formula and installs the same release.                             |
+| `apt`  | The signed index and key verification instructions are available and both architectures install. |
+
+During private qualification the site ignores `cask`. Restoring it requires a separate
+decision after QA and both signed downloads. Keep the names **Homebrew** for the
+background services and **Homebrew (Mac app)** for the future cask.
+
+The native jobs exercise installation changes on disposable Linux and Mac
+runners. A same-version switch should restart both services and preserve the
+library, collector and sync state. A lower version should leave the running
+processes untouched. Never run the matrix against an existing installation.
+The VMs use local package inputs. These checks do not prove a public repository
+is reachable or that a previous release supports the new command.
+
+### Linux compatibility
+
+Use `CC=gcc-12 CXX=g++-12` when staging on Ubuntu 24.04. A newer compiler
+can silently introduce symbols missing from Ubuntu 22.04 and Debian 12,
+including in optional native modules. Check the **extracted** archive with
+`python3 scripts/runtime/check-linux-abi.py <directory>` before packaging.
+The check scans all ELF binaries, including modules loaded only when a feature
+is used. It complements the live service matrix and cannot detect every
+runtime dependency.
+On both Linux architectures, `scripts/runtime/linux-distros.sh` installs the
+Debian package offline in Debian 12 and 13 and Ubuntu 22.04, 24.04 and 26.04
+containers. Each loads the native transcription module and runs the installed
+gateway and collector as an unprivileged user.
+
+### What the release jobs do
+
+1. After the normal exact-commit checks, `runtimes` calls `distribution.yml` with
+   the verified SHA. The four native runners produce one archive per host for
+   macOS and glibc Linux on arm64 and x64. Each archive carries Node, compiled
+   application code, native libraries and the same `omnesis` command. Tests
+   use isolated homes, an offline npm install and the host's package manager.
+2. `packages` retains the existing local Verdaccio rehearsal. It also wraps the
+   four verified archives as two Debian packages, one Homebrew tap archive
+   and one small npm launcher. It records the exact eight files, sizes, SHA-256
+   digests, version and source revision in the workflow artifact. A failed
+   architecture blocks publication. Keep free space for several gigabytes of
+   downloads and temporary extraction.
+3. `github-release` uses a draft. It checks the recorded files and the remote
+   tag and verifies each GitHub upload digest before publishing. A retry
+   resumes matching uploads and refuses conflicting bytes. Use the same
+   run's artifacts for recovery. A rebuild can produce different bytes.
+4. When npm is armed, `launcher` downloads the published `omnesis-omnesis-X.Y.Z.tgz`,
+   checks it against the packaging job's digest, and publishes that exact file
+   with the remote tag and dist-tag checks. Public npm uses provenance. The
+   configured registry uses its own token. Retry the failed launcher job if
+   npm fails after GitHub has published. The registry's existing version must
+   have the same integrity before a retry can restore a dist-tag.
+
+The npm package contains no native payload or install hooks. On first use it
+selects a release archive by platform, verifies its length and SHA-256, then
+unpacks it atomically under `~/.local/share/omnesis/npm`. If the user's own
+`~/.local` or `~/.local/share` allows group writes, the launcher uses a private
+`~/.omnesis-npm` directory instead. Once created, that directory takes precedence
+so service restarts can reuse the runtime offline. Every invoking user
+needs a supported Node, system tar and enough space for that copy. A new
+launcher path, Node path or runtime digest selects a separate copy. Older
+copies can still be in use by services. To seed a disconnected machine, copy
+the launcher and matching runtime archive from the same verified release.
+
+```sh
+npm install -g --offline --ignore-scripts ./omnesis-omnesis-X.Y.Z.tgz
+OMNESIS_RUNTIME_ARCHIVE="$PWD/Omnesis-X.Y.Z-linux-arm64.tar.gz" omnesis --version
+omnesis setup --role both --dry-run --no-model
+```
+
+Run the first command that activates the runtime as the intended service user
+before starting a service with a read-only home. A warm launch needs no network.
+The prebuilt npm package and legacy graph both expose the command `omnesis`.
+Avoid installing both into one npm prefix. The source install and the legacy
+`install.sh --method package` path remain available. The latter still resolves
+the unscoped package and can lag behind when only the scoped launcher ships.
+
+### Rehearse the adapters locally
+
+From a checkout of the release with locked dependencies installed, put the
+authenticated `Omnesis-X.Y.Z-{darwin,linux}-{arm64,x64}.tar.gz` inputs in a
+directory named `archives`. Use separate empty output directories. All commands
+below leave the registries, repository and running services untouched.
+
+```sh
+node scripts/distribution/package.mjs npm --input archives --output npm-output
+node scripts/distribution/package.mjs brew --input archives --output tap-output
+node scripts/distribution/package.mjs deb --input archives --output deb-output
+```
+
+Local npm builds can publish only to a loopback test registry. The release
+workflow publishes the exact launcher attached to the GitHub release so that
+its checksums match the runtime downloads.
+
+Run the Debian command on Linux with `dpkg-deb` installed. To include the
+Desktop cask, add `--desktop-artifacts RELEASE_DIR --revision COMMIT_SHA` to
+the Brew command. The directory needs this run's enabled `desktop-release.json`
+and both `desktop/<arch>` directories with installer and manifest. With only
+the current host's archive, use
+`node scripts/distribution/verify-packages.mjs --input archives` for an
+isolated offline install and setup previews. The Brew option `--test-local-tap`
+uses a file URL for a single host's test. Never publish that output.
+
+### Promote the Homebrew tap
+
+Submit the tap update separately after the GitHub release.
+Check that this version should become the default before changing either
+channel. A patch to an older line must leave newer defaults in place.
+
+Verify `Omnesis-X.Y.Z-homebrew.tar.gz` against the release checksums. Extract
+it in a scratch directory. Review and copy `Formula/omnesis.rb` into the tap
+repository. Copy `Casks/omnesis.rb` only when both DMGs were released. A
+headless-only release leaves an existing cask unchanged. Check that each URL
+and digest matches the public asset, test the formula and cask on supported
+hosts, then submit the tap change through its normal review. For a tap
+`OWNER/homebrew-tools`, test with `brew install --formula OWNER/tools/omnesis`,
+`brew test OWNER/tools/omnesis` and `brew install --cask OWNER/tools/omnesis`.
+The formula installs the runtime. The cask installs the same GUI app as the
+DMG and preserves its own update mechanism.
+
+### Sign and promote an APT snapshot
+
+For automated promotion, enable `OMNESIS_APT_PUBLISH=1` alongside
+`OMNESIS_DISTRIBUTION_RELEASE=1` on the release repository. Leave both unset
+for development. Only a stable tag push can enter the protected `apt-release`
+environment after GitHub publication. Require a reviewer, restrict the environment
+to release tags and disable administrator bypass. Before approving, review the
+exact tag, workflow, signing scripts and artifact digests.
+
+Configure environment variables `APT_FINGERPRINT` (uppercase primary fingerprint
+matching the installation guide) and `R2_ACCOUNT_ID`. Environment secrets are
+`APT_SIGNING_PRIVATE_KEY` (armored OpenPGP), `APT_SIGNING_PASSPHRASE`,
+`R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY`. Scope object read/write access
+to the distribution bucket. Signing uses an isolated keyring and no npm install.
+Only the promotion step receives storage credentials. The job uses the same
+remote highest-version check as npm and compares both published Debian files
+with the build outputs.
+
+The public repository at `https://packages.omnesis.dev/apt` uses immutable
+packages and by-hash indexes. Preserve previous objects so clients with an
+older index can finish. Verify both signatures locally and serve only InRelease
+as the signed entry point. The last write replaces it conditionally after
+reading back every other object. A failed readback after the last write can
+mean the new version is already visible. Inspect the signed version before
+retrying. Rerun failed jobs on the original tag push for an interrupted upload.
+Manual release dispatch from main cannot promote APT. Investigate any immutable
+object conflict before retrying. Never delete an existing key or package to
+force publication. Key rotation requires an independent trust transition.
+
+For an isolated rehearsal run the Linux distribution checks with disposable
+keys and loopback storage. For a separate manually administered snapshot,
+use a trusted Linux signing host with locked project dependencies, `dpkg`,
+`apt-utils`, GnuPG and gpgv. Verify both `omnesis_X.Y.Z-1_<arch>.deb` files
+against the GitHub release checksums before placing them in `deb-input`. Include
+older verified packages that should remain available. Preserve immutable
+filenames. A packaging-only fix uses the next positive Debian `--revision`
+for **both** architectures. Use the operator-approved GnuPG home and the
+full primary key fingerprint for the repository signing key.
+
+```sh
+node scripts/distribution/package.mjs apt --input deb-input --output apt-snapshot \
+  --base-url https://packages.example.org/omnesis --signing-key "$APT_FINGERPRINT"
+```
+
+HTTPS snapshots require matching current revisions for amd64 and arm64.
+A local `file:` test repository can contain just the host architecture.
+The script signs `dists/stable/Release` as both `InRelease` and `Release.gpg`
+and verifies the clear signature. It exports the public key and generates
+`omnesis.sources`. Check both architectures with a fresh APT client before
+promoting the complete snapshot atomically at the configured HTTPS URL.
+Keep signing material off the public host. Publish the trusted fingerprint
+through an independent authenticated channel. Clients compare it with
+`gpg --show-keys --fingerprint omnesis-archive-keyring.gpg` before installing
+the public key at `/etc/apt/keyrings/omnesis-archive-keyring.gpg` and the
+source at `/etc/apt/sources.list.d/omnesis.sources`. Verify with
+`apt-get update`, `apt-cache policy omnesis`, then `apt-get install omnesis`.
+Package installation places the runtime in `/usr/lib/omnesis`. Run
+`omnesis setup` as the user who will own the services.
+
 ## Signed macOS desktop releases
+
+For 0.10 use `OMNESIS_DESKTOP_RELEASE=qa` on the product tag. Both Apple Silicon
+and Intel jobs must sign and notarize successfully before package publication.
+The workflow records a disabled desktop publication policy, excludes installers
+from the GitHub Release and omits the cask from the tap archive. The 0.10 line
+rejects public mode. Leave the public Homebrew tap formula-only.
+
+To retrieve private builds, set the environment secret `OMNESIS_DESKTOP_QA_PUBLIC_KEY` in the protected
+`desktop-release` environment to one ASCII-armored OpenPGP **public** key with an
+encryption subkey and a generic QA identity. Keep its private counterpart with the tester. Actions artifacts
+on a public repository are readable by signed-in users. Only encrypted
+`desktop-qa-arm64` and `desktop-qa-x64` downloads are retained for seven days.
+Decrypt locally with `gpg --output installer.dmg --decrypt FILE.dmg.gpg` and
+verify the signature, ticket and architecture before installation. A manual
+`desktop-preview` follows the same privacy rule. Without a recipient it verifies
+and discards the installers. A tagged QA run requires a recipient.
 
 Desktop publication is an explicit additional channel. Set the repository variable
 `OMNESIS_DESKTOP_RELEASE=1` only after signing and installed-app qualification.
-Unset or `0` preserves the headless release flow; other values fail verification.
+Unset or `0` preserves the headless release flow. Unknown modes fail verification.
 Enabling it requires both native architectures, not a best-effort subset. The
 `desktop-release` GitHub environment should restrict permitted release refs and
 require the organization's release approval. Its credentials are never exposed
@@ -940,8 +1173,14 @@ Each architecture validates configuration before building, then validates the
 actual imported signing identity/team and notarization credentials before any
 package or image publication. Presence alone is not proof a credential works.
 The build step has no signing secrets; the signing step uses a temporary private
-Keychain, explicit tool access and explicit Keychain selectors without changing
-the user's default or search list. Signing failures expose fixed diagnostics,
+Keychain, explicit tool access and explicit Keychain selectors. On disposable
+GitHub-hosted runners only, the signing step prepends the temporary Keychain
+to the user search list and checks the exact identity and team through both
+lookup paths. Before signing the bundle, the script signs and strictly verifies
+a disposable copy of the native runtime helper with the same Keychain, identity,
+hardened runtime and timestamp options. Either failure stops packaging.
+It restores the prior list during cleanup. The default Keychain
+is unchanged. Signing failures expose fixed diagnostics,
 not raw tool arguments. Cleanup removes only that attempt's signing material,
 including after a failed credentialed step. No credential file, Keychain,
 unsigned app or notarization transcript is uploaded as a release artifact.

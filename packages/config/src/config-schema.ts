@@ -1750,6 +1750,38 @@ const gatewayWatch = z
       .optional(),
     wake: z
       .object({
+        batchWindowMsByWatch: z
+          .record(
+            z.string(),
+            z
+              .number()
+              .int()
+              .min(0)
+              .max(300_000)
+              .describe(
+                "Batch window in milliseconds for this watch ID; 0 disables it. Maximum five minutes.",
+              ),
+          )
+          .describe(
+            "Durable document sink batch window by watch ID; 0 or absent is off. Agent-wake stateless graphs only. Retains every qualifying journal revision, including deletions. Maximum five minutes.",
+          )
+          .optional(),
+        chargeWindowMsByWatch: z
+          .record(
+            z.string(),
+            z
+              .number()
+              .int()
+              .min(0)
+              .max(300_000)
+              .describe(
+                "Charge window in milliseconds for this watch ID; 0 disables it. Maximum five minutes.",
+              ),
+          )
+          .describe(
+            "Agent-wake charge window in milliseconds by watch ID (0 or absent: per firing). A positive window charges both daily caps once, forwards every firing, and ends at local midnight. Maximum five minutes. Restart pays again. Notification and MCP-event delivery are unchanged.",
+          )
+          .optional(),
         dailyCap: z
           .number()
           .int()
@@ -2431,7 +2463,9 @@ const sourceSettings = z
       .number()
       .int()
       .positive()
-      .describe("Truncate extracted attachment text to this many characters.")
+      .describe(
+        "Read at most this many characters of text from one attachment. Text within the limit is indexed in full, in several documents when it is long.",
+      )
       .optional(),
     documentPreviews: z
       .boolean()

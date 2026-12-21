@@ -16,14 +16,21 @@
  * agreement, not the implementation on the other side of it.
  */
 
+export { bindingTokens, type BindingToken } from "../journal/binding.js";
+
 export {
   JOURNAL_EVENT_KINDS,
   isKind,
   journalEventSchema,
   toJournalInstant,
+  parseDocItemEvent,
   type AnalyticsRowEvent,
   type DocEvent,
   type DocIndexedEvent,
+  type DocItem,
+  type DocItemAuthor,
+  type DocItemEvent,
+  type DocItemParent,
   type JournalEvent,
   type JournalEventKind,
   type LoopEvent,

@@ -46,6 +46,13 @@ export const NODE_TRAITS: Record<WatchNodeType, NodeTraits> = {
     firedBy: false,
     stateful: false,
   },
+  "source.document_item": {
+    source: true,
+    cancellable: false,
+    collisionModes: [],
+    firedBy: false,
+    stateful: false,
+  },
   "source.analytics_row": {
     source: true,
     cancellable: false,
@@ -129,12 +136,26 @@ export const NODE_TRAITS: Record<WatchNodeType, NodeTraits> = {
     firedBy: false,
     stateful: true,
   },
+  "stateful.collection": {
+    source: false,
+    cancellable: true,
+    collisionModes: ["accumulate"],
+    firedBy: false,
+    stateful: true,
+  },
   sql: {
     source: false,
     cancellable: true,
     collisionModes: ["reset", "ignore", "spawn", "accumulate"],
     firedBy: false,
     stateful: "by-shape",
+  },
+  decision: {
+    source: false,
+    cancellable: false,
+    collisionModes: [],
+    firedBy: false,
+    stateful: false,
   },
   llm: {
     source: false,

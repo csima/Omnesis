@@ -77,6 +77,41 @@ The first library computer remains its home; moving that library between
 computers requires a separate migration design. A second app joins the same
 library while retaining its own local collection and interactive authorities.
 
+Before creating a managed installation, the bridge looks only at file metadata
+for the default command-line profile’s gateway database, collector token and headless setup journal.
+Any of these regular files supplies a display hint. Missing, inaccessible, symlinked
+or custom locations can go undetected. The hint selects sign-in as the primary
+action and defaults to using the library without collecting. It supplies no
+identity or authorization. Account discovery, approval and the authenticated
+encryption check still apply. The user can choose a separate, empty library.
+
+### Changing how a Mac accesses a library
+
+Keep the current gateway running. Sign in from the other client and select
+the existing home. The gateway keeps the library, device records and source
+history. Each client receives its own grant. Leave collection off unless the
+user chooses to add this Mac. Moving an individual source requires the
+existing source move flow and confirmation of the same account.
+
+A package release journal, even for the same version and role, cannot transfer
+ownership to Desktop. It records no proof of the app’s Keychain namespace,
+process authority or active signed runtime. Conversely the Desktop journal
+reserves the profile for the app as soon as setup begins. The headless setup,
+update and uninstall commands must respect it even before the runtime
+declaration appears. A mixed profile requires repair by its original owner.
+A damaged or foreign declaration must never be overwritten to claim the profile.
+
+A future transfer of the home requires cooperation from both owners. Under
+the same setup lease, the old owner would need to stop and retire its services,
+prove exclusive access and produce a verified backup bound to the library
+identity, role, storage revision and current version. The receiving owner
+must verify compatibility and key access, rewrap protected material in its
+own namespace and verify the same gateway, collector and device identities
+offline. Desktop must verify its signed runtime before opening the stores.
+Commit the owner change once, with a durable recovery record. Before commit
+only the old owner may resume. After the new runtime writes, recover forward
+or restore the verified backup. Neither current journal carries that proof.
+
 ## Encryption and ownership
 
 `packages/core/src/secret-store.ts` resolves the OS secret store and supports
@@ -275,11 +310,26 @@ database migrations. Never use a native app install as permission to run npm
 update or git operations against an independent headless installation.
 
 The portable update controller exposes one deliberate application action. A
-release's `updateApply` downloads and verifies its installer before preparing the
-recovery copy and switching applications. `updateApplyCurrent` handles an app
-already replaced on disk: its held-library screen verifies the installed app,
-prepares the copy, switches the active epoch and restarts. Progress crosses the
-private bridge; cancellation remains available before backup and switching.
+release's `updateApply` downloads and verifies its installer before switching
+applications. `updateApplyCurrent` verifies an app already replaced on disk,
+switches the active epoch and restarts. Progress crosses the private bridge.
+Cancellation remains available until collection pauses.
+
+Desktop updates do not scan or copy the library. Make a personal backup before
+updating if you need one. The native `update-snapshot` operation retains its wire
+name and exclusive lock. It checks the write reserve and records `quiesced` in
+the update journal with `handoffVersion: 2` and a null backup. A failed switch
+can resume the previous app until the candidate claims the library. The claim
+is recorded before migration. From then on this update only permits forward
+recovery, even if startup fails. Older journals retain their mandatory snapshot
+checks and explicit restore flow. Manual backup and restore remain available.
+
+An external distributor such as a Homebrew cask must deliver the same signed
+application and leave its managed data and login item alone. A formula that
+installs the command-line tools is a separate headless installation. A changed
+runtime at the same product version still needs **Finish Update**, signature
+verification and a controlled restart. An older replacement is rejected before staging or
+contacting a joined Mac’s home. An unchanged runtime needs no data transition.
 
 Debug shells and background helpers set `NODE_ENV=development` for their native
 children, preserving an explicit `test` mode. The value survives the native and
@@ -289,7 +339,7 @@ unchanged; development QA does not modify the library's telemetry preferences.
 
 A held home library has no running gateway. Preparation reads the persisted
 installation, encryption requirements, verified previous-runtime metadata and
-the same file inventory the recovery snapshot uses. Marker presence is a
+free disk space for code and library writes. Marker presence is a
 requirement check, not proof that stores opened with encryption. Completion
 still requires the real protected ready state and the candidate's claimed epoch.
 Connected Macs continue to verify their home gateway's live protocol.
@@ -300,6 +350,13 @@ code without Gatekeeper's distribution assessment. Release retains that
 assessment, and downloaded installers keep their unconditional distribution
 checks in both configurations. CI retains distinct unsigned Release and Debug
 build inputs; neither is a signed or notarized release.
+
+On Mac, Settings → General → Maintenance opens the web portal for both local
+and remote libraries. The local gateway issues a single-use sign-in code.
+A joined Mac opens the portal without a code and leaves sign-in to the browser.
+Manage experimental features in the portal. Removing a joined installation
+offers to keep or erase only local data and saved connections. Both choices
+leave the remote library intact.
 
 Removal follows explicit ownership rather than process names. Stop and
 unregister only owned services, await drain and process exit, then remove
@@ -461,8 +518,9 @@ Recovery snapshots and personal backups are retained separately. The external pr
 `code-retention.json` ledger records at most sixteen fully verified automatic recovery
 copies, including recovered update and library-restore attempts, before another journal can replace their
 operation binding. A restore records the actual backup runtime epoch and version before
-creating its protective copy; absent legacy evidence remains unknown and kept. Both
-operation kinds share admission before any daemon stop. Each entry binds the profile, library root, manifest and snapshot
+creating its protective copy. Absent legacy evidence remains unknown and kept.
+A restore needs a free slot. An update needs no new slot and still checks pending
+cleanup and the identities of previous copies before replacing a journal. Each entry binds the profile, library root, manifest and snapshot
 inode. `recoveryCopies` and `recoveryCopyPin` expose only bounded metadata and explicit
 pin choices; unregistered or unavailable copies are kept rather than adopted by name.
 An interrupted stage has a durable ownership marker before any payload is copied.
@@ -558,7 +616,7 @@ wire changes and global Linux validation inputs do not reserve desktop runners.
 | Search/chat everywhere     | Real isolated gateway with scripted model; joined computer can collect and independently search/chat                                                             |
 | Models/resources           | Recommendation, download failure/resume, no transient model switching, pressure pause/resume and safe reclamation tests                                          |
 | Package closure            | Linux fixture tests for architecture/hash/symlink checks; macOS smoke with no host Node/npm/git proving native modules, compiled workers and runtime assets load |
-| Updates/removal            | Signed replacement failure/rollback, pre-migration backup, compatible skew, retained-data removal and explicit owned-data erase                                  |
+| Updates/removal            | Signed replacement, pre-claim resume, forward recovery after claim, legacy rollback, compatible skew, retained-data removal and explicit owned-data erase        |
 | Backward compatibility     | Existing headless/Docker and older mobile/collector contract tests, additive fields and advertised compatibility ranges                                          |
 | Distribution               | Exact source revision, per-architecture build, nested signature verification, notarization/ticket validation and artifact checksum                               |
 

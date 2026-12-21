@@ -47,7 +47,8 @@ export interface WatchWakeAnchorPort {
   /**
    * Report the firing. Resolves to whether it became a live firing: a repeat of
    * one already recorded is discarded by the anchor's own uniqueness, which is
-   * what makes a replayed firing wake nobody twice.
+   * what makes a replayed firing wake nobody twice. `durableAccepted` is true
+   * for a new firing or a recorded duplicate, never for a refused insertion.
    */
   fire(input: {
     subscriptionId: string;
@@ -72,7 +73,7 @@ export interface WatchWakeAnchorPort {
     /** The thread an agent host's agent asked from, for the event its record writes. */
     thread?: string;
     firedAt: number;
-  }): Promise<{ fired: boolean }>;
+  }): Promise<{ fired: boolean; durableAccepted: boolean }>;
 }
 
 /**
@@ -131,6 +132,10 @@ export function agentWakeDelivery(getAnchors: () => WatchWakeAnchorPort | null):
         // some — a watch reclassified under a newer build, say — must lose them
         // here rather than release corpus content against an approval that
         // never admitted any.
+        //
+        // A firing reached through items reports the documents those items sit
+        // in. A connection's private Answer recovers the exact items from
+        // the runtime ledger by eventKey, within those documents only.
         evidenceDocumentIds: anchor.evidence === "documents" ? notification.documentIds : [],
         // The mirror image of the line above. Where documents are the
         // evidence they already say what happened; where there are none, this
@@ -141,13 +146,21 @@ export function agentWakeDelivery(getAnchors: () => WatchWakeAnchorPort | null):
         ...(notification.thread === undefined ? {} : { thread: notification.thread }),
         firedAt: Number.isFinite(firedAt) ? firedAt : Date.now(),
       });
+      if (!result.durableAccepted) {
+        return {
+          delivered: 0,
+          attempted: 1,
+          durableAccepted: false,
+          error: "the watch anchor refused the firing",
+        };
+      }
       if (!result.fired) {
         log.info(`watch ${notification.watchName}: ${notification.firingId} was already reported`);
         // Not a failure: the anchor's own uniqueness discarded a replay, which
         // is what stops one firing waking an agent twice.
-        return { delivered: 0, attempted: 1 };
+        return { delivered: 0, attempted: 1, durableAccepted: true };
       }
-      return { delivered: 1, attempted: 1 };
+      return { delivered: 1, attempted: 1, durableAccepted: true };
     },
   };
 }

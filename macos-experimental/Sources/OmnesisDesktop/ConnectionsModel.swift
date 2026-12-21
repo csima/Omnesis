@@ -25,6 +25,20 @@ struct DesktopAccessEnvelope: Decodable {
     }
 }
 
+extension DesktopRelayReadiness {
+    init(_ status: CloudRelayStatus) {
+        self.init(
+            enabled: status.enabled,
+            linked: status.account?.linked,
+            certificateState: status.certificate?.state,
+            tunnelState: status.tunnel?.state,
+            addressReady: status.publicMcp?.ready == true,
+            certificateError: status.certificate?.lastError,
+            addressError: status.publicMcp?.lastError
+        )
+    }
+}
+
 @MainActor @Observable
 final class DesktopConnections {
     var mcpURL: URL?
@@ -61,13 +75,7 @@ final class DesktopConnections {
             let (cloud, access) = try await (cloudRequest, accessRequest)
             guard scope === context, context.isCurrent, !Task.isCancelled else { return }
             overview = access.overview
-            readiness = DesktopRelayReadiness(
-                enabled: cloud.enabled,
-                linked: cloud.account?.linked,
-                certificateState: cloud.certificate?.state,
-                tunnelState: cloud.tunnel?.state,
-                addressReady: cloud.publicMcp?.ready == true
-            )
+            readiness = DesktopRelayReadiness(cloud)
             holdEvidence = cloud.incidentHold?.certificates ?? []
             hold = cloud.incidentHold.flatMap { held in
                 DesktopSecurityHold(
@@ -78,7 +86,7 @@ final class DesktopConnections {
             let resources = access.oauth?.resources?.map(\.resource) ?? access.oauth.map { [$0.resource] } ?? []
             let url = try DesktopRelayAddress.mcp(
                 enabled: cloud.enabled,
-                ready: cloud.publicMcp?.ready == true,
+                ready: readiness == .ready,
                 advertised: cloud.publicMcp?.url,
                 authorizedResources: resources
             )
@@ -239,8 +247,10 @@ final class DesktopPhonePairing {
             }
             cleanup = (context, cleanupID)
             let plan = try await context.perform { try await $0.admin.pairAddresses(pairingCode: code.pairingCode) }
+            // systemTrust allows manual entry. Relay QR codes instead carry the
+            // gateway's pin, supplied by buildPairQr for this exact authorized origin.
             guard let address = plan.addresses.first(where: {
-                $0.kind == "relay" && $0.usable && $0.systemTrust == true
+                $0.kind == "relay" && $0.usable
                     && DesktopRelayAddress.matchesPhoneAddress($0.gatewayUrl, gatewayOrigin: gatewayOrigin)
             }) else { throw DesktopRelayAddress.Failure.notAvailable }
             let qr = try await context.perform { try await $0.admin.buildPairQr(
@@ -349,11 +359,64 @@ final class DesktopAgentAuthorization {
 
     private(set) var request: AccessAuthorizationLookupEnvelope?
     private(set) var requestID: UUID?
-    var allowedSources: Set<String> = []
-    var includeFutureSources = false
+    /// Until the owner separates them, Answer and Direct share one selection.
+    struct SourceChoices {
+        var allowed: Set<String> = []
+        var includeFuture = false
+        var filters = DesktopGrantDraft.Filters()
+
+        mutating func setAllowed(_ id: String, _ value: Bool) {
+            if value { allowed.insert(id) } else { allowed.remove(id) }
+        }
+
+        mutating func blockAll() {
+            allowed = []
+            includeFuture = false
+        }
+
+        func grant(for capability: String, overview: AccessOverview) throws -> (AccessSourceBoundary, [ScopePolicy]) {
+            let available = overview.availableSourceIds
+            guard !allowed.isEmpty, allowed.isSubset(of: available) else {
+                throw DesktopAPIError.message("Choose at least one connected source to share.")
+            }
+            let boundary = AccessSourceBoundary(
+                mode: includeFuture ? .denylist : .allowlist,
+                sourceIds: (includeFuture ? available.subtracting(allowed) : allowed).sorted()
+            )
+            let policies = filters.shared(by: boundary, levelId: "new", capability: capability)
+            guard overview.sourceFilters?.enabled == true || policies.isEmpty else {
+                throw DesktopAPIError.message("Filter editing is unavailable. Reopen the connection request.")
+            }
+            return (boundary, policies)
+        }
+    }
+
+    private var shared = SourceChoices()
+    private var reading: SourceChoices?
+    var separateSources = false {
+        didSet {
+            if separateSources, reading == nil { reading = shared }
+        }
+    }
+
+    subscript(direct isDirect: Bool) -> SourceChoices {
+        get { isDirect && separateSources ? (reading ?? shared) : shared }
+        set {
+            if isDirect && separateSources { reading = newValue } else { shared = newValue }
+        }
+    }
+
+    var hasSelectedSources: Bool {
+        (allowAnswers || allowDirect)
+            && (!allowAnswers || !shared.allowed.isEmpty)
+            && (!allowDirect || !self[direct: true].allowed.isEmpty)
+    }
+
     var allowDirect = false
     var allowAnswers = true
     var reviewedAnswers = true
+    var agentAppApprovals: AccessAgentAppApprovals?
+    var watches: AccessWatchApproval = .off
     var policyFamilyId = ""
     var failure: String?
     var busy = false
@@ -367,27 +430,17 @@ final class DesktopAgentAuthorization {
         request = nil
         requestID = nil
         requestContext = nil
-        allowedSources = []
-        includeFutureSources = false
+        shared = SourceChoices()
+        reading = nil
+        separateSources = false
         allowDirect = false
         allowAnswers = true
         reviewedAnswers = true
+        agentAppApprovals = nil
+        watches = .off
         policyFamilyId = ""
         decision = nil
         failure = nil
-    }
-
-    /// Allows every connected source, as the portal's Allow all does; whether sources added later
-    /// are shared stays as chosen.
-    func allowAllSources(_ overview: AccessOverview) {
-        allowedSources = overview.availableSourceIds
-    }
-
-    /// Shares no source, now or later, as the portal's Block all does: a source added later stays
-    /// blocked until it is chosen.
-    func blockAllSources() {
-        allowedSources = []
-        includeFutureSources = false
     }
 
     private func isCurrent(_ identity: UUID, code: String, context: DesktopAPIContext) -> Bool {
@@ -460,7 +513,6 @@ final class DesktopAgentAuthorization {
             request = found
             requestID = identity
             requestContext = context
-            allowedSources = []
             policyFamilyId = overview.defaultPolicyFamilyId ?? overview.policyFamilies.first?.id ?? ""
             reviewedAnswers = !policyFamilyId.isEmpty
             allowAnswers = true
@@ -475,7 +527,19 @@ final class DesktopAgentAuthorization {
         }
     }
 
-    func decide(approve: Bool, requestID identity: UUID, context: DesktopAPIContext, overview: AccessOverview) async {
+    func setFilter(_ policy: ScopePolicy?, sourceId: String, direct: Bool, requestID identity: UUID) {
+        guard !busy, requestID == identity, self[direct: direct].allowed.contains(sourceId) else { return }
+        self[direct: direct].filters.setPolicy(policy, sourceId: sourceId)
+    }
+
+    func needsWatchAccess(in overview: AccessOverview) -> Bool {
+        allowAnswers && watches != .off
+            && (!shared.includeFuture || shared.allowed != overview.availableSourceIds || !shared.filters.policies.isEmpty)
+    }
+
+    func decide(
+        approve: Bool, requestID identity: UUID, context: DesktopAPIContext, overview: AccessOverview, watchesAvailable: Bool = false
+    ) async {
         guard let request, !busy, requestID == identity, generation == identity,
               requestContext === context, context.isCurrent else { return }
         let enteredCode = code
@@ -489,17 +553,9 @@ final class DesktopAgentAuthorization {
                       request.request.expiresAt > Int64(Date().timeIntervalSince1970 * 1000) else {
                     throw DesktopAPIError.message("This request has expired. Start connecting again in your assistant.")
                 }
-                let available = overview.availableSourceIds
-                guard allowedSources.isSubset(of: available), !allowedSources.isEmpty else {
-                    throw DesktopAPIError.message("Choose at least one connected source to share.")
-                }
                 guard allowAnswers || allowDirect, !request.request.requiresAnswer || allowAnswers else {
                     throw DesktopAPIError.message("This assistant needs permission to ask Omnesis questions.")
                 }
-                let boundary = AccessSourceBoundary(
-                    mode: includeFutureSources ? .denylist : .allowlist,
-                    sourceIds: (includeFutureSources ? available.subtracting(allowedSources) : allowedSources).sorted()
-                )
                 var rules: [AccessGrantRule] = []
                 if allowAnswers {
                     if reviewedAnswers {
@@ -508,9 +564,20 @@ final class DesktopAgentAuthorization {
                         }
                     }
                     let release: AccessAnswerRelease = reviewedAnswers ? .reviewed(policyFamilyId: policyFamilyId) : .unreviewed
-                    rules.append(.answer(sources: boundary, release: release))
+                    let (sources, policies) = try shared.grant(for: "answer", overview: overview)
+                    guard watches == .off || watchesAvailable else {
+                        throw DesktopAPIError.message("Watches aren’t available. Reopen this request to review the permissions.")
+                    }
+                    guard !needsWatchAccess(in: overview) else { throw DesktopAPIError.message(DesktopGrantDraft.watchesNeedAnswerMessage) }
+                    rules.append(.answer(
+                        sources: sources, release: release, watches: watches, agentAppApprovals: agentAppApprovals,
+                        scopePolicies: policies
+                    ))
                 }
-                if allowDirect { rules.append(.direct(sources: boundary)) }
+                if allowDirect {
+                    let (sources, policies) = try self[direct: true].grant(for: "direct", overview: overview)
+                    rules.append(.direct(sources: sources, scopePolicies: policies))
+                }
                 let label = request.connection?.defaultName ?? request.request.clientName
                 let selection: AccessAuthorizationSelection = if let connection = request.connection {
                     .newConnection(name: label, level: .new(name: connection.defaultLevelName, rules: rules))

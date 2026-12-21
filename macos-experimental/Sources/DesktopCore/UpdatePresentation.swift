@@ -29,7 +29,7 @@ public struct DesktopUpdatePresentation: Decodable, Equatable, Sendable {
         case installerOpened = "installer-opened"
         case candidateStarted = "candidate-started"
         case complete, recoveryRequired = "recovery-required", resumed
-        /// The app in Applications is newer than the version the library last ran.
+        /// The installed app has a different runtime at the same version or newer.
         case applicationReplaced = "application-replaced"
         /// The app in Applications is older than the version the library last ran.
         case applicationOlder = "application-older"
@@ -42,6 +42,12 @@ public struct DesktopUpdatePresentation: Decodable, Equatable, Sendable {
     public let message: String
     public let confirmationId: String?
     public let codeCleanup: CodeCleanup?
+    public enum Recovery: String, Decodable, Sendable { case snapshot, resume, unavailable = "none" }
+    public let recovery: Recovery?
+
+    public var canGoBack: Bool {
+        confirmation != nil && (recovery == .snapshot || recovery == .resume)
+    }
 
     public var verified: Bool {
         kind == "desktopUpdate"
@@ -57,7 +63,7 @@ public struct DesktopUpdatePresentation: Decodable, Equatable, Sendable {
 /// The step a running update reports, in the words the app shows for it.
 public struct DesktopUpdateProgress: Equatable, Sendable {
     public enum Stage: String, Sendable {
-        case download, verify, prepare, backup, start, finish
+        case download, verify, prepare, pause, backup, start, finish
         case switchVersion = "switch"
     }
     public let stage: Stage
@@ -81,6 +87,7 @@ public struct DesktopUpdateProgress: Equatable, Sendable {
             return "Downloaded \(done) of \(ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file))"
         case .verify: return "Checking the new version…"
         case .prepare: return "Preparing the update…"
+        case .pause: return "Pausing collection…"
         case .backup: return "Backing up your library…"
         case .switchVersion: return "Switching to the new version…"
         case .start: return "Starting the new version…"
@@ -97,7 +104,7 @@ public struct DesktopUpdateProgress: Equatable, Sendable {
 /// What Omnesis does about an update without being asked.
 public enum DesktopUpdateAutomation {
     /// A library that a new version has started and opened is finished as soon as it is ready and
-    /// protected, once per prepared update. Its backup stays, so going back is still possible.
+    /// protected, once per prepared update.
     public static func finishConfirmation(
         _ update: DesktopUpdatePresentation?,
         libraryReady: Bool,
@@ -145,6 +152,8 @@ public extension DesktopUpdatePresentation {
     /// How a screen that finds the library held by this update names it, or nil to keep its own words.
     var heldTitle: String? {
         switch phase {
+        case .applicationReplaced where targetVersion == currentVersion:
+            "Switch to this copy of Omnesis \(currentVersion)"
         case .applicationReplaced, .verified, .candidateStarted: "Omnesis was updated to \(targetVersion ?? currentVersion)"
         case .applicationOlder: "This Omnesis is older than your library"
         default: nil
@@ -153,8 +162,12 @@ public extension DesktopUpdatePresentation {
 
     var heldDetail: String? {
         switch phase {
-        case .applicationReplaced, .verified, .candidateStarted:
-            "Finish the update to keep collecting. Omnesis backs up your library first, so you can go back."
+        case .applicationReplaced where targetVersion == currentVersion:
+            "The version is the same. Omnesis verifies this copy before switching. Updates don’t create a backup."
+        case .applicationReplaced, .verified:
+            "Finish the update to keep collecting. Updates don’t create a backup."
+        case .candidateStarted:
+            "Finish the update once your library is ready."
         case .applicationOlder: message
         default: nil
         }

@@ -35,7 +35,9 @@ import {
   getConversation,
   getOwnedTask,
   getTask,
+  asksAnew,
   getTaskByClientRequest,
+  retireClientRequest,
   getWorkflowIdentity,
   getWorkflowPurpose,
   insertRelease,
@@ -43,6 +45,7 @@ import {
   responseForTask,
 } from "./store-internals.js";
 import {
+  DEFAULT_WORKFLOW_NAME,
   AnswerStoreError,
   DENIED_TRANSCRIPT_MARKER,
   type ApprovalJoinedRow,
@@ -52,6 +55,7 @@ import {
   type PrivacyDb,
   type ResolveApprovalInput,
 } from "./store-types.js";
+import { approvalDecisionTitle } from "./approval-authority.js";
 import type { AnswerResponse } from "@omnesis/types/privacy";
 
 export function beginAnswerTask(db: PrivacyDb, input: BeginAnswerTaskInput): BegunAnswerTask {
@@ -74,7 +78,14 @@ export function beginAnswerTask(db: PrivacyDb, input: BeginAnswerTaskInput): Beg
         "The privacy conversation for this request was deleted.",
       );
     }
-    const duplicate = getTaskByClientRequest(db, input.ownerId, input.clientRequestId);
+    const known = getTaskByClientRequest(db, input.ownerId, input.clientRequestId);
+    // An id reused for other input is refused below, whatever became of its task.
+    const asksNewQuestion =
+      known !== null &&
+      known.request_fingerprint === answerRequestFingerprint(input) &&
+      asksAnew(db, known, input);
+    if (asksNewQuestion) retireClientRequest(db, known);
+    const duplicate = asksNewQuestion ? null : known;
     if (duplicate) {
       const workflow = getWorkflowIdentity(db, duplicate.workflow_id);
       if (answerRequestFingerprint(input) !== duplicate.request_fingerprint) {
@@ -205,7 +216,7 @@ export function beginAnswerTask(db: PrivacyDb, input: BeginAnswerTaskInput): Beg
       ).run(
         workflowId,
         input.ownerId,
-        cleanWorkflowText(input.workflowName, "Answer workflow", 120),
+        cleanWorkflowText(input.workflowName, DEFAULT_WORKFLOW_NAME, 120),
         cleanWorkflowText(input.workflowPurpose, "", 500),
         input.now,
         input.workflowExpiresAt,
@@ -861,7 +872,7 @@ function appendApprovalResolutionAudit(
   resolution?: Pick<ResolveApprovalInput, "action" | "requestContext">,
 ): void {
   const status = outcome === "approved" ? "approved" : outcome === "expired" ? "expired" : "denied";
-  const actor = resolution?.requestContext.authority === "hook" ? "Approval hook" : "User";
+  const authority = resolution?.requestContext.authority;
   appendAnswerAuditEvent(db, {
     id: auditId(),
     taskId: task.id,
@@ -870,11 +881,11 @@ function appendApprovalResolutionAudit(
     display: auditDisplay({
       title:
         outcome === "approved"
-          ? `${actor} approved`
+          ? approvalDecisionTitle(authority, "approved")
           : outcome === "user_denied"
-            ? `${actor} denied`
+            ? approvalDecisionTitle(authority, "denied")
             : outcome === "hard_stop"
-              ? `${actor} approved; system blocked`
+              ? `${approvalDecisionTitle(authority, "approved")}; system blocked`
               : "Approval expired",
       status,
       approvalId: task.approval_id,

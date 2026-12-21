@@ -45,7 +45,7 @@ export function createWatchInstructionsApprovalHookAdapter(deps: {
       guard: snapshot,
       review: approvalHookReview(
         "Review proposed instructions",
-        `${snapshot.requester.principalName} (${snapshot.requester.grantName}) asks to change what its Watch tells the agent to do when it fires.\nPurpose: ${snapshot.record.workflowPurpose}\nWatch condition: ${snapshot.record.conditionJson}\nCurrent instructions: ${snapshot.current.instructions ?? "(none)"}\nCurrent conversation preference: ${snapshot.current.prefer ?? "(none)"}\nProposed instructions: ${snapshot.proposed.instructions ?? "(none)"}\nProposed conversation preference: ${snapshot.proposed.prefer ?? "(none)"}\nApprove replaces the current instructions and conversation preference with the proposed values. Deny keeps the current values. The complete current version, proposal, condition, requester and scope follow.`,
+        `${snapshot.requester.principalName} (${snapshot.requester.grantName}) asks to change what its Watch tells the agent to do when it fires.\nPurpose: ${snapshot.record.workflowPurpose}\nWatch condition: ${snapshot.record.conditionJson}\nCurrent instructions: ${snapshot.current.instructions ?? "(none)"}\nCurrent conversation preference: ${snapshot.current.prefer ?? "(none)"}\nProposed instructions: ${snapshot.proposed.instructions ?? "(none)"}\nProposed conversation preference: ${snapshot.proposed.prefer ?? "(none)"}\nApprove replaces the current instructions and conversation preference with the proposed values. Deny keeps the current values. The requester, condition and scope follow in full.`,
         disclosure,
       ),
     };
@@ -74,6 +74,9 @@ export function createWatchInstructionsApprovalHookAdapter(deps: {
     })();
   return {
     kind: "watch-instructions",
+    forWatch(watchId) {
+      return deps.isWatchesEnabled() ? read(watchId) : null;
+    },
     async list() {
       const result: ApprovalHookPending[] = [];
       for await (const row of rows()) {
@@ -93,7 +96,7 @@ export function createWatchInstructionsApprovalHookAdapter(deps: {
       }
       return null;
     },
-    async resolve(id, decision, pending) {
+    async resolve(id, decision, pending, authority) {
       if (!deps.isWatchesEnabled()) throw new ApprovalHookError(410, "Watches are disabled.");
       const snapshot = pending.guard as WatchInstructionsHookSnapshot | undefined;
       if (!snapshot || snapshot.proposed.id !== id)
@@ -104,6 +107,7 @@ export function createWatchInstructionsApprovalHookAdapter(deps: {
         decision: decision === "approve" ? "approve" : "keep",
         actorTokenId: null,
         hookSnapshot: snapshot,
+        authority,
         now: now(),
       });
       if (result.outcome === "none") {

@@ -26,6 +26,7 @@ import { runSchemaSetup } from "../data/schema.js";
 import { openEncryptedSqlite } from "../sqlite-encryption.js";
 import { WatchDefinitionStore } from "./definitions.js";
 import { nodeFailedNote } from "./health.js";
+import { watchPauses } from "./pause.js";
 import { WatchEngineHost } from "./engine-host.js";
 import { buildOntologySnapshot } from "./ontology.js";
 import { WatchJournalStore } from "./store.js";
@@ -53,13 +54,18 @@ function at(day: number, hour = 9): string {
 }
 
 /** A gmail message landing on the journal. */
-function mail(day: number, docId: string, title: string): NewJournalEvent {
+function mail(
+  day: number,
+  docId: string,
+  title: string,
+  op: "created" | "updated" = "created",
+): NewJournalEvent {
   return {
     kind: "doc.event",
     occurredAt: at(day),
     observedAt: at(day),
     payload: {
-      op: "created",
+      op,
       docId,
       sourceId: "gmail",
       providerId: "google",
@@ -298,6 +304,83 @@ describe("a host that keeps running", () => {
     expect((await running.evaluate()).firings).toBe(2);
     expect((await running.evaluate()).firings).toBe(1);
     expect((await running.evaluate()).firings).toBe(0);
+  });
+});
+
+describe("deadlines across journal slices", () => {
+  const id = "d1111111-0000-4000-8000-000000000001";
+  const indexed = (day: number): NewJournalEvent => ({
+    kind: "doc.indexed",
+    occurredAt: at(day),
+    observedAt: at(day),
+    payload: { docId: id, eventIndexedAt: at(day) },
+  });
+
+  beforeEach(async () => {
+    const filter = { source: "gmail", documentType: "email" };
+    addWatch(
+      {
+        watch: {
+          name: "reminder",
+          firing_policy: "stays_active",
+          ontology_fingerprint: await fingerprint(),
+          expires_at: at(5),
+          nodes: [
+            {
+              id: "arm",
+              type: "source.document_event",
+              filter: { ...filter, event: ["created"] },
+              output_map: { due: "$e.title" },
+            },
+            {
+              id: "stop",
+              type: "source.document_event",
+              filter: { ...filter, event: ["updated"] },
+            },
+            {
+              id: "remind",
+              type: "stateful.wait",
+              inputs: { arm: { role: "arm" }, stop: { role: "cancel" } },
+              on_collision: "reset",
+              until: { timestamp: ".due" },
+            },
+          ],
+          sink: { input: "remind" },
+        },
+      },
+      0,
+    );
+  });
+
+  it.each([2, 3])(
+    "honours a cancellation on day %i in the next slice, including a deadline tie",
+    async (day) => {
+      journal.commit({
+        events: [mail(1, id, at(3)), indexed(day), mail(day, id, "cancelled", "updated")],
+      });
+      const running = host({ eventsPerWatch: 2, now: () => Date.parse(at(6)) });
+      expect(await running.evaluate()).toMatchObject({ events: 2, firings: 0, paused: 0 });
+      expect(await running.evaluate()).toMatchObject({ events: 1, firings: 0, paused: 0 });
+      expect(running.firingCount("w-1")).toBe(0);
+    },
+  );
+
+  it("keeps a wait already armed by a document when the watch resumes", async () => {
+    journal.commit({ events: [mail(1, id, at(3))] });
+    let now = Date.parse(at(2));
+    const running = host({ now: () => now });
+    expect((await running.evaluate()).firings).toBe(0);
+    now = Date.parse(at(4));
+    running.skipToHead("w-1");
+    expect((await running.evaluate()).firings).toBe(1);
+  });
+
+  it("drains an owed deadline at the head even if the final slice only skips index events", async () => {
+    journal.commit({ events: [mail(1, id, at(3)), indexed(2)] });
+    const running = host({ eventsPerWatch: 1, now: () => Date.parse(at(6)) });
+    expect(await running.evaluate()).toMatchObject({ events: 1, firings: 0, paused: 0 });
+    expect(await running.evaluate()).toMatchObject({ events: 1, firings: 1, paused: 0 });
+    expect(running.firingCount("w-1")).toBe(1);
   });
 });
 
@@ -750,28 +833,61 @@ describe("what the shadow report can say about cost", () => {
     expect(latency.maxMs).toBeGreaterThanOrEqual(latency.p95Ms);
   });
 
-  it("does not report a pass that fired a timer as idle", async () => {
-    // Idleness is about what happened, not about what was read. A purely
-    // time-driven watch fires with no events at all, and a pass that called
-    // that idle would have the scheduler back off to its idle cadence — so
-    // whether a daily digest is late depends on whether anything else happened.
-    const dsl = {
+  async function scheduled(schedule: { recurring: string } | { one_off: string }) {
+    return {
       watch: {
-        name: "every-minute",
+        name: "scheduled",
         firing_policy: "stays_active",
         ontology_fingerprint: await fingerprint(),
         nodes: [
           {
             id: "tick",
             type: "source.time",
-            recurring: "* * * * *",
+            ...schedule,
             output_map: { at: "$e.dueAt" },
           },
         ],
         sink: { input: "tick", output_map: { at: "$n.tick.at" } },
       },
     };
-    addWatch(dsl, 0);
+  }
+
+  it.each([
+    { schedule: { recurring: "* * * * *" }, expected: 2 },
+    { schedule: { one_off: at(1, 9) }, expected: 0 },
+    { schedule: { one_off: new Date(Date.parse(at(1, 9)) + 60_000).toISOString() }, expected: 1 },
+  ])(
+    "skips paused ticks but catches up after resume for $schedule",
+    async ({ schedule, expected }) => {
+      let now = Date.parse(at(1, 9)) - 180_000;
+      const writes = new WriteLease();
+      const running = host({ now: () => now, writes });
+      const pauses = watchPauses({
+        definitions,
+        writes,
+        reactivate: (id) => running.reactivate(id),
+        skipToHead: (id) => running.skipToHead(id),
+      });
+      addWatch(await scheduled(schedule), 0);
+      expect((await running.evaluate()).firings).toBe(0);
+      expect(await pauses.pause("w-1", "owner")).toBe("paused");
+      now += 180_000;
+      expect((await running.evaluate()).firings).toBe(0);
+      expect(await pauses.resume("w-1", "owner")).toBe("resumed");
+      // No pass until two more minutes go by. Only post-resume ticks are owed.
+      now += 120_000;
+      const restarted = host({ now: () => now });
+      expect((await restarted.evaluate()).firings).toBe(expected);
+      expect((await restarted.evaluate()).firings).toBe(0);
+    },
+  );
+
+  it("does not report a pass that fired a timer as idle", async () => {
+    // Idleness is about what happened, not about what was read. A purely
+    // time-driven watch fires with no events at all, and a pass that called
+    // that idle would have the scheduler back off to its idle cadence — so
+    // whether a daily digest is late depends on whether anything else happened.
+    addWatch(await scheduled({ recurring: "* * * * *" }), 0);
 
     // The first pass arms the boundary; a later one, with the clock past it,
     // fires — with nothing in the journal at all.
@@ -2328,4 +2444,362 @@ it("parks watch evaluation while Lab is off and resumes from its journal when en
   expect(await running.evaluate()).toMatchObject({ watches: 0, events: 0, firings: 0, idle: true });
   enabled = true;
   expect(await running.evaluate()).toMatchObject({ watches: 1, firings: 1 });
+});
+
+describe("opt-in agent wake charge windows", () => {
+  let clock: number;
+  let sent: WatchNotification[];
+  let sequence: number;
+  const windowMs = 300_000;
+
+  beforeEach(() => {
+    clock = new Date(2026, 2, 4, 12).getTime();
+    sent = [];
+    sequence = 0;
+    db.prepare(
+      `INSERT INTO source_document_profiles (source_type, profile_json, published_at)
+      VALUES ('calendar', ?, 0)`,
+    ).run(JSON.stringify({ documentTypes: ["event"], personRoles: [], metadataFields: [] }));
+  });
+
+  async function watch(
+    kind: "agent-wake" | "omnesis-notify" | "mcp-event" = "agent-wake",
+    id = "w-1",
+  ) {
+    addWatch(
+      {
+        watch: {
+          name: `calendar-updates-${id}`,
+          firing_policy: "stays_active",
+          ontology_fingerprint: await fingerprint(),
+          delivery:
+            kind === "mcp-event"
+              ? { kind, connection: "fixture-connection" }
+              : kind === "agent-wake"
+                ? { kind, integration: "fixture-agent", instruction: "Review the fixture change." }
+                : { kind },
+          nodes: [
+            {
+              id: "changes",
+              type: "source.document_event",
+              filter: {
+                source: "calendar",
+                documentType: "event",
+                event: ["created", "updated", "deleted"],
+              },
+              output_map: { doc_id: "$e.docId" },
+            },
+          ],
+          sink: { input: "changes", output_map: { doc_id: "$n.changes.doc_id" } },
+        },
+      },
+      0,
+      id,
+    );
+  }
+
+  function running(
+    options: {
+      batches?: Record<string, number>;
+      windows?: Record<string, number>;
+      cap?: number;
+      failSend?: boolean;
+      refuse?: boolean;
+      duplicate?: boolean;
+    } = {},
+  ) {
+    const port = () => ({
+      send: async (notice: WatchNotification) => {
+        sent.push(notice);
+        if (options.failSend) throw new Error("fixture transport failed");
+        return {
+          delivered: options.refuse || options.duplicate ? 0 : 1,
+          attempted: 1,
+          durableAccepted: !options.refuse,
+        };
+      },
+    });
+    return new WatchEngineHost({
+      db: hostDb,
+      journal,
+      definitions,
+      analytics: NO_ANALYTICS,
+      judge: NEVER_ASKED,
+      recall: { score: () => 0 },
+      traces: new WatchTraceStore(hostDb),
+      writes: new WriteLease(),
+      ontology: { db, analyticsDb: null, semanticallyIndexed: () => true },
+      now: () => clock,
+      eventsPerWatch: 500,
+      wake: port,
+      delivery: port,
+      wakeCaps: { dailyCap: options.cap ?? 10, perWatchDailyCap: options.cap ?? 10 },
+      deliveryCaps: { dailyCap: options.cap ?? 10, perWatchDailyCap: options.cap ?? 10 },
+      ...(options.windows ? { wakeChargeWindowMsByWatch: options.windows } : {}),
+      ...(options.batches ? { wakeBatchWindowMsByWatch: options.batches } : {}),
+    });
+  }
+
+  function append(count: number, op: "created" | "updated" | "deleted" = "updated") {
+    journal.commit({
+      events: Array.from({ length: count }, () => {
+        sequence += 1;
+        return {
+          kind: "doc.event" as const,
+          occurredAt: new Date(clock).toISOString(),
+          observedAt: new Date(clock).toISOString(),
+          payload: {
+            op,
+            docId: `c1111111-0000-4000-8000-${String(sequence).padStart(12, "0")}`,
+            sourceId: "calendar",
+            providerId: "google",
+            documentType: "event",
+            title: `Recurring fixture occurrence ${sequence}`,
+            semanticTime: new Date(clock).toISOString(),
+            contentChanged: true,
+            changedFields: ["content"],
+            metadata: { extra: { recurringEventId: "fixture-series", sequence: 0 } },
+            people: [],
+          },
+        };
+      }),
+    });
+  }
+
+  function counts() {
+    const d = new Date(clock);
+    const day = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+    const state = WatchStateStore.on(hostDb, "watch.db");
+    return {
+      own: state.wokeOn("w-1", day),
+      overall: state.wokeAllOn(day),
+      notify: state.deliveredOn("w-1", day),
+    };
+  }
+
+  it("batches 4000 content-changing revisions losslessly across host restart, including the last millisecond", async () => {
+    await watch();
+    const config = { batches: { "w-1": windowMs }, windows: { "w-1": windowMs } };
+    let engine = running(config);
+    for (let i = 0; i < 8; i++) {
+      append(500);
+      await engine.evaluate();
+    }
+    expect(sent).toHaveLength(0);
+    clock += windowMs - 1;
+    append(1, "deleted");
+    engine = running(config);
+    await engine.evaluate();
+    expect(sent).toHaveLength(0);
+    clock += 1;
+    await engine.evaluate();
+    expect(sent).toHaveLength(1);
+    const batch = sent[0]!.payload.journalBatch as {
+      entries: { seq: number; revisions: { event: { op: string } }[] }[];
+    };
+    expect(sent[0]!.documentIds).toEqual([]);
+    expect(batch.entries).toHaveLength(4001);
+    expect(new Set(batch.entries.map((e) => e.seq)).size).toBe(4001);
+    expect(batch.entries.at(-1)!.revisions[0]!.event.op).toBe("deleted");
+    expect(counts()).toEqual({ own: 1, overall: 1, notify: 0 });
+    await running(config).evaluate();
+    expect(sent).toHaveLength(1);
+  });
+
+  it("retains an emitted batch across a transport failure and restart, without a new firing", async () => {
+    await watch();
+    const options = { batches: { "w-1": windowMs } };
+    const engine = running({ ...options, failSend: true });
+    append(1, "created");
+    await engine.evaluate();
+    clock += windowMs;
+    await engine.evaluate();
+    const first = sent[0]!.firingId;
+    expect(WatchStateStore.on(hostDb, "watch.db").pendingBatchFirings("w-1")).toHaveLength(1);
+    await running(options).evaluate();
+    expect(sent).toHaveLength(2);
+    expect(sent[1]!.firingId).toBe(first);
+    expect(WatchStateStore.on(hostDb, "watch.db").pendingBatchFirings("w-1")).toHaveLength(0);
+    expect(WatchStateStore.on(hostDb, "watch.db").firings("w-1")).toHaveLength(1);
+  });
+
+  it("keeps refused anchors pending and acknowledges only a durable duplicate", async () => {
+    await watch();
+    const options = { batches: { "w-1": windowMs } };
+    const engine = running({ ...options, refuse: true });
+    append(1);
+    await engine.evaluate();
+    clock += windowMs;
+    await engine.evaluate();
+    expect(WatchStateStore.on(hostDb, "watch.db").pendingBatchFirings("w-1")).toHaveLength(1);
+    await running({ ...options, duplicate: true }).evaluate();
+    expect(WatchStateStore.on(hostDb, "watch.db").pendingBatchFirings("w-1")).toHaveLength(0);
+    expect(sent[0]!.firingId).toBe(sent[1]!.firingId);
+  });
+
+  it("emits and charges one batch per fixed window for create, update and delete", async () => {
+    await watch();
+    const engine = running({ batches: { "w-1": windowMs }, windows: { "w-1": windowMs } });
+    for (const op of ["created", "updated", "deleted"] as const) {
+      append(2, op);
+      await engine.evaluate();
+      clock += windowMs;
+      await engine.evaluate();
+    }
+    expect(sent).toHaveLength(3);
+    expect(counts()).toEqual({ own: 3, overall: 3, notify: 0 });
+    expect(
+      sent.map((n) => (n.payload.journalBatch as { entries: unknown[] }).entries.length),
+    ).toEqual([2, 2, 2]);
+  });
+
+  it("keeps a cap-suppressed batch pending instead of discarding its revisions", async () => {
+    await watch();
+    const engine = running({ batches: { "w-1": windowMs }, cap: 0 });
+    append(1);
+    await engine.evaluate();
+    clock += windowMs;
+    expect((await engine.evaluate()).suppressed).toBe(1);
+    expect(sent).toHaveLength(0);
+    expect(WatchStateStore.on(hostDb, "watch.db").pendingBatchFirings("w-1")).toHaveLength(1);
+  });
+
+  it("forwards all 4000 content-changing occurrences while charging both caps once", async () => {
+    await watch();
+    const engine = running({ windows: { "w-1": windowMs }, cap: 1 });
+    for (let batch = 0; batch < 8; batch += 1) {
+      append(500);
+      const result = await engine.evaluate();
+      expect(result.delivered).toBe(500);
+      expect(result.suppressed).toBe(0);
+    }
+    expect(sent).toHaveLength(4000);
+    expect(new Set(sent.map((n) => n.firingId)).size).toBe(4000);
+    expect(counts()).toEqual({ own: 1, overall: 1, notify: 0 });
+  });
+
+  it("charges once per fixed window across a continuing burst, without sliding its deadline", async () => {
+    await watch();
+    const engine = running({ windows: { "w-1": windowMs } });
+    for (let window = 0; window < 4; window += 1) {
+      append(20);
+      await engine.evaluate();
+      clock += windowMs - 1;
+      append(20);
+      await engine.evaluate();
+      expect(counts().own).toBe(window + 1);
+      clock += 1;
+    }
+    expect(sent).toHaveLength(160);
+    expect(counts().overall).toBe(4);
+  });
+
+  it.each(["created", "updated", "deleted"] as const)(
+    "delivers and charges a real %s event",
+    async (op) => {
+      await watch();
+      append(1, op);
+      const result = await running({ windows: { "w-1": windowMs } }).evaluate();
+      expect(result.delivered).toBe(1);
+      expect(counts().own).toBe(1);
+    },
+  );
+
+  it("suppresses a new window after the cap is exhausted", async () => {
+    await watch();
+    const engine = running({ windows: { "w-1": windowMs }, cap: 1 });
+    append(1);
+    await engine.evaluate();
+    clock += windowMs;
+    append(2);
+    const result = await engine.evaluate();
+    expect(result.suppressed).toBe(2);
+    expect(sent).toHaveLength(1);
+    expect(counts().overall).toBe(1);
+  });
+
+  it("leaves a watch without an entry charged per firing", async () => {
+    await watch();
+    append(3);
+    const result = await running({ windows: { "other-watch": windowMs }, cap: 2 }).evaluate();
+    expect(result.delivered).toBe(2);
+    expect(result.suppressed).toBe(1);
+    expect(counts().own).toBe(2);
+    expect(counts().overall).toBe(2);
+  });
+
+  it.each(["omnesis-notify", "mcp-event"] as const)(
+    "leaves %s charged per firing even with an entry",
+    async (kind) => {
+      await watch(kind);
+      append(3);
+      const result = await running({ windows: { "w-1": windowMs }, cap: 2 }).evaluate();
+      expect(result.delivered).toBe(2);
+      expect(result.suppressed).toBe(1);
+      expect(counts()).toEqual(
+        kind === "omnesis-notify"
+          ? { own: 0, overall: 0, notify: 2 }
+          : { own: 2, overall: 2, notify: 0 },
+      );
+    },
+  );
+
+  it("shares the overall cap with other watches without sharing a paid window", async () => {
+    await watch();
+    const engine = running({ windows: { "w-1": windowMs }, cap: 2 });
+    append(1);
+    await engine.evaluate();
+    await watch("agent-wake", "w-2");
+    append(1);
+    const result = await engine.evaluate();
+    expect(result.delivered).toBe(2);
+    expect(result.suppressed).toBe(1);
+    expect(sent.filter((notice) => notice.watchId === "w-1")).toHaveLength(2);
+    expect(sent.filter((notice) => notice.watchId === "w-2")).toHaveLength(1);
+    expect(counts().own).toBe(1);
+    expect(counts().overall).toBe(2);
+  });
+
+  it("restart pays again against the same persistent ledger and cannot bypass exhaustion", async () => {
+    await watch();
+    const options = { windows: { "w-1": windowMs }, cap: 2 };
+    append(1);
+    await running(options).evaluate();
+    append(1);
+    await running(options).evaluate();
+    append(1);
+    const result = await running(options).evaluate();
+    expect(result.suppressed).toBe(1);
+    expect(sent).toHaveLength(2);
+    expect(counts().own).toBe(2);
+    expect(counts().overall).toBe(2);
+  });
+
+  it("requires a new charge at local midnight and after a backwards clock jump", async () => {
+    await watch();
+    clock = new Date(2026, 2, 4, 23, 59).getTime();
+    const engine = running({ windows: { "w-1": windowMs } });
+    append(1);
+    await engine.evaluate();
+    clock += 60_000;
+    append(1);
+    await engine.evaluate();
+    expect(counts().own).toBe(1);
+    clock -= 1;
+    append(1);
+    await engine.evaluate();
+    expect(counts().own).toBe(2);
+    expect(sent).toHaveLength(3);
+  });
+
+  it("keeps the debit when transport fails; restarting still requires another charge", async () => {
+    await watch();
+    append(1);
+    await running({ windows: { "w-1": windowMs }, cap: 1, failSend: true }).evaluate();
+    append(1);
+    const result = await running({ windows: { "w-1": windowMs }, cap: 1 }).evaluate();
+    expect(result.suppressed).toBe(1);
+    expect(sent).toHaveLength(1);
+    expect(counts().own).toBe(1);
+  });
 });

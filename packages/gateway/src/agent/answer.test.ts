@@ -9,6 +9,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 
 import { createCorpusAuthorization } from "../access/corpus-authorization.js";
+import { LiveAnswerTranscripts } from "../privacy/answer-live.js";
+import { sanitizePresentedTraceMessages } from "../privacy/presentation.js";
 import { FsConversationStore, type ConversationStore } from "./conversation-store.js";
 import { AgentService, MAX_READ_ONLY_ANSWER_CANDIDATE_CHARS } from "./service.js";
 import type { AgentError } from "./service.js";
@@ -367,6 +369,75 @@ afterEach(() => {
 });
 
 describe("AgentService.generateReadOnlyAnswerCandidate", () => {
+  it("names the stage of the turn from the tools it calls and the answer it writes", async () => {
+    const stages: string[] = [];
+    const service = new AgentService({
+      backendFactory: () =>
+        new ScriptedAnswerBackend([
+          { text: "I'm checking the invented calendar." },
+          { tool: "search_many" },
+          { tool: "fetch_many" },
+          { text: "The invented review is on Tuesday. ".repeat(10) },
+          { tool: "annotate_many" },
+        ]),
+      ports: { search: stubSearch, document: stubDocument },
+      systemPrompt: "Fictional prompt",
+    });
+    await service.generateReadOnlyAnswerCandidate("Invented question", [], undefined, undefined, {
+      onStage: (stage) => stages.push(stage),
+    });
+    // A line of narration is not the answer, and a citation call is not research.
+    expect(stages).toEqual(["searching", "reading", "writing"]);
+    await service.dispose();
+  });
+
+  it("shows the turn while it runs exactly as its stored trace will read", async () => {
+    const live = new LiveAnswerTranscripts();
+    const seenWhileRunning: number[] = [];
+    const scripted = new ScriptedAnswerBackend([
+      { tool: "search_many" },
+      { tool: "fetch_many" },
+      { text: "The invented review is on Tuesday. ".repeat(10) },
+    ]);
+    const backend: ChatBackend = {
+      name: scripted.name,
+      model: scripted.model,
+      async *runTurn(input) {
+        for await (const event of scripted.runTurn(input)) {
+          yield event;
+          // Mid-turn: the question and the calls made so far are already visible.
+          if (event.type === "agent.tool.result") {
+            seenWhileRunning.push(live.read("task-live")?.messages.length ?? -1);
+          }
+        }
+      },
+    };
+    const service = new AgentService({
+      backendFactory: () => backend,
+      ports: { search: stubSearch, document: stubDocument },
+      systemPrompt: "Fictional prompt",
+    });
+    let stored: unknown[] = [];
+    await service.generateReadOnlyAnswerCandidate(
+      "Invented question",
+      [{ role: "user", parts: [{ kind: "text", text: "An earlier released question" }] }],
+      undefined,
+      (trace) => {
+        stored = trace.messages;
+      },
+      { live: live.start("task-live") },
+    );
+    expect(seenWhileRunning).toHaveLength(2);
+    expect(seenWhileRunning[0]).toBeGreaterThanOrEqual(2);
+    expect(seenWhileRunning[1]).toBeGreaterThan(seenWhileRunning[0]!);
+    const shown = live.read("task-live");
+    expect(shown).toMatchObject({ state: "running", provider: expect.any(String) });
+    // Earlier turns of the conversation are not the transcript of this one.
+    expect(JSON.stringify(shown!.messages)).not.toContain("An earlier released question");
+    expect(shown!.messages).toEqual(sanitizePresentedTraceMessages(stored).messages);
+    await service.dispose();
+  });
+
   it("uses only the supplied scoped tools and prompt for a restricted external Answer", async () => {
     const backend = new RecordingBackend();
     const scopeReads = { recordDocuments: vi.fn(), markComplete: vi.fn() };
@@ -857,6 +928,22 @@ describe("AgentService.generateReadOnlyAnswerCandidate", () => {
     const message = backend.turns[0]?.userMessage ?? "";
     expect(message).toContain("See attached.");
     expect(message).toContain("Notice period: sixty days.");
+    const matchedItems = [
+      {
+        docId: "doc_fictional_email",
+        author: "Jamie",
+        at: "2027-01-04T10:00:00Z",
+        excerpt: "See attached.",
+      },
+    ];
+    await service.generateReadOnlyAnswerCandidate(
+      "Which item triggered this?",
+      [],
+      undefined,
+      undefined,
+      { firingEvidence: { kind: "documents", documentIds: ["doc_fictional_email"], matchedItems } },
+    );
+    expect(backend.turns[1]?.userMessage).toContain(JSON.stringify(matchedItems));
     await service.dispose();
   });
 

@@ -7,6 +7,7 @@ import { createRequire } from "node:module";
 import { constants } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { compilerNodeArgs } from "./lib/compiler-heap.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const SKIP_DIRECTORIES = new Set(["node_modules", "dist", ".git"]);
@@ -38,7 +39,10 @@ export function runSuiteTypechecks({ root = ROOT, compilerPath, run = spawnSync 
     createRequire(pathToFileURL(join(root, "package.json"))).resolve("typescript/bin/tsc");
   const commands = [["--build"], ...suiteTypecheckConfigs(root).map((config) => ["-p", config])];
   for (const args of commands) {
-    const result = run(process.execPath, [compiler, ...args], { cwd: root, stdio: "inherit" });
+    const result = run(process.execPath, [...compilerNodeArgs(), compiler, ...args], {
+      cwd: root,
+      stdio: "inherit",
+    });
     if (result.error) throw result.error;
     if (result.signal) return 128 + (constants.signals[result.signal] ?? 0);
     if (result.status !== 0) return result.status ?? 1;

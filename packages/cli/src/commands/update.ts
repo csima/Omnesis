@@ -7,6 +7,7 @@
  * phone-home. The command detects how the CLI was installed and runs the
  * matching upgrade:
  *
+ *   headless package  manager-owned, --fleet can use its running gateway
  *   npm-global       the channel's dist-tag, then npm install -g
  *   source checkout  newest stable vX.Y.Z tag, then npm ci + build
  *   docker           newest published release as an image tag, then compose pull
@@ -87,6 +88,8 @@ import {
   type ServiceComponent,
 } from "@omnesis/core";
 import { upsertDotEnv } from "@omnesis/config";
+import { isDistribution } from "@omnesis/core/release-check";
+import { distributionService, verifySetupOwner } from "../service/distribution.js";
 import { refuseManagedRuntime } from "../managed-refusal.js";
 import { dockerReleaseImages, newestCommonDockerTag } from "../update/docker-registry.js";
 import {
@@ -113,6 +116,7 @@ import {
   EXIT_USER_ERROR,
   gatewayJson,
   GATEWAY_REQUEST_URL,
+  targetsLocalGateway,
 } from "../utils.js";
 import { HARNESSES, type Harness } from "../harness-skills.js";
 // The supervisor and `runBackup` below are imported eagerly rather than
@@ -127,6 +131,7 @@ import {
 import { createSupervisor } from "../service/supervisor.js";
 import { stableNodeBinDir } from "../service/node-bin-dir.js";
 import {
+  gatewayBackupEnvironment,
   serviceDefinitionUpdater,
   type ServiceDefinitionOutcome,
   type ServiceDefinitionUpdater,
@@ -141,10 +146,10 @@ import {
   channelToDistTag,
   CLI_PACKAGE,
   completedDockerApplyState,
-  detectDockerInstall,
   detectDockerRoles,
   detectHostRoles,
   detectInstallMethod,
+  detectUpdateInstall,
   DOCKER_ENV_FILE,
   dockerApplyPlan,
   dockerPsSpec,
@@ -253,6 +258,7 @@ import {
   fleetUpdateSucceeded,
   runFleetUpdate,
   type FleetUpdateSummary,
+  type FleetUpdateDeps,
 } from "../update/fleet.js";
 import { UpdateProcessCleanupUncertainError } from "../update/process-cleanup.js";
 import { runBackup } from "./backup.js";
@@ -336,6 +342,14 @@ export const spawnRunner: CommandRunner = async (spec, mode, control) => {
           ...process.env,
           ...spec.env,
           NODE_OPTIONS: distrustingNodeOptions(spec.env?.NODE_OPTIONS),
+          // Match the installer's glibc affinity macros for smart-whisper.
+          ...(process.platform === "linux" && spec.args[0] === "ci"
+            ? {
+                CFLAGS: [spec.env?.CFLAGS ?? process.env.CFLAGS, "-D_GNU_SOURCE"]
+                  .filter(Boolean)
+                  .join(" "),
+              }
+            : {}),
         }
       : spec.env && { ...process.env, ...spec.env };
   if (process.platform === "win32") {
@@ -2047,6 +2061,8 @@ export async function runWithUpdateLock<T>(
 ): Promise<T> {
   // An installation another program manages is updated by that program.
   refuseManagedRuntime(configDir, "runtime.update", { preview: dryRun });
+  // Only legacy source, npm and Docker installs may enter the in-place apply path.
+  await verifySetupOwner(configDir, null);
   if (dryRun) return action(undefined, { waitedMs: 0 });
   const handedOffId = env[UPDATE_LOCK_ENV]?.trim();
   if (opts.continuation && !handedOffId) {
@@ -2282,18 +2298,15 @@ export async function updateNpmGlobal(
     migrationBackupNote(assessment.direction, steps, deps.backupsDir),
   );
   if (opts.dryRun) {
-    if (assessment.requiresForce && !opts.force) {
-      console.log(
-        `${c.dim}Downgrade — re-run without --dry-run and pass --force to proceed.${c.reset}`,
-      );
+    if (assessment.requiresForce) {
+      console.log(`${c.dim}Downgrades are not supported.${c.reset}`);
     }
     console.log(`${c.dim}Dry run — nothing executed.${c.reset}`);
     return null;
   }
-  if (assessment.requiresForce && !opts.force) {
+  if (assessment.requiresForce) {
     throw new CliError(
-      `${c.red}Refusing to downgrade ${assessment.current} → ${target} without --force. ` +
-        `Re-run with --force if this is intentional.${c.reset}`,
+      `${c.red}Refusing to downgrade ${assessment.current} → ${target}.${c.reset}`,
       EXIT_USER_ERROR,
     );
   }
@@ -2336,8 +2349,7 @@ async function productVersionAt(
  * That happens after an exact-commit rollout of an unmerged commit: the next
  * release is newer but was cut without it. Moving to a higher product version
  * is a forward update, and the commits it leaves behind are named. A target at
- * the same or a lower version is a rewind, refused unless the operator allowed
- * one, with the commits it would drop in the refusal.
+ * the same or a lower version is a rewind, refused with the commits it would drop in the refusal.
  *
  * It also happens when the repository's history was replaced by a new root:
  * the two commits then share no history, the version decides the direction in
@@ -2346,7 +2358,7 @@ async function productVersionAt(
  */
 async function judgeNonAncestorTarget(
   deps: UpdateFlowDeps,
-  opts: { rootDir: string; target: string; previousRef: string; allowRewind: boolean },
+  opts: { rootDir: string; target: string; previousRef: string },
 ): Promise<void> {
   const [installed, targeted, leftBehind, mergeBase, shallow] = await Promise.all([
     productVersionAt(deps, opts.rootDir, opts.previousRef),
@@ -2381,16 +2393,16 @@ async function judgeNonAncestorTarget(
     installed && targeted ? ` (${targeted}, the last completed build is ${installed})` : "";
   if (unrelated) {
     const from = installed ? ` (${installed})` : "";
-    if (forward || opts.allowRewind) {
+    if (forward) {
       console.log(
         `${c.yellow}! ${opts.target} shares no history with the last completed build${from}: ` +
-          `the repository's history was replaced. Moving ${forward ? "forward" : "back"} to it.${c.reset}`,
+          `the repository's history was replaced. Moving forward to it.${c.reset}`,
       );
       return;
     }
     throw new CliError(
       `${c.red}${opts.target} shares no history with the last completed source build and is not ` +
-        `newer${versions}.\nRe-run with --allow-rewind only if moving to it is intentional.${c.reset}`,
+        `newer${versions}.\nDowngrades are not supported.${c.reset}`,
       EXIT_USER_ERROR,
     );
   }
@@ -2401,15 +2413,9 @@ async function judgeNonAncestorTarget(
     );
     return;
   }
-  if (opts.allowRewind) {
-    console.log(
-      `${c.yellow}! Moving back to ${opts.target}${versions}. Dropped:${listed}${more}${c.reset}`,
-    );
-    return;
-  }
   throw new CliError(
     `${c.red}${opts.target} is not a forward update from the last completed source build${versions}. ` +
-      `It would drop:${listed}${more}\nRe-run with --allow-rewind only if moving back is intentional.${c.reset}`,
+      `It would drop:${listed}${more}\nDowngrades are not supported.${c.reset}`,
     EXIT_USER_ERROR,
   );
 }
@@ -2420,7 +2426,7 @@ export async function updateSourceCheckout(
     edge: boolean;
     dryRun: boolean;
     force?: boolean;
-    /** Allow a target that neither contains the last completed build nor is a newer release. */
+    /** Accepted by older callers. Cannot authorize a backwards update. */
     allowRewind?: boolean;
     backup?: boolean;
     /**
@@ -2566,14 +2572,12 @@ export async function updateSourceCheckout(
     printUpdateNotes(assessment?.notes ?? [], null);
   }
   if (opts.dryRun) {
-    if (assessment?.requiresForce && !opts.force) {
-      console.log(
-        `${c.dim}Downgrade — re-run without --dry-run and pass --force to proceed.${c.reset}`,
-      );
+    if (assessment?.requiresForce) {
+      console.log(`${c.dim}Downgrades are not supported.${c.reset}`);
     }
     console.log(
       `${c.dim}Commit ancestry is checked after fetching during a real update; ` +
-        `a backwards or divergent target may require --force.${c.reset}`,
+        `a backwards target will be refused.${c.reset}`,
     );
     const npmPreview = await deps.npmRefusal?.();
     if (npmPreview) console.log(`${c.yellow}! ${npmPreview}${c.reset}`);
@@ -2586,9 +2590,9 @@ export async function updateSourceCheckout(
     console.log(`${c.dim}Dry run — nothing executed.${c.reset}`);
     return null;
   }
-  if (assessment?.requiresForce && !opts.force) {
+  if (assessment?.requiresForce) {
     throw new CliError(
-      `${c.red}Refusing to downgrade ${assessment.current} → ${assessment.target} without --force.${c.reset}`,
+      `${c.red}Refusing to downgrade ${assessment.current} → ${assessment.target}.${c.reset}`,
       EXIT_USER_ERROR,
     );
   }
@@ -2622,7 +2626,7 @@ export async function updateSourceCheckout(
   // takes the rest of this update. A release tag's is checked just below; an
   // edge build carries no tag, so its manifest is read on its own.
   let unreleasedVersion: string | null = null;
-  if ((opts.edge || opts.targetCommit) && deps.continueAfterApply) {
+  if (opts.edge || opts.targetCommit) {
     const manifest = await deps
       .run(sourceTargetVersionSpec(opts.rootDir, target), "capture")
       .catch(() => ({ code: 1, stdout: "" }));
@@ -2632,9 +2636,17 @@ export async function updateSourceCheckout(
         unreleasedVersion = normalizeVersion(declared);
       }
     } catch {
-      // No readable version: the update finishes in this process.
+      // Fail closed below if the target version cannot be verified.
     }
+    if (!unreleasedVersion)
+      throw new CliError("Cannot verify the version of this source target.", EXIT_USER_ERROR);
   }
+
+  if (
+    unreleasedVersion &&
+    (compareProductVersions(unreleasedVersion, deps.currentVersion) ?? -1) < 0
+  )
+    throw new CliError("Refusing to downgrade the source checkout.", EXIT_USER_ERROR);
 
   if (!opts.edge && !opts.targetCommit) {
     const versionSpec = sourceTargetVersionSpec(opts.rootDir, target);
@@ -2713,7 +2725,6 @@ export async function updateSourceCheckout(
       rootDir: opts.rootDir,
       target,
       previousRef,
-      allowRewind: opts.force === true || opts.allowRewind === true,
     });
   }
 
@@ -3116,18 +3127,15 @@ export async function updateDocker(
     migrationBackupNote(assessment.direction, steps, flowDeps.backupsDir),
   );
   if (opts.dryRun) {
-    if (assessment.requiresForce && !opts.force) {
-      console.log(
-        `${c.dim}Downgrade — re-run without --dry-run and pass --force to proceed.${c.reset}`,
-      );
+    if (assessment.requiresForce) {
+      console.log(`${c.dim}Downgrades are not supported.${c.reset}`);
     }
     console.log(`${c.dim}Dry run — nothing executed.${c.reset}`);
     return null;
   }
-  if (assessment.requiresForce && !opts.force) {
+  if (assessment.requiresForce) {
     throw new CliError(
-      `${c.red}Refusing to downgrade ${assessment.current} → ${target} without --force. ` +
-        `Re-run with --force if this is intentional.${c.reset}`,
+      `${c.red}Refusing to downgrade ${assessment.current} → ${target}.${c.reset}`,
       EXIT_USER_ERROR,
     );
   }
@@ -3752,8 +3760,11 @@ function hostUpdateDeps(ctx: HostUpdateContext): {
     offlineBackup:
       plan.kind === "docker"
         ? undefined
-        : (note, purpose) =>
+        : async (note, purpose) =>
             takeOfflineGatewayBackup({
+              ...(roles.gateway.supervised
+                ? { env: await gatewayBackupEnvironment(configDir, createSupervisor()) }
+                : {}),
               configDir,
               note,
               purpose,
@@ -4009,7 +4020,7 @@ export const continueAfterApplyCommand = defineCommand({
       id: String(ctx.args.id),
       env: process.env,
       ownVersion: readPackageVersion(import.meta.url),
-      detection: detectDockerInstall(configDir) ?? detectInstallMethod(process.argv[1] ?? ""),
+      detection: detectUpdateInstall(configDir, process.argv[1] ?? ""),
       interruptions: updateInterruptionRouter,
       prepare: async (install, offer, lock) => {
         lock?.setStep("continuing after the apply");
@@ -4021,6 +4032,7 @@ export const continueAfterApplyCommand = defineCommand({
                 homeDir: homedir(),
                 configDir,
                 harnessHomes: await resolveHarnessHomes(),
+                gatewayDbPath: process.env.OMNESIS_DB_PATH,
                 gatewayRunning: gatewayRunning(configDir),
               });
         const { deps } = hostUpdateDeps({
@@ -4087,16 +4099,23 @@ export const updateCommand = defineCommand({
       default: false,
       description: "Skip every confirmation prompt",
     },
+    method: {
+      type: "string",
+      description: "Switch to a prepared source, npm, brew or apt installation",
+    },
+    "target-bin": {
+      type: "string",
+      description: "Absolute path to the new omnesis launcher for --method",
+    },
     force: {
       type: "boolean",
       default: false,
-      description: "Proceed with an unsafe transition (e.g. a downgrade)",
+      description: "Reapply current images without allowing downgrades",
     },
     "allow-rewind": {
       type: "boolean",
       default: false,
-      description:
-        "Allow a source target that is not a newer release and does not contain this build (implied by --force)",
+      description: "Deprecated. Cannot authorize a backwards update.",
     },
     backup: {
       type: "boolean",
@@ -4149,7 +4168,8 @@ export const updateCommand = defineCommand({
     const dryRun = Boolean(ctx.args["dry-run"]);
     const yes = Boolean(ctx.args.yes);
     const force = Boolean(ctx.args.force);
-    const allowRewind = force || Boolean(ctx.args["allow-rewind"]);
+    if (ctx.args["allow-rewind"])
+      throw new CliError("Backwards source updates are not supported.", EXIT_USER_ERROR);
     const backup = parseUpdateBackup(ctx.rawArgs);
     const healthTimeoutSec = parseHealthTimeoutSeconds(ctx.args["health-timeout"]);
     if (healthTimeoutSec === null) {
@@ -4169,18 +4189,106 @@ export const updateCommand = defineCommand({
     }
 
     const configDir = resolveUpdateConfigDir();
-    // A container install is read off the operator's config dir, and wins over
-    // the path-based detection: this command runs inside a one-shot updater
-    // container, so where its own entry script lives says nothing about how
-    // the daemons on this host are installed.
-    const plan = planUpdate(
-      detectDockerInstall(configDir) ?? detectInstallMethod(process.argv[1] ?? ""),
-      {
-        edge: Boolean(ctx.args.edge),
-        channel: String(ctx.args.channel ?? "stable"),
-        registry: typeof ctx.args.registry === "string" ? ctx.args.registry : undefined,
+    // The Docker updater identifies its project through the config directory.
+    // A standalone package cannot inherit that authority by sharing a config.
+    const entry = process.argv[1] ?? "";
+    const install = detectUpdateInstall(configDir, entry);
+    const localOptions: import("../update/managed-update.js").UpdateOptions = {
+      dryRun,
+      backup,
+      confirm: (question) => confirmInteractive(question, yes),
+      prepareHealth: async () => {
+        if (!targetsLocalGateway())
+          throw new CliError(
+            "Use the local gateway address to verify service restarts before updating.",
+            EXIT_USER_ERROR,
+          );
+        await ensureGatewayTrust({ gatewayUrl: GATEWAY_REQUEST_URL, configDir });
       },
-    );
+      healthy: async (version) => {
+        await awaitGatewayHealth(GATEWAY_REQUEST_URL, version, healthTimeoutSec * 1000, {
+          ...nodeHealthWaitDeps,
+          liveness: () => createSupervisor().liveness("gateway"),
+        });
+      },
+    };
+    if (ctx.args.method !== undefined || ctx.args["target-bin"] !== undefined) {
+      const { methodName } = await import("../update/method-target.js");
+      const method = methodName(String(ctx.args.method));
+      const target = ctx.args["target-bin"];
+      if (method !== methodName(install.method)) {
+        if (
+          ctx.rawArgs.some(
+            (arg) =>
+              arg.startsWith("-") &&
+              !["--dry-run", "--yes", "--method", "--target-bin", "--backup"].includes(
+                arg.split("=")[0]!,
+              ),
+          )
+        )
+          throw new CliError(
+            "Method changes support --yes, --dry-run and --target-bin. Backups are mandatory.",
+            EXIT_USER_ERROR,
+          );
+        const { switchMethod } = await import("../update/method-switch.js");
+        return switchMethod(install, entry, configDir, method, target, localOptions);
+      }
+      if (target !== undefined)
+        throw new CliError(
+          "--target-bin requires a different installation method.",
+          EXIT_USER_ERROR,
+        );
+    }
+    if (ctx.args.fleet && isDistribution(install)) {
+      // Never run the package manager here. Verify both the gateway and the
+      // installed CLI before asking the gateway to update any collectors.
+      if (ctx.rawArgs.some((arg) => !["--fleet", "--yes"].includes(arg)))
+        throw new CliError(
+          "Use only --fleet and optionally --yes after upgrading this package and restarting its gateway.",
+          EXIT_USER_ERROR,
+        );
+      refuseManagedRuntime(configDir, "runtime.update");
+      const version = await packagedGatewayVersion(configDir, entry);
+      await ensureGatewayTrust({ gatewayUrl: GATEWAY_REQUEST_URL, configDir });
+      return commandFleet(
+        {
+          updateHost: () => Promise.resolve(),
+          hostVersion: () => version,
+        },
+        yes,
+      );
+    }
+    if (
+      install.method === "brew" ||
+      install.method === "apt" ||
+      install.method === "npm-platform"
+    ) {
+      if (
+        ctx.rawArgs.some(
+          (arg) =>
+            ![
+              "--dry-run",
+              "--yes",
+              "--backup",
+              "--no-backup",
+              "--method",
+              ctx.args.method,
+              "--method=" + ctx.args.method,
+            ].includes(arg),
+        )
+      )
+        throw new CliError(
+          "Package updates support --dry-run, --yes and --backup. Use --fleet separately after the local upgrade.",
+          EXIT_USER_ERROR,
+        );
+      const { runManagedUpdate } = await import("../update/managed-update.js");
+      return runManagedUpdate(install, entry, configDir, localOptions);
+    }
+    const plan = planUpdate(install, {
+      edge: Boolean(ctx.args.edge),
+      channel: String(ctx.args.channel ?? "stable"),
+      registry: typeof ctx.args.registry === "string" ? ctx.args.registry : undefined,
+    });
     if (plan.kind === "manual") {
       for (const line of manualUpdateInstructions()) {
         console.log(line);
@@ -4203,6 +4311,7 @@ export const updateCommand = defineCommand({
             homeDir: homedir(),
             configDir,
             harnessHomes: await resolveHarnessHomes(),
+            gatewayDbPath: process.env.OMNESIS_DB_PATH,
             gatewayRunning: gatewayRunning(configDir),
           });
 
@@ -4342,7 +4451,6 @@ export const updateCommand = defineCommand({
                 edge: plan.edge,
                 dryRun,
                 force,
-                allowRewind,
                 backup,
                 targetVersion,
                 targetCommit,
@@ -4383,58 +4491,85 @@ export const updateCommand = defineCommand({
       );
     }
     await ensureTrust();
-    const summary = await runFleetUpdate({
-      updateHost,
-      servedVersion: async () => {
-        const health = await gatewayJson<{ version?: string }>("/health");
-        if (!health.version)
-          throw new CliError(`${c.red}The gateway reported no version.${c.reset}`, EXIT_FAILURE);
-        return health.version;
-      },
-      // On `--edge` there is no release number to compare against, so the
-      // served-version check is skipped and the gateway's own target stands.
-      hostVersion: () => landedVersion,
-      hostCommit: () => landedCommit,
-      plan: () =>
-        targetCommit
-          ? gatewayJson<FleetUpdatePlan>("/admin/fleet/update/plan", {
-              method: "POST",
-              body: JSON.stringify({ commit: targetCommit }),
-            })
-          : gatewayJson<FleetUpdatePlan>("/admin/fleet/update"),
-      connectedPlan: () => gatewayJson<FleetUpdatePlan>("/admin/fleet/update"),
-      command: async (deviceIds) =>
-        (
-          await gatewayJson<{ devices: FleetUpdateOutcome[] }>("/admin/fleet/update", {
-            method: "POST",
-            body: JSON.stringify({
-              deviceIds,
-              ...(targetCommit ? { commit: targetCommit } : {}),
-              ...(allowRewind ? { allowRewind: true } : {}),
-            }),
-          })
-        ).devices,
-      approve: (message) => approveInteractive(message, yes),
-      log: (line) => console.log(line),
-      now: () => Date.now(),
-      sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
-    }).catch((err) => {
-      if (err instanceof FleetUpdateRefused) {
-        throw new CliError(`${c.red}${err.message}${c.reset}`, EXIT_USER_ERROR);
-      }
-      throw err;
-    });
-    console.log(fleetSummaryLine(summary));
-    if (!fleetUpdateSucceeded(summary)) {
-      const names = [...summary.failed.map((f) => f.name), ...summary.unanswered].join(", ");
-      throw new CliError(
-        `${c.red}The fleet update did not finish on ${names}. Each row above says why; ` +
-          `fix it on that host or run \`omnesis update --fleet\` again.${c.reset}`,
-        EXIT_FAILURE,
-      );
-    }
+    await commandFleet(
+      { updateHost, hostVersion: () => landedVersion, hostCommit: () => landedCommit },
+      yes,
+      targetCommit,
+    );
   },
 });
+
+async function packagedGatewayVersion(configDir: string, entry: string) {
+  const binding = distributionService(entry);
+  if (!binding)
+    throw new CliError("Run --fleet from the installed gateway package.", EXIT_USER_ERROR);
+  const record = await verifySetupOwner(configDir, binding, true);
+  const version = readPackageVersion(import.meta.url);
+  if (
+    record?.phase !== "configured" ||
+    record.role === "collector" ||
+    !targetsLocalGateway() ||
+    !gatewayRunning(configDir) ||
+    !isResolvedVersion(version)
+  )
+    throw new CliError(
+      "Run --fleet on the configured gateway host after upgrading its package and restarting its gateway.",
+      EXIT_USER_ERROR,
+    );
+  return version;
+}
+
+async function commandFleet(
+  host: Pick<FleetUpdateDeps, "updateHost" | "hostVersion" | "hostCommit">,
+  yes: boolean,
+  targetCommit?: string,
+) {
+  const summary = await runFleetUpdate({
+    ...host,
+    servedVersion: async () => {
+      const health = await gatewayJson<{ version?: string }>("/health");
+      if (!health.version)
+        throw new CliError(`${c.red}The gateway reported no version.${c.reset}`, EXIT_FAILURE);
+      return health.version;
+    },
+    plan: () =>
+      targetCommit
+        ? gatewayJson<FleetUpdatePlan>("/admin/fleet/update/plan", {
+            method: "POST",
+            body: JSON.stringify({ commit: targetCommit }),
+          })
+        : gatewayJson<FleetUpdatePlan>("/admin/fleet/update"),
+    connectedPlan: () => gatewayJson<FleetUpdatePlan>("/admin/fleet/update"),
+    command: async (deviceIds) =>
+      (
+        await gatewayJson<{ devices: FleetUpdateOutcome[] }>("/admin/fleet/update", {
+          method: "POST",
+          body: JSON.stringify({
+            deviceIds,
+            ...(targetCommit ? { commit: targetCommit } : {}),
+          }),
+        })
+      ).devices,
+    approve: (message) => approveInteractive(message, yes),
+    log: (line) => console.log(line),
+    now: () => Date.now(),
+    sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  }).catch((err) => {
+    if (err instanceof FleetUpdateRefused) {
+      throw new CliError(`${c.red}${err.message}${c.reset}`, EXIT_USER_ERROR);
+    }
+    throw err;
+  });
+  console.log(fleetSummaryLine(summary));
+  if (!fleetUpdateSucceeded(summary)) {
+    const names = [...summary.failed.map((f) => f.name), ...summary.unanswered].join(", ");
+    throw new CliError(
+      `${c.red}The fleet update did not finish on ${names}. Each row above says why; ` +
+        `fix it on that host or run \`omnesis update --fleet\` again.${c.reset}`,
+      EXIT_FAILURE,
+    );
+  }
+}
 
 /** One line accounting for every device the fleet update commanded. */
 function fleetSummaryLine(summary: FleetUpdateSummary): string {
