@@ -5,18 +5,30 @@
  * The one-shot permission check an explicit setup asks the running collector
  * to make, so the protected read comes from the program that later syncs.
  *
- * `<configDir>/setup-permissions/` holds `request.json`, written by the CLI,
- * and `receipt.json`, written by the collector. A collector claims a request
- * by renaming it before it touches anything, so a crash, a denial or a restart
- * never repeats the check; only a new request does. Without a request a start
- * does nothing. Neither file holds source content.
+ * `<configDir>/setup-permissions/` holds, per attempt id:
+ *
+ * - `request.json`, the pending flag the CLI writes. A collector claims it by
+ *   renaming it before it touches anything, so a crash, a denial or a restart
+ *   never repeats the check; only a new request does. Without it a start does
+ *   nothing.
+ * - `current.json`, the latest attempt and its expiry.
+ * - `canceled-<id>`, written by the CLI when it stops waiting.
+ * - `receipt-<id>.json`, written by the collector.
+ *
+ * A claimed attempt stays authorized only while it is the current one, unexpired
+ * and not canceled, and the collector checks that again before every probe and
+ * before opening Settings. No file is read and then removed or overwritten on
+ * the strength of what was read, and an attempt only ever writes files under its
+ * own id. None holds source content.
  *
  * This module imports no provider, so the CLI can use it cheaply.
  */
 
 import { randomUUID } from "node:crypto";
-import { chmod, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { writeFileSync } from "node:fs";
+import { chmod, mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { performance } from "node:perf_hooks";
 
 /** Version of the request/receipt files; `--capability` prints the same number. */
 export const SETUP_PERMISSIONS_VERSION = 1;
@@ -24,6 +36,8 @@ export const SETUP_PERMISSIONS_CAPABILITY = `collector-setup-permissions/${SETUP
 
 const PROBE_TIMEOUT_MS = 5_000;
 const SETTINGS_TIMEOUT_MS = 5_000;
+/** Long past any wait, so no caller is still reading an attempt this old. */
+const ATTEMPT_RETENTION_MS = 60 * 60_000;
 
 export type SetupPermissionStatus = "readable" | "denied" | "unavailable";
 
@@ -69,34 +83,86 @@ async function readJson(path: string): Promise<Record<string, unknown> | null> {
   }
 }
 
-/** Arm one check, replacing any earlier request and its receipt. */
+const receiptName = (id: string): string => `receipt-${id}.json`;
+const canceledName = (id: string): string => `canceled-${id}`;
+
+async function pruneAttempts(stateDir: string, now: number): Promise<void> {
+  for (const name of await readdir(stateDir)) {
+    if (!name.startsWith("receipt-") && !name.startsWith("canceled-")) continue;
+    const path = join(stateDir, name);
+    const info = await stat(path).catch(() => null);
+    if (info && now - info.mtimeMs > ATTEMPT_RETENTION_MS) await rm(path, { force: true });
+  }
+}
+
+/** Arm one check. It supersedes any earlier attempt, claimed or not. */
 export async function createSetupRequest(options: {
   stateDir: string;
   now: number;
   ttlMs: number;
+  /** Chosen by a caller that must be able to withdraw it while it is being written. */
+  id?: string;
 }): Promise<SetupPermissionRequest> {
-  const { stateDir, now, ttlMs } = options;
+  const { stateDir, now, ttlMs, id = randomUUID() } = options;
   await mkdir(stateDir, { recursive: true, mode: 0o700 });
   await chmod(stateDir, 0o700);
-  await rm(join(stateDir, "receipt.json"), { force: true });
-  const request = { id: randomUUID(), expiresAt: now + ttlMs };
-  await writePrivate(stateDir, "request.json", {
-    version: SETUP_PERMISSIONS_VERSION,
-    ...request,
-  });
+  await pruneAttempts(stateDir, Date.now()).catch(() => {});
+  const request = { id, expiresAt: now + ttlMs };
+  const value = { version: SETUP_PERMISSIONS_VERSION, ...request };
+  // Current before pending: whoever claims the flag must already see this id.
+  await writePrivate(stateDir, "current.json", value);
+  await writePrivate(stateDir, "request.json", value);
   return request;
 }
 
-/** Withdraw a request nobody claimed, so it cannot fire after setup has ended. */
-export async function cancelSetupRequest(stateDir: string): Promise<void> {
-  await rm(join(stateDir, "request.json"), { force: true });
+/**
+ * Withdraw one attempt, claimed or not, so it starts nothing further. A native
+ * call or Settings open already made cannot be recalled. Synchronous, so it
+ * also works from a signal handler.
+ */
+export function cancelSetupRequest(stateDir: string, requestId: string): void {
+  writeFileSync(join(stateDir, canceledName(requestId)), "", { mode: 0o600 });
 }
 
-export async function readSetupReceipt(stateDir: string): Promise<SetupPermissionReceipt | null> {
-  const value = await readJson(join(stateDir, "receipt.json"));
+async function currentRequest(stateDir: string): Promise<SetupPermissionRequest | null> {
+  const value = await readJson(join(stateDir, "current.json"));
   if (
     value?.version !== SETUP_PERMISSIONS_VERSION ||
-    typeof value.requestId !== "string" ||
+    typeof value.id !== "string" ||
+    typeof value.expiresAt !== "number"
+  )
+    return null;
+  return { id: value.id, expiresAt: value.expiresAt };
+}
+
+/** Whether this attempt may still start something. Unreadable state means no. */
+async function isAuthorized(
+  stateDir: string,
+  requestId: string,
+  now: () => number,
+): Promise<boolean> {
+  const current = await currentRequest(stateDir);
+  if (current?.id !== requestId) return false;
+  try {
+    await stat(join(stateDir, canceledName(requestId)));
+    return false;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") return false;
+  }
+  return now() < current.expiresAt;
+}
+
+/** The receipt of `requestId`, or of the latest attempt when none is named. */
+export async function readSetupReceipt(
+  stateDir: string,
+  requestId?: string,
+): Promise<SetupPermissionReceipt | null> {
+  const id = requestId ?? (await currentRequest(stateDir))?.id;
+  if (!id) return null;
+  const value = await readJson(join(stateDir, receiptName(id)));
+  if (
+    value?.version !== SETUP_PERMISSIONS_VERSION ||
+    value.requestId !== id ||
     typeof value.executable !== "string" ||
     !Array.isArray(value.sources)
   )
@@ -104,8 +170,8 @@ export async function readSetupReceipt(stateDir: string): Promise<SetupPermissio
   return value as unknown as SetupPermissionReceipt;
 }
 
-/** Take the pending request, if there is one that is still current. */
-async function claimRequest(stateDir: string, now: number): Promise<string | null> {
+/** Take the pending request, if there is one that is still authorized. */
+async function claimRequest(stateDir: string, now: () => number): Promise<string | null> {
   const claim = join(stateDir, `claim-${randomUUID()}.json`);
   try {
     await rename(join(stateDir, "request.json"), claim);
@@ -114,14 +180,8 @@ async function claimRequest(stateDir: string, now: number): Promise<string | nul
   }
   const request = await readJson(claim);
   await rm(claim, { force: true });
-  if (
-    request?.version !== SETUP_PERMISSIONS_VERSION ||
-    typeof request.id !== "string" ||
-    typeof request.expiresAt !== "number" ||
-    now >= request.expiresAt
-  )
-    return null;
-  return request.id;
+  if (request?.version !== SETUP_PERMISSIONS_VERSION || typeof request.id !== "string") return null;
+  return (await isAuthorized(stateDir, request.id, now)) ? request.id : null;
 }
 
 /** Settle within `timeoutMs` whatever `work` does; `fallback` on failure or timeout. */
@@ -159,7 +219,12 @@ export async function runSetupRequest(options: {
 }): Promise<SetupPermissionResult | null> {
   const { stateDir, executable } = options;
   if (options.platform !== "darwin") return null;
-  const requestId = await claimRequest(stateDir, options.now);
+  // `options.now` advanced by the time spent here; the wall clock also counts sleep.
+  const startedAt = Date.now();
+  const started = performance.now();
+  const now = (): number =>
+    options.now + Math.max(Date.now() - startedAt, performance.now() - started);
+  const requestId = await claimRequest(stateDir, now);
   if (!requestId) return null;
 
   const probes = typeof options.probes === "function" ? await options.probes() : options.probes;
@@ -177,7 +242,9 @@ export async function runSetupRequest(options: {
       complete,
       sources: sources.map((source) => ({ ...source })),
     };
-    written = written.then(() => writePrivate(stateDir, "receipt.json", receipt)).catch(() => {});
+    written = written
+      .then(() => writePrivate(stateDir, receiptName(requestId), receipt))
+      .catch(() => {});
     return written;
   };
   await record(false);
@@ -187,6 +254,8 @@ export async function runSetupRequest(options: {
       // Only the status leaves the probe: anything else it returns is dropped here.
       const status = await bounded<SetupPermissionStatus>(
         async (signal) => {
+          if (!(await isAuthorized(stateDir, requestId, now))) return "unavailable";
+          if (signal.aborted) return "unavailable";
           const result = (await probe(signal)).status;
           return result === "readable" || result === "denied" ? result : "unavailable";
         },
@@ -198,7 +267,14 @@ export async function runSetupRequest(options: {
     }),
   );
   if (sources.some((source) => source.status === "denied")) {
-    await bounded(async () => options.openSettings(), SETTINGS_TIMEOUT_MS, undefined);
+    await bounded(
+      async (signal) => {
+        if (!(await isAuthorized(stateDir, requestId, now)) || signal.aborted) return;
+        await options.openSettings();
+      },
+      SETTINGS_TIMEOUT_MS,
+      undefined,
+    );
   }
   await record(true);
   return { requestId, executable, sources };

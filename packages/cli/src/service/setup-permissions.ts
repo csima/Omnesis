@@ -6,6 +6,7 @@
  * collector so it makes the reads itself, wait a bounded time and report.
  */
 
+import { randomUUID } from "node:crypto";
 import {
   cancelSetupRequest,
   createSetupRequest,
@@ -127,7 +128,29 @@ export async function checkSetupPermissions(options: {
   }
   const timeoutMs = options.timeoutMs ?? WAIT_TIMEOUT_MS;
   const stateDir = setupPermissionsDir(options.configDir);
-  let requestId = "";
+  const requestId = randomUUID();
+  const interrupted = new AbortController();
+  // An interrupted setup withdraws its attempt before the process goes away.
+  const onSignal = (signal: NodeJS.Signals): void => {
+    interrupted.abort();
+    withdraw();
+    stopListening();
+    // With no other handler, keep the signal's default of ending the process.
+    if (process.listenerCount(signal) === 0) process.kill(process.pid, signal);
+  };
+  const withdraw = (): void => {
+    try {
+      cancelSetupRequest(stateDir, requestId);
+    } catch {
+      // The request still expires with the wait.
+    }
+  };
+  const signals = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
+  const stopListening = (): void => {
+    for (const signal of signals) process.off(signal, onSignal);
+  };
+  // Ahead of the CLI's own handler, which exits at once.
+  for (const signal of signals) process.prependListener(signal, onSignal);
   let outcome: { state: SetupPermissionState; result: Read | null } = {
     state: "unavailable",
     result: null,
@@ -135,18 +158,21 @@ export async function checkSetupPermissions(options: {
   try {
     // The request exists before the restart, so the new process cannot miss it.
     // It expires with the wait: nothing opens after setup has finished.
-    ({ id: requestId } = await createSetupRequest({ stateDir, now: Date.now(), ttlMs: timeoutMs }));
-    await options.restartCollector();
+    await createSetupRequest({ stateDir, now: Date.now(), ttlMs: timeoutMs, id: requestId });
+    // Interrupted while the request was being written: withdraw it and stop.
+    if (interrupted.signal.aborted) withdraw();
+    else await options.restartCollector();
     outcome = await waitForSetupPermissions({
       requestId,
-      read: () => readSetupReceipt(stateDir),
+      read: () => readSetupReceipt(stateDir, requestId),
       timeoutMs,
-      signal: new AbortController().signal,
+      signal: interrupted.signal,
     });
   } catch {
     // Reported below as unavailable; the cause is in the service's own logs.
   }
-  await cancelSetupRequest(stateDir).catch(() => {});
+  withdraw();
+  stopListening();
   const { state, result } = outcome;
   return {
     text: summarizeSetupPermissions({ requestId, state, result, command: options.command }),

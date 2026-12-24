@@ -27,10 +27,14 @@ The exit status does not report permission: a refused or unfinished check is not
 
 The files live in `<configDir>/setup-permissions/` (directory `0700`, files `0600`):
 
-- `request.json`: `{ version, id, expiresAt }`. The collector claims it by renaming it before any probe, so a crash, a denial or a restart never repeats the check. An expired request has no effect. The CLI withdraws an unclaimed one when it stops waiting.
-- `receipt.json`: `{ version, requestId, executable, sources, complete }`. `complete: false` means checks were still running. A receipt for another request is ignored.
+- `request.json`: `{ version, id, expiresAt }`, pending until claimed. The collector claims it by renaming it before any probe, so a crash, a denial or a restart never repeats the check.
+- `current.json`: the same object for the latest attempt. A newer request supersedes every earlier one.
+- `canceled-<id>`: written by the CLI when it stops waiting, including on SIGINT, SIGTERM or SIGHUP.
+- `receipt-<id>.json`: `{ version, requestId, executable, sources, complete }`. `complete: false` means checks were still running. An attempt writes only its own receipt.
 
-Neither file holds source content. Providers declare what is probed (`permissionRequirements` with a Full Disk Access action, and `probePermissionAccess`). No Contacts, Calendar, Photos or Automation framework prompt is requested.
+Before each probe and before opening Settings, the collector checks that its attempt is current, unexpired and not canceled; otherwise it starts nothing more and reports the unprobed stores as `unavailable`. A probe or Settings open already started is not recalled. A CLI that is killed outright leaves the attempt to expire with its 60-second wait. Old attempt files are removed by a later request after an hour.
+
+No file holds source content. Providers declare what is probed (`permissionRequirements` with a Full Disk Access action, and `probePermissionAccess`). No Contacts, Calendar, Photos or Automation framework prompt is requested.
 
 ## Coverage
 
