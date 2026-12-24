@@ -69,6 +69,8 @@ import {
   resolveBootstrapTarget,
 } from "../service/hardened-bootstrap.js";
 import { macServerGuidance } from "./mac-server-guidance.js";
+import { SETUP_PERMISSIONS_CAPABILITY } from "@omnesis/collector/setup-permissions";
+import { checkSetupPermissions } from "../service/setup-permissions.js";
 
 const COMPONENT_CHOICES = `${SERVICE_COMPONENTS.join(" | ")} | all`;
 
@@ -932,6 +934,43 @@ const serviceInstallCommand = defineCommand({
   },
 });
 
+const serviceSetupPermissionsCommand = defineCommand({
+  meta: {
+    name: "setup-permissions",
+    description:
+      "macOS: restart the collector so it checks its Full Disk Access, and report the result",
+  },
+  args: {
+    ...commonFlags,
+    capability: {
+      type: "boolean",
+      description: "Print the version of this check and exit",
+    },
+    json: { type: "boolean", description: "Print the result as JSON" },
+  },
+  async run(ctx) {
+    if (ctx.args.capability) {
+      console.log(SETUP_PERMISSIONS_CAPABILITY);
+      return;
+    }
+    refuseInsideDocker(ctx.args["config-dir"], "restart", "collector");
+    const instance = parseInstanceFlag(ctx.args.instance);
+    const configDir = parseConfigDirFlag(ctx.args["config-dir"]);
+    const supervisor = createSupervisor();
+    const binding = distributionService(process.argv[1] ?? "");
+    await verifySetupOwner(configDir, binding);
+    await checkDistributionUnits(binding, supervisor, ["collector"], instance, configDir);
+    const { text, report } = await checkSetupPermissions({
+      platform: supervisor.platform,
+      configDir,
+      collectorInstalled: supervisor.isInstalled("collector", instance),
+      restartCollector: () => supervisor.restart("collector", instance),
+      command: operatorCommand(),
+    });
+    console.log(ctx.args.json ? JSON.stringify(report) : text);
+  },
+});
+
 // ── uninstall / start / stop / restart ─────────────────────────────────
 
 const LIFECYCLE_PAST_TENSE = {
@@ -1279,6 +1318,7 @@ export const serviceCommand = defineCommand({
     start: lifecycleCommand("start", "Start installed services"),
     stop: lifecycleCommand("stop", "Stop running services"),
     restart: lifecycleCommand("restart", "Restart running services"),
+    "setup-permissions": serviceSetupPermissionsCommand,
     status: serviceStatusCommand,
     logs: serviceLogsCommand,
   },

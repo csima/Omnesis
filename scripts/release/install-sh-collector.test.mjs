@@ -22,6 +22,7 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
@@ -123,6 +124,20 @@ case "$1" in
     fi
     ;;
   service)
+    if [ "$2" = --help ] && [ -n "\${OMNESIS_TEST_SETUP_PERMISSIONS:-}" ] &&
+      [ "$OMNESIS_TEST_SETUP_PERMISSIONS" != unlisted ]; then
+      echo "  setup-permissions  macOS permission check"
+    fi
+    if [ "$2" = setup-permissions ] && [ -n "\${OMNESIS_TEST_SETUP_PERMISSIONS:-}" ]; then
+      case "\${3:-}" in
+        --help) echo "  --capability  Print the version of this check and exit" ;;
+        --capability) echo "collector-setup-permissions/1" ;;
+        *)
+          [ "$OMNESIS_TEST_SETUP_PERMISSIONS" != fails ] || exit 1
+          echo "Collector permissions: fixture report"
+          ;;
+      esac
+    fi
     if [ "$2" = install ] && [ -n "\${OMNESIS_TEST_COLLECTOR_ONLINE:-}" ]; then
       mkdir -p "$HOME/.config/omnesis"
       printf '{"state":"paired","deviceName":"${DEVICE_NAME}","gatewayUrl":"%s","tokenFingerprint":"0123456789abcdef","lastAuthenticatedAt":1,"unauthorizedAt":null,"repairCommand":null}\\n' \\
@@ -201,6 +216,157 @@ describe("install.sh --collector: the happy path", () => {
         `--trust-fingerprint sha256:${GATEWAY_FP} ` +
         `--save ${join(run.configDir, "collector-token")}`,
     );
+  });
+
+  test("a headless Mac install with an older collector reports permissions as unchecked", () => {
+    writeExecutable(
+      fixturePath("fake-bin", "uname"),
+      '#!/bin/sh\ncase "$1" in -s) echo Darwin ;; -m) echo arm64 ;; esac\n',
+    );
+    const run = runInstaller("old-collector-permissions", [
+      ...CODED,
+      "--no-prompt",
+      "--gateway-url",
+      GATEWAY_URL,
+      "--trust-fingerprint",
+      `sha256:${GATEWAY_FP}`,
+    ]);
+    expect(run.status, run.output).toBe(0);
+    expect(run.output).toMatch(/permissions?.*(?:unsupported|not checked|unable to verify)/i);
+    expect(run.output).not.toMatch(/full disk access (?:is )?granted/i);
+  });
+
+  for (const [outcome, expected] of [
+    ["reports", "Collector permissions: fixture report"],
+    ["fails", "Collector permissions: unable to verify"],
+  ]) {
+    test(`a Mac install asks once, after the service is registered, when the check ${outcome}`, () => {
+      writeExecutable(
+        fixturePath("fake-bin", "uname"),
+        '#!/bin/sh\ncase "$1" in -s) echo Darwin ;; -m) echo arm64 ;; esac\n',
+      );
+      const run = runInstaller(
+        `permissions-${outcome}`,
+        [
+          ...CODED,
+          "--no-prompt",
+          "--gateway-url",
+          GATEWAY_URL,
+          "--trust-fingerprint",
+          `sha256:${GATEWAY_FP}`,
+        ],
+        { OMNESIS_TEST_SETUP_PERMISSIONS: outcome },
+      );
+
+      expect(run.status, run.output).toBe(0);
+      expect(run.output).toContain(expected);
+      const install = run.calls.findIndex((call) => call.startsWith("service install"));
+      expect(run.calls[install]).toContain("--no-open");
+      const checks = run.calls.filter((call) => call === "service setup-permissions");
+      expect(checks).toHaveLength(1);
+      expect(run.calls.indexOf("service setup-permissions")).toBeGreaterThan(install);
+    });
+  }
+
+  test("a CLI whose `service --help` lists no setup check is never asked to run it", () => {
+    writeExecutable(
+      fixturePath("fake-bin", "uname"),
+      '#!/bin/sh\ncase "$1" in -s) echo Darwin ;; -m) echo arm64 ;; esac\n',
+    );
+    const run = runInstaller(
+      "permissions-unlisted",
+      [
+        ...CODED,
+        "--no-prompt",
+        "--gateway-url",
+        GATEWAY_URL,
+        "--trust-fingerprint",
+        `sha256:${GATEWAY_FP}`,
+      ],
+      { OMNESIS_TEST_SETUP_PERMISSIONS: "unlisted" },
+    );
+
+    expect(run.status, run.output).toBe(0);
+    expect(run.output).toContain("does not support the setup check (unsupported)");
+    expect(run.calls).toContain("service --help");
+    expect(run.calls.some((call) => call.startsWith("service setup-permissions"))).toBe(false);
+  });
+
+  test("rerunning the install command on a Mac asks again after its update", () => {
+    writeExecutable(
+      fixturePath("fake-bin", "uname"),
+      '#!/bin/sh\ncase "$1" in -s) echo Darwin ;; -m) echo arm64 ;; esac\n',
+    );
+    const env = { OMNESIS_TEST_SETUP_PERMISSIONS: "reports" };
+    const first = runInstaller(
+      "permissions-rerun",
+      [
+        ...CODED,
+        "--no-prompt",
+        "--gateway-url",
+        GATEWAY_URL,
+        "--trust-fingerprint",
+        `sha256:${GATEWAY_FP}`,
+      ],
+      env,
+    );
+    expect(first.status, first.output).toBe(0);
+    // What a real install leaves behind and the shim does not: the registered
+    // unit and the updater's record of its checkout.
+    const agents = join(first.home, "Library", "LaunchAgents");
+    mkdirSync(agents, { recursive: true });
+    writeFileSync(join(agents, "dev.omnesis.collector.plist"), "");
+    const checkout = fixturePath("checkout-permissions-rerun");
+    const statePath = join(first.home, ".config", "omnesis", "update-state.json");
+    expect(JSON.parse(readFileSync(statePath, "utf8")).rootDir).toBe(realpathSync(checkout));
+    const commit = spawnSync("git", ["-C", checkout, "rev-parse", "HEAD"], { encoding: "utf8" });
+    writeFileSync(
+      statePath,
+      JSON.stringify({
+        version: 1,
+        method: "source",
+        rootDir: realpathSync(checkout),
+        phase: "complete",
+        commit: commit.stdout.trim(),
+      }),
+    );
+
+    const again = runInstaller("permissions-rerun", ["--collector", "--no-prompt"], env);
+    expect(again.status, again.output).toBe(0);
+    const update = again.calls.findLastIndex((call) => call.startsWith("update "));
+    expect(update, again.output).toBeGreaterThanOrEqual(0);
+    expect(again.calls.lastIndexOf("service setup-permissions")).toBeGreaterThan(update);
+    const otherRoot = fixturePath("different-checkout");
+    mkdirSync(otherRoot);
+    const wrongState = JSON.parse(readFileSync(statePath, "utf8"));
+    wrongState.rootDir = realpathSync(otherRoot);
+    writeFileSync(statePath, JSON.stringify(wrongState));
+    const rejected = spawnSync(join(first.home, ".local", "bin", "omnesis"), ["--version"], {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        HOME: first.home,
+        PATH: `${fixturePath("fake-bin")}:${process.env.PATH}`,
+      },
+    });
+    expect(rejected.status).not.toBe(0);
+    expect(rejected.stderr).toContain("The source update state is invalid");
+  });
+
+  test("a Linux install never asks for the macOS permission check", () => {
+    writeExecutable(
+      fixturePath("fake-bin", "uname"),
+      '#!/bin/sh\ncase "$1" in -s) echo Linux ;; -m) echo x86_64 ;; esac\n',
+    );
+    const run = runInstaller(
+      "permissions-linux",
+      [...CODED, "--gateway-url", GATEWAY_URL, "--trust-fingerprint", `sha256:${GATEWAY_FP}`],
+      { OMNESIS_TEST_SETUP_PERMISSIONS: "reports" },
+    );
+
+    expect(run.status, run.output).toBe(0);
+    expect(run.calls.some((call) => call.startsWith("service setup-permissions"))).toBe(false);
+    expect(run.output).not.toContain("Collector permissions");
   });
 
   test("pairs, registers the collector unit, and reports the device online", () => {

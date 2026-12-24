@@ -122,6 +122,7 @@
   "exports": {
     ".": "./src/index.ts",
     "./main": "./src/main.ts",
+    "./setup-permissions": "./src/setup-permissions.ts",
     "./registry": "./src/source-descriptors.ts"
   }
 }
