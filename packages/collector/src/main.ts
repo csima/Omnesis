@@ -53,6 +53,7 @@ import {
 import { defaultScopesForDeviceKind } from "@omnesis/types";
 import { isTranscriptionVocabularyEnabled, type OmnesisConfig } from "@omnesis/config";
 import { SyncEngine } from "./sync-engine.js";
+import { runStartupSetupPermissions, type StartupSetupDeps } from "./setup-permissions-startup.js";
 import {
   createConfigRefreshQueue,
   fetchConfigWithBackoff,
@@ -705,13 +706,16 @@ async function haltForRepair(input: {
  * the collector inside the CLI binary; also launched directly when this
  * module is the process entrypoint (see the guard at the bottom).
  */
-export async function main() {
+export async function main(deps: { setupPermissions?: Partial<StartupSetupDeps> } = {}) {
   // Under launchd, a guard beside this process starts it again however it
   // dies other than a clean exit: launchd itself may not.
   void startRelaunchGuard();
   // Before the rest of startup, so a stall anywhere in it is bounded too.
   startEventLoopWatchdog({ exitHold: ownedShutdown.exitHold });
   const configDir = process.env.OMNESIS_CONFIG_DIR ?? DEFAULT_CONFIG_DIR;
+  // Before anything that can exit or wait on the gateway: an explicit setup
+  // asked for this check and is waiting. Without a request it does nothing.
+  await runStartupSetupPermissions(configDir, deps.setupPermissions);
   const sourceCommit = runningSourceCommit(configDir, import.meta.url, COLLECTOR_STARTED_AT);
   await primeSecretFileKeyCache({ configDir }).catch((err) => {
     if (ownedShutdown.observeFailure(err)) throw err;

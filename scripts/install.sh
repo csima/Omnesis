@@ -4519,6 +4519,9 @@ setup_keyring_migrate() {
 # difference between a registered service and a manual "start it yourself".
 service_install() {
   set -- service install "$@" --exec "$OMNESIS_BIN"
+  if [ "$PLATFORM" = darwin ] && collector_supports_setup_permissions; then
+    set -- "$@" --no-open
+  fi
   if [ "$KEYRING_BACKEND" = passphrase ]; then
     set -- "$@" --secret-store passphrase
     if [ "$PLATFORM" = linux ]; then
@@ -9297,6 +9300,29 @@ print_full_disk_access_hint() {
   echo ""
 }
 
+# Whether the installed CLI has `service setup-permissions`. An older build (a
+# pinned --commit or --version) answers anything else.
+collector_supports_setup_permissions() {
+  "$OMNESIS_BIN" service setup-permissions --help </dev/null 2>/dev/null | grep -q -- '--capability' &&
+    [ "$("$OMNESIS_BIN" service setup-permissions --capability </dev/null 2>/dev/null)" = "collector-setup-permissions/1" ]
+}
+
+# Ask the running collector, once per run of this installer, to check its Full
+# Disk Access, and print what it found. Call only after the last service
+# restart. Never fails the install.
+check_collector_permissions() {
+  [ "$PLATFORM" = darwin ] || return 0
+  if [ "$WANT_SERVICE" != 1 ]; then
+    echo "Collector permissions: not checked — no service was registered by this run."
+  elif ! collector_supports_setup_permissions; then
+    echo "Collector permissions: not checked — this Omnesis build does not support the setup check (unsupported). Re-run the installer with a newer build to check."
+  else
+    "$OMNESIS_BIN" service setup-permissions </dev/null || \
+      echo "Collector permissions: unable to verify. Check again: $OMNESIS_BIN service setup-permissions"
+  fi
+  echo ""
+}
+
 # ── The gateway account ──────────────────────────────────────────────────────
 #
 # A gateway runs as the login account by default. On Linux with systemd it can
@@ -9978,6 +10004,8 @@ update_existing_install() {
   fi
   run_machine_update "$RECORDED_SOURCE_ROOT"
   print_update_banner
+  # A rerun of the install command is how a person asks again.
+  check_collector_permissions
 }
 
 # Run this machine's own `omnesis update` at $OMNESIS_BIN, toward --version or
@@ -10742,6 +10770,7 @@ configure_native() {
       fi
       rm -f "$CONFIG_DIR/install-method"
       print_collector_banner
+      check_collector_permissions
       return 0
     fi
     if [ -n "$HARNESS" ]; then
@@ -10823,6 +10852,7 @@ configure_native() {
   fi
   rm -f "$CONFIG_DIR/install-method"
   print_banner
+  [ "$DOCKER_GATEWAY_ONLY" = 1 ] || check_collector_permissions
 }
 
 main "$@"

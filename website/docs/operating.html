@@ -317,6 +317,19 @@ collector    omnesis-collector.service                running        41283</pre>
           restart the collector.
         </p>
         <p>
+          The install command also checks the access, on a macOS install that registers or already
+          has a collector service. After its last restart it asks the running collector to open each
+          Apple source's local store without reading its contents, waits up to a minute, and prints
+          each store as readable, refused or unavailable, with the path of the program that tried.
+          It opens the Full Disk Access pane only when a store was refused. A readable store is not
+          proof that Full Disk Access is granted for everything, and an unavailable one (missing, or
+          not reached in time) is neither. Nothing about the result fails the install. A later
+          restart or
+          <code>omnesis update</code> does not repeat the check; rerun the install command or
+          <code>omnesis service setup-permissions</code> to ask again. That command restarts the
+          collector. A build from before the check reports “not checked”.
+        </p>
+        <p>
           Until access is granted, each affected source reports the same procedure as its error
           instead of syncing nothing: on the portal's Sources page as one card per collector naming
           the binary and the sources waiting on it, under <code>omnesis status</code> as an “Access
