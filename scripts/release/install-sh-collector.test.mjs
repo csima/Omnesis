@@ -22,6 +22,7 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
@@ -316,13 +317,15 @@ describe("install.sh --collector: the happy path", () => {
     mkdirSync(agents, { recursive: true });
     writeFileSync(join(agents, "dev.omnesis.collector.plist"), "");
     const checkout = fixturePath("checkout-permissions-rerun");
+    const statePath = join(first.home, ".config", "omnesis", "update-state.json");
+    expect(JSON.parse(readFileSync(statePath, "utf8")).rootDir).toBe(realpathSync(checkout));
     const commit = spawnSync("git", ["-C", checkout, "rev-parse", "HEAD"], { encoding: "utf8" });
     writeFileSync(
-      join(first.home, ".config", "omnesis", "update-state.json"),
+      statePath,
       JSON.stringify({
         version: 1,
         method: "source",
-        rootDir: checkout,
+        rootDir: realpathSync(checkout),
         phase: "complete",
         commit: commit.stdout.trim(),
       }),
@@ -333,9 +336,28 @@ describe("install.sh --collector: the happy path", () => {
     const update = again.calls.findLastIndex((call) => call.startsWith("update "));
     expect(update, again.output).toBeGreaterThanOrEqual(0);
     expect(again.calls.lastIndexOf("service setup-permissions")).toBeGreaterThan(update);
+    const otherRoot = fixturePath("different-checkout");
+    mkdirSync(otherRoot);
+    const wrongState = JSON.parse(readFileSync(statePath, "utf8"));
+    wrongState.rootDir = realpathSync(otherRoot);
+    writeFileSync(statePath, JSON.stringify(wrongState));
+    const rejected = spawnSync(join(first.home, ".local", "bin", "omnesis"), ["--version"], {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        HOME: first.home,
+        PATH: `${fixturePath("fake-bin")}:${process.env.PATH}`,
+      },
+    });
+    expect(rejected.status).not.toBe(0);
+    expect(rejected.stderr).toContain("The source update state is invalid");
   });
 
   test("a Linux install never asks for the macOS permission check", () => {
+    writeExecutable(
+      fixturePath("fake-bin", "uname"),
+      '#!/bin/sh\ncase "$1" in -s) echo Linux ;; -m) echo x86_64 ;; esac\n',
+    );
     const run = runInstaller(
       "permissions-linux",
       [...CODED, "--gateway-url", GATEWAY_URL, "--trust-fingerprint", `sha256:${GATEWAY_FP}`],
