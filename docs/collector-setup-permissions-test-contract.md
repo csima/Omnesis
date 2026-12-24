@@ -38,4 +38,4 @@ No file holds source content. Providers declare what is probed (`permissionRequi
 
 ## Coverage
 
-Linux fixtures cover the request and report seams, a real collector process probing the real source declarations against a throwaway home, and the installer against a recording CLI: supported, unsupported, failing, rerun and Linux. They establish nothing about how macOS attributes or grants access; that needs a real Mac.
+Linux fixtures cover the request and report seams, a real collector process probing the real source declarations against a throwaway home, and the installer against a recording CLI: supported, unsupported, failing, rerun and Linux. The real CLI retry also runs against a fake launchd and real collector process twice, checking that each request exists before restart and receives a fresh matching receipt. A typed provider fixture covers readable, denied, unavailable and unsupported results. These tests do not yet cover request creation before the first service start, all restart failures or every installer path. They establish nothing about how macOS attributes or grants access; that needs a real Mac.
