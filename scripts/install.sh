@@ -9303,7 +9303,8 @@ print_full_disk_access_hint() {
 # Whether the installed CLI has `service setup-permissions`. An older build (a
 # pinned --commit or --version) answers anything else.
 collector_supports_setup_permissions() {
-  "$OMNESIS_BIN" service setup-permissions --help </dev/null 2>/dev/null | grep -q -- '--capability' &&
+  "$OMNESIS_BIN" service --help </dev/null 2>/dev/null | grep -q -- 'setup-permissions' &&
+    "$OMNESIS_BIN" service setup-permissions --help </dev/null 2>/dev/null | grep -q -- '--capability' &&
     [ "$("$OMNESIS_BIN" service setup-permissions --capability </dev/null 2>/dev/null)" = "collector-setup-permissions/1" ]
 }
 

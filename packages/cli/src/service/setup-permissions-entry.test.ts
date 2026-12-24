@@ -70,7 +70,7 @@ test("the real CLI retry arms before restarting the real collector and each retr
         { timeout: 60_000, interval: 100 },
       );
       const request = JSON.parse(
-        await readFile(join(config, "setup-permissions/request.json"), "utf8"),
+        await readFile(join(config, "setup-permissions/current.json"), "utf8"),
       ) as { id: string };
       ids.push(request.id);
       collectorProcess = spawn(process.execPath, ["--import", tsx, collectorStart], {

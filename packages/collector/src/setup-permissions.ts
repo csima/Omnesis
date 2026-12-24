@@ -7,19 +7,20 @@
  *
  * `<configDir>/setup-permissions/` holds, per attempt id:
  *
- * - `request.json`, the pending flag the CLI writes. A collector claims it by
- *   renaming it before it touches anything, so a crash, a denial or a restart
- *   never repeats the check; only a new request does. Without it a start does
- *   nothing.
- * - `current.json`, the latest attempt and its expiry.
+ * - `current.json`, the latest attempt and its expiry. The CLI publishes a
+ *   request with this one atomic rename, so the last one published wins whole.
+ *   Without it a start does nothing.
+ * - `claimed-<id>`, created exclusively by the collector before it touches
+ *   anything, so a crash, a denial or a restart never repeats the check; only a
+ *   new request does.
  * - `canceled-<id>`, written by the CLI when it stops waiting.
  * - `receipt-<id>.json`, written by the collector.
  *
  * A claimed attempt stays authorized only while it is the current one, unexpired
  * and not canceled, and the collector checks that again before every probe and
  * before opening Settings. No file is read and then removed or overwritten on
- * the strength of what was read, and an attempt only ever writes files under its
- * own id. None holds source content.
+ * the strength of what was read, and apart from publishing `current.json` an
+ * attempt only ever writes files under its own id. None holds source content.
  *
  * This module imports no provider, so the CLI can use it cheaply.
  */
@@ -85,10 +86,12 @@ async function readJson(path: string): Promise<Record<string, unknown> | null> {
 
 const receiptName = (id: string): string => `receipt-${id}.json`;
 const canceledName = (id: string): string => `canceled-${id}`;
+const claimedName = (id: string): string => `claimed-${id}`;
+const ATTEMPT_PREFIXES = ["receipt-", "canceled-", "claimed-"];
 
 async function pruneAttempts(stateDir: string, now: number): Promise<void> {
   for (const name of await readdir(stateDir)) {
-    if (!name.startsWith("receipt-") && !name.startsWith("canceled-")) continue;
+    if (!ATTEMPT_PREFIXES.some((prefix) => name.startsWith(prefix))) continue;
     const path = join(stateDir, name);
     const info = await stat(path).catch(() => null);
     if (info && now - info.mtimeMs > ATTEMPT_RETENTION_MS) await rm(path, { force: true });
@@ -108,10 +111,7 @@ export async function createSetupRequest(options: {
   await chmod(stateDir, 0o700);
   await pruneAttempts(stateDir, Date.now()).catch(() => {});
   const request = { id, expiresAt: now + ttlMs };
-  const value = { version: SETUP_PERMISSIONS_VERSION, ...request };
-  // Current before pending: whoever claims the flag must already see this id.
-  await writePrivate(stateDir, "current.json", value);
-  await writePrivate(stateDir, "request.json", value);
+  await writePrivate(stateDir, "current.json", { version: SETUP_PERMISSIONS_VERSION, ...request });
   return request;
 }
 
@@ -170,18 +170,17 @@ export async function readSetupReceipt(
   return value as unknown as SetupPermissionReceipt;
 }
 
-/** Take the pending request, if there is one that is still authorized. */
+/** Take the current request, if it is still authorized and nobody has before. */
 async function claimRequest(stateDir: string, now: () => number): Promise<string | null> {
-  const claim = join(stateDir, `claim-${randomUUID()}.json`);
+  const current = await currentRequest(stateDir);
+  if (!current || !(await isAuthorized(stateDir, current.id, now))) return null;
   try {
-    await rename(join(stateDir, "request.json"), claim);
+    // Exclusive creation: of any number of collectors, one gets the attempt.
+    await writeFile(join(stateDir, claimedName(current.id)), "", { mode: 0o600, flag: "wx" });
   } catch {
     return null;
   }
-  const request = await readJson(claim);
-  await rm(claim, { force: true });
-  if (request?.version !== SETUP_PERMISSIONS_VERSION || typeof request.id !== "string") return null;
-  return (await isAuthorized(stateDir, request.id, now)) ? request.id : null;
+  return current.id;
 }
 
 /** Settle within `timeoutMs` whatever `work` does; `fallback` on failure or timeout. */

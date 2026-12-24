@@ -7,6 +7,7 @@ Companion to [agent-framework#1474](https://github.com/csima/agent-framework/iss
 A host that wants to use the check probes for it first:
 
 ```
+omnesis service --help                            # lists setup-permissions
 omnesis service setup-permissions --help          # lists --capability
 omnesis service setup-permissions --capability    # prints collector-setup-permissions/1
 ```
@@ -27,8 +28,8 @@ The exit status does not report permission: a refused or unfinished check is not
 
 The files live in `<configDir>/setup-permissions/` (directory `0700`, files `0600`):
 
-- `request.json`: `{ version, id, expiresAt }`, pending until claimed. The collector claims it by renaming it before any probe, so a crash, a denial or a restart never repeats the check.
-- `current.json`: the same object for the latest attempt. A newer request supersedes every earlier one.
+- `current.json`: `{ version, id, expiresAt }` for the latest attempt, published with one atomic rename. A newer request supersedes every earlier one, claimed or not.
+- `claimed-<id>`: created exclusively by the collector before any probe, so a crash, a denial or a restart never repeats the check.
 - `canceled-<id>`: written by the CLI when it stops waiting, including on SIGINT, SIGTERM or SIGHUP.
 - `receipt-<id>.json`: `{ version, requestId, executable, sources, complete }`. `complete: false` means checks were still running. An attempt writes only its own receipt.
 

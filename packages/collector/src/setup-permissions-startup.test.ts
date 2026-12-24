@@ -98,7 +98,7 @@ await main({ setupPermissions: {
       expect(status["Selected Messages store"]).toBe(expected);
       expect(status["Selected Calendar store"]).toBe("unavailable");
       expect(existsSync(marker) ? await readFile(marker, "utf8") : "").toBe(settings);
-      expect(existsSync(join(stateDir, "request.json"))).toBe(false);
+      expect(existsSync(join(stateDir, `claimed-${request.id}`))).toBe(true);
       expect((await stat(join(stateDir, `receipt-${request.id}.json`))).mode & 0o777).toBe(0o600);
       expect(await readFile(join(stateDir, `receipt-${request.id}.json`), "utf8")).not.toContain(
         PRIVATE,

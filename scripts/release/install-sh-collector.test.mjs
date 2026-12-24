@@ -123,6 +123,10 @@ case "$1" in
     fi
     ;;
   service)
+    if [ "$2" = --help ] && [ -n "\${OMNESIS_TEST_SETUP_PERMISSIONS:-}" ] &&
+      [ "$OMNESIS_TEST_SETUP_PERMISSIONS" != unlisted ]; then
+      echo "  setup-permissions  macOS permission check"
+    fi
     if [ "$2" = setup-permissions ] && [ -n "\${OMNESIS_TEST_SETUP_PERMISSIONS:-}" ]; then
       case "\${3:-}" in
         --help) echo "  --capability  Print the version of this check and exit" ;;
@@ -262,6 +266,30 @@ describe("install.sh --collector: the happy path", () => {
       expect(run.calls.indexOf("service setup-permissions")).toBeGreaterThan(install);
     });
   }
+
+  test("a CLI whose `service --help` lists no setup check is never asked to run it", () => {
+    writeExecutable(
+      fixturePath("fake-bin", "uname"),
+      '#!/bin/sh\ncase "$1" in -s) echo Darwin ;; -m) echo arm64 ;; esac\n',
+    );
+    const run = runInstaller(
+      "permissions-unlisted",
+      [
+        ...CODED,
+        "--no-prompt",
+        "--gateway-url",
+        GATEWAY_URL,
+        "--trust-fingerprint",
+        `sha256:${GATEWAY_FP}`,
+      ],
+      { OMNESIS_TEST_SETUP_PERMISSIONS: "unlisted" },
+    );
+
+    expect(run.status, run.output).toBe(0);
+    expect(run.output).toContain("does not support the setup check (unsupported)");
+    expect(run.calls).toContain("service --help");
+    expect(run.calls.some((call) => call.startsWith("service setup-permissions"))).toBe(false);
+  });
 
   test("rerunning the install command on a Mac asks again after its update", () => {
     writeExecutable(
