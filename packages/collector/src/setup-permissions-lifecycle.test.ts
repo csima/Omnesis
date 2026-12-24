@@ -20,10 +20,15 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  vi.useRealTimers();
   await rm(stateDir, { recursive: true, force: true });
 });
 
-const arm = (ttlMs = 60_000) => createSetupRequest({ stateDir, now: Date.now(), ttlMs });
+const TTL_MS = 60_000;
+
+const arm = () => createSetupRequest({ stateDir, now: Date.now(), ttlMs: TTL_MS });
+
+const expire = () => vi.setSystemTime(Date.now() + TTL_MS + 1);
 
 function run(probes: SetupPermissionProbe[] | (() => Promise<SetupPermissionProbe[]>)) {
   const openSettings = vi.fn(async () => {});
@@ -62,11 +67,12 @@ const readable: SetupPermissionProbe = {
 
 describe("a claimed attempt", () => {
   test("opens no Settings once it has expired", async () => {
-    await arm(200);
+    vi.useFakeTimers({ toFake: ["Date"] });
+    await arm();
     const held = heldProbe();
     const attempt = run([held.probe]);
     await held.entered;
-    await new Promise((resolve) => setTimeout(resolve, 250));
+    expire();
     held.release();
     await attempt.result;
     expect(attempt.openSettings).not.toHaveBeenCalled();
@@ -75,7 +81,8 @@ describe("a claimed attempt", () => {
   test.each(["expired", "canceled", "superseded"] as const)(
     "starts no probe when it is %s while the providers load",
     async (how) => {
-      const request = await arm(how === "expired" ? 200 : 60_000);
+      vi.useFakeTimers({ toFake: ["Date"] });
+      const request = await arm();
       const probe = vi.fn(async () => ({ status: "denied" as const }));
       let loaded!: () => void;
       let loading!: () => void;
@@ -86,7 +93,7 @@ describe("a claimed attempt", () => {
         return [{ scope: "fixture", probe }];
       });
       await entered;
-      if (how === "expired") await new Promise((resolve) => setTimeout(resolve, 250));
+      if (how === "expired") expire();
       if (how === "canceled") cancelSetupRequest(stateDir, request.id);
       if (how === "superseded") await arm();
       loaded();

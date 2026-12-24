@@ -76,6 +76,7 @@ await checkSetupPermissions({
   collectorInstalled: true,
   restartCollector: async () => {
     process.stdout.write("armed\\n");
+    // stability-ok: holds the restart open until the test's signal ends the process
     await new Promise((resolve) => setTimeout(resolve, 60_000));
   },
 });
