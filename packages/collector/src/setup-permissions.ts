@@ -47,7 +47,7 @@ export interface SetupPermissionReceipt extends SetupPermissionResult {
 
 export interface SetupPermissionProbe {
   scope: string;
-  probe: (signal: AbortSignal) => Promise<{ status: SetupPermissionStatus }>;
+  probe: (signal: AbortSignal) => Promise<{ status: string }>;
 }
 
 export function setupPermissionsDir(configDir: string): string {
