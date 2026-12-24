@@ -203,6 +203,24 @@ describe("install.sh --collector: the happy path", () => {
     );
   });
 
+  test("a headless Mac install with an older collector reports permissions as unchecked", () => {
+    writeExecutable(
+      fixturePath("fake-bin", "uname"),
+      '#!/bin/sh\ncase "$1" in -s) echo Darwin ;; -m) echo arm64 ;; esac\n',
+    );
+    const run = runInstaller("old-collector-permissions", [
+      ...CODED,
+      "--no-prompt",
+      "--gateway-url",
+      GATEWAY_URL,
+      "--trust-fingerprint",
+      `sha256:${GATEWAY_FP}`,
+    ]);
+    expect(run.status, run.output).toBe(0);
+    expect(run.output).toMatch(/permissions?.*(?:unsupported|not checked|unable to verify)/i);
+    expect(run.output).not.toMatch(/full disk access (?:is )?granted/i);
+  });
+
   test("pairs, registers the collector unit, and reports the device online", () => {
     const run = runInstaller("happy", [
       ...CODED,
