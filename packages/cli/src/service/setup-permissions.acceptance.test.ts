@@ -46,8 +46,8 @@ test("summary binds scoped access to the current request and names the collector
   expect(output).toMatch(/unverified|unable to verify/i);
   expect(output).toContain("/fixture/runtime/node");
   expect(output).toMatch(/restart.*collector/i);
-  expect(output).toMatch(/Full Disk Access/i);
-  expect(output).not.toMatch(/full disk access (?:is )?granted/i);
+  expect(output).toMatch(/Full Disk\s+Access/i);
+  expect(output).not.toMatch(/full disk\s+access (?:is )?granted/i);
 });
 
 test.each(["timeout", "unsupported", "unavailable"] as const)(
