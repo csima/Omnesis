@@ -246,15 +246,10 @@ final class PreviewSnapshotTests: XCTestCase {
         }
         snapshot(view.environment(store), name: "devices-sign-in-joins", size: CGSize(width: 393, height: 1100))
         snapshot(
-            ScrollView {
-                DeviceCard(device: PreviewMocks.deviceJoinedWithGoogle, tokens: [])
-                    .padding(Theme.Spacing.lg)
-                    .dynamicTypeSize(.accessibility2)
-            }
-            .background(Theme.bgPrimary.ignoresSafeArea())
-            .environment(store),
-            name: "device-card-joined-large",
-            size: CGSize(width: 393, height: 480)
+            NavigationStack { DevicePage(device: PreviewMocks.deviceJoinedWithGoogle) }
+                .dynamicTypeSize(.accessibility2)
+                .environment(store),
+            name: "device-page-joined-large"
         )
     }
 
@@ -322,9 +317,9 @@ final class PreviewSnapshotTests: XCTestCase {
             NavigationStack {
                 Form {
                     Section("Gateway") {
-                        Label("Configure Devices", systemImage: "laptopcomputer.and.iphone")
+                        GroupedRow(title: "Devices", symbol: "laptopcomputer.and.iphone")
                         OmnesisAccountSettingsLink(model: model)
-                        Label("Policies", systemImage: "doc.text")
+                        GroupedRow(title: "Policies", symbol: "doc.text")
                     }
                     .listRowBackground(Theme.bgSecondary)
                 }
@@ -553,18 +548,6 @@ final class PreviewSnapshotTests: XCTestCase {
             PairingRequestBanner(offer: PairingRequestBannerOffer(count: 3), onReview: {}, onDismiss: {}),
             name: "198b-pairing-request-banner-several",
             size: row
-        )
-        snapshot(
-            VStack(spacing: 0) {
-                AccessPendingRequestBanner(
-                    offer: AccessPendingRequestBannerOffer(newest: PreviewMocks.accessPendingRequests[0], count: 1),
-                    onReview: {},
-                    onDismiss: {}
-                )
-                PairingRequestBanner(offer: PairingRequestBannerOffer(count: 1), onReview: {}, onDismiss: {})
-            },
-            name: "198c-pairing-and-access-request-banners",
-            size: CGSize(width: 393, height: 220)
         )
         snapshot(
             PairingRequestBanner(offer: PairingRequestBannerOffer(count: 12), onReview: {}, onDismiss: {})
@@ -1988,6 +1971,7 @@ final class PreviewSnapshotTests: XCTestCase {
         quarantinedBatches: Int = 0,
         heldUndeliverableBatches: Int = 0,
         retryPhase: PushHealth.RetryPhase = .idle,
+        isOpen: Bool = true,
         labelForSourceId: @escaping (String) -> String = { $0 }
     )
         -> some View {
@@ -2000,6 +1984,7 @@ final class PreviewSnapshotTests: XCTestCase {
                     undelivered: PushHealth.Undelivered(setAside: quarantinedBatches, held: heldUndeliverableBatches),
                     labelForSourceId: labelForSourceId,
                     retryPhase: retryPhase,
+                    initiallyOpen: isOpen,
                     onRetry: {},
                     onDiscardUndelivered: {}
                 )
@@ -2056,6 +2041,17 @@ final class PreviewSnapshotTests: XCTestCase {
                 labelForSourceId: { _ in "Location Visits" }
             ),
             name: "178-push-health-blocked-empty-queue"
+        )
+    }
+
+    /// What the banner takes until it is opened: one line, naming the failure that matters most.
+    func testPushHealthBannerCollapsed() {
+        snapshot(
+            pushHealthCanvas(
+                bufferedBatches: 87, oldestBufferedAge: 3 * 24 * 60 * 60, quarantinedBatches: 2, isOpen: false
+            ),
+            name: "179-push-health-collapsed",
+            size: CGSize(width: 393, height: 300)
         )
     }
 
@@ -2982,7 +2978,7 @@ final class PreviewSnapshotTests: XCTestCase {
                     loadError: nil,
                     onRetry: {}
                 )
-                .navigationTitle("listing-unanswered")
+                .navigationTitle("Watch")
                 .navigationBarTitleDisplayMode(.inline)
             },
             name: "72-watch-detail"
@@ -3017,7 +3013,7 @@ final class PreviewSnapshotTests: XCTestCase {
                     """,
                     definitionExpanded: true
                 )
-                .navigationTitle("an-invoice-arrived")
+                .navigationTitle("Watch")
                 .navigationBarTitleDisplayMode(.inline)
             },
             name: "72b-watch-detail-definition"
@@ -3067,7 +3063,7 @@ final class PreviewSnapshotTests: XCTestCase {
                     loadError: nil,
                     onRetry: {}
                 )
-                .navigationTitle("an-invoice-arrived")
+                .navigationTitle("Watch")
                 .navigationBarTitleDisplayMode(.inline)
             },
             name: "72c-watch-detail-delivery"
@@ -3088,7 +3084,7 @@ final class PreviewSnapshotTests: XCTestCase {
                     loadError: nil,
                     onRetry: {}
                 )
-                .navigationTitle("listing-unanswered")
+                .navigationTitle("Watch")
                 .navigationBarTitleDisplayMode(.inline)
             },
             name: "74-watch-detail-from-notification"
@@ -3108,7 +3104,7 @@ final class PreviewSnapshotTests: XCTestCase {
                     loadError: nil,
                     onRetry: {}
                 )
-                .navigationTitle("listing-unanswered")
+                .navigationTitle("Watch")
                 .navigationBarTitleDisplayMode(.inline)
             },
             name: "75-watch-detail-from-older-notification"
@@ -3129,7 +3125,7 @@ final class PreviewSnapshotTests: XCTestCase {
                     loadError: nil,
                     onRetry: {}
                 )
-                .navigationTitle("listing-unanswered")
+                .navigationTitle("Watch")
                 .navigationBarTitleDisplayMode(.inline)
             },
             name: "76-watch-detail-notified-firing-missing"
@@ -3150,8 +3146,7 @@ final class PreviewSnapshotTests: XCTestCase {
                     onRetry: {},
                     disclosure: PreviewMocks.watchDisclosure,
                     disclosed: true,
-                    egress: PreviewMocks.subscriptionFirings,
-                    onRevoke: {}
+                    egress: PreviewMocks.subscriptionFirings
                 )
                 .navigationTitle("invoice-due")
                 .navigationBarTitleDisplayMode(.inline)
@@ -3175,8 +3170,7 @@ final class PreviewSnapshotTests: XCTestCase {
                     loadError: nil,
                     onRetry: {},
                     disclosure: PreviewMocks.watchDisclosureUnapproved,
-                    disclosed: true,
-                    onRevoke: {}
+                    disclosed: true
                 )
                 .navigationTitle("invoice-due")
                 .navigationBarTitleDisplayMode(.inline)
@@ -3201,8 +3195,7 @@ final class PreviewSnapshotTests: XCTestCase {
                     onRetry: {},
                     disclosure: PreviewMocks.watchDisclosureRevoked,
                     disclosed: true,
-                    egress: PreviewMocks.subscriptionFirings,
-                    onRevoke: {}
+                    egress: PreviewMocks.subscriptionFirings
                 )
                 .navigationTitle("invoice-due")
                 .navigationBarTitleDisplayMode(.inline)
@@ -3247,18 +3240,8 @@ final class PreviewSnapshotTests: XCTestCase {
         let store = AppStore.preview()
         func row(candidates: Int, rules: Int) -> some View {
             HStack(spacing: 12) {
-                MergeShortcutPill(
-                    count: candidates,
-                    noun: "merge candidate",
-                    systemImage: "person.2.badge.gearshape",
-                    action: {}
-                )
-                MergeShortcutPill(
-                    count: rules,
-                    noun: "merge rule",
-                    systemImage: "arrow.triangle.merge",
-                    action: {}
-                )
+                MergeShortcutPill.duplicates(candidates) {}
+                MergeShortcutPill.merges(rules) {}
             }
         }
         let view = VStack(spacing: 12) {
@@ -3396,36 +3379,34 @@ final class PreviewSnapshotTests: XCTestCase {
         snapshot(view.environment(store), name: "28-merged-from-sheet")
     }
 
-    func testMergeRulesList() {
-        // Read-only merge-rules viewer: partial-page stats are labelled as
-        // loaded results above a user single-pair rule, a system rule, and a
-        // three-rule cluster-merge card.
+    func testMergedPeopleList() {
+        // One page of several, so the count says it covers what has loaded.
         let store = AppStore.preview()
         let view = NavigationStack {
-            MergeRulesList(
+            MergedPeopleList(
                 identities: MergeIdentity.build(from: PreviewMocks.mergeRules, filter: .all, query: ""),
                 query: .constant(""),
                 filter: .constant(.all),
                 paging: CursorPagingState(nextCursor: "preview-next")
             )
             .background(Theme.bgPrimary.ignoresSafeArea())
-            .navigationTitle("Merge rules")
+            .navigationTitle("Merged people")
             .navigationBarTitleDisplayMode(.inline)
         }
         snapshot(view.environment(store), name: "29-merge-rules-list")
     }
 
     func testMergeRulesEmpty() {
-        // Empty-state copy + icon when the people graph has no merges.
+        // Nobody is merged.
         let store = AppStore.preview()
         let view = NavigationStack {
-            MergeRulesList(
+            MergedPeopleList(
                 identities: [],
                 query: .constant(""),
                 filter: .constant(.all)
             )
             .background(Theme.bgPrimary.ignoresSafeArea())
-            .navigationTitle("Merge rules")
+            .navigationTitle("Merged people")
             .navigationBarTitleDisplayMode(.inline)
         }
         snapshot(view.environment(store), name: "29b-merge-rules-empty")
@@ -3434,23 +3415,21 @@ final class PreviewSnapshotTests: XCTestCase {
     func testMergeRulesEmptyTruncated() {
         let store = AppStore.preview()
         let view = NavigationStack {
-            MergeRulesList(
+            MergedPeopleList(
                 identities: [],
                 query: .constant(""),
                 filter: .constant(.all),
                 paging: CursorPagingState(isTruncated: true)
             )
             .background(Theme.bgPrimary.ignoresSafeArea())
-            .navigationTitle("Merge rules")
+            .navigationTitle("Merged people")
             .navigationBarTitleDisplayMode(.inline)
         }
         snapshot(view.environment(store), name: "29c-merge-rules-empty-truncated")
     }
 
     func testMergeCandidatesList() {
-        // Merge-candidate review queue: stats bar, hint, a two-member
-        // cluster and a three-member cluster with checkable members + the
-        // Merge / Dismiss actions.
+        // A suggestion of two people and one of three.
         let store = AppStore.preview()
         let view = NavigationStack {
             MergeCandidatesList(
@@ -3460,14 +3439,14 @@ final class PreviewSnapshotTests: XCTestCase {
                 paging: CursorPagingState(nextCursor: "preview-next")
             )
             .background(Theme.bgPrimary.ignoresSafeArea())
-            .navigationTitle("Merge candidates")
+            .navigationTitle("Possible duplicates")
             .navigationBarTitleDisplayMode(.inline)
         }
         snapshot(view.environment(store), name: "30-merge-candidates-list")
     }
 
     func testMergeCandidatesEmpty() {
-        // Empty-state copy + icon when there are no pending candidates.
+        // Nothing to review.
         let store = AppStore.preview()
         let empty = MergeCandidatesPage(
             items: [],
@@ -3480,7 +3459,7 @@ final class PreviewSnapshotTests: XCTestCase {
                 query: .constant("")
             )
             .background(Theme.bgPrimary.ignoresSafeArea())
-            .navigationTitle("Merge candidates")
+            .navigationTitle("Possible duplicates")
             .navigationBarTitleDisplayMode(.inline)
         }
         snapshot(view.environment(store), name: "30b-merge-candidates-empty")
@@ -3549,55 +3528,36 @@ final class PreviewSnapshotTests: XCTestCase {
     }
 
     func testDevicesListRevoked() {
-        // A revoked phone in the list: the stats bar gains a "revoked" chip and
-        // the device sorts into the Other devices group (never Live, even with
-        // a socket still draining). The group is opened, since the revoked card
-        // — the only place a Forget affordance exists — is what this case is
-        // about. The card is also rendered on its own, expanded, so the Revoked
-        // badge, the "Revoked … ago" status line and the forget-only menu are
-        // visible without a tap.
+        // A revoked phone has a group of its own at the end, and its page offers to forget it.
         let store = AppStore.preview()
         let list = NavigationStack {
             DevicesList(
                 devices: PreviewMocks.devicesWithRevoked,
                 thisDeviceId: PreviewMocks.devicePhone.id,
-                tokensByDevice: PreviewMocks.deviceTokens,
-                startOtherExpanded: true
+                tokensByDevice: PreviewMocks.deviceTokens
             )
-            .background(Theme.bgPrimary.ignoresSafeArea())
             .navigationTitle("Devices")
             .navigationBarTitleDisplayMode(.inline)
         }
         snapshot(list.environment(store), name: "192-devices-list-revoked")
-        let card = DeviceCard(device: PreviewMocks.deviceRevoked, tokens: [], startExpanded: true)
-            .padding()
-            .background(Theme.bgPrimary)
-        snapshot(card.environment(store), name: "192b-devices-card-revoked", size: CGSize(width: 393, height: 220))
+        snapshot(
+            NavigationStack { DevicePage(device: PreviewMocks.deviceRevoked) }.environment(store),
+            name: "192b-device-page-revoked"
+        )
     }
 
-    func testDevicesListForgetRefused() {
-        // The gateway refused to forget a device that still hosts sources. The
-        // refusal has to land on the revoked card the Forget menu sits on — at
-        // the bottom of the list, inside the Other devices group — not on a
-        // banner pinned to the top of the scroll content, hundreds of points
-        // above it. The copy names a remedy this phone actually offers.
-        let store = AppStore.preview()
-        let list = NavigationStack {
-            DevicesList(
-                devices: PreviewMocks.devicesWithRevoked,
-                thisDeviceId: PreviewMocks.devicePhone.id,
-                tokensByDevice: PreviewMocks.deviceTokens,
-                startOtherExpanded: true,
-                seededFailure: DevicesList.SeededFailure(
-                    deviceId: PreviewMocks.deviceRevoked.id,
+    func testDeviceForgetRefused() {
+        // The gateway refused to forget a device that still hosts sources: said on its page, where it was asked.
+        let page = NavigationStack {
+            DevicePage(
+                device: PreviewMocks.deviceRevoked,
+                answer: .init(
+                    ok: false,
                     text: "This device still hosts sources. Remove them from the Sources screen first, then forget it."
                 )
             )
-            .background(Theme.bgPrimary.ignoresSafeArea())
-            .navigationTitle("Devices")
-            .navigationBarTitleDisplayMode(.inline)
         }
-        snapshot(list.environment(store), name: "192c-devices-forget-refused")
+        snapshot(page.environment(AppStore.preview()), name: "192c-devices-forget-refused")
     }
 
     func testForgetDeviceKeepHistory() {
@@ -3639,59 +3599,15 @@ final class PreviewSnapshotTests: XCTestCase {
         snapshot(view.environment(store), name: "54b-devices-empty")
     }
 
-    func testDeviceCardExpandedWithTokens() {
-        // A single device card in its expanded state: paired / last-activity
-        // times plus its credentials, each with scope chips and
-        // created / used times, and under the list the CLI footnote naming
-        // where an extra credential comes from. Renders the card
-        // pre-expanded so the token rows (otherwise behind an interaction)
-        // appear in-frame.
-        let store = AppStore.preview()
-        let view = ScrollView {
-            DeviceCard(
-                device: PreviewMocks.deviceCollector,
-                tokens: PreviewMocks.deviceTokens["dev-collector-1"],
-                startExpanded: true
-            )
-            .padding(Theme.Spacing.lg)
+    func testDevicePageAdvanced() {
+        /// Advanced, open: when it was paired, its id and its credentials, or that it has none, or that they are being read.
+        func page(_ device: DeviceRecord, _ tokens: [TokenRecord]?, _ name: String) {
+            let view = NavigationStack { DevicePage(device: device, tokens: tokens, advanced: true) }
+            snapshot(view.environment(AppStore.preview()), name: name, size: CGSize(width: 393, height: 1100))
         }
-        .background(Theme.bgPrimary.ignoresSafeArea())
-        snapshot(view.environment(store), name: "55-device-card-expanded", size: CGSize(width: 393, height: 480))
-    }
-
-    func testDeviceCardExpandedNoTokens() {
-        // Expanded card for a device with zero tokens — the "No tokens"
-        // inline notice instead of the credentials list, still followed by
-        // the CLI footnote: the pointer belongs to every live device, not
-        // only to one that already holds a credential.
-        let store = AppStore.preview()
-        let view = ScrollView {
-            DeviceCard(
-                device: PreviewMocks.deviceAgent,
-                tokens: [],
-                startExpanded: true
-            )
-            .padding(Theme.Spacing.lg)
-        }
-        .background(Theme.bgPrimary.ignoresSafeArea())
-        snapshot(view.environment(store), name: "55b-device-card-no-tokens", size: CGSize(width: 393, height: 320))
-    }
-
-    func testDeviceCardLoadingTokens() {
-        // Expanded card before its credential fetch resolves: the spinner row
-        // stands in for the list, and the CLI footnote waits for the list it
-        // belongs under rather than sitting beside the spinner.
-        let store = AppStore.preview()
-        let view = ScrollView {
-            DeviceCard(
-                device: PreviewMocks.devicePhone,
-                tokens: nil,
-                startExpanded: true
-            )
-            .padding(Theme.Spacing.lg)
-        }
-        .background(Theme.bgPrimary.ignoresSafeArea())
-        snapshot(view.environment(store), name: "55c-device-card-loading", size: CGSize(width: 393, height: 320))
+        page(PreviewMocks.deviceCollector, PreviewMocks.deviceTokens["dev-collector-1"], "55-device-page-advanced")
+        page(PreviewMocks.deviceAgent, [], "55b-device-page-no-tokens")
+        page(PreviewMocks.devicePhone, nil, "55c-device-page-loading")
     }
 
     func testPairDeviceForm() {
@@ -4230,7 +4146,7 @@ final class PreviewSnapshotTests: XCTestCase {
                 modes: SourceResyncMode.allCases,
                 brainNote: brainNote,
                 initialMode: initial,
-                onConfirm: { _ in }
+                onConfirm: { _, _ in }
             )
         }
         let size = CGSize(width: 393, height: 480)
@@ -4251,6 +4167,12 @@ final class PreviewSnapshotTests: XCTestCase {
                 .environment(PreviewMocks.settingsSourcesStore()),
             name: "settings-hierarchy-overview",
             size: CGSize(width: 393, height: 2300)
+        )
+        snapshot(
+            SettingsView(initialDestination: .root, previewData: true)
+                .environment(PreviewMocks.settingsSourcesStore(owner: true)),
+            name: "settings-hierarchy-owner",
+            size: CGSize(width: 393, height: 1300)
         )
     }
 
@@ -8934,14 +8856,11 @@ final class PreviewSnapshotTests: XCTestCase {
         )
     }
 
-    /// Policy is rendered read-only and points edits to the portal. Reached
+    /// A policy whose Markdown spans every table the reader renders. Reached
     /// from Settings and from the grant it governs, never from the feed.
     func testPrivacyPolicyGrid() {
         let view = NavigationStack {
-            PrivacyPolicyPane(previewPolicy: PreviewMocks.privacyPolicy)
-                .navigationTitle("Privacy policy")
-                .navigationBarTitleDisplayMode(.inline)
-                .background(Theme.bgPrimary.ignoresSafeArea())
+            PrivacyPolicyScreen(previewPolicy: PreviewMocks.privacyPolicy, name: "Privacy policy")
         }
         .environment(AppStore.preview())
         snapshot(view, name: "111u-privacy-policy", size: CGSize(width: 393, height: 1800))
@@ -9170,7 +9089,7 @@ final class PreviewSnapshotTests: XCTestCase {
     }
 
     func testPrivacyPolicyLoading() {
-        let view = PrivacyPolicyPane(previewPolicy: nil, previewLoading: true)
+        let view = NavigationStack { PrivacyPolicyScreen(previewPolicy: nil, name: "Work safe") }
             .environment(AppStore.preview())
         snapshot(
             view,
@@ -9180,9 +9099,8 @@ final class PreviewSnapshotTests: XCTestCase {
     }
 
     func testPrivacyPolicyError() {
-        let view = PrivacyPolicyPane(
-            previewPolicy: nil,
-            previewLoadError: URLError(.cannotConnectToHost)
+        let view = PrivacyPolicyScreen(
+            previewModel: .preview(document: nil, loadError: URLError(.cannotConnectToHost))
         )
         .environment(AppStore.preview())
         snapshot(
@@ -9271,15 +9189,49 @@ final class PreviewSnapshotTests: XCTestCase {
 
     /// The same banner on the document: the text stays, the failure is stated.
     func testPrivacyPolicyRefreshFailed() {
-        let view = PrivacyPolicyPane(
-            previewPolicy: PreviewMocks.privacyPolicyFamily,
-            previewLoadError: URLError(.cannotConnectToHost)
+        let view = PrivacyPolicyScreen(
+            previewModel: .preview(document: PreviewMocks.privacyPolicyFamily, loadError: URLError(.cannotConnectToHost))
         )
         .environment(AppStore.preview())
         snapshot(view, name: "111uk-privacy-policy-refresh-failed", size: CGSize(width: 393, height: 900))
     }
 
     // MARK: - Model picker — two-level flow (backend grid → model list)
+
+    func testAgentModelDefaultsAndOverrides() {
+        for overridden in [false, true] {
+            let overview = ModelsPreviewData.agentChoices(overridden: overridden)
+            let roles = overview.capabilities.filter(\.defaultsToAgent)
+            XCTAssertEqual(roles.count, 5)
+            for role in roles {
+                XCTAssertEqual(role.modelChoiceLabel(in: overview), overridden ? nil : "Uses the Agent model")
+                XCTAssertEqual(overview.assignmentDisplays[role.role]?.modelName, overridden ? "GPT Example Mini" : "GPT Example Frontier")
+            }
+            let view = NavigationStack {
+                ModelsView(previewOverview: overview)
+                    .environment(AppStore.preview())
+            }
+            snapshot(
+                view,
+                name: overridden ? "111-model-overrides" : "111-model-defaults",
+                size: CGSize(width: 393, height: 920)
+            )
+        }
+    }
+
+    func testModelPickerPrivacyOverride() throws {
+        let overview = ModelsPreviewData.overview(reviewerOverride: true)
+        let cap = try XCTUnwrap(overview.capabilities.first { $0.role == "privacy-reviewer" })
+        XCTAssertFalse(cap.followsAgent(in: overview))
+        XCTAssertTrue(cap.followsAgent(in: ModelsPreviewData.overview()))
+        let view = ModelPickerSheet(
+            cap: cap,
+            overview: overview,
+            system: ModelsPreviewData.systemInfo(),
+            currentlyConfigured: true
+        )
+        snapshot(view.environment(AppStore.preview()), name: "111-reviewer-override", size: CGSize(width: 393, height: 1300))
+    }
 
     /// Pane 1: the backend grid. Tiles for Local, Anthropic, and each HTTP
     /// backend (count or URL subtitle), the "+ Add HTTP backend" button, and the
@@ -9305,6 +9257,23 @@ final class PreviewSnapshotTests: XCTestCase {
             previewSelectedBackend: "vllm"
         )
         snapshot(view.environment(AppStore.preview()), name: "111d-model-picker-model-list")
+    }
+
+    /// A gateway on a Mac: the built-in model's card, its pane, and the pane when it needs setup.
+    func testModelPickerNativeRuntimes() throws {
+        for (name, role, issue, selected) in [
+            ("111v-model-picker-native-grid", "transcriber", String?.none, String?.none),
+            ("111w-model-picker-native-pane", "transcriber", nil, "apple-speech"),
+            ("111x-model-picker-native-setup", "ocr", "tools-missing", "apple-vision"),
+        ] {
+            let view = try ModelPickerSheet(
+                cap: XCTUnwrap(ModelsPreviewData.capabilities.first { $0.role == role }),
+                overview: ModelsPreviewData.overviewOnMac(issue: issue),
+                currentlyConfigured: false,
+                previewSelectedBackend: selected
+            )
+            snapshot(view.environment(AppStore.preview()), name: name)
+        }
     }
 
     /// Pane 1 with "Recently used": the flat provider-glyph + model + Use rows
@@ -9873,11 +9842,11 @@ final class PreviewSnapshotTests: XCTestCase {
 
     // MARK: - Main menu drawer
 
-    /// Privacy is an ungated row, and carries the count of decisions waiting
-    /// on the owner so a held answer is not found only by going looking.
-    func testMainMenuDrawerPrivacyBadge() {
+    /// The first row counts what waits for the owner's approval, so a held
+    /// answer is not found only by going looking.
+    func testMainMenuDrawerApprovalsWaiting() {
         let store = AppStore.preview(
-            privacyPendingCount: 2,
+            pendingDecisions: PreviewMocks.pendingDecisions,
             agentPreview: PreviewMocks.agentConversationsRich
         )
         let view = ZStack(alignment: .leading) {
@@ -9889,7 +9858,7 @@ final class PreviewSnapshotTests: XCTestCase {
             )
             .frame(width: MenuReveal.menuWidth(forContainerWidth: 393), alignment: .leading)
         }
-        snapshot(view.environment(store), name: "99a-main-menu-drawer-privacy-badge")
+        snapshot(view.environment(store), name: "99a-main-menu-drawer-approvals")
     }
 
     // MARK: - Quick capture ("Tell Omnesis")
@@ -11014,7 +10983,8 @@ final class PreviewSnapshotTests: XCTestCase {
 
     /// Draws one gallery screen in a 393 × 852 frame, or taller for a screen whose content needs more.
     /// The screens draw their own bars, and a navigation stack would cap them at the display's height,
-    /// so they are rendered without one.
+    /// so they are rendered without one. A page whose rows open other pages brings its own, because
+    /// outside a stack those rows are drawn disabled.
     private func accessGallery(_ slug: String, height: CGFloat = 852, @ViewBuilder _ content: () -> some View) {
         snapshot(
             content().environment(accessGalleryStore()),
@@ -11046,10 +11016,7 @@ final class PreviewSnapshotTests: XCTestCase {
 
     func testAccessGalleryHome() throws {
         let overview = try validatedAccessGalleryOverview()
-        accessGallery("access-home") { AccessHomeView(previewOverview: overview) }
-        accessGallery("access-home-menu") { AccessHomeView(previewOverview: overview, previewMenuOpen: true) }
-        accessGallery("delete-confirm") { AccessHomeView(previewOverview: overview, previewDeleting: overview.levels[1]) }
-        accessGallery("delete-in-use") { AccessHomeView(previewOverview: overview, previewDeleting: overview.levels[0]) }
+        accessGallery("access-home") { NavigationStack { AccessHomeView(previewOverview: overview) } }
         accessGallery("level-page") { accessGalleryEditor() }
         accessGallery("level-changed-elsewhere") { accessGalleryEditor(conflict: true) }
     }
@@ -12869,31 +12836,25 @@ extension PreviewSnapshotTests {
         var approved = PreviewMocks.watchInstructionChange
         approved.state = WatchInstructionsState(current: approved.state.change?.proposed, change: nil)
         approved.decided = .approve
-        let view = ScrollView {
-            VStack(spacing: Theme.Spacing.lg) {
-                WatchInstructionChangeCard(presentation: passkey)
-                WatchInstructionChangeCard(presentation: portalOnly)
-                WatchInstructionChangeCard(presentation: approved)
-            }
-            .padding(Theme.Spacing.lg)
+        let view = Form {
+            Section { WatchInstructionChangeCard(presentation: passkey) }.groupedRows()
+            Section { WatchInstructionChangeCard(presentation: portalOnly) }.groupedRows()
+            Section { WatchInstructionChangeCard(presentation: approved) }.groupedRows()
         }
-        .background(Theme.bgPrimary)
+        .groupedPage()
         snapshot(view, name: "345-watch-instruction-change-states", size: CGSize(width: 393, height: 1700))
     }
 
     /// A decision on its way, one that did not go through, a change the agent
     /// replaced while the owner read it, and one decided elsewhere.
     func testWatchInstructionChangeCardOutcomes() {
-        let view = ScrollView {
-            VStack(spacing: Theme.Spacing.lg) {
-                WatchInstructionChangeCard(presentation: PreviewMocks.watchInstructionChangeDeciding)
-                WatchInstructionChangeCard(presentation: PreviewMocks.watchInstructionChangeFailed)
-                WatchInstructionChangeCard(presentation: PreviewMocks.watchInstructionChangeSuperseded)
-                WatchInstructionChangeCard(presentation: PreviewMocks.watchInstructionChangeAlreadyDecided)
-            }
-            .padding(Theme.Spacing.lg)
+        let view = Form {
+            Section { WatchInstructionChangeCard(presentation: PreviewMocks.watchInstructionChangeDeciding) }.groupedRows()
+            Section { WatchInstructionChangeCard(presentation: PreviewMocks.watchInstructionChangeFailed) }.groupedRows()
+            Section { WatchInstructionChangeCard(presentation: PreviewMocks.watchInstructionChangeSuperseded) }.groupedRows()
+            Section { WatchInstructionChangeCard(presentation: PreviewMocks.watchInstructionChangeAlreadyDecided) }.groupedRows()
         }
-        .background(Theme.bgPrimary)
+        .groupedPage()
         snapshot(view, name: "347-watch-instruction-change-outcomes", size: CGSize(width: 393, height: 1550))
     }
 
@@ -12948,7 +12909,7 @@ extension PreviewSnapshotTests {
                     transcript: PreviewMocks.watchCompileTranscript,
                     mode: .live
                 )
-                .navigationTitle(PreviewMocks.watchCompilingRoute.title)
+                .navigationTitle("Watch request")
                 .navigationBarTitleDisplayMode(.inline)
             },
             name: "70c-watch-compiling-live",
@@ -13005,7 +12966,7 @@ extension PreviewSnapshotTests {
                     onRetry: {},
                     onReviewRequest: {}
                 )
-                .navigationTitle(watchDisplayTitle(PreviewMocks.pendingWatch))
+                .navigationTitle("Watch")
                 .navigationBarTitleDisplayMode(.inline)
             },
             name: "70g-watch-detail-pending-approval"
@@ -13047,7 +13008,7 @@ extension PreviewSnapshotTests {
                     transcript: WatchCompileTranscript(done: WatchCompileDone(outcome: "refused")),
                     mode: .unavailable
                 )
-                .navigationTitle(PreviewMocks.watchNotCompiledRoute.title)
+                .navigationTitle("Watch request")
                 .navigationBarTitleDisplayMode(.inline)
             },
             name: "70h-watch-not-compiled"

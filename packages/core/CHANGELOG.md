@@ -1,5 +1,32 @@
 # @omnesis/core
 
+## 0.10.4
+
+### Patch Changes
+
+- @omnesis/config@0.10.4
+  - @omnesis/platform@0.10.4
+  - @omnesis/source-sdk@0.10.4
+  - @omnesis/types@0.10.4
+
+## 0.10.3
+
+### Patch Changes
+
+- @omnesis/config@0.10.3
+  - @omnesis/platform@0.10.3
+  - @omnesis/source-sdk@0.10.3
+  - @omnesis/types@0.10.3
+
+## 0.10.1
+
+### Patch Changes
+
+- @omnesis/config@0.10.1
+  - @omnesis/platform@0.10.1
+  - @omnesis/source-sdk@0.10.1
+  - @omnesis/types@0.10.1
+
 ## 0.10.0
 
 ### Patch Changes

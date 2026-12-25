@@ -20,6 +20,7 @@
 import "./synth-env.js";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 
+import { waitForCondition } from "./multi-collector-harness.js";
 import { SyntheticE2EHarness } from "./synth-harness.js";
 import {
   startOpenAiServer,
@@ -29,6 +30,7 @@ import {
 
 const MODEL_ID = "retrieval-critic-scripted-v1";
 const TURN_TIMEOUT_MS = 90_000;
+const RECORD_TIMEOUT_MS = 30_000;
 const QUESTION = "What were the top discussions across all my workspaces today?";
 const REVIEWER_PROMPT = "You judge an assistant's retrieval";
 const NOTE =
@@ -131,13 +133,26 @@ describe("the retrieval critic", () => {
     expect(toolMessages[3]!.content).not.toContain("retrieval_review_pending");
 
     // The persisted transcript keeps the refusal on the citation it answered.
-    const record = await harness.gatewayJson<ConversationRecordLike>(
-      `/agent/conversations/${sessionId}`,
+    // The record is written after the turn's last event, so wait for it to
+    // hold every tool result rather than reading it once.
+    let refusals: boolean[] = [];
+    await waitForCondition(
+      async () => {
+        const res = await harness.gatewayFetch(`/agent/conversations/${sessionId}`);
+        if (!res.ok) {
+          await res.text();
+          return false;
+        }
+        const record = (await res.json()) as ConversationRecordLike;
+        refusals = (record.messages ?? [])
+          .flatMap((m) => m.parts ?? [])
+          .filter((part) => part.kind === "tool_result")
+          .map((part) => JSON.stringify(part.result ?? null).includes("retrieval_review_pending"));
+        return refusals.length === 4;
+      },
+      RECORD_TIMEOUT_MS,
+      "the conversation record to hold the turn's four tool results",
     );
-    const refusals = (record.messages ?? [])
-      .flatMap((m) => m.parts ?? [])
-      .filter((part) => part.kind === "tool_result")
-      .map((part) => JSON.stringify(part.result ?? null).includes("retrieval_review_pending"));
     expect(refusals).toEqual([false, true, false, false]);
   });
 });

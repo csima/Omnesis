@@ -285,6 +285,9 @@ public struct CapabilityMeta: Decodable, Equatable, Sendable, Identifiable {
     /// (`"typed-decision"`), or nil when an ordinary model serves it. Absent on
     /// older gateways → nil.
     public let backendFamily: String?
+    /// Only gateways that support a default model advertise its role.
+    public let fallbackRole: String?
+
     public var id: String {
         role
     }
@@ -302,7 +305,8 @@ public struct CapabilityMeta: Decodable, Equatable, Sendable, Identifiable {
         description: String,
         icon: String,
         section: String? = nil,
-        backendFamily: String? = nil
+        backendFamily: String? = nil,
+        fallbackRole: String? = nil
     ) {
         self.role = role
         self.title = title
@@ -310,6 +314,7 @@ public struct CapabilityMeta: Decodable, Equatable, Sendable, Identifiable {
         self.icon = icon
         self.section = section
         self.backendFamily = backendFamily
+        self.fallbackRole = fallbackRole
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -319,6 +324,7 @@ public struct CapabilityMeta: Decodable, Equatable, Sendable, Identifiable {
         case icon
         case section
         case backendFamily
+        case fallbackRole
     }
 
     public init(from decoder: Decoder) throws {
@@ -329,6 +335,7 @@ public struct CapabilityMeta: Decodable, Equatable, Sendable, Identifiable {
         icon = try values.decode(String.self, forKey: .icon)
         section = try values.decodeIfPresent(String.self, forKey: .section)
         backendFamily = try values.decodeIfPresent(String.self, forKey: .backendFamily)
+        fallbackRole = try values.decodeIfPresent(String.self, forKey: .fallbackRole)
     }
 }
 
@@ -339,12 +346,16 @@ public struct InferenceOverview: Decodable, Equatable, Sendable {
     /// experimental model-management surfaces; `configured == false` means it is
     /// addable but not an installed backend row.
     public let codex: CodexBackendStatus?
+    /// Claude Code on the gateway's computer. Absent on older gateways.
+    public private(set) var claudeCode: ClaudeCodeBackendStatus?
     public let assignments: [String: ResolvedAssignment]
     public let health: ModelHealth?
     /// Whether models off the gateway's host may be sent data. Absent → unknown.
     public let allowRemoteInference: Bool?
     /// Where the built-in TypeSafe slot sends requests.
     public let typesafe: TypeSafeEndpointStatus?
+    /// Models that ship with the gateway's operating system. Absent off macOS and on older gateways.
+    public let nativeRuntimes: [NativeRuntimeStatus]?
 
     public init(
         backends: [String: BackendStatus],
@@ -352,7 +363,8 @@ public struct InferenceOverview: Decodable, Equatable, Sendable {
         assignments: [String: ResolvedAssignment],
         health: ModelHealth? = nil,
         allowRemoteInference: Bool? = nil,
-        typesafe: TypeSafeEndpointStatus? = nil
+        typesafe: TypeSafeEndpointStatus? = nil,
+        nativeRuntimes: [NativeRuntimeStatus]? = nil
     ) {
         self.backends = backends
         self.codex = codex
@@ -360,6 +372,7 @@ public struct InferenceOverview: Decodable, Equatable, Sendable {
         self.health = health
         self.allowRemoteInference = allowRemoteInference
         self.typesafe = typesafe
+        self.nativeRuntimes = nativeRuntimes
     }
 }
 
@@ -381,6 +394,8 @@ public struct BackendStatus: Decodable, Equatable, Hashable, Sendable {
     public let decision: BackendDecisionStatus?
     /// Set when the backend is confidential, with its enclave verification state.
     public let confidential: ConfidentialInferenceInfo?
+    /// Set on a backend whose provider serves only speech-to-text, through its own API.
+    public let transcriptionOnly: Bool?
 
     public var isConfidential: Bool {
         confidential != nil
@@ -402,7 +417,8 @@ public struct BackendStatus: Decodable, Equatable, Hashable, Sendable {
         hasApiKey: Bool? = nil,
         preset: String? = nil,
         decision: BackendDecisionStatus? = nil,
-        confidential: ConfidentialInferenceInfo? = nil
+        confidential: ConfidentialInferenceInfo? = nil,
+        transcriptionOnly: Bool? = nil
     ) {
         self.type = type
         self.status = status
@@ -414,6 +430,7 @@ public struct BackendStatus: Decodable, Equatable, Hashable, Sendable {
         self.preset = preset
         self.decision = decision
         self.confidential = confidential
+        self.transcriptionOnly = transcriptionOnly
     }
 }
 
@@ -556,6 +573,8 @@ public struct ResolvedAssignment: Decodable, Equatable, Sendable {
     public let preset: String?
     public let onHost: Bool?
     public let hasApiKey: Bool?
+    /// Set when the assignment is a runtime built into the gateway host, such as `apple-speech`.
+    public let nativeRuntime: String?
 
     public init(
         kind: String,
@@ -565,7 +584,8 @@ public struct ResolvedAssignment: Decodable, Equatable, Sendable {
         backendKey: String? = nil,
         preset: String? = nil,
         onHost: Bool? = nil,
-        hasApiKey: Bool? = nil
+        hasApiKey: Bool? = nil,
+        nativeRuntime: String? = nil
     ) {
         self.kind = kind
         self.available = available
@@ -575,6 +595,7 @@ public struct ResolvedAssignment: Decodable, Equatable, Sendable {
         self.preset = preset
         self.onHost = onHost
         self.hasApiKey = hasApiKey
+        self.nativeRuntime = nativeRuntime
     }
 }
 

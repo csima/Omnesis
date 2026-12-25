@@ -155,8 +155,7 @@ struct ModelsView: View {
         return "\(option.label) assigned."
     }
 
-    /// Disable one capability (`PATCH /admin/config` with a null assignment),
-    /// then reload. Returns the banner text or throws.
+    /// Clear the explicit model and reload the effective assignment.
     private func clear(role: String) async throws -> String {
         guard let client = store.admin else { throw URLError(.cannotConnectToHost) }
         try await client.assignCapability(role: role, assignment: nil)
@@ -354,7 +353,9 @@ struct ModelsContent: View {
                         cap: cap,
                         overview: overview,
                         system: system,
-                        currentlyConfigured: ModelManagement.isConfigured(overview.inference.assignments[cap.role]),
+                        currentlyConfigured: cap.defaultsToAgent
+                            ? !cap.followsAgent(in: overview)
+                            : ModelManagement.isConfigured(overview.inference.assignments[cap.role]),
                         busy: busy,
                         onPick: { option in runAssign(role: cap.role, option: option) },
                         onClear: { runClear(role: cap.role) },
@@ -427,10 +428,11 @@ struct ModelsContent: View {
         CapabilityCard(
             cap: cap,
             display: overview.assignmentDisplays[cap.role],
-            state: overview.inference.health?.warnings.contains { $0.role == cap.role } == true
+            state: cap.unresolvedModelReason(in: overview) != nil
+                || overview.inference.health?.warnings.contains { $0.role == cap.role } == true
                 ? .warn : ModelManagement.state(overview.inference.assignments[cap.role]),
             reason: overview.inference.assignments[cap.role]?.reason,
-            behaviorSummary: ModelManagement.behaviorSummary(role: cap.role, overview: overview),
+            behaviorSummary: ModelManagement.capabilitySummary(cap, overview: overview),
             onTap: DecisionModelSetup.isConfigurable(cap, in: overview) ? { pickerRole = cap } : nil,
             disabled: busy
         )
@@ -714,6 +716,10 @@ struct ModelPickerSheet: View {
         ModelManagement.pickerBackends(capabilityRole: cap.role, overview: overview)
     }
 
+    private var nativeRuntimes: [NativeRuntimeStatus] {
+        ModelManagement.nativeRuntimes(capabilityRole: cap.role, overview: overview)
+    }
+
     /// Installable local GGUFs for this capability (empty for ocr).
     private var localModels: [ModelManagement.LocalModelRow] {
         ModelManagement.localModelRows(capabilityRole: cap.role, overview: overview, system: system)
@@ -724,6 +730,13 @@ struct ModelPickerSheet: View {
             Group {
                 if selectedBackend == nil {
                     backendGridPane
+                } else if let runtime = nativeRuntimes.first(where: { $0.id == selectedBackend }) {
+                    NativeRuntimePane(
+                        runtime: runtime,
+                        busy: busy,
+                        onBack: { selectedBackend = nil },
+                        onUse: { pickAndReturn(ModelManagement.nativeOption(runtime)) }
+                    )
                 } else {
                     modelListPane
                 }
@@ -775,7 +788,7 @@ struct ModelPickerSheet: View {
     private var backendGridPane: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: Theme.Spacing.md) {
-                Text(cap.description)
+                Text([cap.modelChoiceLabel(in: overview), cap.description].compactMap { $0 }.joined(separator: "\n"))
                     .scaledFont(size: 13)
                     .foregroundStyle(Theme.textSecondary)
 
@@ -793,13 +806,16 @@ struct ModelPickerSheet: View {
                     recentSection
                 }
 
-                if backends.isEmpty {
+                if backends.isEmpty, nativeRuntimes.isEmpty {
                     emptyBackends
                 } else {
                     LazyVGrid(
                         columns: [GridItem(.flexible(), spacing: Theme.Spacing.sm), GridItem(.flexible(), spacing: Theme.Spacing.sm)],
                         spacing: Theme.Spacing.sm
                     ) {
+                        ForEach(nativeRuntimes) { runtime in
+                            NativeRuntimeCard(runtime: runtime) { selectedBackend = runtime.id }
+                        }
                         ForEach(backends) { backend in
                             backendCard(backend)
                         }
@@ -826,15 +842,15 @@ struct ModelPickerSheet: View {
                 .disabled(busy)
 
                 if currentlyConfigured {
-                    Button(role: .destructive, action: onClear) {
-                        Text("Clear assignment")
+                    Button(role: cap.defaultsToAgent ? nil : .destructive, action: onClear) {
+                        Text(cap.defaultsToAgent ? LocalizedStringKey("Use Agent model") : "Clear assignment")
                             .scaledFont(size: 14, weight: .semibold)
-                            .foregroundStyle(Theme.danger)
+                            .foregroundStyle(cap.defaultsToAgent ? Theme.accent : Theme.danger)
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, Theme.Spacing.sm)
                             .overlay(
                                 RoundedRectangle(cornerRadius: Theme.Radius.medium)
-                                    .stroke(Theme.danger.opacity(0.4), lineWidth: 1)
+                                    .stroke((cap.defaultsToAgent ? Theme.accent : Theme.danger).opacity(0.4), lineWidth: 1)
                             )
                     }
                     .buttonStyle(.plain)
@@ -1158,29 +1174,6 @@ struct ModelPickerSheet: View {
         ))
     }
 
-    private func localMetaLine(_ entry: CatalogEntry) -> String {
-        var parts: [String] = [ModelManagement.formatBytes(entry.sizeBytes)]
-        if let params = entry.params, !params.isEmpty { parts.append(params) }
-        if let quant = entry.quant, !quant.isEmpty { parts.append(quant) }
-        if let minRamGb = entry.minRamGb {
-            let ramText = minRamGb == minRamGb.rounded() ? String(Int(minRamGb)) : String(format: "%.1f", minRamGb)
-            parts.append("\(ramText) GB RAM")
-        }
-        return parts.joined(separator: " · ")
-    }
-
-    private func tag(_ text: String, color: Color) -> some View {
-        Text(text)
-            .scaledFont(size: 9, weight: .semibold)
-            .textCase(.uppercase)
-            .tracking(0.5)
-            .foregroundStyle(color)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(color.opacity(0.12))
-            .clipShape(Capsule())
-    }
-
     private func optionRow(_ option: ModelManagement.PickerOption, logoProviderId: String) -> some View {
         Button { pickAndReturn(option) } label: {
             HStack(spacing: Theme.Spacing.sm) {
@@ -1250,6 +1243,7 @@ enum ModelCapabilityIcon {
         case "shield-check": "checkmark.shield"
         case "mic": "mic"
         case "scan-text": "doc.text.viewfinder"
+        case "scan-search": "magnifyingglass"
         default: "cpu"
         }
     }
@@ -1257,13 +1251,10 @@ enum ModelCapabilityIcon {
 
 #if DEBUG
 @available(iOS 17.0, *)
-#Preview("ModelsView — capabilities") {
+#Preview("ModelsView — capabilities using Agent") {
     NavigationStack {
-        ModelsView(
-            previewOverview: ModelsPreviewData.overview(),
-            previewSystem: ModelsPreviewData.systemInfo()
-        )
-        .environment(AppStore.preview())
+        ModelsView(previewOverview: ModelsPreviewData.overview(), previewSystem: ModelsPreviewData.systemInfo())
+            .environment(AppStore.preview())
     }
     .preferredColorScheme(.dark)
 }
