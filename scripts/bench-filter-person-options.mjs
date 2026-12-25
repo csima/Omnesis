@@ -12,12 +12,21 @@
  * so two checkouts can be measured on the same rows. Never point it at a live
  * config directory.
  *
+ * `--names all` first stores the names of every record, as the gateway's
+ * background pass does, `--names half` those of every other record, and
+ * `--names none` leaves them for that pass, as an upgrade does. Each works on
+ * its own copy of the store. Without it the store is read as it is, which is
+ * how a build that keeps no names is compared. With `--unnamed` no record
+ * gives an address-only person a name, so every search reads all of theirs.
+ *
  * The directory holds `--people` people. Three in five are known only by an
  * address, one in ten has a second identity merged into it, and half take part
  * in the measured account; the others belong to another account. Half of the
  * address-only people are named by their records. A chat-like account has no
  * participants of its own and takes its people from a 5,000-member list, and
- * a label list of 20,000 entries covers the pages that hold no people.
+ * a label list of 20,000 entries covers the pages that hold no people. Four
+ * mailing-list addresses, which no filter can name, are on every record of the
+ * measured account, as they are in a mailbox.
  *
  * A worker runs the production uncounted page read on a read-only handle, as
  * the gateway's io worker does; the parent measures the round trip and its own
@@ -25,7 +34,7 @@
  * asynchronous counts, HTTP admission and the queue in front of the worker.
  */
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { monitorEventLoopDelay, performance } from "node:perf_hooks";
@@ -43,6 +52,7 @@ const PARLEY = "parley:fixture";
 const OTHER = "ledger:elsewhere";
 const LABELS = 20_000;
 const ROSTER = 5_000;
+const MAILING_LISTS = 4;
 
 const address = (index) => `contact${index}@mail${index % 40}.example.org`;
 const isAddressOnly = (index) => index % 5 < 3;
@@ -63,7 +73,11 @@ function scenarios(people) {
   const field = "$people";
   return [
     ["browse", { sourceId: LEDGER, field }],
+    ["browse, 5 pages", { sourceId: LEDGER, field, pages: 5 }],
     ["many matches", { sourceId: LEDGER, field, q: "participant" }],
+    ["many matches, 5 pages", { sourceId: LEDGER, field, q: "participant", pages: 5 }],
+    ["many directory names, 5 pages", { sourceId: LEDGER, field, q: "member", pages: 5 }],
+    ["short text", { sourceId: LEDGER, field, q: "wo" }],
     ["one name", { sourceId: LEDGER, field, q: `Member ${named} of` }],
     ["one learned name", { sourceId: LEDGER, field, q: `Participant ${learned} of` }],
     ["one address", { sourceId: LEDGER, field, q: address(learned) }],
@@ -74,7 +88,10 @@ function scenarios(people) {
   ];
 }
 
-async function build(path, { people, "records-per-person": records, "body-bytes": bytes }) {
+async function build(
+  path,
+  { people, "records-per-person": records, "body-bytes": bytes, unnamed },
+) {
   const { createDatabase } = await import("../packages/gateway/src/db.ts");
   const { LEDGER_PROFILE, PARLEY_PROFILE, publishList, publishProfile } =
     await import("../packages/gateway/src/access/filter-test-utils.ts");
@@ -123,6 +140,8 @@ async function build(path, { people, "records-per-person": records, "body-bytes"
     "INSERT INTO document_people(document_id,person_id,role,source_id) VALUES(?,?,'sender',?)",
   );
   const content = "lorem ipsum ".repeat(Math.ceil(bytes / 12)).slice(0, bytes);
+  for (let list = 0; list < MAILING_LISTS; list++)
+    person.run(`list-${list}`, `all${list}@lists.example.org`, null);
   for (let from = 0; from < people; from += 5_000)
     db.transaction(() => {
       for (let index = from; index < Math.min(people, from + 5_000); index++) {
@@ -139,7 +158,7 @@ async function build(path, { people, "records-per-person": records, "body-bytes"
         const source = isParticipant(index) ? LEDGER : OTHER;
         for (let record = 0; record < records; record++) {
           const mention = { role: "sender", emails: [address(index)] };
-          if (!bare || isNamedByRecord(index))
+          if (!bare || (!unnamed && isNamedByRecord(index)))
             mention.name = bare ? `Participant ${index} of the workshop` : name;
           const documentId = `record-${index}-${record}`;
           document.run({
@@ -149,10 +168,27 @@ async function build(path, { people, "records-per-person": records, "body-bytes"
             metadata: JSON.stringify({ documentType: "entry", people: [mention], extra: {} }),
           });
           membership.run(documentId, id, source);
+          if (source === LEDGER)
+            for (let list = 0; list < MAILING_LISTS; list++)
+              membership.run(documentId, `list-${list}`, source);
         }
       }
     })();
   db.close();
+}
+
+/** The store with the names of all, or every other, record stored, on a copy of `path`. */
+async function withNames(path, names) {
+  const copy = path.replace(/\.db$/, `-names-${names}.db`);
+  if (existsSync(copy)) return copy;
+  copyFileSync(path, copy);
+  const { createDatabase } = await import("../packages/gateway/src/db.ts");
+  const { settleFilterValues } = await import("../packages/gateway/src/access/filter-values.ts");
+  const db = createDatabase(copy, { encryptionKey: KEY });
+  if (names !== "none") settleFilterValues(db);
+  if (names === "half") db.exec("DELETE FROM document_filter_names WHERE seq % 2 = 0");
+  db.close();
+  return copy;
 }
 
 if (isMainThread) {
@@ -164,9 +200,13 @@ if (isMainThread) {
       runs: { type: "string", default: "5" },
       only: { type: "string" },
       store: { type: "string" },
+      unnamed: { type: "boolean", default: false },
+      names: { type: "string", default: "as-is" },
     },
   });
-  const { store, only, ...sizes } = values;
+  const { store, only, names, unnamed, ...sizes } = values;
+  if (!["as-is", "none", "half", "all"].includes(names))
+    throw Error("--names takes none, half or all");
   const settings = Object.fromEntries(
     Object.entries(sizes).map(([key, value]) => [key, Number(value)]),
   );
@@ -175,9 +215,13 @@ if (isMainThread) {
   if (store) mkdirSync(store, { recursive: true });
   const directory = store ?? mkdtempSync(join(tmpdir(), "omnesis-bench-filter-people-"));
   const { runs, ...shape } = settings;
-  const path = join(directory, `people-${Object.values(shape).join("-")}.db`);
+  const base = join(
+    directory,
+    `people-${Object.values(shape).join("-")}${unnamed ? "-unnamed" : ""}.db`,
+  );
   try {
-    if (!existsSync(path)) await build(path, shape);
+    if (!existsSync(base)) await build(base, { ...shape, unnamed });
+    const path = names === "as-is" ? base : await withNames(base, names);
     const worker = new Worker(new URL(import.meta.url), { workerData: { path } });
     worker.on("error", (error) => {
       throw error;
@@ -219,6 +263,8 @@ if (isMainThread) {
     console.log(
       JSON.stringify({
         ...settings,
+        names,
+        unnamed,
         peakRssMb: Math.round(peakRss / 1024 / 1024),
         eventLoopWorstMs: Number((delay.max / 1e6).toFixed(1)),
       }),
@@ -235,15 +281,21 @@ if (isMainThread) {
     encryptionKey: KEY,
     cacheSizeBytes: CACHE_BYTES,
   });
-  parentPort.on("message", (request) => {
+  parentPort.on("message", ({ pages = 1, ...request }) => {
+    const read = [];
+    let cursor;
     const started = performance.now();
-    const result = readSourceFilterOptionsPage(db, request);
+    do {
+      const result = readSourceFilterOptionsPage(db, { ...request, ...(cursor ? { cursor } : {}) });
+      if (!result.ok) throw Error(result.error);
+      read.push(result.value);
+      cursor = result.value.nextCursor;
+    } while (cursor && read.length < pages);
     const ms = performance.now() - started;
-    if (!result.ok) throw Error(result.error);
     parentPort.postMessage({
       ms,
-      items: result.value.items.length,
-      digest: createHash("sha256").update(JSON.stringify(result.value)).digest("hex").slice(0, 16),
+      items: read.reduce((total, page) => total + page.items.length, 0),
+      digest: createHash("sha256").update(JSON.stringify(read)).digest("hex").slice(0, 16),
       rss: process.memoryUsage().rss,
     });
   });

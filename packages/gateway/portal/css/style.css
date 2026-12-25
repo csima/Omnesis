@@ -11592,7 +11592,7 @@ div.source-activity-popover-link:hover {
   line-height: 1.5;
 }
 .add-source-host-warning strong {
-  color: #ffb020;
+  color: var(--warning);
   display: block;
   margin-bottom: 4px;
 }
@@ -11607,6 +11607,28 @@ div.source-activity-popover-link:hover {
   padding: 1px 4px;
   border-radius: 3px;
 }
+.add-source-host-warning .add-source-host-url {
+  display: block;
+  margin: 10px 0;
+  padding: 6px 8px;
+  max-height: 60px;
+  overflow: auto;
+  word-break: break-all;
+  user-select: all;
+}
+.add-source-host-warning .add-source-auth-code-status { margin-left: 8px; }
+.add-source-continue-here summary {
+  cursor: pointer;
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+.add-source-continue-here p {
+  margin: 8px 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+.add-source-continue-here a.btn-tiny { display: inline-block; margin-bottom: 10px; }
 
 .add-source-auth-card {
   background: var(--bg-tertiary);
@@ -14543,6 +14565,13 @@ div.source-activity-popover-link:hover {
   font-weight: 400;
   color: var(--text-muted);
 }
+.cap-model-source {
+  display: block;
+  margin-top: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
 .cap-card-behavior { display: block; margin-top: 6px; font-size: 11px; color: var(--text-muted); }
 .cap-card-state { font-size: 12px; color: var(--text-muted); }
 .cap-card-state.warn { color: var(--warning); }
@@ -14736,7 +14765,6 @@ div.source-activity-popover-link:hover {
 }
 /* The shield after a name served by a confidential backend, and its explanation. */
 .confidential-shield {
-  position: relative;
   display: inline-flex;
   align-items: center;
   vertical-align: -0.125em;
@@ -14747,16 +14775,11 @@ div.source-activity-popover-link:hover {
   flex: none;
 }
 .confidential-shield:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 3px; }
-.confidential-shield::after {
-  content: attr(data-tip);
-  display: none;
-  position: absolute;
-  z-index: 20;
-  bottom: calc(100% + 6px);
-  left: 50%;
-  transform: translateX(-50%);
-  width: max-content;
-  max-width: min(280px, 80vw);
+.confidential-shield-tip {
+  position: fixed;
+  right: auto;
+  box-sizing: border-box;
+  margin: 0;
   padding: 7px 10px;
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
@@ -14772,8 +14795,6 @@ div.source-activity-popover-link:hover {
   white-space: normal;
   pointer-events: none;
 }
-.confidential-shield:hover::after,
-.confidential-shield:focus-visible::after { display: block; }
 
 /* A confidential backend's enclave verification and its proof. */
 .confidential-evidence { margin-top: 8px; }
@@ -15103,6 +15124,8 @@ div.source-activity-popover-link:hover {
   cursor: pointer;
 }
 .btn-back:hover { border-color: var(--accent); color: var(--text-primary); }
+
+.native-runtime-about { margin: 0; font-size: 13px; line-height: 1.55; color: var(--text-secondary); }
 
 /* Per-backend model selection pane inside the Choose-model modal. */
 .picker-pane { display: flex; flex-direction: column; gap: 12px; }
@@ -20290,7 +20313,7 @@ summary.decision-card-head {
   flex-shrink: 0;
 }
 .config-tab .warning-triangle { margin-left: 5px; }
-/* Something waiting for the owner's decision, beside a sidebar item or a tab. */
+/* Something waiting for the owner's decision, beside a tab or a watch. */
 .attention-icon { color: var(--accent); display: inline-flex; vertical-align: middle; flex-shrink: 0; }
 /* A tab's mark sits on the label's line without growing it, so a marked tab's label stays level with its neighbours. */
 .config-tab .attention-icon { margin: -2px 0 -2px 5px; }
@@ -20695,11 +20718,9 @@ a.approval-link-source:hover .approval-link-source-title { text-decoration: unde
 .relay-step-up-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 16px; }
 @media (min-width: 601px) { .relay-step-up-sheet { align-items: center; } }
 /* The waiting strip above every page. It is part of the page flow, so it never covers content. */
-.cloud-pairing-notice { flex: none; }
-.cloud-pairing-notice .access-pending-client { color: var(--text-primary); font-size: 13px; }
 /* The landing page bleeds over the page padding; below a strip or notice it starts under it
-   instead. An empty announcement region is hidden and does not count. */
-.app-main > :not(:empty) ~ .agent-page-hero { margin-top: 0; }
+   instead. An announcement only a screen reader hears takes no room and does not count. */
+.app-main > :not(:empty, .sr-only) ~ .agent-page-hero { margin-top: 0; }
 .cloud-pairing-login { margin-top: 24px; padding-top: 20px; border-top: 1px solid var(--border); }
 .cloud-pairing-login h2 { font-size: 1.1rem; }
 .cloud-pairing-login .btn-secondary { margin-top: 10px; }
@@ -21675,4 +21696,43 @@ div.privacy-watch-audit-row:hover {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   line-height: 1.5;
+}
+
+/* What waits for the owner: the count on the sidebar's row and on the page it opens. */
+.approvals-count {
+  flex-shrink: 0;
+  min-width: 20px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+.approvals-list { margin: 0; padding: 0; max-width: 640px; list-style: none; border: 1px solid var(--border); border-radius: 9px; }
+.approvals-list li + li { border-top: 1px solid var(--border); }
+.approvals-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 48px;
+  padding: 10px 14px;
+  color: var(--text-primary);
+  font-size: 14px;
+}
+.approvals-row:hover { background: var(--bg-tertiary); text-decoration: none; }
+.approvals-list li:first-child .approvals-row { border-radius: 8px 8px 0 0; }
+.approvals-list li:last-child .approvals-row { border-radius: 0 0 8px 8px; }
+.approvals-list li:only-child .approvals-row { border-radius: 8px; }
+.approvals-row-label { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+/* The sidebar's own row says it instead: always in view above 700px, and in the
+   open menu below that. */
+.approvals-strip { display: none; flex: none; margin-bottom: 16px; }
+.approvals-strip .access-pending-client { color: var(--text-primary); font-size: 13px; }
+.approvals-strip .access-pending-review { min-height: 44px; }
+@media (max-width: 700px) {
+  .approvals-strip { display: grid; }
+  .app-sidebar:has(.global-navigation-panel.is-open) ~ .app-main .approvals-strip { display: none; }
 }
