@@ -20,6 +20,18 @@ export interface AuthoredPage {
   updatedAt: number;
 }
 
+/**
+ * One row of a page's history. Only the owner's history carries who made the
+ * revision and why; every other reader, and every other query, gets the bare
+ * page snapshot.
+ */
+export interface AuthoredRevision extends AuthoredPage {
+  /** The actor that wrote this revision. Owner history only. */
+  actorId?: string;
+  /** The reason given with this revision, when there was one. Owner history only. */
+  reason?: string;
+}
+
 export interface AuthoredActor {
   id: string;
   /** The owner portal: bypasses namespace and write checks. */
@@ -50,7 +62,7 @@ export interface AuthoredQuery {
   namespace?: string;
 }
 
-export type AuthoredReadResult = { page: AuthoredPage } | { pages: AuthoredPage[] };
+export type AuthoredReadResult = { page: AuthoredPage } | { pages: AuthoredRevision[] };
 
 export interface AuthoredWriteResult {
   page: AuthoredPage;

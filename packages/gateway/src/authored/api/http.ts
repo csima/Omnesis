@@ -6,6 +6,8 @@
  *
  *   POST /api/authored/v1/query    { op: "get" | "history" | "list", … }
  *                                  → { page } | { pages }
+ *                                  { op: "capabilities" } → { capabilities }
+ *                                  (answered without reading the store)
  *   POST /api/authored/v1/command  { op: "create" | "patch" | "archive" | "restore" | "revert", … }
  *                                  → { page, replayed }
  *
@@ -23,6 +25,7 @@ import { bodyLimit } from "hono/body-limit";
 import { AUTHORED_HTTP_STATUS, authoredErrorCode, authoredErrorMessage } from "../access/errors.js";
 import { HttpError } from "../../http/errors.js";
 import { scope } from "../../http/scope.js";
+import { AUTHORED_LIMITS } from "../index.js";
 import { authoredCommandBody, authoredQueryBody } from "./schemas.js";
 import type { AuthoredStorePort } from "./port.js";
 import type { AuthoredActor, AuthoredCommand, AuthoredQuery } from "../index.js";
@@ -44,6 +47,24 @@ const OWNER: AuthoredActor = Object.freeze({
   write: true,
 }) as AuthoredActor;
 
+/**
+ * What the owner's routes offer. Static: the routes exist only when the
+ * module booted on, so answering proves availability without a store read,
+ * and nothing here describes any page.
+ */
+const AUTHORED_OWNER_CAPABILITIES = Object.freeze({
+  version: 1,
+  query: Object.freeze(["get", "history", "list"] as const),
+  command: Object.freeze(["create", "patch", "archive", "restore", "revert"] as const),
+  /** Owner history rows carry the revision's `actorId` and `reason`. */
+  historyAuthorship: true,
+  limits: Object.freeze({
+    title: AUTHORED_LIMITS.titleMax,
+    markdown: AUTHORED_LIMITS.markdownMax,
+    reason: AUTHORED_LIMITS.reasonMax,
+  }),
+});
+
 export function mountAuthoredRoutes(app: RouteApp, deps: { store: AuthoredStorePort }): void {
   const limit = bodyLimit({
     maxSize: AUTHORED_HTTP_BODY_LIMIT_BYTES,
@@ -54,6 +75,7 @@ export function mountAuthoredRoutes(app: RouteApp, deps: { store: AuthoredStoreP
 
   app.post("/api/authored/v1/query", scope.portalAdmin(), limit, async (c) => {
     const query = await parsed(c.req.raw, authoredQueryBody);
+    if (query.op === "capabilities") return c.json({ capabilities: AUTHORED_OWNER_CAPABILITIES });
     try {
       const result = await deps.store.read(OWNER, query as AuthoredQuery);
       return c.json(result);

@@ -44,6 +44,7 @@ import {
 import {
   MARKDOWN_MAX,
   NAME_MAX,
+  REASON_MAX,
   TITLE_MAX,
   collapseUnchanged,
   createRetryIntent,
@@ -54,6 +55,7 @@ import {
   isDirty,
   namespacesOf,
   previousRevision,
+  revisionAuthorship,
   suggestSlug,
 } from "./model.js";
 
@@ -363,7 +365,7 @@ function AuthoredCreate() {
         <${MarkdownField} id="authored-markdown" value=${draft.markdown} onInput=${update("markdown")} problem=${visible.markdown} />
       </div>
       <${TextField} id="authored-reason" label=${t("authored.field.reason")} value=${draft.reason} onInput=${update("reason")}
-        hint=${t("authored.field.reasonHint")} />
+        maxLength=${REASON_MAX} hint=${t("authored.field.reasonHint")} />
       <div class="authored-actions">
         <button type="submit" class="btn-primary" disabled=${saving} aria-keyshortcuts="Control+S Meta+S">
           ${saving ? t("authored.create.saving") : t("authored.create.save")}
@@ -659,7 +661,7 @@ function AuthoredEditor({ page, announce, onSaved, onHeadChanged, onClose }) {
         onInput=${(v) => setDraft((prev) => ({ ...prev, markdown: v }))} problem=${visible.markdown} />
     </div>
     <${TextField} id="authored-edit-reason" label=${t("authored.field.reason")} value=${draft.reason}
-      onInput=${(v) => setDraft((prev) => ({ ...prev, reason: v }))} hint=${t("authored.field.reasonHint")} />
+      onInput=${(v) => setDraft((prev) => ({ ...prev, reason: v }))} maxLength=${REASON_MAX} hint=${t("authored.field.reasonHint")} />
     <div class="authored-actions">
       <button type="submit" class="btn-primary" disabled=${saving || Boolean(conflict)} aria-keyshortcuts="Control+S Meta+S">
         ${saving ? t("authored.edit.saving") : t("authored.edit.save")}
@@ -742,6 +744,25 @@ function Comparison({ before, after, beforeLabel, afterLabel }) {
 }
 
 // ── history ───────────────────────────────────────────────────────────
+
+/**
+ * Who saved a revision and why, as the owner's history reports it. Both are
+ * the gateway's text, rendered as text; nothing shows when neither is there.
+ */
+export function RevisionAuthorship({ revision }) {
+  const authorship = revisionAuthorship(revision);
+  if (!authorship) return null;
+  return html`<dl class="authored-revision-meta">
+    ${authorship.actorId ? html`<div>
+      <dt>${t("authored.history.savedBy")}</dt>
+      <dd class="authored-revision-actor">${authorship.actorId}</dd>
+    </div>` : null}
+    ${authorship.reason ? html`<div>
+      <dt>${t("authored.history.reason")}</dt>
+      <dd class="authored-revision-reason">${authorship.reason}</dd>
+    </div>` : null}
+  </dl>`;
+}
 
 function AuthoredHistory({ page, announce, onReverted, onStale }) {
   const [history, setHistory] = useState(null);
@@ -850,6 +871,7 @@ function AuthoredHistory({ page, announce, onReverted, onStale }) {
     </ol>
     <section class="authored-revision-detail" aria-labelledby="authored-revision-heading">
       <h2 id="authored-revision-heading">${t("authored.history.revisionHeading", { revision: chosen.revision })}</h2>
+      <${RevisionAuthorship} revision=${chosen} />
       <div class="authored-compare-controls">
         <label class="authored-field">
           <span>${t("authored.history.compareWith")}</span>
@@ -884,7 +906,7 @@ function AuthoredHistory({ page, announce, onReverted, onStale }) {
       body=${html`<p>${t("authored.history.revertBody", { revision: chosen.revision, next: head.revision + 1 })}</p>
         <div class="authored-field">
           <label for="authored-revert-reason">${t("authored.field.reason")}</label>
-          <input id="authored-revert-reason" value=${reason} onInput=${(e) => setReason(e.currentTarget.value)} />
+          <input id="authored-revert-reason" value=${reason} maxLength=${REASON_MAX} onInput=${(e) => setReason(e.currentTarget.value)} />
         </div>
         ${revertError ? html`<p class="authored-field-error" role="alert">${failureText(revertError, { action: "save" })}</p>` : null}`}
       confirmLabel=${busy ? t("authored.history.reverting") : t("authored.history.revertConfirm")}

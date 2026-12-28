@@ -107,11 +107,19 @@ export async function getAuthored(id, { signal } = {}) {
   return requirePage(json.page);
 }
 
-/** Every revision of one record, newest first. */
+/**
+ * Every revision of one record, newest first. The owner's history also says
+ * who saved each revision (`actorId`) and why (`reason`); each is kept only
+ * when it is a string, and left out otherwise.
+ */
 export async function historyAuthored(id, { signal } = {}) {
   const json = await post(AUTHORED_QUERY_PATH, { op: "history", id }, { signal });
   if (!Array.isArray(json.pages)) throw new AuthoredError("unexpected");
-  return json.pages.filter(isAuthoredPage);
+  return json.pages.filter(isAuthoredPage).map(({ actorId, reason, ...page }) => ({
+    ...page,
+    ...(typeof actorId === "string" ? { actorId } : {}),
+    ...(typeof reason === "string" ? { reason } : {}),
+  }));
 }
 
 /** Send one command; the caller owns `requestId` so a retry can replay it. */
@@ -122,15 +130,17 @@ export async function commandAuthored(command) {
 
 /**
  * Whether this gateway serves authored records to the signed-in owner. One
- * read-only list query: only a 200 shows the editor. Any failure, the
- * unmounted route included, keeps it hidden.
+ * owner-only capability query, which the gateway answers without reading
+ * any record: only a 200 with a capability description shows the editor.
+ * Any failure, the unmounted route included, keeps it hidden.
  */
 export async function probeAuthored() {
   try {
-    const res = await apiFetch(AUTHORED_QUERY_PATH, { method: "POST", body: JSON.stringify({ op: "list" }) });
+    const res = await apiFetch(AUTHORED_QUERY_PATH, { method: "POST", body: JSON.stringify({ op: "capabilities" }) });
     if (!res.ok) return false;
     const json = await res.json().catch(() => null);
-    return Array.isArray(json?.pages);
+    const capabilities = json?.capabilities;
+    return Boolean(capabilities) && typeof capabilities === "object" && Number.isInteger(capabilities.version);
   } catch {
     return false;
   }

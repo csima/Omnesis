@@ -22,6 +22,15 @@ type AuthoredPage = {
   updatedAt: number;
 };
 
+/** The owner routes' static capability answer, as `http.ts` gives it. */
+const CAPABILITIES = {
+  version: 1,
+  query: ["get", "history", "list"],
+  command: ["create", "patch", "archive", "restore", "revert"],
+  historyAuthorship: true,
+  limits: { title: 200, markdown: 65_536, reason: 500 },
+};
+
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 /** The authored module, faked: revisions kept per record, newest last. */
@@ -31,6 +40,8 @@ class FakeAuthored {
   queries: Record<string, unknown>[] = [];
   csrfHeaders: (string | undefined)[] = [];
   replies = new Map<string, AuthoredPage>();
+  /** Who saved each revision and why, keyed `id:revision`; only history reports it. */
+  authorship = new Map<string, { actorId: string; reason?: string }>();
   clock = Date.UTC(2026, 11, 20, 9, 0);
   nextId = 1;
   failNextCommand: "network" | null = null;
@@ -47,17 +58,26 @@ class FakeAuthored {
   ) {
     const id = `auth_fictional_${this.nextId++}`;
     const at = (this.clock += 60_000);
-    const page = { id, archived: false, ...fields, revision: 1, createdAt: at, updatedAt: at };
+    const { reason, ...rest } = fields as typeof fields & { reason?: unknown };
+    const page = { id, archived: false, ...rest, revision: 1, createdAt: at, updatedAt: at };
     this.records.set(id, [page]);
+    this.author(page, "owner", reason);
     return page;
   }
 
   /** A save made somewhere else, as another tab or agent would. */
-  externalEdit(id: string, change: Partial<AuthoredPage>) {
-    return this.append(id, change);
+  externalEdit(id: string, change: Partial<AuthoredPage>, actorId = "owner", reason?: string) {
+    return this.append(id, change, actorId, reason);
   }
 
-  append(id: string, change: Partial<AuthoredPage>) {
+  author(page: AuthoredPage, actorId: string, reason: unknown) {
+    this.authorship.set(`${page.id}:${page.revision}`, {
+      actorId,
+      ...(typeof reason === "string" && reason ? { reason } : {}),
+    });
+  }
+
+  append(id: string, change: Partial<AuthoredPage>, actorId = "owner", reason?: unknown) {
     const head = this.head(id)!;
     const next = {
       ...head,
@@ -66,6 +86,7 @@ class FakeAuthored {
       updatedAt: (this.clock += 60_000),
     };
     this.records.get(id)!.push(next);
+    this.author(next, actorId, reason);
     return next;
   }
 
@@ -79,6 +100,8 @@ class FakeAuthored {
 
     if (request.url().endsWith("/api/authored/v1/query")) {
       this.queries.push(body);
+      if (body.op === "capabilities")
+        return route.fulfill({ json: { capabilities: CAPABILITIES } });
       if (body.op === "list") {
         const pages = [...this.records.values()].map(
           (revisions) => revisions[revisions.length - 1],
@@ -94,7 +117,13 @@ class FakeAuthored {
       if (body.op === "get")
         return route.fulfill({ json: { page: revisions[revisions.length - 1] } });
       if (body.op === "history")
-        return route.fulfill({ json: { pages: [...revisions].reverse() } });
+        return route.fulfill({
+          json: {
+            pages: [...revisions]
+              .reverse()
+              .map((p) => ({ ...p, ...this.authorship.get(`${p.id}:${p.revision}`) })),
+          },
+        });
       return fail(400, "AUTHORED_INVALID");
     }
 
@@ -129,19 +158,26 @@ class FakeAuthored {
       const change: Partial<AuthoredPage> = {};
       if (typeof body.title === "string") change.title = body.title;
       if (typeof body.markdown === "string") change.markdown = body.markdown;
-      return done(this.append(head.id, change));
+      return done(this.append(head.id, change, "owner", body.reason));
     }
-    if (body.op === "archive") return done(this.append(head.id, { archived: true }));
-    if (body.op === "restore") return done(this.append(head.id, { archived: false }));
+    if (body.op === "archive")
+      return done(this.append(head.id, { archived: true }, "owner", body.reason));
+    if (body.op === "restore")
+      return done(this.append(head.id, { archived: false }, "owner", body.reason));
     if (body.op === "revert") {
       const target = this.records.get(head.id)!.find((p) => p.revision === body.targetRevision);
       if (!target) return fail(404, "AUTHORED_NOT_FOUND");
       return done(
-        this.append(head.id, {
-          title: target.title,
-          markdown: target.markdown,
-          archived: target.archived,
-        }),
+        this.append(
+          head.id,
+          {
+            title: target.title,
+            markdown: target.markdown,
+            archived: target.archived,
+          },
+          "owner",
+          body.reason,
+        ),
       );
     }
     return fail(400, "AUTHORED_INVALID");
@@ -301,7 +337,12 @@ test("history compares revisions, reverts, and archive and restore round-trip", 
   fake.append(record.id, {
     markdown: "Aisle on short flights.\nWindow on long ones.\nNever the last row.",
   });
-  fake.append(record.id, { title: "Seat choice", markdown: "Window always." });
+  fake.append(
+    record.id,
+    { title: "Seat choice", markdown: "Window always." },
+    "mcp:fictional-connection",
+    "Simplified by the writing agent",
+  );
   await page.goto(`/portal/authored/${record.id}`);
   await expect(page.getByRole("heading", { name: "Seat choice" })).toBeVisible();
 
@@ -309,6 +350,12 @@ test("history compares revisions, reverts, and archive and restore round-trip", 
   const revisions = page.getByRole("list", { name: "Revisions, newest first" });
   const current = revisions.getByRole("button", { pressed: true });
   await expect(current).toContainText("Revision 3");
+  // The owner's history says who saved the revision and why, as plain text.
+  await expect(page.locator(".authored-revision-actor")).toHaveText("mcp:fictional-connection");
+  await expect(page.locator(".authored-revision-reason")).toHaveText(
+    "Simplified by the writing agent",
+  );
+  expect(fake.queries[0]).toEqual({ op: "capabilities" });
   await expect(page.locator(".authored-title-change")).toContainText("Window seat");
   await expect(page.locator(".authored-compare-summary")).toContainText(
     "Lines added: 1 · Lines removed: 3",

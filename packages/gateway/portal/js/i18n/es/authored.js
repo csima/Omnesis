@@ -115,6 +115,8 @@ export const authored = {
   "authored.history.label": "Revisiones, de la más reciente a la más antigua",
   "authored.history.current": "Actual",
   "authored.history.revisionHeading": "Revisión {revision}",
+  "authored.history.savedBy": "Guardado por",
+  "authored.history.reason": "Motivo",
   "authored.history.compareWith": "Comparar con",
   "authored.history.compareNone": "Nada",
   "authored.history.firstRevision": "Elige una revisión con la que comparar.",

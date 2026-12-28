@@ -115,6 +115,8 @@ export const authored = {
   "authored.history.label": "修订版本，最新的在前",
   "authored.history.current": "当前",
   "authored.history.revisionHeading": "修订版本 {revision}",
+  "authored.history.savedBy": "保存者",
+  "authored.history.reason": "原因",
   "authored.history.compareWith": "比较对象",
   "authored.history.compareNone": "无",
   "authored.history.firstRevision": "选择一个修订版本进行比较。",

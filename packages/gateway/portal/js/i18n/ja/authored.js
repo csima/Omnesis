@@ -115,6 +115,8 @@ export const authored = {
   "authored.history.label": "リビジョン（新しい順）",
   "authored.history.current": "現在",
   "authored.history.revisionHeading": "リビジョン {revision}",
+  "authored.history.savedBy": "保存者",
+  "authored.history.reason": "理由",
   "authored.history.compareWith": "比較対象",
   "authored.history.compareNone": "なし",
   "authored.history.firstRevision": "比較するリビジョンを選んでください。",

@@ -267,7 +267,8 @@ function registerAuthoredMcpTools(
     ) {
       throw new AuthoredToolError("AUTHORED_NOT_FOUND");
     }
-    return { pages };
+    // Who wrote each revision and why stays with the owner, whatever the store returns.
+    return { pages: pages.map(snapshot) };
   }
 
   /** A page the operation may see, or not found — whether it is hidden or absent. */
@@ -349,6 +350,12 @@ function connectionAuthority(authority: McpToolInvocationAuditInput): AuthoredCo
     oauthClientId,
     principalId,
   };
+}
+
+/** The page fields an agent may read: never a revision's actor or reason. */
+function snapshot(page: AuthoredPage): AuthoredPage {
+  const { id, namespace, slug, title, markdown, revision, archived, createdAt, updatedAt } = page;
+  return { id, namespace, slug, title, markdown, revision, archived, createdAt, updatedAt };
 }
 
 function authoredCaller(context: McpToolRegistrationContext): AuthoredMcpCaller {

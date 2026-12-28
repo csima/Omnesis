@@ -115,6 +115,8 @@ export const authored = {
   "authored.history.label": "리비전(최신순)",
   "authored.history.current": "현재",
   "authored.history.revisionHeading": "리비전 {revision}",
+  "authored.history.savedBy": "저장한 사람",
+  "authored.history.reason": "이유",
   "authored.history.compareWith": "비교 대상",
   "authored.history.compareNone": "없음",
   "authored.history.firstRevision": "비교할 리비전을 선택하세요.",

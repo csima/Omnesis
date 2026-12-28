@@ -434,6 +434,31 @@
   font-size: var(--text-md);
 }
 
+.authored-revision-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-4);
+  margin: 0;
+  font-size: var(--text-sm);
+}
+
+.authored-revision-meta > div {
+  display: flex;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.authored-revision-meta dt {
+  color: var(--text-muted);
+}
+
+.authored-revision-meta dd {
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
 .authored-compare-controls {
   display: flex;
   flex-wrap: wrap;

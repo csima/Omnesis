@@ -8,6 +8,8 @@
 export const NAME_MAX = 80;
 export const TITLE_MAX = 200;
 export const MARKDOWN_MAX = 65536;
+/** The store's bound on a revision's reason, counted as the browser's `maxLength` counts. */
+export const REASON_MAX = 500;
 const NAME_RE = /^[a-z0-9][a-z0-9-]*$/;
 
 /** Problems with one namespace or slug, as message keys; empty when valid. */
@@ -231,4 +233,15 @@ export function newRequestId() {
 export function previousRevision(history, revision) {
   const older = history.filter((page) => page.revision < revision).map((page) => page.revision);
   return older.length ? Math.max(...older) : null;
+}
+
+/**
+ * Who saved a history revision and why, when the gateway said so. Only the
+ * owner's history carries these; anything that is not a non-empty string is
+ * left out. Null when there is nothing to show.
+ */
+export function revisionAuthorship(revision) {
+  const actorId = typeof revision?.actorId === "string" && revision.actorId ? revision.actorId : null;
+  const reason = typeof revision?.reason === "string" && revision.reason.trim() ? revision.reason : null;
+  return actorId || reason ? { actorId, reason } : null;
 }

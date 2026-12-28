@@ -115,6 +115,8 @@ export const authored = {
   "authored.history.label": "Ревизии, сначала новые",
   "authored.history.current": "Текущая",
   "authored.history.revisionHeading": "Ревизия {revision}",
+  "authored.history.savedBy": "Кем сохранено",
+  "authored.history.reason": "Причина",
   "authored.history.compareWith": "Сравнить с",
   "authored.history.compareNone": "Ничем",
   "authored.history.firstRevision": "Выберите ревизию для сравнения.",

@@ -111,10 +111,12 @@ describe("authored failures", () => {
 });
 
 describe("authored discovery", () => {
-  test("only a 200 list response shows the editor", async () => {
-    apiFetch.mockResolvedValueOnce(json({ pages: [] }));
+  test("only a 200 capabilities response shows the editor", async () => {
+    apiFetch.mockResolvedValueOnce(json({ capabilities: { version: 1 } }));
     expect(await probeAuthored()).toBe(true);
-    expect(apiFetch).toHaveBeenLastCalledWith(AUTHORED_QUERY_PATH, { method: "POST", body: JSON.stringify({ op: "list" }) });
+    expect(apiFetch).toHaveBeenLastCalledWith(AUTHORED_QUERY_PATH, { method: "POST", body: JSON.stringify({ op: "capabilities" }) });
+    apiFetch.mockResolvedValueOnce(json({ pages: [] }));
+    expect(await probeAuthored()).toBe(false);
     apiFetch.mockResolvedValueOnce(new Response("Not Found", { status: 404 }));
     expect(await probeAuthored()).toBe(false);
     apiFetch.mockResolvedValueOnce(json({ code: "AUTHORED_FORBIDDEN" }, 403));
