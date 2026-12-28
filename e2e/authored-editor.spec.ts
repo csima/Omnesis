@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 Adrien Conrath
 
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import { test, expect, type Page, type Route } from "@playwright/test";
 
 // The Decisions editor against an in-memory stand-in for the authored HTTP
@@ -188,7 +186,12 @@ async function signIn(page: Page) {
   // The test runner creates this isolated directory; never fall back to an installed gateway.
   const configDir = process.env.OMNESIS_PORTAL_TEST_CONFIG_DIR;
   if (!configDir) throw new Error("An isolated portal test gateway is required.");
-  const token = readFileSync(join(configDir, "token"), "utf8").trim();
+  // The gateway may keep its token encrypted (the Mac keychain backend), so
+  // read it through the instance's own secret store rather than as raw text.
+  // Imported on demand: Playwright loads this spec as CommonJS, and the
+  // reader is an ES module.
+  const { readInstanceToken } = await import("../scripts/lib/instance-token.mjs");
+  const token = readInstanceToken(configDir);
   expect((await page.request.post("/portal/api/login", { data: { token } })).ok()).toBe(true);
   await page.setViewportSize({ width: 1280, height: 960 });
 }
@@ -321,6 +324,28 @@ test("create, edit, and a stale save that keeps the draft", async ({ page }) => 
   await page.getByLabel("Text (Markdown)").fill("Duplicate.");
   await page.getByRole("button", { name: "Create decision" }).click();
   await expect(page.getByRole("alert")).toContainText("already has a decision with that slug");
+});
+
+test("Edit from the History tab focuses the title, and Escape cancels", async ({ page }) => {
+  await signIn(page);
+  const fake = await withFake(page);
+  const record = fake.seed({
+    namespace: "kitchen",
+    slug: "dish-rota",
+    title: "Dish rota",
+    markdown: "Whoever cooks does not wash.",
+  });
+  await page.goto(`/portal/authored/${record.id}`);
+  await expect(page.getByRole("heading", { name: "Dish rota" })).toBeVisible();
+  await page.getByRole("button", { name: "History", exact: true }).click();
+  await expect(page.getByRole("list", { name: "Revisions, newest first" })).toBeVisible();
+
+  await page.getByRole("button", { name: "Edit" }).click();
+  await expect(page.getByLabel("Title", { exact: true })).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(page.getByLabel("Title", { exact: true })).toHaveCount(0);
+  await expect(page.getByRole("heading", { name: "Dish rota" })).toBeFocused();
+  expect(fake.commands).toHaveLength(0);
 });
 
 test("history compares revisions, reverts, and archive and restore round-trip", async ({
