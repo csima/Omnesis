@@ -32,6 +32,7 @@ const shared = new Set([
   "scripts/release/released-migrations.json",
   "scripts/release/released-http.json",
   "scripts/nx/bundles.mjs",
+  "scripts/seeded-state/artifact.mjs",
   "docs/e2e-suites.md",
 ]);
 
