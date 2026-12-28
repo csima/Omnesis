@@ -50,6 +50,11 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
+      # A fork has no release tags of its own: read upstream's, up to a
+      # pinned release, into this checkout only.
+      - name: Fetch upstream release tags (fork only)
+        if: github.repository != 'omnesis-dev/Omnesis'
+        uses: ./.github/actions/upstream-release-tags
       - name: Pin the historical release cohort
         id: cohort
         run: |
@@ -72,8 +77,11 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+      # Releases are omnesis-dev/Omnesis commits, so a fork checks the
+      # baseline out from there (run.mjs then holds its HEAD to matrix.sha).
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          repository: omnesis-dev/Omnesis
           ref: ${{ matrix.sha }}
           path: baseline
           persist-credentials: false
