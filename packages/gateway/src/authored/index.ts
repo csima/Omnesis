@@ -21,3 +21,5 @@ export type { AuthoredWriteGate } from "./store/gate.js";
 export { applyAuthoredCommand } from "./store/commands.js";
 export { readAuthored } from "./store/repository.js";
 export { validateCommand, validateQuery } from "./domain/validate.js";
+export { createAuthoredApi } from "./api/index.js";
+export type { AuthoredApi } from "./api/index.js";

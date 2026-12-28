@@ -4,6 +4,8 @@ The spawned-gateway suites under `packages/collector/src/e2e/` (and the two that
 
 One suite, or one group of related suites, per entry, each on its own line, so two pull requests that add suites do not conflict. Keep an entry to what the suite asserts; the file itself carries the detail.
 
+- `authored-owner.e2e.test.ts` (an isolated gateway accepts a portal owner edit, refuses an invalid CSRF token and a bare admin token, replays the receipt after restart, rejects one of two concurrent edits and preserves history through archive, restore and revert).
+
 - `replay-scenarios.e2e.test.ts` (drives every replay-agent scenario via HTTP/SSE).
 
 - `share-notes.e2e.test.ts` (a stable gateway ingests a mixed mobile share with PDF text, a quote, a link and recorded speech, detects duplicate and conflicting retries, and preserves both searchable content and deletion across restarts. Android file-provider uploads cover generic MIME types, contact and calendar privacy, concurrent appends, original-file retrieval, and atomic rejection of unsupported files).

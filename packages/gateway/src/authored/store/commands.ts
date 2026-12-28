@@ -12,6 +12,14 @@ import type { Db } from "../../data/types.js";
 
 const conflict = (detail: string): AuthoredError => new AuthoredError("AUTHORED_CONFLICT", detail);
 
+/**
+ * A further check the caller asks the writer to make inside the command's
+ * transaction, once it knows the namespace the command touches. It throws to
+ * refuse; nothing is written then. An agent's write uses it to check its
+ * authority again at the point the write commits.
+ */
+export type AuthoredCommandAuthorizer = (namespace: string) => void;
+
 interface Receipt {
   input_digest: string;
   page_id: string;
@@ -24,6 +32,8 @@ interface Receipt {
  * update, the immutable snapshot, the event and the receipt either all
  * commit or none do. Two connections racing on the same base serialise on
  * the write lock; the loser reads the new head and gets AUTHORED_CONFLICT.
+ * `authorize`, when given, runs in the same transaction before anything is
+ * written, a retry's replay included.
  */
 export function applyAuthoredCommand(
   db: Db,
@@ -31,12 +41,13 @@ export function applyAuthoredCommand(
   commandInput: AuthoredCommand,
   enabled: boolean = authoredEnabled(),
   now: () => number = Date.now,
+  authorize?: AuthoredCommandAuthorizer,
 ): AuthoredWriteResult {
   if (!enabled) throw new AuthoredError("AUTHORED_FORBIDDEN", "the authored module is disabled");
   const actor = validateActor(actorInput);
   const command = validateCommand(commandInput);
   const digest = commandDigest(command);
-  return db.transaction(() => commit(db, actor, command, digest, now())).immediate();
+  return db.transaction(() => commit(db, actor, command, digest, now(), authorize)).immediate();
 }
 
 function commit(
@@ -45,6 +56,7 @@ function commit(
   command: AuthoredCommand,
   digest: string,
   at: number,
+  authorize: AuthoredCommandAuthorizer | undefined,
 ): AuthoredWriteResult {
   const receipt = db
     .prepare<[string, string], Receipt>(
@@ -59,6 +71,7 @@ function commit(
     if (!head) throw new AuthoredError("AUTHORED_NOT_FOUND", "page not found");
     requireVisible(actor, head.namespace);
     requireWrite(actor);
+    authorize?.(head.namespace);
     const page = readPageAt(db, head, receipt.revision);
     if (!page) throw new AuthoredError("AUTHORED_NOT_FOUND", "revision not found");
     return { page, replayed: true };
@@ -73,6 +86,7 @@ function commit(
 
   if (command.op === "create") {
     requireCreate(actor, command.namespace!);
+    authorize?.(command.namespace!);
     const taken = db
       .prepare<[string, string], { id: string }>(
         "SELECT id FROM authored_pages WHERE namespace = ? AND slug = ?",
@@ -91,6 +105,7 @@ function commit(
     if (!head) throw new AuthoredError("AUTHORED_NOT_FOUND", "page not found");
     requireVisible(actor, head.namespace);
     requireWrite(actor);
+    authorize?.(head.namespace);
     if (command.namespace !== undefined && command.namespace !== head.namespace)
       throw new AuthoredError("AUTHORED_INVALID", "namespace is immutable");
     if (command.slug !== undefined && command.slug !== head.slug)

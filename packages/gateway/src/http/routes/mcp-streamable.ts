@@ -179,6 +179,58 @@ export interface McpStreamableRoutesDeps {
    * approvals are decided in Omnesis only, whatever its access level says.
    */
   chatApprovals?: () => Omit<ChatApprovalsBinding, "grantId" | "asks"> | undefined;
+  /**
+   * Further tools a module registers on each request's server, from the same
+   * authenticated context. Each decides for itself whether to register any.
+   */
+  toolRegistrars?: readonly McpToolRegistrar[];
+}
+
+/**
+ * What a tool registrar learns about one MCP request, all of it from the
+ * authenticated connection and the agent host's verified assertion — never
+ * from the request body.
+ */
+export interface McpToolRegistrationContext {
+  readonly connection: {
+    readonly principalId: string;
+    readonly grantId: string;
+    readonly grantRevision: number;
+    readonly credentialId: string;
+    readonly accessTokenId: string;
+    readonly oauthClientId: string;
+  };
+  /**
+   * The agent host behind the call: none, a bound connection's call without
+   * the host's assertion (it may list tools; every call is refused), or the
+   * verified agent with the agents that asked it, as the host recorded them.
+   */
+  readonly host:
+    | { readonly kind: "unbound" }
+    | { readonly kind: "unidentified" }
+    | {
+        readonly kind: "authorized";
+        readonly caller: HostAnswerCaller;
+        readonly delegators: readonly string[];
+      };
+  /** This call's Direct authorization after any host-agent intersection; null without Direct. */
+  readonly direct: CorpusAuthorization | null;
+  /**
+   * Runs one tool call under the connection's Direct authority on the access
+   * ledger: refused for an unidentified bound call, recorded on failure, and
+   * on success released only once its ledger row lands while the authority
+   * still holds. `authority` is that row's identity, for a check of the same
+   * authority before a write.
+   */
+  auditedDirect<T>(
+    tool: string,
+    signal: AbortSignal | undefined,
+    invoke: (authority: McpToolInvocationAuditInput) => Promise<T>,
+  ): Promise<T>;
+}
+
+export interface McpToolRegistrar {
+  register(server: McpServer, context: McpToolRegistrationContext): void;
 }
 
 /** The approval-scoped identity of a call: its grant, and the host agent it speaks for. */
@@ -1242,6 +1294,10 @@ function createUnifiedHandler(
           );
         });
       }
+      if (deps.toolRegistrars?.length) {
+        const context = registrationContext(deps, auth, directAuthorization);
+        for (const registrar of deps.toolRegistrars) registrar.register(server, context);
+      }
       return server;
     },
     {
@@ -1495,6 +1551,49 @@ async function recordDirectTranscript(
       `Failed to persist Direct transcript event: ${error instanceof Error ? error.message : String(error)}`,
     );
   }
+}
+
+function registrationContext(
+  deps: McpStreamableRoutesDeps,
+  auth: AuthInfo,
+  direct: CorpusAuthorization | null,
+): McpToolRegistrationContext {
+  const caller = hostAnswerCallerExtra(auth);
+  const audit = hostCallerExtra(auth).hostCaller;
+  if (caller && !audit)
+    throw new ForbiddenError("Authenticated MCP request context is incomplete.");
+  return {
+    connection: {
+      principalId: stringExtra(auth, "principalId"),
+      grantId: stringExtra(auth, "grantId"),
+      grantRevision: parsePositiveIntegerExtra(auth, "grantRevision"),
+      credentialId: stringExtra(auth, "credentialId"),
+      accessTokenId: stringExtra(auth, "tokenIdentity"),
+      oauthClientId: stringExtra(auth, "oauthClientId"),
+    },
+    host:
+      caller && audit
+        ? { kind: "authorized", caller, delegators: [...audit.delegators] }
+        : optionalStringExtra(auth, "hostIdentity") === "missing"
+          ? { kind: "unidentified" }
+          : { kind: "unbound" },
+    direct,
+    auditedDirect: async (tool, signal, invoke) => {
+      if (!direct) throw new ForbiddenError("This connection has no Direct access.");
+      return auditedInvocation(
+        deps,
+        auth,
+        "direct",
+        tool,
+        signal,
+        // The egress identity is handed to the call, and the success row is
+        // still recorded here, behind the authority fence.
+        (authority) => invoke(authority!),
+        () => "ok",
+        () => false,
+      );
+    },
+  };
 }
 
 /** A tool call through a connection bound to an agent host arrived without the host's assertion. */

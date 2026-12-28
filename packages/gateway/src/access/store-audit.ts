@@ -25,7 +25,7 @@ export function recordMcpToolInvocationAudit(
   now = Date.now(),
 ): boolean {
   return db.transaction(() => {
-    if (input.requireActiveAuthority && !hasActiveAuthority(db, input, now)) return false;
+    if (input.requireActiveAuthority && !mcpInvocationAuthorityHolds(db, input, now)) return false;
     appendAudit(db, {
       eventType: "mcp-tool-invoked",
       principalId: input.principalId,
@@ -142,8 +142,26 @@ function auditEventFromRow(row: AuditRow): AccessAuditEvent {
  * egress. A call through a connection bound to an agent host also needs every
  * host agent grant it was authorized by to be live on the level revision it
  * read, and a call through a bound connection without one releases nothing.
+ *
+ * Exported so a tool that writes can ask the same question inside its own
+ * writer transaction, before anything is written: the authored page writer
+ * does (`authored/access/writer.ts`).
  */
-function hasActiveAuthority(db: Db, input: McpToolInvocationAuditInput, now: number): boolean {
+export function mcpInvocationAuthorityHolds(
+  db: Db,
+  input: Pick<
+    McpToolInvocationAuditInput,
+    | "accessTokenId"
+    | "capability"
+    | "credentialId"
+    | "grantId"
+    | "grantRevision"
+    | "hostCaller"
+    | "oauthClientId"
+    | "principalId"
+  >,
+  now: number,
+): boolean {
   const hostAuthority = input.hostCaller
     ? hostAgentAuthorityHolds(db, input.principalId, input.hostCaller.grants)
     : !connectionRequiresHostIdentity(db, input.principalId);
