@@ -3,14 +3,17 @@
 
 /**
  * `authored_recall` on `/mcp`: an agent's search over the authored pages it
- * may already read. No new grant: the tool is listed only when the owner's
- * authored grants give the connection `get` somewhere, and every call reads
- * the grants afresh. A hit is an active page in a namespace the caller holds
- * `get` in whose visibility is `shared`; owner-only pages, the owner's
- * Omnesis sources, proposals and the daily journal are never reached.
+ * may already list and read. No new grant: search is discovery, so it needs
+ * both `list` and `get` in the same namespace — a lone `get` (read a page
+ * whose id you already know) never lets a caller find pages. The tool is
+ * listed only when some namespace grants both, every call reads the grants
+ * afresh, and hits are filtered again against the grants as they are after
+ * the read. A hit is an active page whose visibility is `shared`; owner-only
+ * pages, the owner's Omnesis sources, proposals and the daily journal are
+ * never reached.
  */
 
-import { allows, namespacesFor, resolveAuthoredAccess } from "../access/authority.js";
+import { allows, namespacesForAll, resolveAuthoredAccess } from "../access/authority.js";
 import { AuthoredToolError, authoredCaller, toolRefusal } from "../api/mcp.js";
 import { queryTerms, searchAuthoredPages } from "./pages.js";
 import { recallToolInput } from "./schemas.js";
@@ -20,6 +23,8 @@ import type { Db } from "../../data/types.js";
 import type { McpToolRegistrar } from "../../http/routes/mcp-streamable.js";
 
 const SCOPES: ReadonlySet<RecallScope> = new Set(["memory", "journal"]);
+/** Search finds pages, so it needs what finding and reading need: both, in one namespace. */
+const NEEDS = ["list", "get"] as const;
 
 type RecallToolHit = Pick<
   RecallHit,
@@ -50,12 +55,12 @@ export function recallMcpRegistrar(deps: {
       if (!context.direct) return;
       const caller = authoredCaller(context);
       const access = () => resolveAuthoredAccess(deps.grants.load(), caller, now());
-      if (!access().discoverable.has("get")) return;
+      if (namespacesForAll(access().discoverableIn, NEEDS).length === 0) return;
       const search = (args: unknown): RecallToolResult => {
         const parsed = recallToolInput.safeParse(args ?? {});
         if (!parsed.success) throw new AuthoredToolError("AUTHORED_INVALID");
         const current = access();
-        const namespaces = namespacesFor(current, "get");
+        const namespaces = namespacesForAll(current.allowed, NEEDS);
         if (namespaces.length === 0) throw new AuthoredToolError("AUTHORED_FORBIDDEN");
         const hits = searchAuthoredPages(
           deps.db,
@@ -70,7 +75,11 @@ export function recallMcpRegistrar(deps: {
         const after = access();
         return {
           hits: hits
-            .filter((hit) => hit.namespace !== undefined && allows(after, "get", hit.namespace))
+            .filter(
+              (hit) =>
+                hit.namespace !== undefined &&
+                NEEDS.every((op) => allows(after, op, hit.namespace as string)),
+            )
             .map(
               ({
                 ref,
@@ -105,7 +114,7 @@ export function recallMcpRegistrar(deps: {
         {
           title: "AUTHORED — Recall",
           description:
-            "Search the authored Memory and Journal pages you may read, best match first. Returns titles, a short snippet and each page's id and revision; read a page with authored_get. text is 1–200 characters; limit is 1–20 (default 10).",
+            "Search the authored pages you may list and read, best match first. Returns titles, a short snippet and each page's id and revision; read a page with authored_get. text is 1–200 characters; limit is 1–20 (default 10).",
           inputSchema: recallToolInput,
           annotations: {
             readOnlyHint: true,

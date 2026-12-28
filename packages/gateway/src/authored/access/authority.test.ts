@@ -3,7 +3,12 @@
 
 import { describe, expect, it } from "vitest";
 
-import { actorFor, resolveAuthoredAccess, type AuthoredMcpCaller } from "./authority.js";
+import {
+  actorFor,
+  namespacesForAll,
+  resolveAuthoredAccess,
+  type AuthoredMcpCaller,
+} from "./authority.js";
 import type { AuthoredGrant, AuthoredGrantsSnapshot } from "./grants.js";
 
 const NOW = 1_800_000_000_000;
@@ -162,6 +167,23 @@ describe("authored access resolution", () => {
     );
     expect(plain(access)).toEqual({});
     expect([...access.discoverable]).toEqual(["get"]);
+    expect(namespacesForAll(access.discoverableIn, ["get"])).toEqual(["research"]);
+    expect(namespacesForAll(access.discoverableIn, ["list", "get"])).toEqual([]);
+  });
+
+  it("names the namespaces where several operations are allowed together", () => {
+    const access = resolveAuthoredAccess(
+      snapshot(
+        grant({ id: "both", namespaces: ["research"], operations: ["list", "get"] }),
+        grant({ id: "get", namespaces: ["archive"], operations: ["get"] }),
+        grant({ id: "list", namespaces: ["drafts"], operations: ["list"] }),
+      ),
+      connection,
+      NOW,
+    );
+    expect(namespacesForAll(access.allowed, ["list", "get"])).toEqual(["research"]);
+    expect(namespacesForAll(access.discoverableIn, ["list", "get"])).toEqual(["research"]);
+    expect(namespacesForAll(access.allowed, ["get"])).toEqual(["archive", "research"]);
   });
 
   it("scopes the actor id to the verified agent", () => {

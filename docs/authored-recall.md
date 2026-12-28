@@ -10,7 +10,8 @@ typed records it keeps (`docs/authored-records.md`). It gives the owner:
 - an opt-in daily Journal page with proposed facts, written when the owner
   first reads recall after a day ends.
 
-Agents get one read-only tool over the authored pages they can already read.
+Agents get one read-only tool over the authored pages they can already list
+and read.
 
 The code lives in `packages/gateway/src/authored/recall/`. Nothing in it calls
 a model.
@@ -270,17 +271,23 @@ page carrying that marker, and recall never cites one.
 
 ## Agents: the `authored_recall` tool
 
-This tool gives agents no new permission.
+This tool gives agents no new permission. Search is discovery: it finds pages
+whose ids the caller did not know. So it needs what finding and reading need,
+`list` **and** `get`, in the **same** namespace. A lone `get` (read a page by an
+id you already hold) never lists the tool and never makes a namespace
+searchable, and neither do `list` in one namespace and `get` in another.
 
 - **When it is listed:**
   - only on a connection with Direct;
-  - only when the owner's authored grants give the caller `get` in at least
-    one namespace.
+  - only when the owner's authored grants give the caller both `list` and
+    `get` in at least one namespace. For a bound connection that has not yet
+    identified its agent, this is decided from what it could do once
+    identified, per namespace.
 - **Every call:**
   - reads the grants again;
   - searches only active, `shared` pages in namespaces where the caller holds
-    `get`;
-  - after the read, drops any hit whose namespace is no longer granted.
+    both `list` and `get`;
+  - after the read, drops any hit whose namespace no longer grants both.
 - **Never reachable:** owner-only pages, the owner's Omnesis sources,
   proposals, settings and the daily status.
 - **Audit:** calls are recorded like every other authored tool.

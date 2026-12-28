@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { MutableGrants } from "../api/test-utils.js";
 import { recallMcpRegistrar } from "./mcp.js";
-import { recallDb, seedPage } from "./test-utils.js";
+import { archivePage, recallDb, seedPage } from "./test-utils.js";
 import type { Db } from "../../data/types.js";
 import type { McpToolRegistrationContext } from "../../http/routes/mcp-streamable.js";
 
@@ -75,36 +75,34 @@ function register(grants: MutableGrants, ctx = context()) {
 
 const signal = () => ({ mcpReq: { signal: new AbortController().signal } });
 
+function grant(id: string, namespaces: string[], operations: Array<"list" | "get">) {
+  return { id, principalId: "conn-1", namespaces, operations, revoked: false };
+}
+
 describe("authored_recall tool", () => {
-  it("is not listed without Direct or without an authored get grant", () => {
-    const grants = new MutableGrants([
-      {
-        id: "g1",
-        principalId: "conn-1",
-        namespaces: ["team"],
-        operations: ["get"],
-        revoked: false,
-      },
-    ]);
-    expect(register(grants, context(false))).toBeUndefined();
+  it("is listed only with Direct and both list and get in one namespace", () => {
+    const both = new MutableGrants([grant("g1", ["team"], ["list", "get"])]);
+    expect(register(both, context(false))).toBeUndefined();
     expect(register(new MutableGrants([]))).toBeUndefined();
+    // A lone get reads a page by id; it never grants discovery.
+    expect(register(new MutableGrants([grant("g1", ["team"], ["get"])]))).toBeUndefined();
+    expect(register(new MutableGrants([grant("g1", ["team"], ["list"])]))).toBeUndefined();
+    // Both operations, but never in the same namespace.
     expect(
       register(
-        new MutableGrants([
-          {
-            id: "g2",
-            principalId: "conn-1",
-            namespaces: ["team"],
-            operations: ["list"],
-            revoked: false,
-          },
-        ]),
+        new MutableGrants([grant("g1", ["team"], ["list"]), grant("g2", ["memory"], ["get"])]),
       ),
     ).toBeUndefined();
-    expect(register(grants)).toBeDefined();
+    expect(register(both)).toBeDefined();
+    // Two grants that add up to both in one namespace count.
+    expect(
+      register(
+        new MutableGrants([grant("g1", ["team"], ["list"]), grant("g2", ["team"], ["get"])]),
+      ),
+    ).toBeDefined();
   });
 
-  it("returns only shared, active pages in namespaces the caller may get, under audit", async () => {
+  it("returns only shared, active pages in namespaces the caller may list and get, under audit", async () => {
     seedPage(db, { namespace: "team", slug: "shared-river", title: "River rota" });
     seedPage(db, {
       namespace: "team",
@@ -112,16 +110,16 @@ describe("authored_recall tool", () => {
       title: "River secret",
       visibility: "owner",
     });
+    const gone = seedPage(db, { namespace: "team", slug: "gone-river", title: "River old" });
+    archivePage(db, gone, Date.UTC(2026, 11, 21));
     seedPage(db, { namespace: "memory", slug: "fact-river", title: "River fact", kind: "fact" });
+    seedPage(db, { namespace: "readonly", slug: "read-river", title: "River by id" });
+    seedPage(db, { namespace: "listonly", slug: "list-river", title: "River listed" });
     seedPage(db, { namespace: "elsewhere", slug: "other-river", title: "River elsewhere" });
     const grants = new MutableGrants([
-      {
-        id: "g1",
-        principalId: "conn-1",
-        namespaces: ["team", "memory"],
-        operations: ["get"],
-        revoked: false,
-      },
+      grant("g1", ["team", "memory"], ["list", "get"]),
+      grant("g2", ["readonly"], ["get"]),
+      grant("g3", ["listonly"], ["list"]),
     ]);
     const ctx = context();
     const tool = register(grants, ctx)!;
@@ -133,16 +131,8 @@ describe("authored_recall tool", () => {
     expect(ctx.audited).toEqual(["authored_recall"]);
   });
 
-  it("refuses bad input and a grant revoked after listing", async () => {
-    const grants = new MutableGrants([
-      {
-        id: "g1",
-        principalId: "conn-1",
-        namespaces: ["team"],
-        operations: ["get"],
-        revoked: false,
-      },
-    ]);
+  it("refuses bad input, and a call once list or get is gone", async () => {
+    const grants = new MutableGrants([grant("g1", ["team"], ["list", "get"])]);
     const tool = register(grants)!;
     expect((await tool({ text: "" }, signal())).structuredContent).toMatchObject({
       code: "AUTHORED_INVALID",
@@ -150,6 +140,11 @@ describe("authored_recall tool", () => {
     expect((await tool({ text: "river", extra: true }, signal())).structuredContent).toMatchObject({
       code: "AUTHORED_INVALID",
     });
+    grants.grants = [grant("g2", ["team"], ["get"])];
+    const narrowed = await tool({ text: "river" }, signal());
+    expect(narrowed.isError).toBe(true);
+    expect(narrowed.structuredContent).toMatchObject({ code: "AUTHORED_FORBIDDEN" });
+    grants.grants = [grant("g1", ["team"], ["list", "get"])];
     grants.revoke("g1");
     const refused = await tool({ text: "river" }, signal());
     expect(refused.isError).toBe(true);
