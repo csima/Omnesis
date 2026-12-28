@@ -30,6 +30,8 @@ const shared = new Set([
   ].map((path) => "packages/gateway/portal/" + path),
   "scripts/release/released-migrations.json",
   "scripts/release/released-http.json",
+  "scripts/nx/bundles.mjs",
+  "docs/e2e-suites.md",
 ]);
 
 function git(...args) {

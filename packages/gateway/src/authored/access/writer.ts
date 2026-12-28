@@ -113,19 +113,15 @@ export function applyAuthoredWrite(
   authority?: AuthoredWriteAuthority,
   now: () => number = Date.now,
 ): AuthoredWriteResult {
-  const at = now();
-  return applyAuthoredCommand(
-    db,
-    actor,
-    command,
-    authoredEnabled(),
-    () => at,
+  // Asked when the check runs, under the write lock, not when the task began.
+  const authorize =
     authority &&
+    ((namespace: string) =>
       authoredWriteAuthorizer(actor, command, authority, {
         grants: grantsFileFor(authority.configDir),
         connectionAuthorityHolds: (connection, when) =>
           mcpInvocationAuthorityHolds(db, connection, when),
-        now: at,
-      }),
-  );
+        now: now(),
+      })(namespace));
+  return applyAuthoredCommand(db, actor, command, authoredEnabled(), now, authorize);
 }
