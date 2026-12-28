@@ -92,8 +92,7 @@ function check(forkRef = "origin/main", upstreamRef = "upstream/main", candidate
     result.missingAncestors = missing;
     const prior = new Set(forkPaths);
     result.reviewCandidate = paths(upstream, candidate).filter(
-      (path) =>
-        shared.has(path) || (!prior.has(path) && !path.startsWith(gateway + "authored/")),
+      (path) => shared.has(path) || (!prior.has(path) && !path.startsWith(gateway + "authored/")),
     );
     process.exitCode = missing.length ? 1 : 0;
   } else {
