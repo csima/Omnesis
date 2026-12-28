@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 Adrien Conrath
 
+import { library } from "../library.js";
+import { createLevel, deleteLevel } from "./assistants.js";
 import type { Journey } from "../journey.js";
 
 export const libraryJourneys: readonly Journey[] = [
@@ -24,6 +26,92 @@ export const libraryJourneys: readonly Journey[] = [
       await stage.click("library-search-sources");
       await stage.click(await stage.first("search-source-option-"));
       await stage.picture("source-filter");
+    },
+  },
+  {
+    id: "document-access",
+    title: "See which assistants can read a document",
+    areas: ["library/access"],
+    starts: "library",
+    async run(stage) {
+      // Assistants may use the library for answers, and read nothing themselves.
+      const level = await createLevel(stage, `Answers only ${Date.now() % 100_000}`, async () => {
+        await stage.click("assistant-access-sources");
+        await stage.click("assistant-access-sources-allow-all");
+        await stage.back();
+      });
+      await stage.click("sidebar-place-search");
+      await stage.fill("library-search-input", "budget");
+      await stage.press("Return");
+      const result = await stage.first("search-document-");
+      await stage.click(result);
+      await stage.click("document-access");
+      await stage.front("Who can read this?");
+      const id = level.replace("level-", "");
+      await stage.see(`document-access-${id}`);
+      const { levels } = await library.get<{
+        levels: ({ id: string } & Record<
+          "answer" | "direct",
+          { readable: boolean; text: string }
+        >)[];
+      }>(`/admin/documents/${result.replace("search-document-", "")}/access`);
+      const verdict = levels.find((entry) => entry.id === id);
+      if (!verdict?.answer.readable || verdict.direct.readable)
+        throw new Error("The library decides something else than the access level says.");
+      await stage.reads(verdict.answer.text);
+      await stage.reads(verdict.direct.text);
+      await stage.reads("Allowed");
+      await stage.reads("Blocked");
+      await stage.picture("access");
+      await stage.click("document-filter-details", { part: "toggle" });
+      await stage.picture("details");
+      await stage.back();
+      await stage.see("document-access");
+      await deleteLevel(stage, level);
+    },
+  },
+  {
+    id: "developer-note",
+    title: "Flag a document for the developer",
+    areas: ["developer-notes"],
+    starts: "library",
+    async run(stage) {
+      const text = `The date looks wrong ${Date.now() % 100_000}`;
+      await stage.click("sidebar-place-search");
+      await stage.fill("library-search-input", "budget");
+      await stage.press("Return");
+      const result = await stage.first("search-document-");
+      await stage.click(result);
+      await stage.click("document-more");
+      await stage.click("document-more", { part: "flag" });
+      await stage.fill("developer-note-text", text);
+      await stage.picture("note");
+      await stage.click("developer-note-save");
+      await stage.gone("developer-note");
+      const { annotations } = await library.get<{
+        annotations: { note: string; targetId: string }[];
+      }>("/dev/annotations");
+      const kept = annotations.find(({ note }) => note === text);
+      if (kept?.targetId !== result.replace("search-document-", ""))
+        throw new Error("The library does not have the note about this document.");
+    },
+  },
+  {
+    id: "search-explained",
+    title: "See how a search was read, what each stage found and why a result ranks where it does",
+    areas: ["library"],
+    starts: "library",
+    async run(stage) {
+      await stage.click("sidebar-place-search");
+      await stage.fill("library-search-input", "budget");
+      await stage.press("Return");
+      await stage.first("search-document-");
+      await stage.click("library-search-diagnostics");
+      await stage.see("search-diagnostics-original");
+      await stage.see("search-diagnostics-bm25");
+      await stage.see("search-diagnostics-vector");
+      await stage.read(/(?:BM25|Vec): #\d/u);
+      await stage.picture("explained");
     },
   },
   {
@@ -84,14 +172,14 @@ export const libraryJourneys: readonly Journey[] = [
   },
   {
     id: "note",
-    title: "Tell Omnesis something, find it in the list and delete it",
+    title: "Tell Omnesis something from the keyboard, find it in the list and delete it",
     areas: ["notes"],
     starts: "library",
     async run(stage) {
       const text = "The spare key is in the blue drawer";
       await stage.click("sidebar-place-notes");
       await stage.fill("notes-composer", text);
-      await stage.click("notes-save");
+      await stage.press("ctrl+Return");
       const note = await stage.titled("notes-note-", text);
       await stage.picture("saved");
       await stage.click(note, { part: "menu" });
@@ -104,7 +192,7 @@ export const libraryJourneys: readonly Journey[] = [
   {
     id: "merge-people",
     title: "Merge two people, then undo it",
-    areas: ["people"],
+    areas: ["people/merging"],
     starts: "library",
     async run(stage) {
       const find = async (name: string): Promise<string> => {
@@ -112,7 +200,8 @@ export const libraryJourneys: readonly Journey[] = [
         await stage.fill("people-search", name);
         return stage.titled("person-", name);
       };
-      await stage.click(await find("Carol Nakamura"));
+      // The sources know one identity of each, so the library merges neither by itself meanwhile.
+      await stage.click(await find("River Example"));
       await stage.click("person-merge");
       await stage.fill("merge-search", "Noor");
       await stage.click(await stage.titled("merge-with-", "Noor Haddad"));
@@ -126,7 +215,7 @@ export const libraryJourneys: readonly Journey[] = [
       await stage.click("people-merges");
       await stage.click("people-merges", { part: "rules" });
       // The library keeps the name of whichever of the two it saw first.
-      const decision = await stage.titled("merge-rule-expand-", ["Carol Nakamura", "Noor Haddad"]);
+      const decision = await stage.titled("merge-rule-expand-", ["River Example", "Noor Haddad"]);
       await stage.picture("decisions");
       await stage.click(decision.replace("expand", "undo"));
       await stage.click("merge-rules-confirm", { part: "confirm" });

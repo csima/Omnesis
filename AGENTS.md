@@ -13,7 +13,7 @@ copies under `.claude/commands/` or `.claude/skills/`.
 
 Invoke a skill as `$skill-name` in Codex or `/skill-name` in Claude Code. The
 shared workflows are `omnesis-review`, `source-review`, `dev-annotations`,
-`latency-watch`, `flaky-watch`, and `release-candidate`. Use `release-candidate`
+`latency-watch`, `flaky-watch`, `surface-watch`, and `release-candidate`. Use `release-candidate`
 to freeze a main commit, audit and qualify a release branch while main advances.
 Agent-specific scheduling and delegation behavior is described inside the relevant skill.
 
@@ -30,6 +30,7 @@ All paths below are local files. Use `Read` (or `Grep` to find the right page), 
 | Public docs — what users see; update alongside behavior changes (see § Documentation maintenance)                                                      | `website/docs/`                     |
 | Main-thread stalls — the 50 ms rule, the sanctioned fixes, and finding a culprit with the stall log, `/admin/stalls` and flight-recorder profiles      | `docs/stall-investigation.md`       |
 | Search quality — a public multilingual benchmark run through the real engine; measure any change to tokenization, query compilation or ranking with it | `evals/search/README.md`            |
+| Which journeys belong in which application (portal, phones, desktop), and the check that a change reached them all                                     | `surfaces/README.md`                |
 | Interface language — catalogs, `t()`, plurals, date/number formatting, the hardcoded-text ratchet and the EN→IT glossary                               | `docs/i18n.md`                      |
 | Architecture, per-source detail, HTTP API, config knobs                                                                                                | the code (repo map below)           |
 
@@ -38,6 +39,7 @@ The repo at a glance:
 ```
 packages/core/         shared types, branded IDs, define-source helpers, people-utils, attachments, the shared doctor health check (`@omnesis/core/doctor`)
 packages/config/       config schema (omnesisConfigSchema, zod validators, defaults)
+packages/attachments/ shared file, PDF, OCR and transcription extraction for source attachments and shared notes
 packages/gateway-client/ shared HTTP + WS GatewayClient implementation (HttpGatewayClient, GatewayWsClient) — extracted from collector
 packages/gateway/      HTTP server, SQLite store, indexer, scheduler, search, analytics-db (src/index.ts qualifies Node before configuration, src/bootstrap.ts owns early HTTPS startup, and src/runtime.ts composes services)
 packages/collector/    sync engine, source manager, auth subprocess
@@ -54,6 +56,7 @@ scripts/distribution/  package those archives for npm, Homebrew and Debian. Keep
 scripts/release/       publish pipeline — stage packages, transform src-pointing manifests to dist at publish time (see docs/releasing.md)
 ios/                   native iPhone app — pairs with the gateway, hosts Apple Health; embeds the Safari extension that captures pages read in Safari
 macos-experimental/    experimental native macOS app — read macos-experimental/AGENTS.md; portable managed lifecycle lives in packages/cli/src/desktop/, architecture in docs/desktop.md
+signin-page/           static page at signin.omnesis.app where a provider can return a browser that is not on the collector's computer; it passes the return on to the gateway that began the sign-in (rules shared with every client in `packages/core/src/sign-in-return.ts`, vectors in `wire-fixtures/sign-in-return.json`)
 website/               static site Cloudflare publishes to omnesis.dev — landing page, public docs (website/docs/), privacy policy, installer mirror
 docs/                  internal design docs, process docs (e.g. issue-labels.md)
 ```
@@ -107,9 +110,9 @@ A daily Claude Code routine audits the previous day's commits and opens one GitH
 
 ## Experimental features
 
-Ship not-yet-battle-tested work in the tree but gate it so it cannot surprise an operator. `OMNESIS_EXPERIMENTAL` reveals **Settings → Omnesis Lab** on the portal and native apps. Brain, Tasks, Watches, Recordings, and Real-time calling require independent persisted Lab opt-ins; the environment flag alone never enables them on a fresh install. Gateway `GET /status` advertises effective flags as `lab.{brain,tasks,watches,recordings,realtimeCalling}`. Lab choices are internal database state, separate from feature settings. Existing task history, existing watches, an assigned background-agent model, and a recorded conversation preserve the corresponding opt-in during upgrade. Explicit opt-outs survive restart and disabling experimental mode.
+Ship not-yet-battle-tested work in the tree but gate it so it cannot surprise an operator. `OMNESIS_EXPERIMENTAL` reveals **Settings → Omnesis Lab** on the portal and native apps. Brain, Tasks, Watches, Recordings, Real-time calling, and Sign in from any device require independent persisted Lab opt-ins; the environment flag alone never enables them on a fresh install. Gateway `GET /status` advertises effective flags as `lab.{brain,tasks,watches,recordings,realtimeCalling,signInAnywhere}`. Lab choices are internal database state, separate from feature settings. Existing task history, existing watches, an assigned background-agent model, and a recorded conversation preserve the corresponding opt-in during upgrade. Explicit opt-outs survive restart and disabling experimental mode.
 
-The Brain processes data autonomously in the background and uses the internal `background-agent` model role. Chat and the bounded Tell Omnesis note agent use the ordinary `agent` role independently. Tasks can run without the Brain (manual changes and user-requested task tools); background task suggestions and updates require both. When Tasks is disabled, agent prompts, tools, task context, and background task producers omit it. Watches and Real-time calling run independently of the Brain. Privacy review, Brain agent, entailment verification, Watch compiler and Watch judge follow `agent` when their own assignment is absent or null. Inheritance never enables a Lab feature. The compiler capability is visible only while Watches is enabled. Watch classifications use the `decision` role. Watch judgements and read-only investigations use `watch-judge`, independently of the Brain. Real-time calling defaults off even with an existing speech model assignment; only its effective Lab opt-in exposes the speech-to-speech model capability and call entry point. Both iOS apps use Apple audio APIs and secure WebSockets through the gateway, without linking WebRTC. Settings → Sweeps and Debug → Brain require the Brain opt-in; old `/portal/debug/cognition` links remain compatible.
+The Brain processes data autonomously in the background and uses the internal `background-agent` model role. Chat and the bounded Tell Omnesis note agent use the ordinary `agent` role independently. Tasks can run without the Brain (manual changes and user-requested task tools); background task suggestions and updates require both. When Tasks is disabled, agent prompts, tools, task context, and background task producers omit it. Watches and Real-time calling run independently of the Brain. Privacy review, Brain agent, entailment verification, Watch compiler and Watch judge follow `agent` when their own assignment is absent or null. Inheritance never enables a Lab feature. The compiler capability is visible only while Watches is enabled. Watch classifications use the `decision` role. Watch judgements and read-only investigations use `watch-judge`, independently of the Brain. Real-time calling defaults off even with an existing speech model assignment; only its effective Lab opt-in exposes the speech-to-speech model capability and call entry point. Both iOS apps use Apple audio APIs and secure WebSockets through the gateway, without linking WebRTC. With Sign in from any device off, setup steps show their `body` rather than their address-list `template`, the collector is told nothing about the client's browser, and no challenge is marked `catchable`, so every client signs in through `localhost` or a pasted address; a saved address list is kept and unused. Settings → Sweeps and Debug → Brain require the Brain opt-in; old `/portal/debug/cognition` links remain compatible.
 
 Other experimental surfaces retain their existing environment gate. A source may declare `experimental: true` to gate its discovery; sources without that marker do not require experimental mode. Code reads `experimentalEnabled()` from `@omnesis/core`, or `experimentalVisible()` for synthetic demo discovery. Stable privacy, MCP Answer/Direct, interactive memory, note processing, voice ask, quick capture, and evidence invalidation remain independent of the Brain. Public experimental guidance belongs in `website/docs/experimental.html`; detailed operator references live in `docs/brain.md`, `docs/watch-runtime.md`, and `docs/sweeps.md`.
 
@@ -349,7 +352,7 @@ A master GitHub issue tracks **which data sources exist, are planned, or are off
 
 Process notes:
 
-- **Viability rule.** A source is viable only if Omnesis can authenticate once and then sync from it automatically in the background. Sources whose only ingestion path is a manual user-triggered file export (Google Takeout, Facebook DYI, Instagram personal export, Google Photos Picker) are **Won't implement**.
+- **Viability rule.** A source is viable only if Omnesis can authenticate once and then sync from it automatically in the background. Sources whose only ingestion path is a manual user-triggered file export (Google Takeout, Facebook DYI, Instagram personal export, Google Photos Picker) are **Won't implement**. A platform that ends the authorization on a date it states up front and lets the user renew it (a bank consent, Google's Data Portability access) still qualifies: between renewals nothing is asked of the user, and the source reports the date so Omnesis warns ahead of it.
 - **One master, many sub-issues.** New per-source proposals go in their own issue, then become a sub-issue of the master roadmap issue via the GitHub native parent/child relationship. Don't open a new umbrella issue.
 - **Won't-implement sources don't get deep-dive issues** — just a row in the roadmap's "Won't implement" table with a one-liner reason.
 - **Bug reports & enhancements for shipped sources are NOT sub-issues of the roadmap** — they're standalone issues. The bottom of the roadmap's body lists them by source family for visibility.
@@ -367,16 +370,25 @@ iOS-specific rules — XcodeGen, device deploy, the mandatory SwiftUI preview + 
 
 On a host without Xcode (e.g. the Linux dev box), `scripts/ios-snapshot.sh` bridges the snapshot self-critique loop to a configured macOS build host: set `OMNESIS_EPIC_MACOS_HOST` (unset → a clear error, never a guessed alias), and it rsyncs your **uncommitted** `ios/` tree to a dedicated scratch checkout on the host (hard-fails if that path is the primary checkout or a `_work` runner clone), runs the snapshot suite over `ssh` with code-signing disabled, and rsyncs the PNGs back to `/tmp/omnesis-snapshots/` for you to `Read`. See `ios/AGENTS.md` → "Bridging the snapshot loop from a non-macOS box".
 
-## Desktop applications: one change, three systems
+## One change, every application
+
+Omnesis has a web portal, an iPhone app, an Android app, a Mac app (SwiftUI, `macos-experimental/`), and
+Linux and Windows apps (native shells in `desktop/` that draw the screens of `packages/desktop-ui`).
+Each is native, so a change to what one of them does or says does not reach the others by itself:
+**whoever changes a journey finishes it everywhere it belongs, in the same pull request.**
+
+`surfaces/` says which journeys exist, which files do them in each application, and where each belongs. Read
+`surfaces/README.md` before you change an interface.
+
+- Before: `npm run surfaces -- show <file or journey>` names the same journey's files in the other applications.
+- A new journey, page or setting: decide where it belongs with the rules in the README, add it to the map, and
+  **ask the maintainer when the rules leave you in doubt**. Never settle a doubt by leaving an application out.
+- After: `npm run surfaces`. Every pull request runs it, and it fails when an application was forgotten. If one needs
+  nothing, or cannot be finished now, `npm run surfaces -- answer` records what you found there. `owed` is a debt that
+  every later run names, not a way around the work.
 
 The Linux and Windows applications are experimental: the website does not mention them, their changes get no
 changeset, and no release builds, attaches or publishes them or `@omnesis/desktop-ui`.
-
-macOS is a SwiftUI application (`macos-experimental/`). Linux (GTK) and Windows (WinUI) are native shells in
-`desktop/` that draw the screens of `packages/desktop-ui`. A change to what one of them does or says is made
-in all of them, in the same pull request. `npm run desktop:parity` compares them and runs on every pull
-request; read `desktop/parity/README.md` before you change either side, and do not write a note there to
-avoid the work: a `pending` note is a debt that every later run names.
 
 ## Portal development workflow
 

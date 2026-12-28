@@ -74,8 +74,9 @@ Presentation and lifecycle authority have separate responsibilities:
 | Existing collector       | Provider authentication and synchronization using existing scoped credentials                                                                |
 
 A desktop process must never adopt or stop an unrelated headless instance.
-The first library computer remains its home; moving that library between
-computers requires a separate migration design. A second app joins the same
+Backup restore can move data to a different computer while retaining the
+destination's identity. A transparent handoff of the original gateway identity
+and client grants would require a separate design. A second app joins the same
 library while retaining its own local collection and interactive authorities.
 
 Before creating a managed installation, the bridge looks only at file metadata
@@ -286,6 +287,15 @@ exact verified helper before starting and checking its replacement. Ordinary
 status, start and restart operations never perform an implicit rebind, and a
 missing or unauthenticated helper is not evidence authorizing replacement.
 
+A manual Finder replacement can invalidate peer verification before HELLO.
+On this failure a running helper checks its own executable at its original
+canonical path. If a different regular executable occupies it, the helper
+requests its own normal shutdown and drains its child. It never dispatches
+the refused request. The app can wait for the exact opened helper to exit,
+then open the installed helper once and repeat all identity, signature and
+ownership checks. A live unverified process is never sent a termination signal.
+An older helper without this self-check can require a logout and login.
+
 The runtime code epoch and the watched installed application are separate identities.
 Normal replacement follows the actual signed Main application's process ancestry;
 retained rollback code preserves the prior helper's verified application object
@@ -312,7 +322,9 @@ update or git operations against an independent headless installation.
 
 The portable update controller exposes one deliberate application action. A
 release's `updateApply` downloads and verifies its installer before switching
-applications. `updateApplyCurrent` verifies an app already replaced on disk,
+applications. Signed installer metadata must declare `handoffVersion: 2` before
+staging a downloaded update. An older reader that requires a snapshot cannot
+consume the snapshot-free journal, even if its release version is higher. `updateApplyCurrent` verifies an app already replaced on disk,
 switches the active epoch and restarts. Progress crosses the private bridge.
 Cancellation remains available until collection pauses.
 
@@ -328,8 +340,9 @@ checks and explicit restore flow. Manual backup and restore remain available.
 An external distributor such as a Homebrew cask must deliver the same signed
 application and leave its managed data and login item alone. A formula that
 installs the command-line tools is a separate headless installation. A changed
-runtime at the same product version still needs **Finish Update**, signature
-verification and a controlled restart. An older replacement is rejected before staging or
+runtime at the same product version triggers signature verification and a
+controlled restart on launch. The app attempts the switch once and offers
+a manual retry after interruption. An older replacement is rejected before staging or
 contacting a joined Mac’s home. An unchanged runtime needs no data transition.
 
 Debug shells and background helpers set `NODE_ENV=development` for their native
@@ -357,7 +370,11 @@ and remote libraries. The local gateway issues a single-use sign-in code.
 A joined Mac opens the portal without a code and leaves sign-in to the browser.
 Manage experimental features in the portal. Removing a joined installation
 offers to keep or erase only local data and saved connections. Both choices
-leave the remote library intact.
+leave the remote library intact. **Reset this Mac** on a joined installation
+uses the same confirmed local erase. Only a completed erase with the saved keys
+cleared enables **Set Up Omnesis Again** for a new installation. The bridge
+checks the erase receipt and Keychain again before publishing a new identity.
+Setup resumes in a new application process.
 
 Removal follows explicit ownership rather than process names. Stop and
 unregister only owned services, await drain and process exit, then remove
@@ -406,15 +423,16 @@ the wording of messages. Bridge commands and their results are the same on
 every system. Only tests running from source can select another system's rules,
 with `OMNESIS_DESKTOP_TEST_PLATFORM`.
 
-|                    | Linux                                                    | Windows                                               |
-| ------------------ | -------------------------------------------------------- | ----------------------------------------------------- |
-| Library            | `$XDG_DATA_HOME/omnesis-desktop`                         | `%LOCALAPPDATA%\Omnesis Desktop`                      |
-| Logs               | `$XDG_STATE_HOME/omnesis-desktop/logs`                   | `%LOCALAPPDATA%\Omnesis Desktop Logs`                 |
-| Root key           | Secret Service, `login` collection                       | Credential Manager, this account and computer only    |
-| Control endpoint   | Unix socket in a private folder under `$XDG_RUNTIME_DIR` | Named pipe with a random name recorded in the profile |
-| Background service | `omnesis-desktop-<id>.service` of the user's systemd     | A keeper process, started at sign-in by the `Run` key |
-| Local network      | Offered                                                  | Not offered until the installer adds a firewall rule  |
-| Private files      | Mode bits, owner and `O_NOFOLLOW`                        | Access lists checked through `packages/platform`      |
+|                    | Linux                                                    | Windows                                                         |
+| ------------------ | -------------------------------------------------------- | --------------------------------------------------------------- |
+| Library            | `$XDG_DATA_HOME/omnesis-desktop`                         | `%LOCALAPPDATA%\Omnesis Desktop`                                |
+| Logs               | `$XDG_STATE_HOME/omnesis-desktop/logs`                   | `%LOCALAPPDATA%\Omnesis Desktop Logs`                           |
+| Root key           | Secret Service, `login` collection                       | Credential Manager, this account and computer only              |
+| ChatGPT sign-in    | Secret Service, one entry                                | An encrypted file in the library; its key in Credential Manager |
+| Control endpoint   | Unix socket in a private folder under `$XDG_RUNTIME_DIR` | Named pipe with a random name recorded in the profile           |
+| Background service | `omnesis-desktop-<id>.service` of the user's systemd     | A keeper process, started at sign-in by the `Run` key           |
+| Local network      | Offered                                                  | Not offered until the installer adds a firewall rule            |
+| Private files      | Mode bits, owner and `O_NOFOLLOW`                        | Access lists checked through `packages/platform`                |
 
 None of these names collides with a headless installation, whose service, data
 and keys the desktop never reads or stops.
@@ -424,6 +442,10 @@ starts may open the desktop's unlock prompt once. The background service polls
 the store without prompting and starts the library when it opens. Nothing falls
 back to a file or a plaintext store. Secret Service has no atomic
 create-if-absent, so exclusive creation relies on the installation lease.
+
+A ChatGPT sign-in is longer than the 2,560 bytes one Credential Manager entry
+holds, so on Windows Codex runs with `secret_auth_storage`. Its own logout keeps
+the file's key: signing out in Omnesis and erasing the library delete it.
 
 Where systemd does not manage the home folder, a detached keeper runs the
 daemon. It restarts a failed daemon and survives the app, but does not start
@@ -488,6 +510,40 @@ came from. A source checkout, or a folder whose digests do not match, compiles
 the same sources through PowerShell instead: the first operation of each
 process then takes seconds, and much longer when an x64 PowerShell runs in
 emulation.
+
+The application opens at sign-in unless its owner says otherwise. A new library
+turns this on once; afterwards the choice in Settings, or in the system's own
+settings, is left alone. Removing Omnesis turns it off.
+
+### How the applications are exercised
+
+`linux-desktop.yml` and `windows-desktop.yml` run the real applications on
+GitHub-hosted runners in these ways:
+
+- **Journeys** (`packages/desktop-ui/journeys`) use the application with the
+  pointer and the keyboard against a synthetic library, from a computer without
+  Omnesis to removing it. They also use the desktop around the window: the tray
+  icon, the notifications and the launcher's shortcuts. Every area that
+  `surfaces/journeys` gives these applications is in a journey, or has its
+  reason in `unplayed.ts`; a unit test fails otherwise.
+- **Roles** (`packages/desktop-ui/journeys/journeys/roles.ts`) set the
+  application up as each thing a computer can be: the one that keeps the
+  library, one that collects for the library of another computer, and one that
+  only uses it. They also move it between these roles, turn the other
+  computer's library off and on, confirm a change with a passkey, and on Linux
+  let a second computer in. The account, relay, certificates and other computers are
+  real programs on the same runner.
+- **Every window** (`packages/desktop-ui/scenes`) records each distinct window
+  that the interface's unit tests draw, then has the application draw them all,
+  in light and dark. It fails when a window cannot be drawn or the toolkit
+  complains, and uploads one picture of each. A new screen is covered once a
+  unit test opens it.
+
+`packages/desktop-ui/journeys/README.md` says how to run them.
+
+The Mac application is SwiftUI and has journeys of its own, XCUITests in
+`macos-experimental/Journeys`. They meet the same account, relay and other
+computers as the roles above (see `macos-experimental/README.md`).
 
 ### The Linux package
 
@@ -566,12 +622,15 @@ An update closes the window with `Omnesis.exe --quit`, drains the library, ends
 what still runs from the folder and sets the folder aside as a whole. A failed
 or cancelled update puts it back. What was open, hidden or running in the
 background before is started again. Removing Omnesis stops it the same way and
-removes its start at sign-in; the library, its logs and its key stay.
+removes its start at sign-in; the library, its logs and its key stay. Windows
+moves no folder that a running program works in, so the application works in the
+owner's profile folder and what it opens, the installer included, inherits that.
 
 `scripts/desktop/windows/verify-installer.mjs --installer <installer>` installs
-Omnesis, opens it, installs again under the open window and removes it, in the
-account that runs it. Use a disposable one. `windows-desktop.yml` runs it for
-both processors and publishes nothing.
+Omnesis, opens it, installs again under the open window, from the folder the
+application works in, and removes it, in the account that runs it. Use a
+disposable one. `windows-desktop.yml` runs it for both processors and publishes
+nothing.
 
 ## Resource defaults and remediation
 

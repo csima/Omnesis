@@ -170,6 +170,14 @@ const helloRequest = z.object({
   token: z.string().min(1).optional(),
   capabilities: deviceCapabilitySchema.optional(),
   protocolVersion: z.number().int().nonnegative(),
+  /**
+   * Ids of the commands this client received on an earlier socket and has not
+   * answered yet: it is still carrying them out, or finished while it was
+   * disconnected. It answers them on this socket. Sending the field, even
+   * empty, says the client does so; the gateway then keeps such a command
+   * waiting across a short disconnection instead of failing it.
+   */
+  openCommands: z.array(z.string()).optional(),
 });
 const helloResponse = z.object({
   deviceId: z.string(),
@@ -295,6 +303,16 @@ const authBeginRequest = z.object({
     .refine((r) => Object.keys(r).length <= 32, "too many credential fields")
     .optional(),
   publicBaseUrl: z.string().url().optional(),
+  // What the browser of this sign-in can come back through, for a provider
+  // whose user registered return addresses. `chooseReturn` reads it.
+  returns: z
+    .object({
+      localhost: z.enum(["here", "caught", "paste"]).catch("paste"),
+      page: z.boolean(),
+      gateways: z.array(z.string().url().max(512)).max(16),
+      skip: z.array(z.string().max(2048)).max(16),
+    })
+    .optional(),
   // Which challenge kinds the client driving this flow can draw. Declared,
   // because this object is strict: a field the gateway sends and this schema
   // does not name is stripped here and never reaches the collector.

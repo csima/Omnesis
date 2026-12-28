@@ -75,6 +75,8 @@ describe("iOS build identities", () => {
       "OmnesisDemo",
       "OmnesisNotificationService",
       "OmnesisWidgets",
+      "OmnesisShareExtension",
+      "OmnesisDemoShareExtension",
       "OmnesisSafariExtension",
       "OmnesisWatch",
       "OmnesisWatchWidgets",
@@ -89,6 +91,8 @@ describe("iOS build identities", () => {
       OmnesisDemo: `${base}.demo`,
       OmnesisNotificationService: `${base}.notification-service`,
       OmnesisWidgets: `${base}.widgets`,
+      OmnesisShareExtension: `${base}.share-extension`,
+      OmnesisDemoShareExtension: `${base}.demo.share-extension`,
       OmnesisSafariExtension: `${base}.safari-extension`,
       OmnesisWatch: `${base}.watchkitapp`,
       OmnesisWatchWidgets: `${base}.watchkitapp.widgets`,
@@ -110,6 +114,8 @@ describe("iOS build identities", () => {
         watch,
       );
     }
+    expect(targetSetting("Omnesis", "OMNESIS_APP_DISPLAY_NAME")).toBe("Omnesis");
+    expect(plistValue("ios/Info.plist", "CFBundleDisplayName")).toBe("$(OMNESIS_APP_DISPLAY_NAME)");
     expect(plistValue("ios/Info.plist", "CFBundleIdentifier")).toBe("$(PRODUCT_BUNDLE_IDENTIFIER)");
     expect(plistValue("ios/Info-Demo.plist", "CFBundleIdentifier")).toBe(
       "$(PRODUCT_BUNDLE_IDENTIFIER)",
@@ -117,7 +123,7 @@ describe("iOS build identities", () => {
   });
 
   it.each(["dev.omnesis.ios", "com.example.myomnesis"])(
-    "isolates notification, task-widget and web-capture Keychain groups for %s",
+    "isolates app and extension Keychain groups and share containers for %s",
     (base) => {
       const shared = `${base}.notifications`;
       const widgetShared = `${base}.task-widgets`;
@@ -131,8 +137,61 @@ describe("iOS build identities", () => {
         [...xml.matchAll(/<string>\$\(AppIdentifierPrefix\)([^<]+)<\/string>/g)].map((match) =>
           expanded(match[1], base),
         );
-      expect(group(production)).toEqual([base, shared, widgetShared, safariShared]);
-      expect(group(demo)).toEqual([`${base}.demo`]);
+      const share = read("ios/OmnesisShareExtension.entitlements");
+      expect(group(production)).toEqual([
+        base,
+        shared,
+        widgetShared,
+        safariShared,
+        `${base}.share`,
+      ]);
+      expect(group(demo)).toEqual([`${base}.demo`, `${base}.demo.share`]);
+      for (const [phone, phoneInfo, entitlements, display] of [
+        ["Omnesis", "ios/Info.plist", production, "Omnesis"],
+        ["OmnesisDemo", "ios/Info-Demo.plist", demo, "Omnesis Demo"],
+      ]) {
+        const target = `${phone}ShareExtension`;
+        const extension = spec.targets[target];
+        const host = targetIdentity(phone, base);
+        const resolve = (value) =>
+          expanded(
+            value.replaceAll(
+              "$(OMNESIS_SHARE_APP_ID)",
+              targetSetting(target, "OMNESIS_SHARE_APP_ID"),
+            ),
+            base,
+          );
+        const embedded = spec.targets[phone].dependencies.filter((dep) =>
+          dep.target?.endsWith("ShareExtension"),
+        );
+        expect(embedded).toEqual([{ target, embed: true }]);
+        expect(extension.templates).toEqual(["ShareExtension"]);
+        expect(
+          spec.targetTemplates.ShareExtension.settings.configs.Release
+            .PROVISIONING_PROFILE_SPECIFIER,
+        ).toBe("${profile}");
+        expect(extension.templateAttributes.profile).toBe(`${display} Share Extension App Store`);
+        expect(targetSetting(target, "PRODUCT_NAME")).toBe(target);
+        expect(targetSetting(target, "CODE_SIGN_ENTITLEMENTS")).toBe(
+          "OmnesisShareExtension.entitlements",
+        );
+        const info = `ios/${targetSetting(target, "INFOPLIST_FILE")}`;
+        expect(plistValue(info, "CFBundleDisplayName")).toBe("$(OMNESIS_SHARE_DISPLAY_NAME)");
+        expect(targetSetting(target, "OMNESIS_SHARE_DISPLAY_NAME")).toBe(display);
+        expect(group(resolve(share))).toEqual([`${host}.share`]);
+        for (const xml of [share, entitlements]) {
+          expect(resolve(xml)).toContain("<key>com.apple.security.application-groups</key>");
+          expect(resolve(xml).match(/<string>group\.[^<]+<\/string>/g)).toEqual([
+            `<string>group.${host}.share</string>`,
+          ]);
+        }
+        for (const path of [phoneInfo, info]) {
+          expect(resolve(plistValue(path, "OmnesisShareAccessGroup"))).toBe(
+            `$(AppIdentifierPrefix)${host}.share`,
+          );
+          expect(resolve(plistValue(path, "OmnesisShareContainer"))).toBe(`group.${host}.share`);
+        }
+      }
       expect(group(service)).toEqual([shared]);
       expect(group(widgets)).toEqual([widgetShared]);
       expect(group(safari)).toEqual([safariShared]);
@@ -224,8 +283,13 @@ def write(relative, value):
     bundle.mkdir(parents=True, exist_ok=True)
     (bundle / "Info.plist").write_bytes(plistlib.dumps(value))
 common = {"NSLocalNetworkUsageDescription": "Connect to your gateway."}
+share = {"OmnesisShareAccessGroup": f"EXAMPLETEAM.{base}.share",
+    "OmnesisShareContainer": f"group.{base}.share"}
+write("Omnesis.app/PlugIns/OmnesisShareExtension.appex", {**common, **share,
+    "CFBundleIdentifier": f"{base}.share-extension",
+    "NSExtension": {"NSExtensionPointIdentifier": "com.apple.share-services"}})
 group = "EXAMPLETEAM." + base + ".notifications"
-write("Omnesis.app", {**common, "CFBundleIdentifier": base,
+write("Omnesis.app", {**common, **share, "CFBundleIdentifier": base,
     "BGTaskSchedulerPermittedIdentifiers": json.loads(sys.argv[3]),
     "OmnesisKeychainAccessGroup": group,
     "OmnesisSafariAccessGroup": "EXAMPLETEAM." + base + ".safari",
@@ -977,7 +1041,13 @@ describe.skipIf(process.platform === "win32")("iOS live gateway wrapper", () => 
    * `failed` is a test failure (exit 65) and `passed` succeeds. Without it the
    * gateway fails to start. `discoveryFailsAt` makes that readiness wait fail.
    */
-  function runWrapper({ destination, simulatorFails = false, discoveryFailsAt, xcodebuild } = {}) {
+  function runWrapper({
+    destination,
+    simulatorFails = false,
+    discoveryFailsAt,
+    xcodebuild,
+    screens = 0,
+  } = {}) {
     const fixture = mkdtempSync(join(tmpdir(), "ios-e2e-startup-"));
     try {
       const scripts = join(fixture, "scripts");
@@ -1008,8 +1078,13 @@ describe.skipIf(process.platform === "win32")("iOS live gateway wrapper", () => 
           exit 0
         fi
         if [[ "$1" == */native-e2e-pair.mjs ]]; then
-          echo "pair:$5" >> "$TEST_CALLS"
+          echo "pair:$5:$7" >> "$TEST_CALLS"
           exit 0
+        fi
+        if [[ "$1" == */xcodebuild-ui-tests.mjs ]]; then
+          while [[ "$1" != -scheme ]]; do shift; done
+          echo "screens:$2" >> "$TEST_CALLS"
+          exit "\${TEST_SCREENS_STATUS:-0}"
         fi
         echo "prepare:$*" >> "$TEST_CALLS"
         ${simulatorFails ? "exit 70" : 'echo "00000000-0000-0000-0000-000000000017"'}
@@ -1045,11 +1120,34 @@ describe.skipIf(process.platform === "win32")("iOS live gateway wrapper", () => 
         fi
       `,
       );
-      executable(join(bin, "curl"), `echo '{"items":[{"id":"person"}]}'`);
+      executable(
+        join(bin, "curl"),
+        `
+        if [[ "$*" == *"/admin/lab/watches"* && "$*" == *'{"enabled":false}'* ]]; then
+          echo "watches:off" >> "$TEST_CALLS"
+        elif [[ "$*" == *"/notes/history"* ]]; then
+          echo "history" >> "$TEST_CALLS"
+        fi
+        echo '{"items":[{"id":"person"}]}'
+      `,
+      );
+      executable(join(bin, "openssl"), "echo 'sha256 Fingerprint=AB:CD:12'");
       executable(
         join(bin, "xcodebuild"),
         `
+        if [[ "$*" == *" -scheme ShareSender "* ]]; then
+          if [[ "$1" == build-for-testing ]]; then
+            echo "sender:build" >> "$TEST_CALLS"
+            exit 0
+          fi
+          [[ "$1" == test-without-building ]]
+          [[ "$*" == *"-only-testing:ShareJourneyTests/ShareJourneyTests"* ]]
+          echo "sender" >> "$TEST_CALLS"
+          exit 0
+        fi
         [[ "$1" == test ]]
+        [[ "$*" == *"OMNESIS_BUNDLE_ID=dev.omnesis.sharefixture"* ]]
+        [[ "$*" == *"OMNESIS_APP_DISPLAY_NAME=NotesQA OMNESIS_SHARE_DISPLAY_NAME=NotesQA"* ]]
         while [[ "$1" != -resultBundlePath ]]; do shift; done
         bundle="$2"
         attempt="$(( $(grep -c '^test:' "$TEST_CALLS" || true) + 1 ))"
@@ -1087,6 +1185,7 @@ describe.skipIf(process.platform === "win32")("iOS live gateway wrapper", () => 
         OMNESIS_CONFIG_DIR: config,
         OMNESIS_SYNTH_READY_TIMEOUT: "300",
         TEST_CALLS: calls,
+        TEST_SCREENS_STATUS: String(screens),
       };
       delete env.OMNESIS_E2E_DEST;
       delete env.OMNESIS_E2E_DISABLE_ICON_FETCH;
@@ -1177,8 +1276,8 @@ describe.skipIf(process.platform === "win32")("iOS live gateway wrapper", () => 
     discovered,
     "fixture:start",
     "start:300",
-    // The live tests use a genuinely paired owner phone.
-    "pair:ios",
+    // The live tests use a genuinely paired owner phone, which pins the certificate.
+    "pair:ios:abcd12",
     "fixture:seed",
   ];
 
@@ -1188,6 +1287,16 @@ describe.skipIf(process.platform === "win32")("iOS live gateway wrapper", () => 
     expect(result.calls).toEqual([
       ...beforeTests,
       "test:passed",
+      "results",
+      "verify",
+      "stop-collector:300",
+      "watches:off",
+      "sender:build",
+      "history",
+      "sender",
+      "results",
+      "verify",
+      "screens:OmnesisLiveUITests",
       "results",
       "verify",
       "stop:300",
@@ -1204,6 +1313,16 @@ describe.skipIf(process.platform === "win32")("iOS live gateway wrapper", () => 
       "test:lost",
       discovered,
       "test:passed",
+      "results",
+      "verify",
+      "stop-collector:300",
+      "watches:off",
+      "sender:build",
+      "history",
+      "sender",
+      "results",
+      "verify",
+      "screens:OmnesisLiveUITests",
       "results",
       "verify",
       "stop:300",
@@ -1232,6 +1351,16 @@ describe.skipIf(process.platform === "win32")("iOS live gateway wrapper", () => 
     expect(result.calls).toEqual([...beforeTests, "test:failed", "stop:300", "fixture:stop"]);
   });
 
+  it("fails when the app's screens fail", () => {
+    const result = runWrapper({ xcodebuild: ["passed"], screens: 65 });
+    expect(result.status).toBe(65);
+    expect(result.calls.slice(-3)).toEqual([
+      "screens:OmnesisLiveUITests",
+      "stop:300",
+      "fixture:stop",
+    ]);
+  });
+
   it("fails without a second test run when the destination does not come back", () => {
     const result = runWrapper({ xcodebuild: ["lost", "passed"], discoveryFailsAt: 2 });
     expect(result.status).toBe(71);
@@ -1251,7 +1380,7 @@ describe.skipIf(process.platform === "win32")("iOS live gateway wrapper", () => 
     expect(job.steps.indexOf(upload)).toBeGreaterThan(
       job.steps.findIndex((step) => step.name === "lane [ios-live-e2e]"),
     );
-    expect(upload.if).toBe("failure()");
+    expect(upload.if).toBe("failure() || cancelled()");
     expect(upload["continue-on-error"]).toBe(true);
     expect(upload.with.path).toBe("${{ env.OMNESIS_CONFIG_DIR }}/logs/*.log");
     expect(upload.with["retention-days"]).toBe(7);
@@ -1336,6 +1465,7 @@ function bootstrap(failedFeature = "") {
       fi
     `,
     );
+    executable(join(bin, "openssl"), "echo 'sha256 Fingerprint=AB:CD:12'");
     executable(join(bin, "xcodebuild"), 'echo xcodebuild >> "$TEST_CALLS"; exit 59');
     const result = spawnSync("bash", [join(scripts, "run-ios-e2e.sh")], {
       env: {
@@ -1411,7 +1541,13 @@ def write(relative, info):
         plistlib.dump(info, stream)
 
 group = f"EXAMPLETEAM.{base}.notifications"
-write("", {
+share = {"OmnesisShareAccessGroup": f"EXAMPLETEAM.{base}.share",
+    "OmnesisShareContainer": f"group.{base}.share"}
+write("PlugIns/OmnesisShareExtension.appex", {**share,
+    "CFBundleIdentifier": f"{base}.share-extension",
+    "NSLocalNetworkUsageDescription": "Connect to a fictional gateway.",
+    "NSExtension": {"NSExtensionPointIdentifier": "com.apple.share-services"}})
+write("", {**share,
     "CFBundleIdentifier": base,
     "BGTaskSchedulerPermittedIdentifiers": identifiers,
     "OmnesisKeychainAccessGroup": group,

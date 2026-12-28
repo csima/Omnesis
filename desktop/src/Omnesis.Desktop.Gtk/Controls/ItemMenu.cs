@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 Adrien Conrath
 
+using System.Runtime.CompilerServices;
 using Omnesis.Desktop.Shared.Protocol;
 
 namespace Omnesis.Desktop.Gnome.Controls;
@@ -12,6 +13,7 @@ namespace Omnesis.Desktop.Gnome.Controls;
 internal sealed class ItemMenu
 {
     private const string Group = "item";
+    private static readonly ConditionalWeakTable<Gtk.Widget, ItemMenu> menus = [];
     private readonly Gio.SimpleActionGroup actions = Gio.SimpleActionGroup.New();
     private readonly List<string> known = [];
     private readonly Action<string> choose;
@@ -22,6 +24,13 @@ internal sealed class ItemMenu
     {
         this.choose = choose;
         scope.InsertActionGroup(Group, actions);
+        menus.Add(scope, this);
+    }
+
+    /// <summary>Drops the menu of a widget that went away. Its actions keep what they do when they are chosen.</summary>
+    public static void Drop(Gtk.Widget scope)
+    {
+        if (menus.Remove(scope, out ItemMenu? menu)) menu.Show(null);
     }
 
     public Gio.Menu Model { get; } = Gio.Menu.New();
@@ -89,16 +98,22 @@ internal sealed class ContextMenu
     private readonly ItemMenu menu;
     private Gtk.PopoverMenu? open;
 
-    public ContextMenu(Gtk.Widget widget, Action<string> choose)
+    /// <param name="yields">
+    /// Given for a widget whose text has a menu of its own: says when that one should open instead.
+    /// </param>
+    public ContextMenu(Gtk.Widget widget, Action<string> choose, Func<bool>? yields = null)
     {
         this.widget = widget;
         menu = new ItemMenu(widget, choose);
+        Gtk.PropagationPhase phase = yields is null ? Gtk.PropagationPhase.Bubble : Gtk.PropagationPhase.Capture;
+        bool Opens() => menu.Items.Count > 0 && yields?.Invoke() != true;
 
         Gtk.GestureClick click = Gtk.GestureClick.New();
         click.SetButton(3);
+        click.SetPropagationPhase(phase);
         click.OnPressed += (gesture, press) =>
         {
-            if (menu.Items.Count == 0) return;
+            if (!Opens()) return;
             gesture.SetState(Gtk.EventSequenceState.Claimed);
             Popup(press.X, press.Y);
         };
@@ -106,20 +121,22 @@ internal sealed class ContextMenu
 
         Gtk.GestureLongPress hold = Gtk.GestureLongPress.New();
         hold.SetTouchOnly(true);
+        hold.SetPropagationPhase(phase);
         hold.OnPressed += (gesture, press) =>
         {
-            if (menu.Items.Count == 0) return;
+            if (!Opens()) return;
             gesture.SetState(Gtk.EventSequenceState.Claimed);
             Popup(press.X, press.Y);
         };
         widget.AddController(hold);
 
         Gtk.EventControllerKey keys = Gtk.EventControllerKey.New();
+        keys.SetPropagationPhase(phase);
         keys.OnKeyPressed += (_, key) =>
         {
             bool wanted = key.Keyval == Gdk.Constants.KEY_Menu
                 || (key.Keyval == Gdk.Constants.KEY_F10 && key.State.HasFlag(Gdk.ModifierType.ShiftMask));
-            if (!wanted || menu.Items.Count == 0) return false;
+            if (!wanted || !Opens()) return false;
             Popup(widget.GetWidth() / 2.0, widget.GetHeight() / 2.0);
             return true;
         };

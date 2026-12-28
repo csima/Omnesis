@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 Adrien Conrath
 
+import { midSentence } from "../../app/friendly-date.js";
 import { markdownBlocks } from "../../app/markdown.js";
 import { Screen } from "../../app/navigator.js";
 import { ui, type Children, type UiNode } from "../../runtime/element.js";
 import { agentIcon } from "./agents.js";
 import { askName } from "./name-dialog.js";
 import { textChanges, type TextChanges } from "./policy-diff.js";
+import { credentialReview, policyParts } from "./policy-section-pages.js";
+import { keepLineEndings, readPolicy, shownInField } from "./policy-sections.js";
 import { PolicyModel, shortDate, versionLine } from "./policy-model.js";
 import {
   copyPolicy,
@@ -126,6 +129,8 @@ export class PolicyScreen extends Screen {
   readonly #trouble = this.adopt(new Trouble("policy-action-failure"));
   #busy = false;
   #older = false;
+  /** Whether the owner chose to edit the whole text rather than a part at a time. */
+  #asText = false;
 
   constructor(
     private readonly app: App,
@@ -180,7 +185,9 @@ export class PolicyScreen extends Screen {
     const model = this.#model;
     const { document } = model;
     const { value } = document;
-    const blocked = model.use.value && model.deletionBlocked;
+    const use = model.use.value;
+    const used = use && !reachesNobody(reachOf(use.access, model.id));
+    const blocked = use && model.deletionBlocked;
     return ui.page(
       {
         name: "policy",
@@ -188,7 +195,7 @@ export class PolicyScreen extends Screen {
         subtitle: [
           model.isDefault ? "Default privacy policy" : "Privacy policy",
           value?.version !== undefined && `Version ${value.version}`,
-          value?.updatedAt && `saved ${shortDate(this.app, value.updatedAt)}`,
+          value?.updatedAt && `saved ${midSentence(shortDate(this.app, value.updatedAt) ?? "")}`,
         ]
           .filter(Boolean)
           .join(" · "),
@@ -231,7 +238,10 @@ export class PolicyScreen extends Screen {
             ui.group(
               {
                 title: "Used by",
-                ...(blocked ? { description: blocked } : {}),
+                description:
+                  [used && "Saving a change applies to all of them at once.", blocked]
+                    .filter(Boolean)
+                    .join(" ") || undefined,
               },
               reachRows(model),
             ),
@@ -241,28 +251,59 @@ export class PolicyScreen extends Screen {
     );
   }
 
-  #editor(): UiNode {
+  #editor(): Children {
     const model = this.#model;
     const { formats } = this.app;
+    const policy = readPolicy(model.draft);
+    const byPart = policy.table !== null && !this.#asText;
+    return [
+      byPart ? policyParts(this.app, model, policy) : this.#text(policy.table !== null),
+      ui.stack(
+        { gap: "normal", align: "start" },
+        ui.text({
+          name: "policy-count",
+          text: `${formats.number(model.draft.length)} of ${formats.number(MAX_POLICY)} characters`,
+          style: "caption",
+          tone: model.draft.length > MAX_POLICY ? "danger" : "secondary",
+        }),
+        policy.table !== null &&
+          ui.button({
+            name: "policy-editing",
+            title: byPart ? "Edit as Text" : "Edit by Section",
+            onActivate: () => {
+              this.#asText = byPart;
+              this.changed();
+            },
+          }),
+      ),
+    ];
+  }
+
+  #text(readable: boolean): UiNode {
+    const model = this.#model;
     return ui.group(
       {
         title: "Policy",
-        description:
+        description: [
           "Before an answer leaves your library, it is checked against this text. You can use Markdown.",
+          !readable &&
+            "Omnesis can’t show this policy section by section, so it is edited as text.",
+        ]
+          .filter(Boolean)
+          .join(" "),
       },
       ui.textRow({
         name: "policy-editor",
         label: "Privacy policy text",
         input: "multiline",
-        value: model.draft,
+        document: true,
+        value: shownInField(model.draft),
         ...(model.dirty && model.problem ? { error: model.problem } : {}),
-        onChange: (text) => model.edit(text),
-      }),
-      ui.text({
-        name: "policy-count",
-        text: `${formats.number(model.draft.length)} of ${formats.number(MAX_POLICY)} characters`,
-        style: "caption",
-        tone: model.draft.length > MAX_POLICY ? "danger" : "secondary",
+        onChange: (text) => {
+          // Stays on the text being typed, even once it reads as sections.
+          this.#asText = true;
+          model.edit(keepLineEndings(model.draft, text));
+        },
       }),
     );
   }
@@ -446,6 +487,11 @@ class PolicyReviewScreen extends Screen {
         ),
       },
       this.#trouble.render(),
+      ui.text({
+        text: "Check what assistants may share in answers. Lines marked + will be added. Lines marked − will be removed.",
+        tone: "secondary",
+      }),
+      credentialReview(this.#before.policy, this.#after),
       this.#comparison.render(this.#before.policy, this.#after, "Changes to the privacy policy"),
       ui.group(
         {
@@ -559,11 +605,19 @@ class PolicyVersionScreen extends Screen {
             }),
             this.#showing === "text"
               ? formatted("policy-version-text", text)
-              : this.#comparison.render(
-                  this.#current.policy,
-                  text,
-                  "Changes that restoring this version makes",
-                ),
+              : [
+                  text !== this.#current.policy &&
+                    ui.text({
+                      name: "policy-version-consequence",
+                      tone: "secondary",
+                      text: "Restoring this version makes these changes to the current policy.",
+                    }),
+                  this.#comparison.render(
+                    this.#current.policy,
+                    text,
+                    "Changes that restoring this version makes",
+                  ),
+                ],
           ],
     );
   }

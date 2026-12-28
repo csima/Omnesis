@@ -16,6 +16,13 @@ name: site
 # with the docs and installer of the release that was just cut (GitHub does
 # not apply the paths filter to a tag push, so every release tag deploys).
 # Commits that leave these paths alone start no run at all.
+#
+# omnesis.dev belongs to omnesis-dev/Omnesis, so only that repository deploys.
+# A fork, which has no site of its own configured here, runs the dry run on
+# every event instead, so a push to its main is still validated and nothing is
+# published. A fork has no release tags either (GitHub does not copy them), so
+# its dry run builds against the upstream release pinned in
+# .github/actions/upstream-release-tags, fetched into the job's checkout.
 on:
   push:
     branches: [main]
@@ -56,7 +63,7 @@ jobs:
   # deploys nothing.
   check:
     name: Dry-run deploy
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' || github.repository != 'omnesis-dev/Omnesis'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -83,8 +90,17 @@ jobs:
       - name: Install site tooling
         run: npm ci --prefix scripts/site --ignore-scripts --no-audit --no-fund
 
+      - name: Fetch the pinned upstream release tag (fork only)
+        id: release-tags
+        if: github.repository != 'omnesis-dev/Omnesis'
+        uses: ./.github/actions/upstream-release-tags
+        with:
+          history: "false"
+
       - name: Build the site from this checkout and the newest release tag
-        run: node scripts/site/build.mjs
+        env:
+          RELEASE_TAG: ${{ steps.release-tags.outputs.tag }}
+        run: node scripts/site/build.mjs ${RELEASE_TAG:+--tag "$RELEASE_TAG"}
 
       - name: wrangler deploy --dry-run
         run: npx --yes "wrangler@${WRANGLER_VERSION}" deploy --dry-run --outdir "$RUNNER_TEMP/site"
@@ -92,6 +108,7 @@ jobs:
   deploy:
     name: Deploy to Cloudflare
     if: >-
+      github.repository == 'omnesis-dev/Omnesis' &&
       github.event_name != 'pull_request' &&
       (github.event_name != 'workflow_run' ||
        (github.event.workflow_run.conclusion == 'success' &&

@@ -58,6 +58,10 @@ test("keeps interactive and collector enrollment in their existing least-authori
     { ...f.options, role: "collector", deviceKeyFile: "/tmp/fictional-collector.key" },
     { pair },
   );
+  expect(pair.mock.calls.map(([options]) => options.name)).toEqual([
+    "Omnesis on fictional-mac",
+    "fictional-mac",
+  ]);
   expect(pair.mock.calls.map(([options]) => [options.kind, options.deviceKeyFile])).toEqual([
     ["cli", "/tmp/fictional-desktop.key"],
     ["collector", "/tmp/fictional-collector.key"],
@@ -89,6 +93,7 @@ test("forwards browser launch, connect code, choice and comparison through nativ
       status: "approved",
       accountId: "a".repeat(64),
       discoveryToken: "fictional-discovery",
+      clockOffsetMs: 0,
       expiresAt: 1,
     };
   });
