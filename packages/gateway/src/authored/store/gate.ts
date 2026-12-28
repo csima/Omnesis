@@ -20,7 +20,15 @@ export function authoredGateFromCall(call: Call): AuthoredWriteGate {
   return { writeAuthored: (actor, command) => call("authored.command", [actor, command]) };
 }
 
-/** Test binding: runs the same handler directly against `db`. */
+/**
+ * Test binding: runs the same handler directly against `db`. A throw from the
+ * handler becomes a rejection, as it does across the writer worker.
+ */
 export function directAuthoredGate(db: Db): AuthoredWriteGate {
-  return { writeAuthored: async (actor, command) => applyAuthoredCommand(db, actor, command) };
+  return {
+    writeAuthored: (actor, command) =>
+      new Promise((resolve) => {
+        resolve(applyAuthoredCommand(db, actor, command));
+      }),
+  };
 }

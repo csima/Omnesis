@@ -73,6 +73,30 @@ describe("authored core migration", () => {
     expect(db.prepare("SELECT COUNT(*) AS n FROM authored_pages").get()).toEqual({ n: 1 });
   });
 
+  it("indexes pages by namespace and slug once, through the unique constraint", () => {
+    runSchemaSetup(db);
+    db.exec("CREATE INDEX idx_authored_pages_namespace ON authored_pages(namespace, slug)");
+    createAuthoredCoreTables(db);
+    const indexes = db
+      .prepare<[], { name: string; unique: number }>("PRAGMA index_list(authored_pages)")
+      .all();
+    expect(indexes.map((i) => i.name)).not.toContain("idx_authored_pages_namespace");
+    expect(indexes.every((i) => i.unique === 1)).toBe(true);
+    const plan = (sql: string) =>
+      db
+        .prepare<[], { detail: string }>(`EXPLAIN QUERY PLAN ${sql}`)
+        .all()
+        .map((r) => r.detail)
+        .join("\n");
+    const slugLookup = plan("SELECT id FROM authored_pages WHERE namespace = 'n' AND slug = 's'");
+    expect(slugLookup).toMatch(/USING INDEX sqlite_autoindex_authored_pages_\d/);
+    const listing = plan(
+      "SELECT id FROM authored_pages WHERE namespace = 'n' ORDER BY namespace, slug",
+    );
+    expect(listing).toMatch(/sqlite_autoindex_authored_pages_\d/);
+    expect(listing).not.toMatch(/TEMP B-TREE/);
+  });
+
   it("keeps revisions immutable", () => {
     runSchemaSetup(db);
     db.prepare(

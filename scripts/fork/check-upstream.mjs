@@ -10,6 +10,7 @@ const gateway = "packages/gateway/src/";
 const shared = new Set([
   ...[
     "data/keyed-migrations.ts",
+    "data/schema.ts",
     "scheduler/writer-handlers.ts",
     "scheduler/write-ops.ts",
     "write-gate.ts",
