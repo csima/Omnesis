@@ -267,7 +267,7 @@ describe("recall store: accept", () => {
       "AUTHORED_CONFLICT",
     );
     // The withdrawn one is stale too, but no longer listed: its text restates what was withdrawn.
-    const stale = listRecallProposals(db, "stale", 10);
+    const stale = listRecallProposals(db, { status: "stale" }, 10);
     expect(stale.map((p) => p.id)).toEqual([changed.id]);
     expect(stale[0]?.staleReason).toMatch(/changed/);
     expect(
@@ -290,11 +290,13 @@ describe("recall store: accept", () => {
     const proposal = propose(db, [
       { source: "document", documentId: "doc-2", contentHash: "hash-doc-2" },
     ]);
-    expect(listRecallProposals(db, "pending", 10).map((p) => p.id)).toEqual([proposal.id]);
+    expect(listRecallProposals(db, { status: "pending" }, 10).map((p) => p.id)).toEqual([
+      proposal.id,
+    ]);
     removeSource(db, "fixture-chat");
     // Hidden from every read once its source is withdrawn, and never accepted.
-    expect(listRecallProposals(db, "pending", 10)).toEqual([]);
-    expect(listRecallProposals(db, undefined, 10)).toEqual([]);
+    expect(listRecallProposals(db, { status: "pending" }, 10)).toEqual([]);
+    expect(listRecallProposals(db, {}, 10)).toEqual([]);
     expect(codeOf(() => run(db, { op: "accept", requestId: randomUUID(), id: proposal.id }))).toBe(
       "AUTHORED_CONFLICT",
     );
@@ -311,7 +313,7 @@ describe("recall store: accept", () => {
     expect(
       db.prepare("SELECT count(*) AS n FROM authored_pages WHERE namespace = 'memory'").get(),
     ).toEqual({ n: 0 });
-    expect(listRecallProposals(db, "pending", 10)).toHaveLength(1);
+    expect(listRecallProposals(db, { status: "pending" }, 10)).toHaveLength(1);
   });
 
   it("returns not found for an unknown proposal", () => {
@@ -405,7 +407,7 @@ describe("recall store: daily", () => {
     expect(page).toMatchObject({ namespace: "journal", slug: dailySlug(DAY) });
     const row = pageRow(db, page.id);
     expect(row).toMatchObject({ kind: "journal", visibility: "owner", occurred_on: DAY });
-    expect(listRecallProposals(db, "pending", 10)[0]).toMatchObject({
+    expect(listRecallProposals(db, { status: "pending" }, 10)[0]).toMatchObject({
       origin: "daily",
       occurredOn: DAY,
       evidence: [{ status: "current" }],
@@ -432,7 +434,7 @@ describe("recall store: daily", () => {
     run(db, { op: "reject", requestId: randomUUID(), id: suggestion.id });
     const next = daily(db, { day: "2026-12-21", journal: null, proposals: [suggestion] });
     expect(next.daily.proposalIds).toEqual([]);
-    expect(listRecallProposals(db, undefined, 10).map((p) => p.status)).toEqual(["rejected"]);
+    expect(listRecallProposals(db, {}, 10).map((p) => p.status)).toEqual(["rejected"]);
   });
 
   it("records an empty day without a page and skips a slug the owner already used", () => {
@@ -451,5 +453,42 @@ describe("recall store: daily", () => {
     const db = recallDb();
     expect(codeOf(() => daily(db, { day: "2026-02-30" }))).toBe("AUTHORED_INVALID");
     expect(readDailyStatus(db, "2026-02-30")).toBeUndefined();
+  });
+});
+
+describe("recall store: exact proposal lookup", () => {
+  it("finds one proposal by id or by the page it wrote, however many are newer", () => {
+    const db = recallDb();
+    const source = seedPage(db, { namespace: "team", slug: "standup" });
+    const ref = { source: "authored" as const, pageId: source.id, revision: 1 };
+    const oldest = propose(db, [ref]);
+    db.prepare(
+      "UPDATE authored_recall_proposals SET created_at = created_at - 60000 WHERE id = ?",
+    ).run(oldest.id);
+    const page = pageOf(run(db, { op: "accept", requestId: randomUUID(), id: oldest.id }));
+    for (let i = 0; i < 3; i++) propose(db, [ref]);
+
+    // The newest-first page of one would miss it; the exact filters do not.
+    expect(listRecallProposals(db, { status: "accepted" }, 200)).toHaveLength(1);
+    expect(listRecallProposals(db, {}, 3).map((p) => p.id)).not.toContain(oldest.id);
+    for (const filter of [
+      { id: oldest.id },
+      { pageId: page.id },
+      { id: oldest.id, pageId: page.id, status: "accepted" as const },
+    ]) {
+      expect(listRecallProposals(db, filter, 1)).toEqual([
+        expect.objectContaining({
+          id: oldest.id,
+          status: "accepted",
+          pageId: page.id,
+          evidence: [expect.objectContaining({ ...ref, status: "current" })],
+        }),
+      ]);
+    }
+    // Every given filter must match.
+    expect(listRecallProposals(db, { id: oldest.id, status: "pending" }, 1)).toEqual([]);
+    expect(listRecallProposals(db, { id: oldest.id, pageId: source.id }, 1)).toEqual([]);
+    expect(listRecallProposals(db, { id: "prop_missing" }, 1)).toEqual([]);
+    expect(listRecallProposals(db, { pageId: "pg_missing" }, 1)).toEqual([]);
   });
 });

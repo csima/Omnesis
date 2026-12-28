@@ -50,6 +50,10 @@ Never suggested: questions, hedges and conditionals (`maybe`, `I think`, `if`),
 quoted lines and quoted speech, finished tasks, code, headings, moods, vague
 promises (`We will see`), sentences with secret-like text (passwords, codes,
 tokens, card or identity numbers) and sensitive topics (health, money, legal).
+A suggestion's `markdown` is the statement alone (its `title` is the same
+statement, shortened to 120 characters when longer). What it rests on is only
+in `evidence`: no id, item title or link is written into the text, so no
+internal reference reaches what the owner reads or keeps.
 Identical statements merge and cite every original id (at most 5). A statement
 already present in a passed `fact`, `preference` or `commitment` item is not
 suggested again. Suggestion ids are `digest:<kind>:<hash>` of the normalized

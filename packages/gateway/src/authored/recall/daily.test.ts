@@ -319,7 +319,7 @@ describe("the daily runner and on-read digest", () => {
     expect(collectDayItems(db, DAY, "UTC").items.some((item) => item.id.includes(page.id))).toBe(
       false,
     );
-    expect(listRecallProposals(db, undefined, 10)).toEqual([]);
+    expect(listRecallProposals(db, {}, 10)).toEqual([]);
   });
 
   it("lets the owner digest a past day explicitly, within bounds", async () => {

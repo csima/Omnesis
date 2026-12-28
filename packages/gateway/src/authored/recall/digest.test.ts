@@ -465,27 +465,33 @@ describe("suggestion evidence and dedupe", () => {
     expect(rest).toEqual([]);
     expect(suggestion!.evidence).toEqual(["authored:journal/a", "authored:memory/b"]);
     expect(suggestion!.title).toBe("I prefer tea over coffee");
-    expect(suggestion!.markdown).toBe(
-      [
-        "I prefer tea over coffee.",
-        "",
-        `Evidence (${DAY}):`,
-        "- Morning · authored · `authored:journal/a`",
-        "- Standup · authored · `authored:memory/b`",
-      ].join("\n"),
-    );
+    // The text is the statement alone; the evidence stays structured.
+    expect(suggestion!.markdown).toBe("I prefer tea over coffee");
   });
 
-  it("renders evidence titles without links or markup", () => {
+  it("never writes evidence ids, titles or links into the suggestion text", () => {
     const [suggestion] = buildDay(DAY, [
       item({
-        id: "authored:journal/m",
+        id: "authored:3e8f3d62-3243-43cc-95a6-cdeb295a11c9:1",
         title: "[Click](https://example.com/x) <b>now</b>",
         text: "I prefer tea over coffee.",
       }),
     ]).suggestions;
-    expect(suggestion!.markdown).toContain("- Click now · authored · `authored:journal/m`");
-    expect(suggestion!.markdown).not.toMatch(/https|<|>/);
+    expect(suggestion!.evidence).toEqual(["authored:3e8f3d62-3243-43cc-95a6-cdeb295a11c9:1"]);
+    expect(suggestion!.markdown).toBe(suggestion!.title);
+    expect(`${suggestion!.title}\n${suggestion!.markdown}`).not.toMatch(
+      /authored:|3e8f3d62|Evidence|Click|https|`|<|>/,
+    );
+  });
+
+  it("keeps the whole statement as the text when the title is shortened", () => {
+    const long = `I prefer ${"quiet corner tables near the window ".repeat(5).trim()}`;
+    const [suggestion] = buildDay(DAY, [
+      item({ id: "authored:journal/long", text: `${long}.` }),
+    ]).suggestions;
+    expect(suggestion!.title.length).toBeLessThanOrEqual(DIGEST_LIMITS.titleMax);
+    expect(suggestion!.title).not.toBe(suggestion!.markdown);
+    expect(suggestion!.markdown).toBe(long);
   });
 
   it("caps evidence per suggestion", () => {
@@ -502,12 +508,12 @@ describe("suggestion evidence and dedupe", () => {
     expect(suggestion!.evidence[0]).toBe("authored:journal/0");
   });
 
-  it("quotes an id containing a backtick safely", () => {
+  it("keeps an unusual id verbatim as evidence and out of the text", () => {
     const [suggestion] = buildDay(DAY, [
       item({ id: "authored:odd`id", text: "I prefer tea over coffee." }),
     ]).suggestions;
     expect(suggestion!.evidence).toEqual(["authored:odd`id"]);
-    expect(suggestion!.markdown).toContain("`` authored:odd`id ``");
+    expect(suggestion!.markdown).toBe("I prefer tea over coffee");
   });
 
   it("suppresses statements already in typed memory", () => {

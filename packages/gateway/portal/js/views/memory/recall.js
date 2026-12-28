@@ -56,6 +56,7 @@ import {
   PROPOSAL_TITLE_MAX,
   REJECT_REASON_MAX,
   acceptCommand,
+  acceptedEvidence,
   bareRef,
   browserTimeZone,
   canAccept,
@@ -602,7 +603,7 @@ function ProposalCard({ proposal, kinds, onOpen, mode, setMode, onAccepted, onRe
       <span class="recall-proposal-origin">${origin}</span>
     </div>
     <h3 class="recall-proposal-title">${proposal.title}</h3>
-    <p class="recall-proposal-text">${proposal.markdown}</p>
+    ${proposal.markdown.trim() !== proposal.title.trim() ? html`<p class="recall-proposal-text">${proposal.markdown}</p>` : null}
     <details class="recall-proposal-evidence" open=${!summary.allCurrent && proposal.status !== "accepted" && proposal.status !== "rejected"}>
       <summary>${t("recall.proposal.evidenceCount", counted(summary.total))}${summary.allCurrent ? "" : ` · ${t("recall.proposal.evidenceMoved", counted(summary.changed + summary.withdrawn))}`}</summary>
       <${EvidenceList} evidence=${proposal.evidence} onOpen=${onOpen} />
@@ -729,18 +730,30 @@ export function RecallSuggestionsPanel({ onChanged, onOpen }) {
 
 function RecordProvenance({ page, provenance, features, onOpen }) {
   const latest = useLatest();
+  const [refs, setRefs] = useState(null);
   const [evidence, setEvidence] = useState(null);
   const [error, setError] = useState(null);
-  const refs = provenance.evidence;
-  const key = `${page.id}@${page.revision}:${refs.map(refKey).join(",")}`;
+  const key = `${page.id}@${page.revision}:${provenance.proposalId ?? ""}:${provenance.evidence.map(refKey).join(",")}`;
 
   const load = useCallback(() => {
+    setRefs(null);
     setEvidence(null);
     setError(null);
-    if (!features.evidence || !refs.length) return;
     const ticket = latest.begin();
-    recallEvidence(refs.slice(0, features.limits.evidence), { signal: ticket.signal })
-      .then((items) => { if (ticket.current()) setEvidence(items); })
+    // The page names its proposal; the refs are on that accepted proposal,
+    // asked for exactly (by its id and this page), however old it is.
+    const lookup = provenance.evidence.length || !provenance.proposalId || !features.proposals
+      ? Promise.resolve(provenance.evidence)
+      : listProposals({ status: "accepted", id: provenance.proposalId, pageId: page.id, limit: 1 }, { signal: ticket.signal })
+        .then(({ proposals }) => acceptedEvidence(proposals, provenance.proposalId, page.id));
+    lookup
+      .then((found) => {
+        if (!ticket.current()) return undefined;
+        setRefs(found);
+        if (!features.evidence || !found.length) return undefined;
+        return recallEvidence(found.slice(0, features.limits.evidence), { signal: ticket.signal })
+          .then((items) => { if (ticket.current()) setEvidence(items); });
+      })
       .catch((err) => { if (ticket.current() && !isAbort(err)) setError(err); });
   }, [key]);
 
@@ -753,11 +766,15 @@ function RecordProvenance({ page, provenance, features, onOpen }) {
       ? html`<p class="recall-field-error" role="alert">${recallFailureText(error)} <button type="button" class="btn-tiny" onClick=${load}>${t("recall.retry")}</button></p>`
       : evidence
         ? html`<${EvidenceList} evidence=${evidence} onOpen=${onOpen} />`
-        : !refs.length
-          ? html`<p class="recall-muted">${t("recall.evidence.none")}</p>`
-          : features.evidence
-            ? html`<p class="recall-muted">${t("recall.hit.checking")}</p>`
-            : html`<p class="recall-muted">${t("recall.provenance.unchecked", counted(refs.length))}</p>`}
+        : refs === null
+          ? html`<p class="recall-muted">${t("recall.hit.checking")}</p>`
+          : !refs.length
+            ? provenance.evidenceCount
+              ? html`<p class="recall-muted">${t("recall.provenance.unchecked", counted(provenance.evidenceCount))}</p>`
+              : html`<p class="recall-muted">${t("recall.evidence.none")}</p>`
+            : features.evidence
+              ? html`<p class="recall-muted">${t("recall.hit.checking")}</p>`
+              : html`<p class="recall-muted">${t("recall.provenance.unchecked", counted(refs.length))}</p>`}
   </section>`;
 }
 
@@ -771,7 +788,7 @@ export function RecallRecordPanel({ page, onOpen }) {
 
 // ── journal.daily ───────────────────────────────────────────────────
 
-function DailyRecap({ day, features, onChanged }) {
+function DailyRecap({ day, entries, features, onChanged }) {
   const settingsStream = useLatest();
   const dailyStream = useLatest();
   const [announce, region] = useAnnouncer();
@@ -785,6 +802,11 @@ function DailyRecap({ day, features, onChanged }) {
   // a ref keeps a re-render from asking for the day's recap again.
   const changed = useRef(onChanged);
   changed.current = onChanged;
+  // The day's entries as the Journal shows them, and the recaps already
+  // reloaded for, so a recap the gateway wrote while answering appears once.
+  const shown = useRef(entries);
+  shown.current = entries;
+  const refreshed = useRef(new Set());
   const settingsIntent = useRef(createRetryIntent());
 
   const loadSettings = useCallback(() => {
@@ -837,6 +859,15 @@ function DailyRecap({ day, features, onChanged }) {
           return;
         }
         settle({ status: "done", value: status });
+        // With the recap on, the gateway may write it while answering this
+        // read; ask the Journal to show the new page if it doesn't yet.
+        const pageId = status.status === "written" && typeof status.journalPageId === "string" ? status.journalPageId : null;
+        if (pageId && Array.isArray(shown.current) && !shown.current.some((entry) => entry?.id === pageId)
+          && !refreshed.current.has(`${day}:${pageId}`)) {
+          refreshed.current.add(`${day}:${pageId}`);
+          changed.current?.();
+          announceRecallChange();
+        }
       })
       .catch((err) => {
         if (!ticket.current() || isAbort(err)) return;
@@ -921,10 +952,10 @@ function DailyRecap({ day, features, onChanged }) {
 }
 
 /** Slot `journal.daily`: the opt-in daily recap for the day the Journal shows. */
-export function RecallDailyPanel({ day, onChanged }) {
+export function RecallDailyPanel({ day, entries, onChanged }) {
   const features = useRecallFeatures();
   if (!features?.daily || !day) return null;
-  return html`<${DailyRecap} features=${features} day=${day} onChanged=${onChanged} />`;
+  return html`<${DailyRecap} features=${features} day=${day} entries=${entries} onChanged=${onChanged} />`;
 }
 
 // ── mounting ────────────────────────────────────────────────────────

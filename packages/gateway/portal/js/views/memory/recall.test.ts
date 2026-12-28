@@ -464,6 +464,13 @@ describe("memory.suggestions", () => {
     expect(host.querySelector(".recall-proposal-text")?.textContent).toBe("<img src=x onerror=alert(1)>\nsecond line");
   });
 
+  test("a suggestion whose text only repeats its title shows the title once", async () => {
+    api.listProposals.mockResolvedValue({ proposals: [proposal({ title: "I prefer tea over coffee", markdown: "I prefer tea over coffee" })] });
+    await mount(RecallSuggestionsPanel);
+    expect(host.querySelector(".recall-proposal-title")?.textContent).toContain("I prefer tea over coffee");
+    expect(host.querySelector(".recall-proposal-text")).toBeNull();
+  });
+
   test("Decided lists accepted ones with a link to the memory", async () => {
     api.listProposals.mockResolvedValue({ proposals: [proposal({ status: "accepted", pageId: "pg_kept", decidedAt: 1 })] });
     await mount(RecallSuggestionsPanel);
@@ -486,6 +493,26 @@ describe("memory.record", () => {
     const items = [...host.querySelectorAll(".recall-evidence-item")];
     expect(items.map((item) => item.className)).toEqual(["recall-evidence-item current", "recall-evidence-item withdrawn"]);
     expect(items[1]!.querySelector("a")).toBeNull();
+  });
+
+  test("reads the refs off the accepted proposal when the page names only its proposal", async () => {
+    const page = { ...PAGE, id: "pg_kept", metadata: { origin: "recall-proposal", proposalId: "prop_1", evidenceCount: 1 } };
+    api.listProposals.mockResolvedValue({
+      proposals: [{ id: "prop_1", status: "accepted", pageId: "pg_kept", evidence: [{ ...REF_A, status: "current" }] }],
+    });
+    api.recallEvidence.mockResolvedValue([{ ...REF_A, status: "current", title: "Call notes" }]);
+    await mount(RecallRecordPanel, { page });
+    expect(api.listProposals).toHaveBeenCalledWith({ status: "accepted", id: "prop_1", pageId: "pg_kept", limit: 1 }, expect.anything());
+    expect(api.recallEvidence).toHaveBeenCalledWith([REF_A], expect.anything());
+    expect([...host.querySelectorAll(".recall-evidence-item")].map((item) => item.className)).toEqual(["recall-evidence-item current"]);
+  });
+
+  test("says how much evidence there was when the proposal can't be found", async () => {
+    const page = { ...PAGE, metadata: { origin: "recall-proposal", proposalId: "prop_gone", evidenceCount: 2 } };
+    api.listProposals.mockResolvedValue({ proposals: [] });
+    await mount(RecallRecordPanel, { page });
+    expect(api.recallEvidence).not.toHaveBeenCalled();
+    expect(host.textContent).toContain("2 pieces of evidence, not checked on this gateway.");
   });
 
   test("renders nothing for a record recall did not write", async () => {
@@ -532,6 +559,18 @@ describe("journal.daily", () => {
     await mount(RecallDailyPanel, { day: "2026-03-09", onChanged: vi.fn() });
     expect(api.dailyStatus).toHaveBeenCalledTimes(1);
     expect(api.runDigest).toHaveBeenCalledTimes(1);
+  });
+
+  test("a recap the gateway wrote while answering is shown once, never in a loop", async () => {
+    const onChanged = vi.fn();
+    api.recallSettings.mockResolvedValue({ daily: true, timeZone: "UTC" });
+    api.dailyStatus.mockResolvedValue({ date: "2026-03-09", status: "written", proposalIds: ["p1"], itemCount: 1, journalPageId: "pg_recap" });
+    await mount(RecallDailyPanel, { day: "2026-03-09", entries: [{ id: "pg_entry" }], onChanged });
+    expect(api.runDigest).not.toHaveBeenCalled();
+    expect(onChanged).toHaveBeenCalledTimes(1);
+    onChanged.mockClear();
+    await mount(RecallDailyPanel, { day: "2026-03-09", entries: [{ id: "pg_entry" }, { id: "pg_recap" }], onChanged });
+    expect(onChanged).not.toHaveBeenCalled();
   });
 
   test("a failed write is not repeated on its own, only when the owner asks", async () => {

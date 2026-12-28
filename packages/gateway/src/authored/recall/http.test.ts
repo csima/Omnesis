@@ -151,6 +151,17 @@ describe("recall routes", () => {
       page: { namespace: "memory" },
     });
 
+    // Where the memory came from: the exact proposal, by its id and the page it wrote.
+    const pageId = (accepted.body.page as { id: string }).id;
+    const exact = await post("query", { op: "proposals", id, pageId, limit: 1 });
+    expect(exact.status).toBe(200);
+    expect(exact.body).toEqual({
+      proposals: [expect.objectContaining({ id, status: "accepted", pageId })],
+    });
+    expect((await post("query", { op: "proposals", id, pageId: "pg_other" })).body).toEqual({
+      proposals: [],
+    });
+
     const again = await post("command", { op: "reject", requestId: randomUUID(), id });
     expect(again).toMatchObject({ status: 409, body: { code: "AUTHORED_CONFLICT" } });
     const missing = await post("command", {
@@ -174,6 +185,19 @@ describe("recall routes", () => {
     });
     const daily = await post("query", { op: "daily" });
     expect(daily.body.daily).toMatchObject({ date: "2026-12-20", status: "empty" });
+  });
+
+  it("answer an exact proposal lookup without running the daily recap", async () => {
+    await post("command", { op: "settings", requestId: randomUUID(), daily: true });
+    const exact = await post("query", { op: "proposals", id: "prop_missing" });
+    expect(exact).toMatchObject({ status: 200, body: { proposals: [] } });
+    expect(exact.body).not.toHaveProperty("daily");
+    expect(db.prepare("SELECT count(*) AS n FROM authored_recall_digests").get()).toEqual({ n: 0 });
+    const listed = await post("query", { op: "proposals" });
+    expect(listed.body).toHaveProperty("daily");
+    expect(db.prepare("SELECT count(*) AS n FROM authored_recall_digests").get()).toEqual({ n: 1 });
+    expect((await post("query", { op: "proposals", pageId: "" })).status).toBe(400);
+    expect((await post("query", { op: "proposals", id: "x".repeat(129) })).status).toBe(400);
   });
 
   it("refuse everything when recall is turned off", async () => {

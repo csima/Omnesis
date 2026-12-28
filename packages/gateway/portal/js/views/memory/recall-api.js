@@ -100,11 +100,13 @@ export async function recallEvidence(refs, { signal } = {}) {
   return json.evidence;
 }
 
-/** Suggested memories, newest first, optionally of one status. */
-export async function listProposals({ status, limit } = {}, { signal } = {}) {
+/** Suggested memories, newest first, optionally of one status; `id` / `pageId` ask for one exactly. */
+export async function listProposals({ status, id, pageId, limit } = {}, { signal } = {}) {
   const json = await post(RECALL_QUERY_PATH, {
     op: "proposals",
     ...(status ? { status } : {}),
+    ...(id ? { id } : {}),
+    ...(pageId ? { pageId } : {}),
     ...(limit ? { limit } : {}),
   }, { signal });
   if (!Array.isArray(json.proposals)) throw new AuthoredError("unexpected");

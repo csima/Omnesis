@@ -47,33 +47,38 @@ import { registerMemorySlot } from "./slots.js";
 installRecallPanels(registerMemorySlot); // returns a function that removes all four
 ```
 
-| Slot                 | Panel                    | Props it reads                         |
-| -------------------- | ------------------------ | -------------------------------------- |
-| `memory.search`      | `RecallSearchPanel`      | `onOpen(id)` (optional)                |
-| `memory.suggestions` | `RecallSuggestionsPanel` | `onChanged()`, `onOpen(id)` (optional) |
-| `memory.record`      | `RecallRecordPanel`      | `page` (an authored page)              |
-| `journal.daily`      | `RecallDailyPanel`       | `day` (`YYYY-MM-DD`), `onChanged()`    |
+| Slot                 | Panel                    | Props it reads                                 |
+| -------------------- | ------------------------ | ---------------------------------------------- |
+| `memory.search`      | `RecallSearchPanel`      | `onOpen(id)` (optional)                        |
+| `memory.suggestions` | `RecallSuggestionsPanel` | `onChanged()`, `onOpen(id)` (optional)         |
+| `memory.record`      | `RecallRecordPanel`      | `page` (an authored page)                      |
+| `journal.daily`      | `RecallDailyPanel`       | `day` (`YYYY-MM-DD`), `entries`, `onChanged()` |
 
-Other props the slots pass (`features`, `entries`) are ignored; the panels
-read recall's own capabilities.
+The `features` prop the slots pass is ignored; the panels read recall's own
+capabilities. The daily panel reads `entries` only to tell whether the day
+already shows a recap the gateway wrote while answering; if not, it calls
+`onChanged()` once so the Journal shows it.
 
 ## What the owner can do
 
-| Action                   | Where                                                           | What is sent                                                        |
-| ------------------------ | --------------------------------------------------------------- | ------------------------------------------------------------------- |
-| Search                   | Memory → search box (searches as you type)                      | `query search` with `text`, the chosen `scopes`, `limit`            |
-| See if a result holds    | select a result                                                 | `query evidence` with that result's ref                             |
-| Suggest a memory         | selected result → **Suggest as memory**                         | `command propose` with kind, title, text and the result as evidence |
-| Review suggestions       | Memory → **Suggestions** (refreshed every minute while visible) | `query proposals`                                                   |
-| Accept                   | a suggestion → **Accept…** → **Accept**                         | `command accept` (title and kind may be changed first)              |
-| Reject or dismiss        | a suggestion → **Reject…** / **Dismiss…**                       | `command reject` with an optional reason (500 characters)           |
-| Where a memory came from | an accepted memory's page                                       | `query evidence` with the evidence stored on the page               |
-| Daily recap on / off     | a Journal day → **Turn on** / **Turn off**                      | `command settings` with `daily` and `timeZone`                      |
-| Recap of a finished day  | open a Journal day (recap on)                                   | `query daily`; if the day has none yet, `command digest` once       |
+| Action                   | Where                                                           | What is sent                                                                                                          |
+| ------------------------ | --------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| Search                   | Memory → search box (searches as you type)                      | `query search` with `text`, the chosen `scopes`, `limit`                                                              |
+| See if a result holds    | select a result                                                 | `query evidence` with that result's ref                                                                               |
+| Suggest a memory         | selected result → **Suggest as memory**                         | `command propose` with kind, title, text and the result as evidence                                                   |
+| Review suggestions       | Memory → **Suggestions** (refreshed every minute while visible) | `query proposals`                                                                                                     |
+| Accept                   | a suggestion → **Accept…** → **Accept**                         | `command accept` (title and kind may be changed first)                                                                |
+| Reject or dismiss        | a suggestion → **Reject…** / **Dismiss…**                       | `command reject` with an optional reason (500 characters)                                                             |
+| Where a memory came from | an accepted memory's page                                       | `query proposals` (accepted) with the proposal id the page names and the page id, then `query evidence` with its refs |
+| Daily recap on / off     | a Journal day → **Turn on** / **Turn off**                      | `command settings` with `daily` and `timeZone`                                                                        |
+| Recap of a finished day  | open a Journal day (recap on)                                   | `query daily`; if the day has none yet, `command digest` once                                                         |
 
-- **Nothing is written without the owner.** Search, evidence and the recap
-  status only read. A suggestion becomes a memory only through **Accept**;
-  rejecting adds nothing to Memory.
+- **Nothing is written without the owner.** A suggestion becomes a memory
+  only through **Accept**; rejecting adds nothing to Memory. Evidence checks
+  and the lookup of where a memory came from only read. Search, the
+  suggestions list and the recap status also only read until the owner turns
+  the daily recap on; after that, the first of them after a day ends writes
+  that finished day's recap (a Journal entry and its suggestions) once.
 - **Evidence is checked again, not trusted.** Each piece of evidence shows
   `✓ Unchanged`, `! Changed since` or `× No longer available` (a sign and a
   word, never colour alone). A pending suggestion with moved evidence cannot
@@ -101,7 +106,7 @@ read recall's own capabilities.
   never shows the previous day's recap; each offers **Try again**.
 - **Domain text is text.** Titles, snippets, suggestion text, evidence titles
   and reasons are rendered as text nodes (with line breaks kept), never as
-  HTML.
+  HTML. A suggestion whose text only repeats its title shows the title once.
 - **Nothing is stored in the browser.** The panels keep no local storage,
   and links go to `/portal/memory/<id>`, `/portal/journal/<day>` and
   `/portal/doc/<id>`.

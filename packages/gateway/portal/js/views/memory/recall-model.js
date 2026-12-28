@@ -255,14 +255,33 @@ export function proposeCommand(draft, hit) {
 }
 
 /**
- * The evidence a Memory record was accepted from, when recall wrote it, or
- * null for every other record. Only well-formed refs are kept.
+ * Where a Memory record came from, when recall wrote it, or null for every
+ * other record. The gateway stores `{ origin, proposalId, evidenceCount }`
+ * on the page and keeps the refs on the accepted proposal (see
+ * `acceptedEvidence`); refs stored on the page itself are used when present.
+ * Only well-formed refs are kept.
  */
 export function recordProvenance(page) {
   const metadata = isObject(page?.metadata) ? page.metadata : null;
   if (metadata?.origin !== "recall-proposal") return null;
   const evidence = Array.isArray(metadata.evidence) ? metadata.evidence.filter(isEvidenceRef).map(bareRef) : [];
-  return { proposalId: isText(metadata.proposalId) ? metadata.proposalId : null, evidence };
+  const evidenceCount = Number.isInteger(metadata.evidenceCount) && metadata.evidenceCount >= 0
+    ? metadata.evidenceCount
+    : evidence.length;
+  return { proposalId: isText(metadata.proposalId) ? metadata.proposalId : null, evidence, evidenceCount };
+}
+
+/**
+ * The refs of the accepted proposal that wrote a record: the one with that
+ * proposal id, or else the one that names the page. Empty when neither is
+ * in the list.
+ */
+export function acceptedEvidence(proposals, proposalId, pageId) {
+  const list = Array.isArray(proposals) ? proposals : [];
+  const accepted = list.filter((proposal) => proposal?.status === "accepted");
+  const match = (proposalId && accepted.find((proposal) => proposal.id === proposalId))
+    || (pageId && accepted.find((proposal) => proposal.pageId === pageId));
+  return match && Array.isArray(match.evidence) ? match.evidence.filter(isEvidenceRef).map(bareRef) : [];
 }
 
 /** Whether a record is a recap recall wrote, and the day it covers. */

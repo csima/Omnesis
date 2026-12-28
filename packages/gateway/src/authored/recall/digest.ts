@@ -423,10 +423,6 @@ function hash(value: string): string {
   return createHash("sha256").update(value).digest("hex").slice(0, 16);
 }
 
-function code(id: string): string {
-  return id.includes("`") ? `\`\` ${id} \`\`` : `\`${id}\``;
-}
-
 interface Pending {
   kind: SuggestionKind;
   text: string;
@@ -434,18 +430,20 @@ interface Pending {
   evidence: Item[];
 }
 
-function render(day: string, pending: Pending): DigestSuggestion {
-  const evidence = pending.evidence.map((item) => item.id);
-  const cites = pending.evidence.map(
-    (item) =>
-      `- ${bound(inline(item.title.replace(/<[^>]*>/g, "")).replace(/[<>[\]]/g, ""), DIGEST_LIMITS.titleMax) || "Untitled"} · ${item.source.replace(/[<>[\]]/g, "")} · ${code(item.id)}`,
-  );
+/**
+ * The statement is the suggestion: its title, and its text, which repeats the
+ * title unless the title had to be shortened (the owner's own memories store a
+ * blank "details" the same way). Evidence stays structured in `evidence` and
+ * is never written into the text, so no internal id reaches what the owner
+ * reads or keeps.
+ */
+function render(pending: Pending): DigestSuggestion {
   return {
     id: `${DIGEST_SOURCE}:${pending.kind}:${hash(`${pending.kind}\n${pending.key}`)}`,
     title: bound(pending.text, DIGEST_LIMITS.titleMax),
-    markdown: `${pending.text}.\n\nEvidence (${day}):\n${cites.join("\n")}`,
+    markdown: pending.text,
     kind: pending.kind,
-    evidence,
+    evidence: pending.evidence.map((item) => item.id),
   };
 }
 
@@ -548,6 +546,6 @@ export function buildDay(
   return {
     day: checkedDay,
     entries,
-    suggestions: [...pending.values()].map((p) => render(checkedDay, p)),
+    suggestions: [...pending.values()].map(render),
   };
 }

@@ -242,13 +242,15 @@ export function createRecallService(deps: RecallServiceDeps): RecallService {
         case "evidence":
           return { evidence: revalidateEvidence(deps.db, body.refs, OWNER_VIEWER) };
         case "proposals": {
+          const filter = { status: body.status, id: body.id, pageId: body.pageId };
+          const limit = body.limit ?? RECALL_LIMITS.proposalsDefault;
+          // An exact lookup (where a memory came from) answers about one
+          // proposal and writes nothing, not even the day's recap.
+          if (body.id !== undefined || body.pageId !== undefined)
+            return { proposals: listRecallProposals(deps.db, filter, limit) };
           const status = await ensureDaily();
           return {
-            proposals: listRecallProposals(
-              deps.db,
-              body.status,
-              body.limit ?? RECALL_LIMITS.proposalsDefault,
-            ),
+            proposals: listRecallProposals(deps.db, filter, limit),
             ...(status ? { daily: status } : {}),
           };
         }

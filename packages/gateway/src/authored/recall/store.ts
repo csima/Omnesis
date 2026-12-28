@@ -280,29 +280,47 @@ export function toProposal(db: Db, row: ProposalRow, evidence?: RecallEvidence[]
   return proposal;
 }
 
+/** Narrows a proposals read to one proposal or to the one that wrote a page. */
+export interface RecallProposalFilter {
+  status?: RecallProposalStatus | undefined;
+  id?: string | undefined;
+  pageId?: string | undefined;
+}
+
 /**
  * The owner's proposals, newest first. Evidence is revalidated on every read,
  * so a pending proposal whose source changed shows it before anyone tries to
  * accept it. A proposal the owner has not accepted that cites a withdrawn
  * source is left out: its text restates that source, and a withdrawn source
  * is never shown again. (An accepted one is the owner's own Memory page now.)
+ * `id` and `pageId` look a proposal up exactly, however old it is; every
+ * given filter must match.
  */
 export function listRecallProposals(
   db: Db,
-  status: RecallProposalStatus | undefined,
+  filter: RecallProposalFilter,
   limit: number,
 ): RecallProposal[] {
-  const rows = status
-    ? db
-        .prepare<[string, number], ProposalRow>(
-          `SELECT ${PROPOSAL_COLUMNS} FROM authored_recall_proposals WHERE status = ? ORDER BY created_at DESC, id LIMIT ?`,
-        )
-        .all(status, limit)
-    : db
-        .prepare<[number], ProposalRow>(
-          `SELECT ${PROPOSAL_COLUMNS} FROM authored_recall_proposals ORDER BY created_at DESC, id LIMIT ?`,
-        )
-        .all(limit);
+  const clauses: string[] = [];
+  const params: (string | number)[] = [];
+  if (filter.status !== undefined) {
+    clauses.push("status = ?");
+    params.push(filter.status);
+  }
+  if (filter.id !== undefined) {
+    clauses.push("id = ?");
+    params.push(filter.id);
+  }
+  if (filter.pageId !== undefined) {
+    clauses.push("page_id = ?");
+    params.push(filter.pageId);
+  }
+  const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")} ` : "";
+  const rows = db
+    .prepare<(string | number)[], ProposalRow>(
+      `SELECT ${PROPOSAL_COLUMNS} FROM authored_recall_proposals ${where}ORDER BY created_at DESC, id LIMIT ?`,
+    )
+    .all(...params, limit);
   return rows
     .map((row) => toProposal(db, row))
     .filter(

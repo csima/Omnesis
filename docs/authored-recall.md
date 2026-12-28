@@ -131,19 +131,25 @@ What `status` means for evidence:
 
 ### Queries
 
-| Body                                                           | Result                                    |
-| -------------------------------------------------------------- | ----------------------------------------- |
-| `{ op: "capabilities" }`                                       | `{ capabilities }`                        |
-| `{ op: "search", text, scopes?, kind?, from?, to?, limit? }`   | `{ hits, sources, daily? }`               |
-| `{ op: "evidence", refs }` (1–20)                              | `{ evidence }`, in the same order as refs |
-| `{ op: "proposals", status?, limit? }` (default 50, up to 200) | `{ proposals, daily? }`, newest first     |
-| `{ op: "daily", date? }`                                       | `{ daily }`                               |
-| `{ op: "settings" }`                                           | `{ settings }`                            |
+| Body                                                                         | Result                                    |
+| ---------------------------------------------------------------------------- | ----------------------------------------- |
+| `{ op: "capabilities" }`                                                     | `{ capabilities }`                        |
+| `{ op: "search", text, scopes?, kind?, from?, to?, limit? }`                 | `{ hits, sources, daily? }`               |
+| `{ op: "evidence", refs }` (1–20)                                            | `{ evidence }`, in the same order as refs |
+| `{ op: "proposals", status?, id?, pageId?, limit? }` (default 50, up to 200) | `{ proposals, daily? }`, newest first     |
+| `{ op: "daily", date? }`                                                     | `{ daily }`                               |
+| `{ op: "settings" }`                                                         | `{ settings }`                            |
 
 A proposal the owner has not accepted that cites a `withdrawn` source is left
 out of `proposals`: its title and text restate that source, and a withdrawn
 source is never shown again. Accepting it still returns 409. An accepted
 proposal stays listed; its text is the owner's own Memory page now.
+
+`id` and `pageId` make it an exact lookup: only the proposal with that id,
+or the one accepted into that Memory page (both together must match the same
+proposal), however old. This is how the portal finds where a memory came
+from without listing other proposals. An exact lookup never runs the daily
+journal and answers without `daily`.
 
 #### `search`
 
@@ -229,7 +235,7 @@ trigger enforces both.
 
 ## The daily journal
 
-The daily journal runs only when the owner opted in. On the first `search`, `proposals` or `daily` read after a local day ends,
+The daily journal runs only when the owner opted in. On the first `search`, `proposals` (not an exact `id`/`pageId` lookup) or `daily` read after a local day ends,
 recall digests that day. The read itself never fails because of the digest:
 an error is logged and the read answers anyway.
 

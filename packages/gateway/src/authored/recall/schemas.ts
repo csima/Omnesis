@@ -80,6 +80,8 @@ export const recallQueryBody = z.discriminatedUnion("op", [
   z.strictObject({
     op: z.literal("proposals"),
     status: status.optional(),
+    id: proposalId.optional(),
+    pageId: bounded(1, 100, "pageId").optional(),
     limit: z.number().int().min(1).max(RECALL_LIMITS.proposalsMax).optional(),
   }),
   z.strictObject({ op: z.literal("daily"), date: day.optional() }),

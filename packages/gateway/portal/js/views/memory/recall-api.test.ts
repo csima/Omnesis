@@ -182,4 +182,15 @@ describe("commands", () => {
     stubFetch(() => Response.json({ proposals: [PROPOSAL, { ...PROPOSAL, status: "maybe" }] }));
     await expect(listProposals({ limit: 100 })).resolves.toEqual({ proposals: [PROPOSAL] });
   });
+
+  test("listProposals asks for one proposal by id and page, and leaves out what was not asked", async () => {
+    const fetchMock = stubFetch(() => Response.json({ proposals: [PROPOSAL] }));
+    await listProposals({ status: "accepted", id: PROPOSAL.id, pageId: "pg_kept", limit: 1 });
+    await listProposals({ status: "pending" });
+    const bodies = callsTo(fetchMock, RECALL_QUERY_PATH).map((init) => JSON.parse(String(init.body)));
+    expect(bodies).toEqual([
+      { op: "proposals", status: "accepted", id: PROPOSAL.id, pageId: "pg_kept", limit: 1 },
+      { op: "proposals", status: "pending" },
+    ]);
+  });
 });

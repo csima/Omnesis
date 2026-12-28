@@ -12,6 +12,7 @@ import { describe, expect, test } from "vitest";
 
 import {
   acceptCommand,
+  acceptedEvidence,
   bareRef,
   canAccept,
   canReject,
@@ -242,10 +243,26 @@ describe("suggestions", () => {
     expect(recordProvenance({ metadata: { origin: "recall-proposal", proposalId: "p", evidence: [{ ...AUTHORED_REF, status: "x" }, { bad: 1 }] } })).toEqual({
       proposalId: "p",
       evidence: [AUTHORED_REF],
+      evidenceCount: 1,
+    });
+    // The gateway's shape: the page names its proposal and how much evidence it had.
+    expect(recordProvenance({ metadata: { origin: "recall-proposal", proposalId: "p", evidenceCount: 2 } })).toEqual({
+      proposalId: "p",
+      evidence: [],
+      evidenceCount: 2,
     });
     expect(recordProvenance({ metadata: { origin: "owner" } })).toBeNull();
     expect(recordProvenance({})).toBeNull();
     expect(recapOf({ metadata: { origin: "recall-daily", date: "2026-03-09", itemCount: 4 } })).toEqual({ date: "2026-03-09", itemCount: 4 });
+  });
+
+  test("an accepted memory's refs come from the accepted proposal that wrote it", () => {
+    const accepted = { id: "p1", status: "accepted", pageId: "pg_kept", evidence: [{ ...AUTHORED_REF, status: "current" }, { bad: 1 }] };
+    const pending = { id: "p2", status: "pending", pageId: "pg_other", evidence: [{ ...AUTHORED_REF, status: "current" }] };
+    expect(acceptedEvidence([pending, accepted], "p1", "pg_x")).toEqual([AUTHORED_REF]);
+    expect(acceptedEvidence([accepted], null, "pg_kept")).toEqual([AUTHORED_REF]);
+    expect(acceptedEvidence([pending], "p2", "pg_other")).toEqual([]);
+    expect(acceptedEvidence(undefined, "p1", "pg_kept")).toEqual([]);
   });
 });
 
