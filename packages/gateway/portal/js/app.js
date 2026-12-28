@@ -72,7 +72,8 @@ import { TelemetryNotice } from "./components/telemetry.js";
 import { waitingKinds, waitingSummary } from "./lib/attention.js";
 import { formatNumber } from "./lib/locale-format.js";
 import { useAttention } from "./lib/use-attention.js";
-import { probeAuthored } from "./views/authored/api.js";
+import { authoredCapabilities } from "./views/authored/api.js";
+import { memoryFeatures } from "./views/memory/model.js";
 
 const DocumentView = lazy(() => import("./views/document.js").then((m) => m.DocumentView));
 const DocumentAccessView = lazy(() => import("./views/document-access.js").then((m) => m.DocumentAccessView));
@@ -94,6 +95,8 @@ const BrowserNotesApprovalView = lazy(() => import("./views/browser-notes.js").t
 const CaptureView = lazy(() => import("./views/capture.js").then((m) => m.CaptureView));
 const TasksView = lazy(() => import("./views/tasks.js").then((m) => m.TasksView));
 const AuthoredView = lazy(() => import("./views/authored/authored.js").then((m) => m.AuthoredView));
+const MemoryView = lazy(() => import("./views/memory/memory.js").then((m) => m.MemoryView));
+const JournalView = lazy(() => import("./views/memory/journal.js").then((m) => m.JournalView));
 
 const CONVERSATION_PAGE_SIZE = 50;
 // How often a visible tab re-reads the conversation list, so a conversation
@@ -224,8 +227,10 @@ function LoginView({ reason } = {}) {
 // an operator who has not opted in sees nothing of it. Privacy is a standard control surface because an Answer
 // integration can require an operator decision in normal operation. Tasks
 // appear once /status says the gateway serves them (`tasks.available`).
-// Decisions (owner-authored records) appear only once the gateway answers the
-// authored query, which it mounts only when booted with OMNESIS_AUTHORED=1.
+// Memory (owner-authored records) appears only once the gateway answers the
+// authored query, which it mounts only when booted with OMNESIS_AUTHORED=1;
+// Journal also needs the gateway to advertise journal records. Memory stays
+// marked while the full editor (/portal/authored) is open.
 const NAV_ITEMS = [
   { view: "agent", href: "/portal/agent", labelKey: "shell.nav.agent", icon: "agent", isNewConvo: true },
   { view: "search", href: "/portal/search", labelKey: "shell.nav.search", icon: "search" },
@@ -234,7 +239,8 @@ const NAV_ITEMS = [
   { view: "capture", href: "/portal/capture", labelKey: "shell.nav.capture", icon: "capture" },
   { view: "recordings", href: "/portal/recordings", labelKey: "shell.nav.recordings", icon: "recordings", lab: "recordings" },
   { view: "tasks", href: "/portal/tasks", labelKey: "shell.nav.tasks", icon: "tasks", requiresTasks: true },
-  { view: "authored", href: "/portal/authored", labelKey: "shell.nav.authored", icon: "authored", requiresAuthored: true },
+  { view: "memory", href: "/portal/memory", labelKey: "shell.nav.memory", icon: "memory", requiresAuthored: true, alsoActive: ["authored"] },
+  { view: "journal", href: "/portal/journal", labelKey: "shell.nav.journal", icon: "journal", requiresJournal: true },
   { view: "watches", href: "/portal/watches", labelKey: "shell.nav.watches", icon: "watches", lab: "watches" },
   { view: "privacy", href: "/portal/audit", labelKey: "shell.nav.privacy", icon: "privacy" },
   { view: "debug", href: "/portal/debug", labelKey: "shell.nav.debug", icon: "debug" },
@@ -270,8 +276,10 @@ const ICONS = {
   // iOS (`square.and.pencil`) and Android (`Edit`) New-conversation rows. The
   // pencil-on-document is the universal "start a new chat" affordance.
   agent: html`<svg aria-hidden="true" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.375 2.625a1 1 0 0 1 3 3l-9.013 9.014a2 2 0 0 1-.853.505l-2.873.84a.5.5 0 0 1-.62-.62l.84-2.874a2 2 0 0 1 .506-.852z"/></svg>`,
-  // Decisions — a page with a signature line (Lucide `file-pen-line`).
-  authored: html`<svg aria-hidden="true" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round"><path d="m18 5-2.414-2.414A2 2 0 0 0 14.172 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2"/><path d="M21.378 12.626a1 1 0 0 0-3.004-3.004l-4.01 4.012a2 2 0 0 0-.506.854l-.837 2.87a.5.5 0 0 0 .62.62l2.87-.837a2 2 0 0 0 .854-.506z"/><path d="M8 18h1"/></svg>`,
+  // Memory = a bookmark (Lucide `bookmark`): something kept to come back to.
+  memory: html`<svg aria-hidden="true" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round"><path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"/></svg>`,
+  // Journal = a notebook being written in (Lucide `notebook-pen`).
+  journal: html`<svg aria-hidden="true" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round"><path d="M13.4 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7.4"/><path d="M2 6h4"/><path d="M2 10h4"/><path d="M2 14h4"/><path d="M2 18h4"/><path d="M21.378 5.626a1 1 0 1 0-3.004-3.004l-5.01 5.012a2 2 0 0 0-.506.854l-.837 2.87a.5.5 0 0 0 .62.62l2.87-.837a2 2 0 0 0 .854-.506z"/></svg>`,
   // Tasks — a checklist (Lucide `list-checks`).
   tasks: html`<svg aria-hidden="true" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round"><path d="m3 17 2 2 4-4"/><path d="m3 7 2 2 4-4"/><path d="M13 6h8"/><path d="M13 12h8"/><path d="M13 18h8"/></svg>`,
   debug: html`<svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2v4M3 4l2.5 2.5M13 4l-2.5 2.5"/><rect x="4" y="6" width="8" height="7" rx="2"/><path d="M2 9h2M12 9h2M2 12h2M12 12h2"/></svg>`,
@@ -409,11 +417,17 @@ function App() {
   // Whether the gateway serves Tasks (`/status` → `tasks.available`).
   const [tasksAvailable, setTasksAvailable] = useState(false);
   // Whether the gateway serves authored records (null until the one probe
-  // answers). The module is fixed at gateway boot, so it is asked once.
+  // answers), and what Memory and Journal may offer on them. The module is
+  // fixed at gateway boot, so it is asked once.
   const [authoredAvailable, setAuthoredAvailable] = useState(null);
+  const [memory, setMemory] = useState(null);
   useEffect(() => {
     let live = true;
-    probeAuthored().then((available) => { if (live) setAuthoredAvailable(available); });
+    authoredCapabilities().then((capabilities) => {
+      if (!live) return;
+      setMemory(memoryFeatures(capabilities));
+      setAuthoredAvailable(capabilities !== null);
+    });
     return () => { live = false; };
   }, []);
   const [taskConversations, setTaskConversations] = useState(false);
@@ -770,14 +784,15 @@ function App() {
           </a>`}
           ${NAV_ITEMS.filter(
             (item) => (!item.lab || lab[item.lab]) && (!item.requiresTasks || tasksAvailable)
-              && (!item.requiresAuthored || authoredAvailable === true),
+              && (!item.requiresAuthored || authoredAvailable === true)
+              && (!item.requiresJournal || memory?.journal === true),
           ).map((item) => {
             // "Ask" (the agent landing) is special: it navigates AND
             // dispatches the fresh-session event, so clicking it from
             // inside an existing conversation drops back to a hero
             // composer (and clicking it while already on the hero resets
             // to a brand-new empty session).
-            const isActive = route.view === item.view && !(item.isNewConvo && activeConvoId);
+            const isActive = (route.view === item.view || item.alsoActive?.includes(route.view)) && !(item.isNewConvo && activeConvoId);
             const modelWarning = item.view === "settings" && modelHealth.warnings.length > 0;
             const storageWarning = item.view === "settings" && storagePressure && storagePressure.state !== "normal";
             const href = storageWarning ? "/portal/settings/storage" : modelWarning ? "/portal/settings/models" : item.href;
@@ -959,8 +974,12 @@ function App() {
           ? html`<${BrowserNotesApprovalView} requestId=${route.requestId} />`
           : route.view === "tasks" && tasksAvailable
           ? html`<${TasksView} taskView=${route.taskView} focusTaskId=${route.focusTaskId ?? null} experimental=${lab.brain} chatAvailable=${taskConversations} />`
-          : route.view === "authored" && authoredAvailable === null
+          : (route.view === "authored" || route.view === "memory" || route.view === "journal") && authoredAvailable === null
           ? html`<${Loading} label=${t("authored.checking")} />`
+          : route.view === "memory" && memory
+          ? html`<${MemoryView} memoryId=${route.memoryId ?? null} features=${memory} />`
+          : route.view === "journal" && memory
+          ? html`<${JournalView} day=${route.journalDay ?? null} features=${memory} />`
           : route.view === "authored" && authoredAvailable
           ? html`<${AuthoredView} authoredId=${route.authoredId ?? null} authoredNew=${route.authoredNew === true} />`
           : route.view === "capture"

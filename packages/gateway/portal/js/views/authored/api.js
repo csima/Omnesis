@@ -94,9 +94,18 @@ export function isAuthoredPage(page) {
     && typeof page.createdAt === "number" && typeof page.updatedAt === "number";
 }
 
-/** Every record the owner can see, archived ones included. */
-export async function listAuthored({ namespace, signal } = {}) {
-  const json = await post(AUTHORED_QUERY_PATH, { op: "list", ...(namespace ? { namespace } : {}) }, { signal });
+/**
+ * Every record the owner can see, archived ones included. `kind` and
+ * `occurredOn` narrow the list on a gateway that advertises typed records
+ * (see `authoredCapabilities`); they are sent only when given.
+ */
+export async function listAuthored({ namespace, kind, occurredOn, signal } = {}) {
+  const json = await post(AUTHORED_QUERY_PATH, {
+    op: "list",
+    ...(namespace ? { namespace } : {}),
+    ...(kind ? { kind } : {}),
+    ...(occurredOn ? { occurredOn } : {}),
+  }, { signal });
   if (!Array.isArray(json.pages)) throw new AuthoredError("unexpected");
   return json.pages.filter(isAuthoredPage);
 }
@@ -128,6 +137,41 @@ export async function commandAuthored(command) {
   return { page: requirePage(json.page), replayed: json.replayed === true };
 }
 
+const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+/** Whether a value has the edge shape the graph query promises. */
+export function isAuthoredEdge(edge) {
+  return Boolean(edge) && typeof edge === "object"
+    && typeof edge.fromId === "string" && edge.fromId !== ""
+    && typeof edge.toId === "string" && edge.toId !== ""
+    && typeof edge.predicate === "string" && edge.predicate !== ""
+    && (edge.label == null || typeof edge.label === "string")
+    && (edge.validFrom == null || (typeof edge.validFrom === "string" && DAY_RE.test(edge.validFrom)))
+    && (edge.validTo == null || (typeof edge.validTo === "string" && DAY_RE.test(edge.validTo)));
+}
+
+/**
+ * Every relationship that starts or ends at one record, optionally as it
+ * stood on a calendar day (`asOf`, YYYY-MM-DD). Edges that do not have the
+ * promised shape are dropped rather than shown half-understood.
+ */
+export async function graphAuthored(id, { asOf, signal } = {}) {
+  const json = await post(AUTHORED_QUERY_PATH, { op: "graph", id, ...(asOf ? { asOf } : {}) }, { signal });
+  if (!Array.isArray(json.edges)) throw new AuthoredError("unexpected");
+  return json.edges.filter(isAuthoredEdge);
+}
+
+/**
+ * Send a link or unlink command. Both advance the source record's revision;
+ * the answer's page is that new revision when the gateway includes one, and
+ * null otherwise, so the caller reloads instead of guessing.
+ */
+export async function relateAuthored(command) {
+  if (command?.op !== "link" && command?.op !== "unlink") throw new AuthoredError("invalid");
+  const json = await post(AUTHORED_COMMAND_PATH, command);
+  return { page: isAuthoredPage(json.page) ? json.page : null, replayed: json.replayed === true };
+}
+
 /**
  * Whether this gateway serves authored records to the signed-in owner. One
  * owner-only capability query, which the gateway answers without reading
@@ -135,13 +179,25 @@ export async function commandAuthored(command) {
  * Any failure, the unmounted route included, keeps it hidden.
  */
 export async function probeAuthored() {
+  return (await authoredCapabilities()) !== null;
+}
+
+/**
+ * The owner's capability description, or null when this gateway does not
+ * serve authored records to this session. Like `probeAuthored`, any failure
+ * is null: what the portal offers beyond the plain editor is read from this
+ * description alone (see `views/memory/model.js` → `memoryFeatures`).
+ */
+export async function authoredCapabilities() {
   try {
     const res = await apiFetch(AUTHORED_QUERY_PATH, { method: "POST", body: JSON.stringify({ op: "capabilities" }) });
-    if (!res.ok) return false;
+    if (!res.ok) return null;
     const json = await res.json().catch(() => null);
     const capabilities = json?.capabilities;
-    return Boolean(capabilities) && typeof capabilities === "object" && Number.isInteger(capabilities.version);
+    const valid = Boolean(capabilities) && typeof capabilities === "object" && !Array.isArray(capabilities)
+      && Number.isInteger(capabilities.version);
+    return valid ? capabilities : null;
   } catch {
-    return false;
+    return null;
   }
 }

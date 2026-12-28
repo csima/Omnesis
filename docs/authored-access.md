@@ -76,7 +76,7 @@ visibilities, limits }`
   whether it arrives as `code` or as a message prefix, on the error itself or
   on its `cause`; the writer worker wraps an error that way.
 
-The portal UI (the Decisions editor, `docs/authored-editor.md`) needs no grant management. Agent access is configured in the file
+The portal UI (Memory and Journal, `docs/authored-memory.md`, and the full editor, `docs/authored-editor.md`) needs no grant management. Agent access is configured in the file
 described next.
 
 ## Agents: the `authored_*` MCP tools

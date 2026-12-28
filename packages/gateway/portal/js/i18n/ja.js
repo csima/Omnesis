@@ -14,6 +14,7 @@ import { debug } from "./ja/debug.js";
 import { filters } from "./ja/filters.js";
 import { accessFlow } from "./ja/access-flow.js";
 import { authored } from "./ja/authored.js";
+import { memory } from "./ja/memory.js";
 
 export const ja = {
   ...brainRuns,
@@ -38,6 +39,7 @@ export const ja = {
   ...filters,
   ...accessFlow,
   ...authored,
+  ...memory,
   "watches.estimate.unknown": "どのくらいの頻度で発火するかを判断できるほどの履歴がまだありません。",
   "watches.estimate.candidates": "最近の履歴から見て、1日あたり最大約{rate}。実際に一致したときだけ発火するため、おそらくこれより少なくなります。",
   "watches.estimate.firings": "最近の履歴から見て、1日あたり約{rate}。",

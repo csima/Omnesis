@@ -202,8 +202,9 @@ async function withFake(page: Page) {
   return fake;
 }
 
+// The editor is reached from Memory, which replaced its own nav item.
 const nav = (page: Page) =>
-  page.getByRole("navigation").getByRole("link", { name: "Decisions", exact: true });
+  page.getByRole("navigation").getByRole("link", { name: "Memory", exact: true });
 
 // Results show in a visible banner; the same words also go to a polite live region.
 const banner = (page: Page, text: string) => page.locator(".privacy-banner", { hasText: text });
@@ -230,6 +231,8 @@ test("create, edit, and a stale save that keeps the draft", async ({ page }) => 
   });
   await page.goto("/portal/");
   await nav(page).first().click();
+  await page.getByRole("link", { name: "All records (advanced)" }).click();
+  await expect(page).toHaveURL(/\/portal\/authored$/);
   await expect(page.getByRole("heading", { name: "Decisions", exact: true })).toBeVisible();
   await expect(page.getByRole("link", { name: /Quiet hours/ })).toBeVisible();
 

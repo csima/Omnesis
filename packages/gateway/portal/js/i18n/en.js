@@ -13,6 +13,7 @@ import { debug } from "./en/debug.js";
 import { filters } from "./en/filters.js";
 import { accessFlow } from "./en/access-flow.js";
 import { authored } from "./en/authored.js";
+import { memory } from "./en/memory.js";
 
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 Adrien Conrath
@@ -110,6 +111,7 @@ export const en = {
   ...filters,
   ...accessFlow,
   ...authored,
+  ...memory,
   "time.justNow": "just now",
   "time.never": "never",
 

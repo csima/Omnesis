@@ -14,6 +14,7 @@ import { debug } from "./es/debug.js";
 import { filters } from "./es/filters.js";
 import { accessFlow } from "./es/access-flow.js";
 import { authored } from "./es/authored.js";
+import { memory } from "./es/memory.js";
 
 export const es = {
   ...brainRuns,
@@ -38,6 +39,7 @@ export const es = {
   ...filters,
   ...accessFlow,
   ...authored,
+  ...memory,
   "watches.estimate.unknown": "Aún no hay historial suficiente para saber con qué frecuencia se activaría.",
   "watches.estimate.candidates": "Hasta unas {rate} al día, según el historial reciente. Solo se activa con una coincidencia real, así que probablemente menos.",
   "watches.estimate.firings": "Unas {rate} al día, según el historial reciente.",

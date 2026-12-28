@@ -1,0 +1,547 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Copyright (c) 2026 Adrien Conrath */
+
+/* ─── Memory and Journal — the owner's typed records and dated diary ─────
+   Built on the authored-* layout (fields, banners, actions). Kind badges
+   carry their name as text, so colour is only a second cue. The journal
+   puts the day beside its timeline on wide screens and stacks them on
+   narrow ones. */
+
+.memory-view {
+  gap: var(--space-4);
+}
+
+/* ─── Kind and visibility badges ─── */
+
+.memory-kind {
+  display: inline-block;
+  padding: 1px 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface-inset);
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.memory-kind-fact { border-color: var(--accent); color: var(--text-link); background: var(--accent-soft); }
+.memory-kind-preference { border-color: var(--success-border); color: var(--text-success); background: var(--success-soft); }
+.memory-kind-person,
+.memory-kind-company { border-color: var(--highlight-border); background: var(--highlight); color: var(--text-primary); }
+.memory-kind-commitment { border-color: var(--warning-border); color: var(--text-warning); background: var(--warning-soft); }
+
+.memory-visibility {
+  color: var(--text-muted);
+}
+
+.memory-visibility.shared {
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+
+.memory-record-kind {
+  margin: var(--space-2) 0 0;
+}
+
+/* ─── Chips (filters and the kind picker) ─── */
+
+.memory-filters {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.memory-find input {
+  width: 100%;
+}
+
+.memory-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.memory-chip {
+  display: inline-flex;
+  align-items: center;
+  min-height: var(--control-height-compact);
+  padding: 2px 12px;
+  border: 1px solid var(--border-control);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: var(--text-sm);
+  cursor: pointer;
+}
+
+.memory-chip:hover {
+  background: var(--surface-hover);
+}
+
+.memory-chip.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.memory-chip:focus-visible,
+.memory-chip:focus-within {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+.memory-chip.forgotten {
+  border-style: dashed;
+}
+
+/* ─── Quick add ─── */
+
+.memory-add {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+}
+
+.memory-add-heading {
+  margin: 0;
+  font-size: var(--text-md);
+}
+
+.memory-add .authored-field textarea,
+.journal-composer textarea {
+  min-height: 5rem;
+  font-family: inherit;
+}
+
+.memory-more summary {
+  cursor: pointer;
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+}
+
+.memory-more summary:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.memory-more-body {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-2);
+  margin-top: var(--space-3);
+}
+
+.memory-added {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+.memory-advanced {
+  font-size: var(--text-sm);
+}
+
+.memory-advanced-link {
+  margin: 0;
+  font-size: var(--text-sm);
+}
+
+/* ─── List ─── */
+
+.memory-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+}
+
+.memory-row + .memory-row {
+  border-top: 1px solid var(--border-light);
+}
+
+.memory-row a {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding: var(--space-3) var(--space-4);
+  color: inherit;
+  text-decoration: none;
+}
+
+.memory-row a:hover {
+  background: var(--surface-hover);
+}
+
+.memory-row a:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+  border-radius: var(--radius-sm);
+}
+
+.memory-row.fresh a {
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+
+.memory-row-head {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.memory-row-title {
+  color: var(--text-primary);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.memory-row.archived .memory-row-title {
+  color: var(--text-secondary);
+}
+
+.memory-row-excerpt {
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+}
+
+.memory-row-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1) var(--space-3);
+  margin: 0;
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+}
+
+/* ─── Related ─── */
+
+.memory-related {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--border-light);
+}
+
+.memory-related-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.memory-related-head h2 {
+  margin: 0;
+  font-size: var(--text-md);
+}
+
+.memory-related-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+}
+
+.memory-related-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-1) var(--space-3);
+  padding: var(--space-2) var(--space-4);
+}
+
+.memory-related-row + .memory-related-row {
+  border-top: 1px solid var(--border-light);
+}
+
+.memory-related-direction {
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+  white-space: nowrap;
+}
+
+.memory-related-predicate {
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  font-weight: 500;
+}
+
+.memory-related-title {
+  flex: 1 1 12rem;
+  min-width: 0;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.memory-related-validity {
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+}
+
+.memory-related-remove {
+  margin-left: auto;
+}
+
+.memory-relate {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface-inset);
+}
+
+.memory-relate-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: var(--space-3);
+}
+
+.memory-slot:empty {
+  display: none;
+}
+
+/* ─── Journal ─── */
+
+.journal-view {
+  max-width: 1120px;
+}
+
+.journal-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 240px;
+  align-items: start;
+  gap: var(--space-5);
+}
+
+.journal-day {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.journal-daynav {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.journal-jump input {
+  min-height: var(--control-height);
+  padding: 4px 8px;
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-sm);
+  background: var(--surface-input);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: var(--text-sm);
+}
+
+.journal-jump input:focus-visible,
+.journal-composer textarea:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+.journal-day-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-2) var(--space-3);
+}
+
+.journal-day-heading h2 {
+  margin: 0;
+  font-size: var(--text-lg);
+}
+
+.journal-day-heading time {
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+}
+
+.journal-composer {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.journal-composer textarea {
+  width: 100%;
+  box-sizing: border-box;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-sm);
+  background: var(--surface-input);
+  color: var(--text-primary);
+  font-size: var(--text-sm);
+  line-height: 1.5;
+  resize: vertical;
+}
+
+.journal-composer textarea[aria-invalid="true"] {
+  border-color: var(--danger-border);
+}
+
+.journal-entries {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.journal-entry {
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--accent);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+}
+
+.journal-entry-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-3);
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+}
+
+.journal-entry-head a {
+  font-size: var(--text-sm);
+}
+
+.journal-entry-body {
+  overflow-wrap: anywhere;
+}
+
+.journal-entry-body > :first-child {
+  margin-top: var(--space-1);
+}
+
+.journal-entry-body > :last-child {
+  margin-bottom: 0;
+}
+
+.journal-empty {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+}
+
+.journal-forgotten summary {
+  cursor: pointer;
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+}
+
+.journal-forgotten ul {
+  margin: var(--space-2) 0 0;
+  padding-left: var(--space-4);
+  font-size: var(--text-sm);
+}
+
+.journal-adjacent {
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  font-size: var(--text-sm);
+}
+
+.journal-timeline {
+  position: sticky;
+  top: var(--space-4);
+  max-height: calc(100vh - 2 * var(--space-5));
+  overflow-y: auto;
+  padding: var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+}
+
+.journal-timeline h2 {
+  margin: 0 0 var(--space-2);
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+}
+
+.journal-timeline ol {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.journal-timeline a {
+  display: flex;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--radius-sm);
+  color: var(--text-primary);
+  font-size: var(--text-sm);
+  text-decoration: none;
+}
+
+.journal-timeline a:hover {
+  background: var(--surface-hover);
+}
+
+.journal-timeline a:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+.journal-timeline li.current a {
+  background: var(--surface-selected);
+  font-weight: 600;
+}
+
+.journal-timeline-count {
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+  white-space: nowrap;
+}
+
+@media (max-width: 860px) {
+  .journal-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .journal-timeline {
+    position: static;
+    max-height: 18rem;
+  }
+}
+
+@media (max-width: 720px) {
+  .memory-add,
+  .memory-relate {
+    padding: var(--space-3);
+  }
+
+  .memory-related-remove {
+    margin-left: 0;
+  }
+}

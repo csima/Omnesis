@@ -14,6 +14,7 @@ import { debug } from "./de/debug.js";
 import { filters } from "./de/filters.js";
 import { accessFlow } from "./de/access-flow.js";
 import { authored } from "./de/authored.js";
+import { memory } from "./de/memory.js";
 
 export const de = {
   ...brainRuns,
@@ -38,6 +39,7 @@ export const de = {
   ...filters,
   ...accessFlow,
   ...authored,
+  ...memory,
   "watches.estimate.unknown": "Es gibt noch nicht genug Verlauf, um zu sagen, wie oft sie auslösen würde.",
   "watches.estimate.candidates": "Nach dem jüngsten Verlauf höchstens etwa {rate} pro Tag. Sie löst nur bei echtem Treffer aus, also wahrscheinlich seltener.",
   "watches.estimate.firings": "Nach dem jüngsten Verlauf etwa {rate} pro Tag.",
