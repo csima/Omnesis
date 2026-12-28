@@ -28,6 +28,7 @@ import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Devices
 import androidx.compose.material.icons.outlined.Dns
 import androidx.compose.material.icons.outlined.Key
+import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material.icons.outlined.Notifications
 import androidx.compose.material.icons.outlined.Science
 import androidx.compose.material.icons.outlined.ViewInAr
@@ -59,18 +60,17 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.omnesis.android.AppVersionInfo
 import dev.omnesis.android.R
+import dev.omnesis.android.share.ShareSettingsSection
 import dev.omnesis.android.designsystem.components.OmSpinner
 import dev.omnesis.android.designsystem.theme.OmSpacing
 import dev.omnesis.android.designsystem.theme.OmTheme
@@ -92,12 +92,15 @@ import dev.omnesis.android.ui.common.DisclosureRow
 import dev.omnesis.android.ui.common.GroupedContent
 import dev.omnesis.android.ui.common.GroupedRow
 import dev.omnesis.android.ui.common.GroupedSection
+import dev.omnesis.android.ui.common.GroupedSheet
+import dev.omnesis.android.ui.common.GroupedSheetPage
 import dev.omnesis.android.ui.common.GroupedSwitch
 import dev.omnesis.android.ui.common.LinkRow
 import dev.omnesis.android.ui.common.NotificationHealthBanner
 import dev.omnesis.android.ui.common.NotificationSetupBanner
 import dev.omnesis.android.ui.common.NotificationSetupIssue
 import dev.omnesis.android.ui.common.PermissionHealthBanner
+import dev.omnesis.android.ui.common.PickRow
 import dev.omnesis.android.ui.common.PushHealthBanner
 import dev.omnesis.android.ui.common.TextAfterIcon
 import dev.omnesis.android.ui.common.ValueRow
@@ -267,6 +270,7 @@ fun SettingsScreen(
             },
             // All health specifics live in :feature-health; the app just mounts the section.
             watchSection = { WatchSettingsSection() },
+            shareSection = { ShareSettingsSection() },
             healthSection = { HealthSettingsSection() },
             // Distribution-specific sources are supplied only by the artifact that ships them.
             distributionSection = { DistributionSettingsSection() },
@@ -347,9 +351,11 @@ fun SettingsContent(
     appUsageSection: @Composable () -> Unit = {},
     activitySegmentsSection: @Composable () -> Unit = {},
     photosSection: @Composable () -> Unit = {},
+    shareSection: @Composable () -> Unit = {},
 ) {
     val c = OmTheme.colors
     var showUnpairConfirm by remember { mutableStateOf(false) }
+    var choosingLanguage by remember { mutableStateOf(false) }
     var showRepairConfirm by remember { mutableStateOf(false) }
     var showRecovery by remember { mutableStateOf(false) }
     var editingUrl by remember { mutableStateOf(false) }
@@ -444,19 +450,14 @@ fun SettingsContent(
                 }
             }
 
-            if (languageMode != null) {
-                GroupedSection(stringResource(R.string.settings_section_language), stringResource(R.string.settings_language_hint)) {
-                    GroupedContent {
-                        Choices(AppLanguageMode.entries, languageMode, onSetLanguage) {
-                            if (it == AppLanguageMode.AUTO) stringResource(R.string.settings_language_auto) else it.label
-                        }
-                    }
-                }
-            }
-
             GroupedSection {
+                languageMode?.let {
+                    LinkRow(stringResource(R.string.settings_section_language), icon = Icons.Outlined.Language, value = it.title()) { choosingLanguage = true }
+                }
                 LinkRow(stringResource(R.string.settings_section_notifications), icon = Icons.Outlined.Notifications, onClick = onOpenNotificationSettings)
             }
+
+            shareSection()
 
             voice?.let { VoiceSection(it, onSetTranscribeOnGateway, onOpenModels) }
 
@@ -469,6 +470,15 @@ fun SettingsContent(
                     ActionRow(stringResource(R.string.settings_action_repair)) { showRepairConfirm = true }
                     ActionRow(stringResource(R.string.settings_action_unpair), danger = true) { showUnpairConfirm = true }
                 }
+            }
+        }
+    }
+
+    if (choosingLanguage && languageMode != null) {
+        GroupedSheet(onDismiss = { choosingLanguage = false }) {
+            LanguagePage(languageMode) {
+                choosingLanguage = false
+                onSetLanguage(it)
             }
         }
     }
@@ -548,6 +558,18 @@ internal fun GatewayRecoveryDialog(
     )
 }
 
+@Composable
+private fun AppLanguageMode.title(): String = if (this == AppLanguageMode.AUTO) stringResource(R.string.settings_language_auto) else label
+
+/** The languages the app can speak, each by its own name. */
+@Composable
+internal fun LanguagePage(selected: AppLanguageMode, onPick: (AppLanguageMode) -> Unit) =
+    GroupedSheetPage(stringResource(R.string.settings_section_language), detail = stringResource(R.string.settings_language_hint)) {
+        GroupedSection {
+            AppLanguageMode.entries.forEach { PickRow(it.title(), selected = it == selected) { onPick(it) } }
+        }
+    }
+
 /** One of a few choices, side by side. */
 @Composable
 private fun <T> Choices(options: List<T>, selected: T, onSelect: (T) -> Unit, label: @Composable (T) -> String) {
@@ -560,8 +582,8 @@ private fun <T> Choices(options: List<T>, selected: T, onSelect: (T) -> Unit, la
                 shape = SegmentedButtonDefaults.itemShape(index, options.size),
                 icon = {},
                 colors = SegmentedButtonDefaults.colors(
-                    activeContainerColor = c.bgPrimary,
-                    activeContentColor = c.textPrimary,
+                    activeContainerColor = c.accent.copy(alpha = 0.16f),
+                    activeContentColor = c.accent,
                     activeBorderColor = c.border,
                     inactiveContainerColor = Color.Transparent,
                     inactiveContentColor = c.textSecondary,
@@ -691,21 +713,6 @@ internal fun AboutSection(appVersion: AppVersionInfo, onOpenPrivacyPolicy: () ->
         ValueRow(stringResource(R.string.settings_about_wire_protocol), appVersion.wireProtocol.toString())
         LinkRow(stringResource(R.string.settings_about_privacy_policy), onClick = onOpenPrivacyPolicy)
     }
-}
-
-/**
- * Grey-caps section label (no horizontal rule — unlike the Models flat section). Uppercased,
- * 12sp semibold, 0.5sp tracking. Ports the iOS grouped-Form section header.
- */
-@Composable
-internal fun SectionLabel(text: String) {
-    Text(
-        text.uppercase(),
-        style = MaterialTheme.typography.labelMedium.copy(letterSpacing = 0.5.sp),
-        fontWeight = FontWeight.SemiBold,
-        color = OmTheme.colors.textSecondary,
-        modifier = Modifier.padding(top = OmSpacing.sm, bottom = OmSpacing.xs),
-    )
 }
 
 /**

@@ -10,7 +10,10 @@ import picomatch from "picomatch";
 
 export const bundles = {
   "desktop-account": { kind: "e2e", tests: ["desktop-account.e2e.test.ts"] },
-  "desktop-pages": { kind: "e2e", tests: ["desktop-pages.e2e.test.ts"] },
+  "desktop-pages": {
+    kind: "e2e",
+    tests: ["desktop-pages.e2e.test.ts", "desktop-sign-in.e2e.test.ts"],
+  },
   "desktop-runtime": {
     kind: "e2e",
     tests: [
@@ -126,6 +129,7 @@ export const bundles = {
       "transcribe.e2e.test.ts",
       "transcription-vocabulary.e2e.test.ts",
       "voice-notes.e2e.test.ts",
+      "share-notes.e2e.test.ts",
       "recordings.e2e.test.ts",
       "mobile-source-modes.e2e.test.ts",
       "local-transcripts-multi-device.e2e.test.ts",
@@ -185,6 +189,8 @@ export const bundles = {
       "phone-region.e2e.test.ts",
       "scheduler-heartbeat.e2e.test.ts",
       "gateway-startup.e2e.test.ts",
+      "sign-in-return.e2e.test.ts",
+      "sign-in-cli.e2e.test.ts",
       "gateway-lifecycle.e2e.test.ts",
       "cut-off-upload.e2e.test.ts",
       "installation-telemetry.e2e.test.ts",
@@ -249,6 +255,7 @@ const nativeBridgeBundles = new Map([
   ["scripts/android-logic.sh", "android-logic"],
   ["scripts/android-render.sh", "android-render"],
   ["scripts/run-android-e2e.sh", "android-e2e"],
+  ["scripts/ci/android-sign-in-e2e.sh", "android-e2e"],
 ]);
 
 // Words that name the gateway wire the iOS and Android apps decode: routes,
@@ -271,9 +278,9 @@ const nativeWireWords = new Set([
   "compat",
 ]);
 // Wire contracts whose names carry none of those words: push payloads, the
-// tool-card table, and the cross-device auth-flow events.
+// tool-card table, cross-device auth-flow events and share receipts.
 const nativeWireFiles =
-  /^packages\/(?:core\/src\/(?:push\/|agent-tool-cards\.ts$)|gateway\/src\/auth-flows\.ts$)/;
+  /^packages\/(?:core\/src\/(?:push\/|agent-tool-cards\.ts$)|gateway\/src\/(?:auth-flows\.ts$|shares\/service\.ts$))/;
 
 /**
  * Whether a change can alter what a native client decodes. The portal is not a
@@ -409,7 +416,19 @@ const areas = [
       /(?:project\.yml|\.xcconfig|Info\.plist|Package\.swift|GatewayLiveE2E)/.test(p),
     bundles: ["ios-build", "ios-e2e"],
   },
+  {
+    test: (p) => /^ios\/Sources\/(?:Omnesis\/Share\/|OmnesisShareExtension\/)/.test(p),
+    bundles: ["ios-snapshot", "ios-e2e"],
+  },
+  {
+    test: (p) => /^ios\/UITests\/(?:ShareSender|ShareJourneyTests)\//.test(p),
+    bundles: ["ios-e2e"],
+  },
   { test: (p) => p.startsWith("android/"), bundles: ["android-logic"] },
+  {
+    test: (p) => p.startsWith("android/app/src/main/kotlin/dev/omnesis/android/share/"),
+    bundles: ["android-render", "android-e2e"],
+  },
   {
     test: (p) => p.startsWith("android/") && /(?:ui|screen|compose|screenshot)/i.test(p),
     bundles: ["android-render"],
@@ -428,12 +447,15 @@ const areas = [
     bundles: ["ios-e2e", "android-e2e"],
   },
   {
-    test: (p) => /^android\/.*\/transport\/e2e\//.test(p),
+    test: (p) => /^android\/(?:.*\/transport\/e2e|sign-in-tests)\//.test(p),
     bundles: ["android-e2e"],
   },
   { test: (p) => p.startsWith("extension/"), bundles: ["browser-capture"] },
   {
-    test: (p) => p.startsWith("packages/gateway/portal/") || isGatewayHttpContract(p),
+    test: (p) =>
+      p.startsWith("packages/gateway/portal/") ||
+      p.startsWith("packages/gateway/src/share-links/") ||
+      isGatewayHttpContract(p),
     bundles: ["portal"],
   },
   {
@@ -468,6 +490,16 @@ const areas = [
   {
     test: (p) => p.startsWith("packages/providers/") || p.startsWith("packages/providers-synth/"),
     bundles: ["ingestion-providers", "source-lifecycle"],
+  },
+  {
+    // The share and OCR round trips live in ingestion, even when a parser,
+    // upload route or receipt change doesn't touch a collector.
+    test: (p) =>
+      p.startsWith("packages/attachments/src/") ||
+      /^packages\/gateway\/src\/(?:shares\/|share-links\/|http\/(?:routes\/shares|schemas\/notes)\.ts$)/.test(
+        p,
+      ),
+    bundles: ["ingestion-providers"],
   },
   {
     // The gateway's own audio intake: recorded conversations, transcription and

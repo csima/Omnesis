@@ -4,6 +4,7 @@
 import { Screen } from "../../app/navigator.js";
 import { nextUpdateStep, updateProgressText, type UpdateState } from "../../app/updates.js";
 import { ui, type Children, type UiNode } from "../../runtime/element.js";
+import { copyable } from "../copyable.js";
 import type { App } from "../../app/app.js";
 import type { StatusKind } from "../../protocol/shapes.js";
 
@@ -22,7 +23,12 @@ export class UpdatesScreen extends Screen {
   constructor(app: App) {
     super();
     this.#app = app;
-    this.own(app.updates.subscribe(() => this.changed()));
+    this.own(
+      app.updates.subscribe(() => {
+        if (app.nav.top === this) app.updates.acknowledge();
+        this.changed();
+      }),
+    );
     this.own(app.session.subscribe(() => this.changed()));
   }
 
@@ -44,17 +50,18 @@ export class UpdatesScreen extends Screen {
   }
 
   #unknown(): UiNode {
-    const { updates } = this.#app;
+    const { updates, session } = this.#app;
     if (updates.running) return ui.skeleton({ shape: "rows", count: 1 });
     return ui.statusCard({
       name: "update-status",
       kind: "attention",
       title: "Omnesis couldn’t look for updates",
+      message: updates.unread,
       actions: ui.button({
         name: "update-retry",
         title: "Try Again",
         style: "suggested",
-        disabled: this.#app.session.busy,
+        disabled: session.busy,
         onActivate: () => void updates.run("updateStatus"),
       }),
     });
@@ -67,7 +74,19 @@ export class UpdatesScreen extends Screen {
       ui.statusCard(
         { name: "update-status", kind, title, message, actions },
         this.#app.updates.installing && this.#progress(),
+        update.phase === "verified" && this.#installByHand(),
       );
+    if (this.#app.updates.installing && ["available", "verified"].includes(update.phase)) {
+      return status(
+        "working",
+        `Updating to ${update.targetVersion ? target : "the new version"}…`,
+        `You have ${update.currentVersion}. Your library stays as it is until the new version is checked.`,
+      );
+    }
+    // The files are in place, so only the library has to follow.
+    if (["updateApplyCurrent", "updateFinish"].includes(this.#app.updates.running ?? "")) {
+      return status("working", "Finishing the update…");
+    }
     switch (update.phase) {
       case "idle":
       case "resumed":
@@ -84,21 +103,23 @@ export class UpdatesScreen extends Screen {
         return status(
           "attention",
           `${target} is available`,
-          `You have ${update.currentVersion}. Omnesis downloads and checks the new version first.`,
+          `You have ${update.currentVersion}. Omnesis downloads and checks the new version, opens its installer, then restarts.`,
           this.#next(update),
         );
       case "verified":
         return status(
           "attention",
           `${target} is ready`,
-          "It’s downloaded and checked. Its installer opens when you finish the update.",
-          this.#next(update),
+          this.#app.updates.unopenedInstaller
+            ? "It’s downloaded and checked, but no app opened its installer. You can install the file yourself."
+            : "It’s downloaded and checked. Its installer opens when you finish the update.",
+          [this.#next(update), this.#showInstaller()],
         );
       case "application-replaced":
         return status(
           "attention",
           "Finish updating Omnesis",
-          "Finish the update to keep collecting.",
+          "Omnesis still has to check the installed version and restart its background service before it collects again.",
           this.#next(update),
         );
       case "application-relaunch":
@@ -174,19 +195,43 @@ export class UpdatesScreen extends Screen {
     }
   }
 
+  #showInstaller(): UiNode | undefined {
+    const path = this.#app.updates.unopenedInstaller;
+    if (path === undefined) return undefined;
+    return ui.button({
+      name: "update-show-installer",
+      title: `Show in ${this.#app.words.fileManager}`,
+      onActivate: () => this.#app.run(this.#app.call("openPath", { path })),
+    });
+  }
+
+  #installByHand(): UiNode | undefined {
+    const { updates, words } = this.#app;
+    const path = updates.unopenedInstaller;
+    if (path === undefined || !words.installCommand) return undefined;
+    return copyable(this.#app, {
+      name: "update-install-command",
+      label: "Install it from a terminal",
+      text: words.installCommand(path),
+      wrap: true,
+    });
+  }
+
   #progress(): UiNode {
     const { updates, formats, session } = this.#app;
     const { progress } = updates;
+    const name = "update-progress";
+    const label = updateProgressText(progress, formats);
     return ui.stack(
       { gap: "normal" },
-      ui.progress({
-        name: "update-progress",
-        label: updateProgressText(progress, formats),
-        value:
-          progress?.stage === "download" && progress.totalBytes
-            ? Math.min(1, (progress.bytes ?? 0) / progress.totalBytes)
-            : undefined,
-      }),
+      progress?.stage === "download" && progress.totalBytes
+        ? ui.progress({
+            name,
+            label,
+            value: Math.min(1, (progress.bytes ?? 0) / progress.totalBytes),
+          })
+        : // The card already turns while it works.
+          ui.text({ name, text: label, tone: "secondary" }),
       updates.canCancel &&
         ui.button({ name: "update-cancel", title: "Cancel", onActivate: () => session.cancel() }),
     );
@@ -299,6 +344,7 @@ export class UpdatesScreen extends Screen {
     return ui.group(
       {
         title: "Automatic updates",
+        description: "Omnesis doesn’t install new versions by itself. You choose when.",
         actions: ui.button({
           name: "update-check",
           title: "Check Now",

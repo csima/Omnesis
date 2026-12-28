@@ -544,6 +544,7 @@ export {
   readTokenFile,
   resolveToken,
   readCollectorTokenFile,
+  readPairingTokenFile,
   writeCollectorTokenFile,
 } from "./config.js";
 
@@ -678,7 +679,10 @@ export {
   expandGatewayOriginToken,
   publicBaseUrlFromAdminConfig,
   expandSpecTokens,
+  stepBody,
+  stepChoice,
 } from "./credentials-tokens.js";
+export * from "./return-addresses.js";
 
 export {
   OMNESIS_SECRET_SERVICE,
@@ -1469,7 +1473,10 @@ export {
   CODEX_POOL_WORKSPACE_DIR,
   CODEX_WORKSPACE_DIR,
   codexPaths,
+  codexEncryptedSignIn,
+  codexEncryptsSignIn,
   codexKeyringAccount,
+  codexKeyringEntry,
   ownedCodexHomes,
   CODEX_KEYRING_SERVICE,
   CODEX_RUNTIME_STORE_DIR,
@@ -1528,6 +1535,7 @@ export { browserUrlIdentity } from "./url-normalize.js";
 export type { BrowserUrlIdentitySpec } from "./url-normalize.js";
 
 export { oauthCallbackHost } from "./oauth-callback-host.js";
+export { createPkcePair } from "./pkce.js";
 
 export { SPEECH_TO_SPEECH_MODEL, speechToSpeechAssignment } from "./models/speech-to-speech.js";
 export { CLI_COMMAND_ENV, operatorCommand } from "./operator-command.js";
@@ -1618,6 +1626,7 @@ export {
 export { restoreInstallRootKeyIfAbsent } from "./root-key-recovery.js";
 
 export * from "./source-permissions.js";
+export * from "./sign-in-return.js";
 
 export {
   managedDesktopBackgroundRequired,

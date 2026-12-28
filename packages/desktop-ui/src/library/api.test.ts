@@ -3,10 +3,10 @@
 
 import { once } from "node:events";
 import { createServer } from "node:http";
+import { connect, type AddressInfo } from "node:net";
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import { LibraryApi } from "./api.js";
-import type { AddressInfo } from "node:net";
 
 const token = "test-token";
 
@@ -39,6 +39,66 @@ describe("the connection to a library", () => {
     }
   });
 
+  it("sends what goes under the owner's session to the library's own address, not the proxy", async () => {
+    const asked = { proxy: [] as string[], library: [] as unknown[] };
+    const proxy = createServer((request, response) => {
+      asked.proxy.push(request.url!);
+      response.setHeader("content-type", "application/json");
+      response.end('{"ok":true}');
+    });
+    const library = createServer((request, response) => {
+      const { host, authorization, cookie } = request.headers;
+      asked.library.push({ url: request.url, host, authorization, cookie });
+      response.setHeader("content-type", "application/json");
+      response.end('{"ok":true}');
+    });
+    for (const server of [proxy, library]) {
+      server.listen(0, "127.0.0.1");
+      await once(server, "listening");
+    }
+    const reached: (string | undefined)[] = [];
+    const api = new LibraryApi(
+      {
+        url: `http://127.0.0.1:${(proxy.address() as AddressInfo).port}`,
+        token,
+        capture: { url: "https://library.example.com" },
+      },
+      (connection) => {
+        reached.push(connection.token);
+        return Promise.resolve(connect((library.address() as AddressInfo).port, "127.0.0.1"));
+      },
+    );
+    const ok = z.object({ ok: z.boolean() });
+    try {
+      await api.json("GET", "/status", ok);
+      await api.json("POST", "/sign-in", ok, { credential: "none", body: {} });
+      api.renew({ ...api.connection, token: "another" });
+      await api.json("GET", "/owner", ok, { credential: { cookie: "session=1", csrfToken: "c" } });
+      expect(asked.proxy).toEqual(["/status"]);
+      const host = "library.example.com";
+      expect(asked.library).toEqual([
+        { url: "/sign-in", host, authorization: undefined, cookie: undefined },
+        { url: "/owner", host, authorization: undefined, cookie: "session=1" },
+      ]);
+      expect(reached).toEqual([token, "another"]);
+    } finally {
+      api.close();
+      proxy.close();
+      library.close();
+    }
+  });
+
+  it("says so when what answers at the library's own address is not the library", async () => {
+    const api = new LibraryApi(
+      { url: "http://127.0.0.1:9", token, capture: { url: "https://library.example.com" } },
+      () => Promise.reject(new Error("The gateway certificate does not match its pin.")),
+    );
+    await expect(
+      api.json("POST", "/sign-in", z.unknown(), { credential: "none" }),
+    ).rejects.toThrow();
+    api.close();
+  });
+
   it.each([
     "http://library.example.com",
     "http://192.0.2.10:17600",
@@ -46,6 +106,47 @@ describe("the connection to a library", () => {
     "ftp://127.0.0.1",
   ])("refuses to send a credential to %s in the clear", (url) => {
     expect(() => new LibraryApi({ url, token })).toThrow("requires an encrypted connection");
+  });
+
+  it("asks a read again when the library closed its kept-alive connection under it", async () => {
+    // The library drops the second request on a connection, as it does when a request reaches a
+    // connection it is closing for having been idle.
+    const seen: { method: string | undefined; connection: number }[] = [];
+    const connections = new Map<object, number>();
+    const library = createServer((request, response) => {
+      const { socket } = request;
+      if (!connections.has(socket)) connections.set(socket, connections.size + 1);
+      const connection = connections.get(socket)!;
+      seen.push({ method: request.method, connection });
+      if (seen.filter((entry) => entry.connection === connection).length === 2) {
+        socket.resetAndDestroy();
+        return;
+      }
+      response.setHeader("content-type", "application/json");
+      response.end('{"ok":true}');
+    });
+    library.listen(0, "127.0.0.1");
+    await once(library, "listening");
+    const { port } = library.address() as AddressInfo;
+    const api = new LibraryApi({ url: `http://127.0.0.1:${port}`, token });
+    const ok = z.object({ ok: z.boolean() });
+    try {
+      await api.json("GET", "/status", ok);
+      expect(await api.json("GET", "/status", ok)).toEqual({ ok: true });
+      expect(seen).toEqual([
+        { method: "GET", connection: 1 },
+        { method: "GET", connection: 1 },
+        { method: "GET", connection: 2 },
+      ]);
+      // A change may have been carried out before the connection ended, so it is never repeated.
+      await expect(api.json("PATCH", "/status", ok, { body: {} })).rejects.toMatchObject({
+        code: "ECONNRESET",
+      });
+      expect(seen.slice(3)).toEqual([{ method: "PATCH", connection: 2 }]);
+    } finally {
+      api.close();
+      library.close();
+    }
   });
 
   it("opens web pages at the library's own address, not at the proxy", () => {

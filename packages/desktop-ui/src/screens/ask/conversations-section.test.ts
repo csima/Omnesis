@@ -12,7 +12,7 @@ import type { App } from "../../app/app.js";
 
 let library: AgentLibrary;
 let app: App;
-/** The section alone in a window, whatever the sidebar of the application draws. */
+/** The section alone in the sidebar, whatever else the application draws there. */
 let list: TestApplication;
 
 const rows = [
@@ -34,7 +34,11 @@ const open = async (): Promise<void> => {
   ({ app } = await openTestApp(readyState));
   list = new TestApplication(() =>
     nodes.window(
-      { title: "", layout: "library", sidebar: conversationsSection(app) },
+      {
+        title: "",
+        layout: "library",
+        sidebar: nodes.sidebar({ title: "Omnesis" }, conversationsSection(app)),
+      },
       nodes.pageStack({}, app.nav.pages()),
     ),
   );
@@ -89,6 +93,21 @@ it("reads older ones at the end, and offers to try again", async () => {
   expect(items().at(-1)!.name).toBe("sidebar-conversation-o1");
   expect(list.find("sidebar-conversations-more")).toBeUndefined();
   expect(library.to("GET", "/agent/conversations")).toHaveLength(working + 2);
+});
+
+it("drops the last one when it was deleted on another computer", async () => {
+  const short = (listed: typeof rows) =>
+    library.on("GET", "/agent/conversations", { conversations: listed, nextCursor: null });
+  short(rows);
+  await open();
+  expect(items()).toHaveLength(3);
+  short(rows.slice(0, 2));
+  await app.library.conversations.refresh();
+  await list.settle();
+  expect(items().map((node) => node.name)).toEqual([
+    "sidebar-conversation-p1",
+    "sidebar-conversation-c1",
+  ]);
 });
 
 it("searches once typing pauses", async () => {

@@ -87,6 +87,7 @@ describe("iOS E2E class results", () => {
       const args = (results) => [
         fileURLToPath(new URL("./verify-ios-e2e-results.mjs", import.meta.url)),
         file("report.json", JSON.stringify(results)),
+        "--capture",
         file("RealtimeAudioCaptureDeviceTests.swift", "    func testCapture() async {}\n"),
         join(directory, "no-capture-fixture.json"),
         file("GatewayLiveE2ETests.swift", "    func testGateway() async throws {}\n"),
@@ -95,8 +96,31 @@ describe("iOS E2E class results", () => {
       expect(execFileSync(process.execPath, args(written), { encoding: "utf8" })).toContain(
         "GatewayLiveE2EOtherTests: 1 passed",
       );
+      const additional = (result) => [
+        args(written)[0],
+        file(
+          "share.json",
+          JSON.stringify({ testNodes: [suite("ShareJourneyTests", { testSystemShare: result })] }),
+        ),
+        file("ShareJourneyTests.swift", "    func testSystemShare() throws {}\n"),
+      ];
+      expect(execFileSync(process.execPath, additional("Passed"), { encoding: "utf8" })).toContain(
+        "ShareJourneyTests: 1 passed",
+      );
+      expect(spawnSync(process.execPath, additional("Skipped")).status).not.toBe(0);
       written.testNodes.pop();
       expect(spawnSync(process.execPath, args(written)).status).not.toBe(0);
+
+      const screens = file("LiveUITests.swift", "    func testScreen() throws {}\n");
+      const verifyScreens = (result) => {
+        const report = JSON.stringify({
+          testNodes: [suite("LiveUITests", { testScreen: result })],
+        });
+        const [script] = args(written);
+        return spawnSync(process.execPath, [script, file("ui.json", report), screens]).status;
+      };
+      expect(verifyScreens("Passed")).toBe(0);
+      expect(verifyScreens("Skipped")).not.toBe(0);
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }

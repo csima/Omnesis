@@ -286,9 +286,12 @@
         </p>
         <p>
           A reviewed answer can be shared with details removed only when it still answers the
-          request. If reducing a requested detail would leave the question unanswered, Omnesis holds
-          the original answer for your approval, even when the policy calls for reduction. A policy
-          that forbids release even with approval still blocks it.
+          request. The reduced answer is reviewed again, and anything more the policy requires
+          removing is removed, before it is shared. If the review keeps asking for changes, Omnesis
+          holds the answer for your approval. If reducing a requested detail would leave the
+          question unanswered, Omnesis holds the original answer for your approval, even when the
+          policy calls for reduction. A policy that forbids release even with approval still blocks
+          it.
         </p>
         <p>
           When an MCP Answer needs approval, the external agent is instructed to tell you to approve
@@ -913,6 +916,21 @@
           identifiers therefore applies to them too, for example:
           <em>Never share links to my documents.</em> The reviewer then withholds the links, or
           whole citations, and the answer is released with details removed.
+        </p>
+        <p>
+          The editor opens a policy section by section. Under <strong>What may leave</strong>, each
+          kind of information has its own answer for its existence, a summary, and its exact or
+          original form. <strong>Written rules</strong> lists the sections written in words, and
+          each opens on its own. Changing one leaves the rest of the text exactly as it was.
+          <strong>Edit as text</strong> opens the whole document, and is the only way to edit a
+          policy whose decision table is missing or cannot be read.
+        </p>
+        <p>
+          Omnesis recognizes passwords, codes and keys itself, and asks you about them only while
+          the policy holds the exact <strong>Credential release</strong> line of the built-in
+          templates. When you change the exact answer in the credentials row, or edit that line in
+          its section, the editor says what will happen to such answers and offers to change the
+          table and the written rules together. If they already say different things, it says so.
         </p>
         <p>
           The editor shows what a change adds and removes, and which access levels it reaches,
@@ -1597,8 +1615,9 @@
           the approval page alone shows only a code.
         </p>
         <p>
-          The public address is also where the Notion, Outlook and Strava sources send their sign-in
-          back once <code>gateway.publicBaseUrl</code> is set:
+          The public address is also where the Notion and Strava sources, and Outlook when you use
+          an app you registered yourself, send their sign-in back once
+          <code>gateway.publicBaseUrl</code> is set:
           <code>https://studio.tail-example.ts.net/oauth/callback</code>. Add that redirect address
           to the app you registered with the provider before you next sign one of them in. A Strava
           app takes a callback domain rather than an address: set it to the host name alone,

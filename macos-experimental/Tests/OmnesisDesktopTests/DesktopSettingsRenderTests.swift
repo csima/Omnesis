@@ -325,7 +325,7 @@ final class DesktopSettingsRenderTests: XCTestCase {
         }
     }
 
-    func testAIReadyWithChatGPTSaysSoAtTheTop() async throws {
+    func testAIReadyWithChatGPTShowsItsModelInTheAnswersRowAndNoNotice() async throws {
         let store = try store()
         try await render(
             DesktopModelsView(
@@ -334,11 +334,12 @@ final class DesktopSettingsRenderTests: XCTestCase {
             ),
             store: store, name: "ai-ready-chatgpt"
         ) { view in
-            XCTAssertTrue(try self.text("Omnesis can answer questions", in: view))
-            XCTAssertTrue(try self.text("ChatGPT", in: view))
-            XCTAssertTrue(try self.text("Ready", in: view))
-            XCTAssertNotNil(try? DesktopAccessibilityDriver.element("ai-hero-change", in: view))
-            XCTAssertTrue(try self.text("Change model or service", in: view))
+            let answers = try DesktopAccessibilityDriver.element("model-capability-agent", in: view)
+            XCTAssertTrue(try XCTUnwrap(answers.accessibilityTextValue()).contains("fictional-chat-5 · ChatGPT"))
+            let chatGPT = try DesktopAccessibilityDriver.element("ai-provider-chatgpt", in: view)
+            XCTAssertEqual(chatGPT.accessibilityTextValue(), "Connected")
+            XCTAssertNil(try? DesktopAccessibilityDriver.element("ai-hero", in: view))
+            XCTAssertNil(try? DesktopAccessibilityDriver.element("ai-hero-change", in: view))
         }
     }
 
@@ -510,7 +511,7 @@ final class DesktopSettingsRenderTests: XCTestCase {
         let capabilities = [
             ("privacy-reviewer", "Privacy reviewer"), ("background-agent", "Brain agent"), ("watch-compiler", "Watch compiler"),
             ("watch-judge", "Watch judge"), ("entailment-verifier", "Entailment verifier"),
-        ].map { CapabilityMeta(role: $0.0, title: $0.1, description: "Uses the Agent model by default.", icon: "bot", fallbackRole: "agent") }
+        ].map { CapabilityMeta(role: $0.0, title: $0.1, description: "Fictional background work.", icon: "bot", fallbackRole: "agent") }
         let base = try Self.overview(chatGPTSignedIn: true, answering: true)
         for overridden in [false, true] {
             var displays = base.assignmentDisplays
@@ -619,9 +620,50 @@ final class DesktopSettingsRenderTests: XCTestCase {
         )
         XCTAssertTrue(store.state.canOpenLibrary)
         try await render(DesktopGeneralSettingsView(), store: store, name: "joined-collector") { view in
+            XCTAssertNotNil(try? DesktopAccessibilityDriver.element("settings-reset", in: view))
             XCTAssertNotNil(try? DesktopAccessibilityDriver.element("settings-collecting", in: view))
             XCTAssertFalse(try self.text("Nearby connection", in: view))
             XCTAssertFalse(try self.text("Looking for your library", in: view))
+        }
+    }
+
+    func testSetupAfterErasureOffersFreshOnboardingWithoutAnotherRemoval() async throws {
+        let store = try store(mode: "joined")
+        store.state = try Self.decode(DesktopState.self, """
+        {"phase":"waiting","retired":true,"retirement":{"mode":"erase-data","phase":"complete"}}
+        """)
+        try await render(DesktopOnboardingView(), store: store, name: "reset-complete") { view in
+            XCTAssertNotNil(try? DesktopAccessibilityDriver.element("reset-setup", in: view))
+            XCTAssertFalse(try self.text("Review Removal", in: view))
+        }
+    }
+
+    func testGeneralLinksToTheAccountOnlyWhenTheLibraryIsConnectedToOne() async throws {
+        func status(_ json: String) throws -> CloudRelayStatus {
+            try Self.decode(CloudRelayStatus.self, json)
+        }
+        let relay = #""config":{"relayUrl":"https://relay.example.com"}"#
+        XCTAssertNil(DesktopGeneralSettingsView.accountPage(nil))
+        XCTAssertNil(try DesktopGeneralSettingsView.accountPage(status(#"{"enabled":true,\#(relay)}"#)))
+        XCTAssertNil(try DesktopGeneralSettingsView.accountPage(status(#"{"enabled":true,"account":{"linked":true}}"#)))
+        let insecure = #"{"enabled":true,"account":{"linked":true},"config":{"relayUrl":"http://relay.example.com"}}"#
+        XCTAssertNil(try DesktopGeneralSettingsView.accountPage(status(insecure)))
+        let linked = #"{"enabled":true,"account":{"linked":true},\#(relay)}"#
+        XCTAssertEqual(
+            try DesktopGeneralSettingsView.accountPage(status(linked))?.absoluteString, "https://relay.example.com/_relay/account"
+        )
+        try await exercise { _ in
+            DesktopGeneralSettingsView()
+        } check: { hosting in
+            let request = try await next("GET", "/admin/cloud-relay")
+            XCTAssertNil(try? DesktopAccessibilityDriver.element("settings-manage-account", in: hosting))
+            request.reply(linked)
+            try await waitFor { (try? DesktopAccessibilityDriver.element("settings-manage-account", in: hosting)) != nil }
+            XCTAssertTrue(try self.text("Manage my account", in: hosting))
+        }
+        let store = try store()
+        try await render(DesktopGeneralSettingsView(relay: status(linked)), store: store, name: "general-account") { view in
+            XCTAssertNotNil(try? DesktopAccessibilityDriver.element("settings-manage-account", in: view))
         }
     }
 
@@ -629,6 +671,8 @@ final class DesktopSettingsRenderTests: XCTestCase {
         let store = try store()
         store.settingsTab = DesktopSettingsTab.general.rawValue
         try await render(DesktopSettingsView(), store: store, name: "general") { view in
+            XCTAssertNotNil(try? DesktopAccessibilityDriver.element("settings-reset", in: view))
+            XCTAssertTrue(try self.text("Save a backup elsewhere first", in: view))
             XCTAssertTrue(try self.text("Settings", in: view))
             XCTAssertNotNil(try? DesktopAccessibilityDriver.element("settings-tab-general", in: view))
             XCTAssertNotNil(try? DesktopAccessibilityDriver.element("settings-library-status", in: view))
@@ -665,6 +709,16 @@ final class DesktopSettingsRenderTests: XCTestCase {
             XCTAssertNotNil(try? DesktopAccessibilityDriver.element("backup-create", in: view))
             XCTAssertTrue(try self.text("Recovery copies", in: view))
             XCTAssertTrue(try self.text("Restore from a backup", in: view))
+            XCTAssertTrue(try self.text("Move a library to another Mac", in: view))
+        }
+    }
+
+    func testMovingALibraryExplainsReplacementAndKeepingTheOriginal() async throws {
+        try await render(DesktopLibraryMoveGuide(), store: store(), name: "library-move") { view in
+            XCTAssertTrue(try self.text("Save your recovery file and code", in: view))
+            XCTAssertTrue(try self.text("keep the original library", in: view))
+            XCTAssertTrue(try self.text("replaces the destination library", in: view))
+            XCTAssertTrue(try self.text("Reconnect devices and assistants", in: view))
         }
     }
 
@@ -710,12 +764,33 @@ final class DesktopSettingsRenderTests: XCTestCase {
 
     func testPrivacyTabNamesEachServiceThatReceivesInformation() async throws {
         let store = try store()
+        let overview = try Self.decode(ModelsOverview.self, """
+        {"assignmentDisplays":{
+            "agent":{"providerId":"codex","providerLabel":"Codex","modelName":"Example","available":true,"configured":true},
+            "transcriber":{"providerId":"example","providerLabel":"Example Speech Service","modelName":"Example","available":true,"configured":true}},
+         "capabilities":\(Self.capabilities), "inference":{"backends":{},
+         "assignments":{"agent":{"kind":"codex"},"transcriber":{"kind":"http","onHost":false}},"allowRemoteInference":true},
+         "catalog":[],"installed":[]}
+        """)
         try await render(
-            DesktopPrivacySettingsView(context: nil, initialOverview: Self.overview(chatGPTSignedIn: true, answering: true)),
+            DesktopPrivacySettingsView(context: nil, initialOverview: overview),
             store: store, name: "privacy"
         ) { view in
-            XCTAssertTrue(try self.text("Your library is stored on this Mac", in: view))
-            XCTAssertTrue(try self.text("May send information to ChatGPT", in: view))
+            XCTAssertTrue(try self.text("External AI services", in: view))
+            XCTAssertFalse(try self.text("Other apps", in: view))
+            XCTAssertFalse(try self.text("Privacy policies", in: view))
+            let elements = try DesktopAccessibilityDriver.elements(in: view)
+            @MainActor func titleFrame(_ provider: String) throws -> NSRect {
+                let title = "May send information to \(provider)"
+                return try XCTUnwrap(elements.first {
+                    $0.accessibilityTextValue() == title || $0.accessibilityLabel() == title
+                }).accessibilityFrame()
+            }
+            let answers = try titleFrame("ChatGPT")
+            let speech = try titleFrame("Example Speech Service")
+            XCTAssertGreaterThan(answers.width, 0)
+            XCTAssertGreaterThan(speech.width, 0)
+            XCTAssertEqual(answers.minX, speech.minX, accuracy: 1)
             XCTAssertNotNil(try? DesktopAccessibilityDriver.element("privacy-summary", in: view))
         }
     }

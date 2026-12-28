@@ -14,8 +14,7 @@ import {
   createLogger,
   toErrorMessage,
   DEFAULT_CONFIG_DIR,
-  readTokenFile,
-  readCollectorTokenFile,
+  readPairingTokenFile,
   writeCollectorTokenFile,
   ensureGatewayTrust,
   GatewayCertificateChangedError,
@@ -52,6 +51,7 @@ import {
 } from "@omnesis/gateway-client";
 import { defaultScopesForDeviceKind } from "@omnesis/types";
 import { isTranscriptionVocabularyEnabled, type OmnesisConfig } from "@omnesis/config";
+import { createAttachmentExtractor } from "@omnesis/attachments";
 import { SyncEngine } from "./sync-engine.js";
 import {
   createConfigRefreshQueue,
@@ -60,7 +60,6 @@ import {
 } from "./gateway-config.js";
 import { SourceManager } from "./source-manager.js";
 import { buildSourceRemovedAck } from "./ws-ack-builders.js";
-import { createAttachmentExtractor } from "./attachments/index.js";
 import { createSourceWsHandlers } from "./source-ws-handlers.js";
 import { createCommandDispatch, type CommandDispatch } from "./ws-command-dispatch.js";
 import { createCliUpdater, registerSelfUpdateCommand } from "./self-update.js";
@@ -199,16 +198,22 @@ function toSourceSyncResponse(result: TriggerSyncResult): WsResponsePayload<"sou
   };
 }
 
+/** How often a source that could not be set up here is tried again. */
+const UNHOSTED_RETRY_INTERVAL_MS = 5 * 60_000;
+
 /**
  * Answer a `source.sync` command: route the requested source to the engine and
- * map its result buckets to the protocol's counts. A `restart` starts the
- * source over, aborting a run already in flight; the answer comes back at
- * once, before that run has unwound.
+ * map its result buckets to the protocol's counts. A source this host could
+ * not set up is tried again first, so asking for a sync recovers it once the
+ * cause is gone. A `restart` starts the source over, aborting a run already in
+ * flight; the answer comes back at once, before that run has unwound.
  */
-export function handleSourceSyncCommand(
+export async function handleSourceSyncCommand(
   engine: Pick<SyncEngine, "triggerSync">,
+  manager: Pick<SourceManager, "retryUnhostedSources">,
   payload: WsRequestPayload<"source.sync">,
-): WsResponsePayload<"source.sync"> {
+): Promise<WsResponsePayload<"source.sync">> {
+  await manager.retryUnhostedSources(payload.sourceId);
   return toSourceSyncResponse(
     engine.triggerSync(payload.sourceId, { restart: payload.restart === true }),
   );
@@ -474,7 +479,7 @@ export async function resolveCollectorToken(
   const deviceName = persisted?.deviceName || collectorDeviceName();
 
   // A saved collector token from a prior self-pair is always preferred.
-  const existing = readCollectorTokenFile(configDir);
+  const existing = await readPairingTokenFile(configDir, "collector-token");
   let existingWasRefused = false;
   if (existing) {
     const identity = await probeTokenIdentity(gatewayUrl, existing);
@@ -505,7 +510,7 @@ export async function resolveCollectorToken(
   // Find a bootstrap/admin token to self-pair with. OMNESIS_TOKEN env var
   // takes priority (remote collectors where the token file isn't local),
   // then the local token file.
-  const bootstrap = process.env.OMNESIS_TOKEN || readTokenFile(configDir);
+  const bootstrap = process.env.OMNESIS_TOKEN || (await readPairingTokenFile(configDir, "token"));
   if (!bootstrap) {
     if (existingWasRefused) return { outcome: "needs-pairing" };
     throw new Error(
@@ -783,12 +788,12 @@ export async function main() {
   await requireSourceContract();
 
   const deviceName = readCollectorPairingState(configDir)?.deviceName || collectorDeviceName();
-  const halt = (): Promise<never> =>
+  const halt = async (): Promise<never> =>
     haltForRepair({
       configDir,
       gatewayUrl,
       deviceName,
-      token: readCollectorTokenFile(configDir),
+      token: await readPairingTokenFile(configDir, "collector-token"),
       lastAuthenticatedAt: readCollectorPairingState(configDir)?.lastAuthenticatedAt ?? null,
     });
 
@@ -1089,7 +1094,9 @@ export async function main() {
 
   engineCommands.register("device.doctor", ({ runId }) => collectorDoctor.start(runId));
 
-  engineCommands.register("source.sync", (payload) => handleSourceSyncCommand(engine, payload));
+  engineCommands.register("source.sync", (payload) =>
+    handleSourceSyncCommand(engine, manager, payload),
+  );
 
   // Known bug: #98 — the reply carries no cursor, so `sources debug` never shows one.
   engineCommands.register("source.debug", (payload) => ({
@@ -1312,6 +1319,15 @@ export async function main() {
   // Config is driven entirely by the gateway now — live updates arrive via
   // the `config.changed` WS event above. No local file to watch.
 
+  // What kept a source from being set up can go away on its own: a drive is
+  // mounted, a permission granted, a file no longer held by another program.
+  const unhostedRetry = setInterval(() => {
+    manager.retryUnhostedSources().catch((err) => {
+      log.warn(`Retrying the sources not running here failed: ${toErrorMessage(err)}`);
+    });
+  }, UNHOSTED_RETRY_INTERVAL_MS);
+  unhostedRetry.unref();
+
   // Graceful shutdown — await in-flight syncs (cursor writes, status
   // emits) before exiting. Without the drain, Ctrl-C during a sync
   // could leave a successfully-committed page un-cursored, so the next
@@ -1320,6 +1336,7 @@ export async function main() {
   const shutdown = async (): Promise<void> => {
     if (shuttingDown) return;
     shuttingDown = true;
+    clearInterval(unhostedRetry);
     const ownedCleanup = ownedShutdown.close();
     void ownedCleanup.catch(() => {});
     log.info("Shutting down collector...");

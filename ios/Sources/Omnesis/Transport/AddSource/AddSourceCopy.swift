@@ -35,32 +35,29 @@ enum AddSourceCopy {
         )
     }
 
-    static func tileAccounts(_ count: String) -> String {
-        String(format: NSLocalizedString("%@ added", comment: ""), count)
+    static var added: String {
+        NSLocalizedString("Added", comment: "")
     }
 
-    static func tileAccountsPaused(_ count: String, _ paused: String) -> String {
-        String(format: NSLocalizedString("%1$@ added · %2$@ paused", comment: ""), count, paused)
+    /// For two accounts or more.
+    static func accountsAdded(_ count: Int) -> String {
+        String(format: NSLocalizedString("%lld accounts added", comment: ""), count)
     }
 
-    static func tileSingle(_ count: String) -> String {
-        String(format: NSLocalizedString("%@ added · on another device", comment: ""), count)
+    static var paused: String {
+        NSLocalizedString("Paused", comment: "")
     }
 
-    static func tilePaused(_ host: String) -> String {
-        String(format: NSLocalizedString("Paused on %@", comment: ""), host)
+    static var accounts: String {
+        NSLocalizedString("Accounts", comment: "")
     }
 
-    static func tileJoin(_ host: String) -> String {
-        String(format: NSLocalizedString("On %@ · add another device", comment: ""), host)
+    static var anotherAccount: String {
+        NSLocalizedString("Add another account", comment: "")
     }
 
-    static var tileEnable: String {
-        NSLocalizedString("Can be shared with another computer", comment: "")
-    }
-
-    static func tileConfigured(_ host: String) -> String {
-        String(format: NSLocalizedString("Already on %@", comment: ""), host)
+    static var anotherDevice: String {
+        NSLocalizedString("Set up on another device", comment: "")
     }
 
     static func alreadySetUp(_ name: String, _ host: String) -> String {
@@ -719,6 +716,60 @@ extension AddSourceCopy {
 
     static var useDifferentCreds: String {
         NSLocalizedString("Change the credentials", comment: "")
+    }
+
+    // MARK: - Signing in on this phone
+
+    static var pageOpensHere: String {
+        NSLocalizedString("The page opens here and closes by itself once you have signed in.", comment: "")
+    }
+
+    static var pageClosed: String {
+        NSLocalizedString("The page was closed before the sign-in came back. You can open it again.", comment: "")
+    }
+
+    static var anotherWay: String {
+        NSLocalizedString("Sign in another way", comment: "")
+    }
+
+    static var anotherWayWhen: String {
+        NSLocalizedString("If the page does not open, or the provider refuses the sign-in, try another way.", comment: "")
+    }
+
+    static var openAgain: String {
+        NSLocalizedString("Open again", comment: "")
+    }
+
+    static var openInBrowser: String {
+        NSLocalizedString("Open in your browser", comment: "")
+    }
+
+    static var signInDeclined: String {
+        NSLocalizedString("You declined the sign-in, so nothing was connected.", comment: "")
+    }
+
+    static var signInRefused: String {
+        NSLocalizedString("The sign-in did not go through, so nothing was connected.", comment: "")
+    }
+
+    static var pageDoneTitle: String {
+        NSLocalizedString("Back to Omnesis", comment: "")
+    }
+
+    static var pageDone: String {
+        NSLocalizedString("Omnesis has the sign-in and is finishing it. You can close this page.", comment: "")
+    }
+
+    static var pageRefusedTitle: String {
+        NSLocalizedString("Not signed in", comment: "")
+    }
+
+    static var pageRefused: String {
+        NSLocalizedString("Nothing was connected. You can close this page and go back to Omnesis.", comment: "")
+    }
+
+    static func signInElsewhere(_ machine: String) -> String {
+        String(format: NSLocalizedString("Sign in on %@ instead", comment: ""), machine)
     }
 }
 

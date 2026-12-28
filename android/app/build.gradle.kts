@@ -190,7 +190,7 @@ android {
         minSdk = 26
         targetSdk = 36
         versionCode = 1
-        versionName = "0.10.4"
+        versionName = "0.10.5"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         // The UI journeys (src/androidTest, run by scripts/run-mobile-journeys.sh)
         // each start from a fresh install: the orchestrator runs every test in its
@@ -210,6 +210,9 @@ android {
         // requests, in a debug build only: the release build type below always checks.
         buildConfigField("boolean", "CLOUD_RELAY_PUBLIC_CERT_CHECK", (firebaseBuildValue("OMNESIS_CLOUD_RELAY_PUBLIC_CERT_CHECK") != "0").toString())
     }
+
+    // The gateway the journeys and the tests in :sign-in-tests both run against.
+    sourceSets["androidTest"].java.srcDir("src/testing/kotlin")
 
     flavorDimensions += "distribution"
     productFlavors {
@@ -293,6 +296,7 @@ dependencies {
     implementation(project(":feature-photos"))
     implementation(project(":feature-recording"))
 
+    implementation(libs.androidx.browser)
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.work.runtime)
     implementation(libs.androidx.lifecycle.runtime.ktx)

@@ -11,7 +11,7 @@ import { SourceActions, policyOf } from "./actions.js";
 import { AddSourceScreen, choiceTile, findingSources, TILE_WIDTH } from "./add.js";
 import { firstChoices } from "./choices.js";
 import { Connections } from "./connections.js";
-import { progressLabel, reports, sourceStatus } from "./health.js";
+import { overallStatus, progressLabel, reports, shownStatus, sourceStatus } from "./health.js";
 import { accountLabel, amount, deviceName, sourceIcon, sourceName } from "./identity.js";
 import { chooseInMenu, sourceMenu } from "./menu.js";
 import { collectedBy, problemCard, problemGroups } from "./problems.js";
@@ -20,7 +20,7 @@ import { SourceSetupScreen } from "./setup.js";
 import { SourceScreen } from "./source.js";
 import type { App } from "../../app/app.js";
 import type { SourceRow } from "../../library/library.js";
-import type { Column, DataRow } from "../../protocol/shapes.js";
+import type { Column, DataRow, Status } from "../../protocol/shapes.js";
 
 const HEALTH_MS = 5_000;
 
@@ -64,8 +64,9 @@ export class SourcesScreen extends Screen {
           !this.#uses &&
           ui.button({
             name: "add-source",
-            title: "Add a source",
+            title: "Add a Source",
             symbol: "add",
+            style: "suggested",
             onActivate: () => this.#add(),
           }),
       },
@@ -96,11 +97,14 @@ export class SourcesScreen extends Screen {
       kind: "off",
       title: `${words.ThisComputer} only uses your library`,
       message: library.sources?.length
-        ? `Your other computers collect these sources. ${words.ThisComputer} adds nothing of its own.`
+        ? library.sources.every((source) => policyOf(this.#app, source).historical)
+          ? "No computer collects these sources any more. What they collected stays searchable."
+          : `Your other computers collect these sources. ${words.ThisComputer} adds nothing of its own.`
         : "Sources are added on the computers that collect for your library.",
       actions: ui.button({
         name: "sources-start-collecting",
-        title: `Collect from ${words.thisComputer}`,
+        title: `Collect from ${words.thisComputerTitle}`,
+        style: "suggested",
         onActivate: () => openCollecting(this.#app),
       }),
     });
@@ -131,7 +135,7 @@ export class SourcesScreen extends Screen {
         },
         ui.button({
           name: "add-source-empty",
-          title: "Add a source",
+          title: "Add a Source",
           style: "suggested",
           onActivate: () => this.#add(),
         }),
@@ -159,7 +163,7 @@ export class SourcesScreen extends Screen {
     const sources = (library.sources ?? []).toSorted((a, b) => this.#sortKey(a, b));
     const reachable = library.failure === undefined && !library.health.failed;
     return [
-      sources.length > 0 && this.#summary(sources),
+      sources.length > 0 && this.#summary(sources, reachable),
       this.#unreachable(!reachable),
       actions.failures.map(({ id, title, message }) =>
         ui.statusCard({
@@ -170,7 +174,7 @@ export class SourcesScreen extends Screen {
           message,
           actions: ui.button({
             name: `source-failure-retry-${id}`,
-            title: "Try again",
+            title: "Try Again",
             onActivate: () => actions.retry(id),
           }),
           onClose: () => actions.dismiss(id),
@@ -240,17 +244,31 @@ export class SourcesScreen extends Screen {
     return this.#counts.items(source, kind?.primaryCount);
   }
 
-  #summary(sources: readonly SourceRow[]): UiNode {
-    const { formats } = this.#app;
-    const total = sources.reduce((sum, source) => sum + (this.#items(source) ?? 0), 0);
-    return ui.text({
-      name: "sources-summary",
-      tone: "secondary",
-      text: [
-        sources.length === 1 ? "1 source" : `${formats.number(sources.length)} sources`,
-        ...(total > 0 ? [amount(this.#app, total, "items")] : []),
-      ].join(" · "),
-    });
+  #status(source: SourceRow): Status | undefined {
+    const { health } = this.#app.library;
+    const { historical } = policyOf(this.#app, source);
+    return sourceStatus(this.#app, source, historical, health.get(source.id));
+  }
+
+  #summary(sources: readonly SourceRow[], reachable: boolean): UiNode {
+    const app = this.#app;
+    const { documents } = this.#counts;
+    const { kind, label } = overallStatus(
+      sources.map((source) => this.#status(source)),
+      reachable,
+    );
+    return ui.stack(
+      { direction: "horizontal", gap: "normal", align: "center", wrap: true },
+      ui.badge({ name: "sources-status", text: label ?? "", status: kind }),
+      ui.text({
+        name: "sources-summary",
+        tone: "secondary",
+        text: [
+          amount(app, sources.length, "sources"),
+          ...(documents ? [amount(app, documents, "documents")] : []),
+        ].join(" · "),
+      }),
+    );
   }
 
   #row(source: SourceRow): DataRow {
@@ -280,7 +298,7 @@ export class SourcesScreen extends Screen {
       id: source.id,
       busy: progress?.busy === true,
       menu: this.#uses
-        ? [{ id: "recent", title: "Recent items", symbol: "clock" }]
+        ? [{ id: "recent", title: "Recent Items", symbol: "clock" }]
         : sourceMenu(app, source).map((item) =>
             progress?.busy && item.id !== "recent" ? { ...item, disabled: true } : item,
           ),
@@ -291,16 +309,13 @@ export class SourcesScreen extends Screen {
           icon: sourceIcon(app, source),
         },
         {
-          status: progress
-            ? { kind: progress.busy ? "working" : "ready", label: progress.label }
-            : sourceStatus(app, source, policy.historical, health),
+          status: shownStatus(this.#status(source), progress),
           detail: under.length > 0 ? under.join("\n") : undefined,
         },
         count === undefined
           ? none
           : {
-              text: formats.number(count),
-              tooltip: amount(
+              text: amount(
                 app,
                 count,
                 health?.unitName ?? library.descriptors.get(source.type)?.unitName,

@@ -34,6 +34,7 @@ import { PairingQrService } from "./http/services/PairingQrService.js";
 import { mountTailscaleRoutes } from "./http/routes/tailscale.js";
 import { mountRemoteAccessRoutes } from "./http/routes/remote-access.js";
 import { AddressChecks } from "./remote-access/address-check.js";
+import { SignInAddresses } from "./remote-access/sign-in-addresses.js";
 import { HostAccess } from "./remote-access/host-access.js";
 import { HostTailscaleService } from "./remote-access/host-tailscale.js";
 import { RemoteAccessSettingsStore } from "./remote-access/settings.js";
@@ -52,6 +53,7 @@ import { mountLabRoutes } from "./http/routes/lab.js";
 import { strictRoute } from "./http/scope.js";
 import { httpActivityName, withActivity } from "./observability/main-activity.js";
 type Db = Database.Database;
+import { hostname } from "node:os";
 import { join } from "node:path";
 import { isTokenActive, lookupToken, lookupSession } from "./data/repositories/TokenRepository.js";
 import { finishDocumentCascade } from "./absence/document-cascade.js";
@@ -103,6 +105,8 @@ import { WatchRoutingService } from "./dictation/watch-routing.js";
 import { mountCaptureRoutes, mountWatchCaptureRoutes } from "./http/routes/watch-capture.js";
 import { mountTranscribeRoutes } from "./http/routes/transcribe.js";
 import { mountTranscriptionVocabularyRoutes } from "./http/routes/transcription-vocabulary.js";
+import { mountShareRoutes } from "./http/routes/shares.js";
+import { ShareService } from "./shares/service.js";
 import { mountVoiceNoteRoutes } from "./http/routes/voice-notes.js";
 import { VoiceNoteService, pendingVoiceNoteIds } from "./voice-notes/index.js";
 import { mountRecordingRoutes } from "./http/routes/recordings.js";
@@ -197,7 +201,12 @@ import { mountBrowserNotesEditRoutes } from "./http/routes/browser-notes-edit.js
 import { BrowserNotesService } from "./http/services/BrowserNotesService.js";
 import { mountNotesRoutes } from "./http/routes/notes.js";
 import { NotesProvenanceService } from "./sources/omnesis-notes/provenance.js";
-import { bootOmnesisNotes, type OmnesisNotesRuntime } from "./sources/omnesis-notes/index.js";
+import {
+  bootOmnesisNotes,
+  OMNESIS_NOTES_PROVIDER_ID,
+  OMNESIS_NOTES_SOURCE_ID,
+  type OmnesisNotesRuntime,
+} from "./sources/omnesis-notes/index.js";
 import { mountAgentMessagesRoutes } from "./http/routes/agent-messages.js";
 import {
   bootAgentConversations,
@@ -583,6 +592,7 @@ export function createServer(
     /** The cascades that follow a task change (loop mirror, scheduled checks, observations). */
     taskEffects?: import("./brain/tasks/service.js").TaskEffects;
     /** Receives the voice-note queue so the composition root can stop it on shutdown. */
+    onShareService?: (service: ShareService) => void;
     onVoiceNoteService?: (service: import("./voice-notes/index.js").VoiceNoteService) => void;
     onRecordingService?: (
       service: import("./recordings/index.js").RecordingTranscriptionService,
@@ -2075,6 +2085,7 @@ export function createServer(
   // Admin block (metrics, devices, tokens, sources core, sync/status,
   // sources/auth, /oauth/callback, /devices/pair).
   const configStore = opts?.configStore;
+  const addressChecks = new AddressChecks();
   mountAdminRoutes(app, {
     managedInstallation,
     db,
@@ -2122,6 +2133,23 @@ export function createServer(
     backgroundJobs: opts?.backgroundJobs,
     pairingTtlMs: opts?.timings?.pairingTtlMs,
     publicBaseUrl: () => opts?.publicAddress?.baseUrl(),
+    ...(mcpAddresses
+      ? {
+          signInAddresses: new SignInAddresses({
+            addresses: mcpAddresses,
+            checks: addressChecks,
+            // A container's port is not the one its host publishes.
+            ownOrigins: () =>
+              opts?.port && !opts.inContainer
+                ? (opts.publiclyTrustedPairingHosts?.() ?? []).map(
+                    (host) => new URL(`https://${host}:${opts.port}`).origin,
+                  )
+                : [],
+          }),
+        }
+      : {}),
+    signInAnywhere: () => labFeatureEnabled(db, "signInAnywhere"),
+    isOnThisComputer: (deviceId) => getDevice(db, deviceId)?.capabilities.hostname === hostname(),
     resolveCollectorDeviceId,
     resolveCollectorDeviceIdForType,
     resolveCollectorDeviceIdForReauth,
@@ -2174,7 +2202,7 @@ export function createServer(
   if (remoteAccessSettings && mcpAddresses) {
     mountRemoteAccessRoutes(app, {
       settings: remoteAccessSettings,
-      checks: new AddressChecks(),
+      checks: addressChecks,
       ...(hostAccess ? { hostAccess } : {}),
       publicAddress: opts?.publicAddress,
       mcpAddresses,
@@ -2639,9 +2667,11 @@ export function createServer(
   // waker and wakes the indexer) — the direct WriteGate path would skip
   // both. NOT agent-gated: capture works with no chat agent configured.
   let omnesisNotesRuntime: OmnesisNotesRuntime | undefined;
+  let shares: ShareService | undefined;
   const getOmnesisNotesRuntime = (): OmnesisNotesRuntime => {
     if (omnesisNotesRuntime) return omnesisNotesRuntime;
     omnesisNotesRuntime = bootOmnesisNotes({
+      onRemove: (id) => shares?.deleted(id),
       writeGate: w,
       readDb: db,
       isTranscriptionVocabularyEnabled: () =>
@@ -2710,6 +2740,29 @@ export function createServer(
       runtime: getOmnesisNotesRuntime,
     }),
   );
+  if (opts?.configDir) {
+    shares = new ShareService({
+      db,
+      writer: w,
+      cacheDir: join(opts.configDir, "share-cache"),
+      noteAgentEnabled: opts.isNoteAgentEnabled,
+      project: (day) => getOmnesisNotesRuntime().project(day),
+      ingest: (docs) => documentService.ingest(docs),
+      remove: (ids) =>
+        documentService.deleteByIds(OMNESIS_NOTES_PROVIDER_ID, OMNESIS_NOTES_SOURCE_ID, ids),
+      ocr: opts.ocrService
+        ? (data, mime, options) => opts.ocrService!.recognize(data, mime, options)
+        : undefined,
+      transcribe: async (data, mime, signal) => {
+        if (!opts.transcribeService || !opts.getDictationStatus?.().enabled) return null;
+        await opts.transcribeService.settledReadiness();
+        signal.throwIfAborted();
+        return opts.transcribeService.transcribe(data, mime);
+      },
+    });
+    opts.onShareService?.(shares);
+    mountShareRoutes(app, shares, opts.assertStorageCanGrow);
+  }
   mountNotesRoutes(app, {
     provenance: new NotesProvenanceService(db),
     runtime: getOmnesisNotesRuntime,

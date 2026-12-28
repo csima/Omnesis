@@ -50,6 +50,8 @@ const FALLBACK =
   "Omnesis couldn’t finish connecting this source. Check that the computer collecting it is on, then try again.";
 const OTHER_ACCOUNT =
   "You signed in to a different account. Sign in to the one this source collects.";
+const OTHER_FOLDER =
+  "Omnesis knows this source by the place of its folder. Keep the folder at the same path as before, or add this one as a new source.";
 const ADDING = "Adding it to your library…";
 const SHARED = ["handoff", "replicated", "partitioned"];
 
@@ -162,6 +164,12 @@ export class SetupFlow extends Model {
     return (library.devices ?? [])
       .filter((device) => offered.has(device.id) && canCollect(device) && device.online !== false)
       .toSorted((a, b) => Number(b.id === local) - Number(a.id === local));
+  }
+
+  /** A computer just set up is listed a moment before it says which settings it can apply. */
+  get unknownComputer(): boolean {
+    const device = this.#library.devices?.find(({ id }) => id === this.#deviceId);
+    return this.target === undefined && device?.protocolVersion === null;
   }
 
   /** Goes on as far as possible without the owner once the library said what there is. */
@@ -708,7 +716,9 @@ export class SetupFlow extends Model {
         throw new SignInAgain(
           descriptor.hasAuthFlow
             ? OTHER_ACCOUNT
-            : "That belongs to a different account than the one this source collects.",
+            : (descriptor.params ?? []).some(({ type }) => type === "path")
+              ? OTHER_FOLDER
+              : "That belongs to a different account than the one this source collects.",
         );
       }
       const source = this.#existing(account);
@@ -744,7 +754,10 @@ export class SetupFlow extends Model {
     });
   }
 
-  /** The account is in the library already: resume it, collect it here too, or move it here. */
+  /**
+   * The account is in the library already: resume it, collect it here too, or move it here. One that
+   * no computer collects any more has nowhere to move from, so adding it here just continues it.
+   */
   async #reuse(
     descriptor: SourceDescriptor,
     source: SourceRow,
@@ -758,6 +771,7 @@ export class SetupFlow extends Model {
       else if (this.#signedIn) await this.#loadSignIn(descriptor, source.accountId, signal);
       return false;
     }
+    const { historical } = sourcePolicy(source, this.#library.devices ?? []);
     const names = memberParamNames(descriptor);
     const own = Object.entries(this.#params).filter(([name, value]) => names.has(name) && value);
     const memberConfig = own.length > 0 ? { params: Object.fromEntries(own) } : undefined;
@@ -766,21 +780,26 @@ export class SetupFlow extends Model {
         signal,
         body: { deviceId: this.#deviceId, ...(memberConfig ? { memberConfig } : {}) },
       });
-      return !source.enabled;
+      if (!historical) return !source.enabled;
+      if (!source.enabled) await api.send("PATCH", path, { signal, body: { enabled: true } });
+      return false;
     }
-    if (this.target?.purpose !== "move") {
-      await this.#ask<"move">({ kind: "move", source }, signal);
+    if (!historical) {
+      if (this.target?.purpose !== "move") {
+        await this.#ask<"move">({ kind: "move", source }, signal);
+      }
+      this.#show({ kind: "working", label: "Moving it…" });
     }
-    this.#show({ kind: "working", label: "Moving it…" });
     const current = await api.json("GET", path, held, { signal });
     await api.send("PATCH", path, {
       signal,
       body: {
         deviceId: this.#deviceId,
         expectedRevision: current.revision,
+        ...(historical ? { enabled: true } : {}),
         ...(memberConfig ? { memberConfig } : {}),
       },
     });
-    return !current.source.enabled;
+    return !historical && !current.source.enabled;
   }
 }

@@ -7,12 +7,15 @@ import { once } from "node:events";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
-import { relayOrigin } from "./network.js";
+import { CLOCK_SKEW_MS, relayOrigin } from "./network.js";
 import { readBoundedJson } from "./google-credentials.js";
 import { signInProofSchema } from "./device-enrollment.js";
 import { connectShortUrlSchema } from "./connect-short-url.js";
-import { omnesisMark } from "./relay-page.js";
+import { brand, pageStyle } from "./relay-page.js";
 import type { AddressInfo } from "node:net";
+
+/** The loopback page can load nothing, so it carries the style, allowed by its hash alone. */
+const pageStyleHash = `sha256-${createHash("sha256").update(pageStyle).digest("base64")}`;
 
 const opaque = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
 const startSchema = z
@@ -92,11 +95,11 @@ export async function listenForCompletion(): Promise<LoopbackCompletion> {
       "cache-control": "no-store",
       "referrer-policy": "no-referrer",
       "x-content-type-options": "nosniff",
-      "content-security-policy": "default-src 'none'; frame-ancestors 'none'",
+      "content-security-policy": `default-src 'none'; style-src '${pageStyleHash}'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`,
       connection: "close",
     });
     res.end(
-      `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title}</title></head><body><main><p>${omnesisMark} Omnesis</p><h1>${title}</h1><p>${text}</p></main></body></html>`,
+      `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title}</title><style>${pageStyle}</style></head><body><main>${brand}<h1>${title}</h1><p>${text}</p></main></body></html>`,
     );
   };
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
@@ -140,7 +143,14 @@ export async function listenForCompletion(): Promise<LoopbackCompletion> {
   };
 }
 
-/** Interactive sign-in returns short-lived discovery authority only; no account cookie is saved on the desktop. */
+/** How long the relay keeps a desktop sign-in open. */
+const LIFETIME_MS = 300_000;
+
+/**
+ * Interactive sign-in returns short-lived discovery authority only; no account cookie is saved on
+ * the desktop. The returned `expiresAt` is by the relay's clock, which runs `clockOffsetMs` ahead
+ * of this computer's.
+ */
 export async function authorizeAccountDesktop(
   options: {
     relayUrl: string;
@@ -160,7 +170,7 @@ export async function authorizeAccountDesktop(
 ) {
   const relay = relayOrigin(options.relayUrl),
     verifier = randomBytes(32).toString("base64url");
-  const signal = AbortSignal.any([options.signal, AbortSignal.timeout(300_000)]);
+  const signal = AbortSignal.any([options.signal, AbortSignal.timeout(LIFETIME_MS)]);
   // Without a listener the sign-in still works; it just can't join without approval.
   const loopback = await (dependencies.listen ?? listenForCompletion)().catch(() => undefined);
   try {
@@ -204,8 +214,13 @@ async function authorize(
   loopback?.expect(operation.operationId);
   let complete = false;
   try {
-    if (operation.expiresAt * 1000 <= Date.now() || operation.expiresAt * 1000 > started + 301_000)
-      throw new Error("Invalid account sign-in expiry");
+    // The relay names the expiry by its own clock, which this computer's may differ from. The
+    // sign-in runs for its lifetime from the moment it began here.
+    const clockOffsetMs = operation.expiresAt * 1000 - (started + LIFETIME_MS);
+    if (Math.abs(clockOffsetMs) > CLOCK_SKEW_MS)
+      throw new Error(
+        `Invalid account sign-in expiry: the relay's clock and this computer's differ by ${Math.round(Math.abs(clockOffsetMs) / 1000)}s`,
+      );
     const launch = new URL(operation.authorizeUrl);
     if (
       launch.origin !== relay.origin ||
@@ -236,7 +251,7 @@ async function authorize(
     );
     for (;;) {
       signal.throwIfAborted();
-      if (operation.expiresAt * 1000 <= Date.now())
+      if (started + LIFETIME_MS <= Date.now())
         throw new Error("Omnesis account sign-in expired; try again");
       const completion = loopback?.completion();
       const result = z.union([approvedSchema, pendingSchema]).parse(
@@ -248,11 +263,14 @@ async function authorize(
         }),
       );
       signal.throwIfAborted();
-      if (result.expiresAt * 1000 <= Date.now() || result.expiresAt > operation.expiresAt)
+      if (
+        result.expiresAt * 1000 - clockOffsetMs <= Date.now() ||
+        result.expiresAt > operation.expiresAt
+      )
         throw new Error("Invalid account sign-in expiry");
       if (result.status === "approved") {
         complete = true;
-        return result;
+        return { ...result, clockOffsetMs };
       }
       await beforeAbort(
         () => (dependencies.wait ?? ((signal) => delay(1000, undefined, { signal })))(signal),
