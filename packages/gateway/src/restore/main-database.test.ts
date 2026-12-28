@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 Adrien Conrath
 
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { mkdtempSync, realpathSync, chmodSync, rmSync, existsSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -45,12 +45,14 @@ import {
   retireDeviceSources,
   sourceArchivedDevices,
 } from "../data/repositories/DeviceRetirementRepository.js";
+import { applyAuthoredCommand } from "../authored/store/commands.js";
 import { desktopRestoreReviewedTables } from "./authority-policy.js";
 import {
   reconcileRestoredMainDatabase,
   inspectRestoredMainDatabase,
   type RestoredMainDatabaseOptions,
 } from "./main-database.js";
+import type { AuthoredActor } from "../authored/domain/types.js";
 import type { Db } from "../data/types.js";
 import type { ConversationRecord } from "../agent/conversation-store.js";
 
@@ -1204,4 +1206,142 @@ test("late foreign-key validation discards every staging file and preserves both
   expect(readFileSync(targetPath)).toEqual(beforeTarget);
   for (const suffix of ["", "-wal", "-shm", "-journal"])
     expect(existsSync(destinationPath + suffix)).toBe(false);
+});
+
+test("authored pages restore through encryption with their history, receipts and relationships but no access", () => {
+  const owner: AuthoredActor = { id: "fictional-owner", owner: true, namespaces: [], write: true };
+  const write = (
+    db: EncryptedSqliteDatabase,
+    command: Parameters<typeof applyAuthoredCommand>[2],
+  ) =>
+    applyAuthoredCommand(db as unknown as Db, owner, command, true, () => 1_700_000_000_000).page;
+  const create = (slug: string, title: string) =>
+    write(source, {
+      op: "create",
+      requestId: randomUUID(),
+      namespace: "people",
+      slug,
+      title,
+      markdown: `${title} is an invented fixture.`,
+    });
+  const lena = create("lena-fictional", "Lena Fictional");
+  const acme = create("acme-invented", "Acme Invented");
+  write(source, {
+    op: "patch",
+    requestId: randomUUID(),
+    id: lena.id,
+    expectedRevision: 1,
+    markdown: "Lena Fictional advises Acme Invented.",
+    reason: "fixture revision",
+  });
+  const edge = source.prepare(
+    `INSERT INTO authored_edges(id,from_page_id,to_page_id,predicate,label,valid_from,valid_to,visibility,provenance,actor_id,request_id,created_at,updated_at,retired_at)
+     VALUES (?,?,?,?,?,?,?,?,'{"via":"fixture"}','fictional-owner',?,1,1,?)`,
+  );
+  edge.run(
+    "edge-old",
+    lena.id,
+    acme.id,
+    "advises",
+    "Advises",
+    "2024-01-01",
+    "2024-12-31",
+    "owner",
+    randomUUID(),
+    2,
+  );
+  edge.run(
+    "edge-now",
+    lena.id,
+    acme.id,
+    "advises",
+    null,
+    "2025-01-01",
+    null,
+    "shared",
+    randomUUID(),
+    null,
+  );
+  // The destination's own authored page is replaced by the backup's, like any library data.
+  write(target, {
+    op: "create",
+    requestId: randomUUID(),
+    namespace: "people",
+    slug: "target-only",
+    title: "Target only",
+    markdown: "Invented.",
+  });
+  const authored = [
+    "authored_pages",
+    "authored_revisions",
+    "authored_receipts",
+    "authored_events",
+    "authored_edges",
+  ];
+  const rows = (db: EncryptedSqliteDatabase) =>
+    Object.fromEntries(
+      authored.map((t) => [t, db.prepare(`SELECT * FROM ${t} ORDER BY 1, 2`).all()]),
+    );
+  const access = (db: EncryptedSqliteDatabase) =>
+    ["access_grants", "access_principals", "tokens", "principal_credentials"].map((t) =>
+      db.prepare(`SELECT * FROM ${t} ORDER BY 1`).all(),
+    );
+  const expected = rows(source);
+  expect(expected.authored_revisions).toHaveLength(3);
+  expect(expected.authored_receipts).toHaveLength(3);
+  expect(expected.authored_events).toHaveLength(3);
+  expect(expected.authored_edges).toHaveLength(2);
+  const targetAccess = access(target);
+
+  reconcile();
+
+  expect(sqliteFileLooksPlaintext(join(dir, "destination.db"))).toBe(false);
+  expect(() => {
+    const wrong = openEncryptedSqlite(join(dir, "destination.db"), { key: sourceKey });
+    try {
+      wrong.prepare("SELECT count(*) FROM authored_pages").get();
+    } finally {
+      wrong.close();
+    }
+  }).toThrow();
+  const restored = result();
+  try {
+    expect(rows(restored)).toEqual(expected);
+    expect(access(restored)).toEqual(targetAccess);
+    // The trusted immutability triggers are back after the trigger-free copy.
+    expect(() => restored.prepare("DELETE FROM authored_edges WHERE id='edge-old'").run()).toThrow(
+      "retired, not deleted",
+    );
+    expect(() => restored.prepare("UPDATE authored_revisions SET markdown='x'").run()).toThrow(
+      "immutable",
+    );
+    // A retried write is still answered from its restored receipt, and new history continues.
+    const receipt = expected.authored_receipts as Array<{ request_id: string; page_id: string }>;
+    const first = receipt.find((r) => r.page_id === acme.id)!;
+    expect(
+      applyAuthoredCommand(
+        restored as unknown as Db,
+        owner,
+        {
+          op: "create",
+          requestId: first.request_id,
+          namespace: "people",
+          slug: "acme-invented",
+          title: "Acme Invented",
+          markdown: "Acme Invented is an invented fixture.",
+        },
+        true,
+      ).replayed,
+    ).toBe(true);
+    write(restored, {
+      op: "patch",
+      requestId: randomUUID(),
+      id: acme.id,
+      expectedRevision: 1,
+      title: "Acme Invented Ltd",
+    });
+    expect(restored.prepare("SELECT max(seq) FROM authored_events").pluck().get()).toBe(4);
+  } finally {
+    restored.close();
+  }
 });

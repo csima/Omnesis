@@ -17,6 +17,7 @@ const shared = new Set([
     "server.ts",
     "http/routes/mcp-streamable.ts",
     "access/store-audit.ts",
+    "restore/authority-policy.ts",
   ].map((path) => gateway + path),
   // Portal registration for the Decisions editor: navigation, routes, styles and catalogs.
   ...[

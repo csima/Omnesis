@@ -179,6 +179,15 @@ const groups: Record<
     "recording_conversations",
     "recording_suggestion_dismissals",
     "agent_messages",
+    // Owner-written pages travel as data with their whole history: the immutable
+    // revisions, the events that number them, the receipts that make a retried
+    // write idempotent, and the dated relationships between pages. Who may read or
+    // write them is access authority, which stays the destination's.
+    "authored_edges",
+    "authored_events",
+    "authored_pages",
+    "authored_receipts",
+    "authored_revisions",
     "cognition_consumption_edges",
     "cognition_coverage",
     "cognition_decisions",
