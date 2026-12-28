@@ -173,6 +173,7 @@ export const bundles = {
     kind: "e2e",
     tests: [
       "access-connections.e2e.test.ts",
+      "authored-owner.e2e.test.ts",
       "advanced.e2e.test.ts",
       "analytics-row-key.e2e.test.ts",
       "cli.e2e.test.ts",
