@@ -20,7 +20,13 @@ afterEach(() => {
   vi.unstubAllEnvs();
 });
 
-const TABLES = ["authored_events", "authored_pages", "authored_receipts", "authored_revisions"];
+const TABLES = [
+  "authored_edges",
+  "authored_events",
+  "authored_pages",
+  "authored_receipts",
+  "authored_revisions",
+];
 
 function authoredTables(): string[] {
   return db

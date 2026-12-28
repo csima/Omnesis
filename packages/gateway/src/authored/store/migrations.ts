@@ -17,6 +17,13 @@ export const AUTHORED_MIGRATIONS: readonly KeyedMigration[] = [
     invalidatesSourceCursors: false,
     up: createAuthoredCoreTables,
   },
+  {
+    key: "2026-12-28-csima-authored-graph",
+    description:
+      "add authored_edges: directed, dated, owner-only-by-default relationships between authored pages",
+    invalidatesSourceCursors: false,
+    up: createAuthoredGraphTables,
+  },
 ];
 
 export function createAuthoredCoreTables(db: Db): void {
@@ -80,5 +87,68 @@ export function createAuthoredCoreTables(db: Db): void {
     -- UNIQUE (namespace, slug) already indexes slug lookups and namespace
     -- listings; an early draft added this duplicate, so converge without it.
     DROP INDEX IF EXISTS idx_authored_pages_namespace;
+  `);
+}
+
+/**
+ * Directed relationships between authored pages, in any namespace. `predicate`
+ * is a normalized open vocabulary (`invested_in`, `works_at`, or one nobody
+ * planned for); `label` keeps the wording as written. Validity dates are
+ * inclusive calendar dates, either end open. Visibility defaults to `owner`;
+ * only an explicit `shared` widens it. Edges are never deleted or re-pointed:
+ * a change retires the row (`retired_at`) and adds a new one, so history stays,
+ * and at most one active edge exists per endpoints, predicate and start date.
+ */
+export function createAuthoredGraphTables(db: Db): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS authored_edges (
+      id TEXT PRIMARY KEY CHECK (length(id) BETWEEN 1 AND 128),
+      from_page_id TEXT NOT NULL REFERENCES authored_pages(id),
+      to_page_id TEXT NOT NULL REFERENCES authored_pages(id),
+      predicate TEXT NOT NULL CHECK (
+        length(predicate) BETWEEN 1 AND 64
+        AND predicate GLOB '[a-z]*'
+        AND predicate NOT GLOB '*[^a-z0-9_]*'
+      ),
+      label TEXT CHECK (label IS NULL OR length(label) BETWEEN 1 AND 200),
+      valid_from TEXT CHECK (valid_from IS NULL OR date(valid_from) IS valid_from),
+      valid_to TEXT CHECK (valid_to IS NULL OR date(valid_to) IS valid_to),
+      visibility TEXT NOT NULL DEFAULT 'owner' CHECK (visibility IN ('owner', 'shared')),
+      provenance TEXT NOT NULL CHECK (json_valid(provenance) AND json_type(provenance) = 'object'),
+      metadata TEXT NOT NULL DEFAULT '{}'
+        CHECK (json_valid(metadata) AND json_type(metadata) = 'object'),
+      actor_id TEXT NOT NULL,
+      request_id TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      retired_at INTEGER,
+      CHECK (from_page_id <> to_page_id),
+      CHECK (valid_from IS NULL OR valid_to IS NULL OR valid_from <= valid_to),
+      UNIQUE (actor_id, request_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_authored_edges_from
+      ON authored_edges(from_page_id, predicate, to_page_id);
+    CREATE INDEX IF NOT EXISTS idx_authored_edges_to
+      ON authored_edges(to_page_id, predicate, from_page_id);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_authored_edges_active
+      ON authored_edges(from_page_id, predicate, to_page_id, ifnull(valid_from, ''))
+      WHERE retired_at IS NULL;
+
+    -- Foreign keys are not enforced on every connection, so check endpoints here.
+    CREATE TRIGGER IF NOT EXISTS authored_edges_endpoints
+      BEFORE INSERT ON authored_edges
+      WHEN NOT EXISTS (SELECT 1 FROM authored_pages WHERE id = NEW.from_page_id)
+        OR NOT EXISTS (SELECT 1 FROM authored_pages WHERE id = NEW.to_page_id)
+      BEGIN SELECT RAISE(ABORT, 'authored edge endpoint missing'); END;
+    CREATE TRIGGER IF NOT EXISTS authored_edges_identity
+      BEFORE UPDATE OF id, from_page_id, to_page_id, predicate, actor_id, request_id, created_at
+      ON authored_edges
+      BEGIN SELECT RAISE(ABORT, 'authored edge identity is immutable'); END;
+    CREATE TRIGGER IF NOT EXISTS authored_edges_retired
+      BEFORE UPDATE ON authored_edges WHEN OLD.retired_at IS NOT NULL
+      BEGIN SELECT RAISE(ABORT, 'retired authored edges are immutable'); END;
+    CREATE TRIGGER IF NOT EXISTS authored_edges_no_delete
+      BEFORE DELETE ON authored_edges
+      BEGIN SELECT RAISE(ABORT, 'authored edges are retired, not deleted'); END;
   `);
 }
