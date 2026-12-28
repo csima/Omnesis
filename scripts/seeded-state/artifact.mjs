@@ -225,6 +225,11 @@ const FORBIDDEN_TABLES = new Set([
   "authored_pages",
   "authored_receipts",
   "authored_revisions",
+  // Recall's suggested memories, daily recaps and the owner's digest opt-in
+  // quote and point at those pages, so a clone starts with none of them.
+  "authored_recall_digests",
+  "authored_recall_proposals",
+  "authored_recall_settings",
 ]);
 
 // Export is deliberately default-deny. Adding a production table requires an

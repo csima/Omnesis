@@ -50,6 +50,7 @@ import {
   createAuthoredCoreTables,
   createAuthoredGraphTables,
 } from "../../packages/gateway/src/authored/store/migrations.js";
+import { createAuthoredRecallTables } from "../../packages/gateway/src/authored/recall/migrations.js";
 import {
   createLiveVoiceUsageTable,
   recordLiveVoiceUsage,
@@ -474,12 +475,16 @@ describe("seeded-state artifacts", () => {
       "authored_events",
       "authored_pages",
       "authored_receipts",
+      "authored_recall_digests",
+      "authored_recall_proposals",
+      "authored_recall_settings",
       "authored_revisions",
     ];
     const source = new Database(paths.sourcePath);
     createAuthoredCoreTables(source);
     createAuthoredGraphTables(source);
     addAuthoredRecordColumns(source);
+    createAuthoredRecallTables(source);
     source.exec(`
       INSERT INTO authored_pages
         (id, namespace, slug, title, markdown, revision, archived, created_at, updated_at)
@@ -498,6 +503,16 @@ describe("seeded-state artifacts", () => {
       INSERT INTO authored_edges
         (id, from_page_id, to_page_id, predicate, provenance, actor_id, request_id, created_at, updated_at)
         VALUES ('edge-1', 'page-b', 'page-a', 'works_at', '{}', 'owner', 'req-2', 1, 1);
+      INSERT INTO authored_recall_proposals
+        (id, status, origin, kind, title, markdown, evidence, actor_id, request_id, input_digest,
+         created_at)
+        VALUES ('proposal-1', 'pending', 'daily', 'preference', 'Invented suggestion',
+          'private-suggestion-text', '[]', 'owner', 'req-3', 'd3', 1);
+      INSERT INTO authored_recall_digests
+        (day, time_zone, status, journal_page_id, item_count, sources, proposal_ids, created_at)
+        VALUES ('2026-01-01', 'UTC', 'written', 'page-a', 1, '[]', '["proposal-1"]', 1);
+      INSERT INTO authored_recall_settings (id, daily, time_zone, updated_at)
+        VALUES (1, 1, 'UTC', 1);
     `);
     const supporting =
       "SELECT type, name FROM sqlite_schema WHERE type IN ('index', 'trigger') " +
@@ -517,6 +532,7 @@ describe("seeded-state artifacts", () => {
     const bytes = readFileSync(join(paths.artifact, "omnesis.db"));
     expect(bytes.includes("private-page-text")).toBe(false);
     expect(bytes.includes("private-person-text")).toBe(false);
+    expect(bytes.includes("private-suggestion-text")).toBe(false);
 
     for (const table of authored) {
       expect(() =>
