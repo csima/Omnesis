@@ -194,3 +194,91 @@ test(
   },
   3 * gatewayBootBudgetMs(),
 );
+
+test(
+  "a journal suggestion needs approval and current evidence before it becomes a memory",
+  async () => {
+    const gateway = new MultiCollectorHarness({
+      extraGatewayEnv: { OMNESIS_AUTHORED: "1", OMNESIS_AUTHORED_RECALL: "1" },
+    });
+    try {
+      await gateway.start();
+      const url = gateway.gatewayUrl;
+      const owner = await loginPortal({ gatewayUrl: url, apiKey: gateway.bootstrapToken });
+      const recallRead = "/api/authored/v1/recall/query";
+      const recallWrite = "/api/authored/v1/recall/command";
+      const post = <T>(path: string, body: unknown) => portalJson<T>(url, owner, path, body);
+      const day = new Date(Date.now() - 86400000).toISOString().slice(0, 10);
+      const { page: entry } = await post<Receipt>(command, {
+        op: "create",
+        kind: "journal",
+        namespace: "journal",
+        occurredOn: day,
+        slug: "orchard",
+        title: "Orchard walk",
+        markdown: "I prefer apricots to peaches.",
+        requestId: randomUUID(),
+      });
+      const search = () =>
+        post<{ hits: unknown[] }>(recallRead, {
+          op: "search",
+          text: "apricots",
+          scopes: ["memory"],
+        });
+      expect((await search()).hits).toEqual([]);
+      const settings = { op: "settings", daily: true, timeZone: "UTC", requestId: randomUUID() };
+      expect(
+        await portalRequest(url, { ...owner, csrfToken: "invalid" }, "POST", recallWrite, settings),
+      ).toMatchObject({ status: 403 });
+      await post(recallWrite, settings);
+      const readDay = () =>
+        post<{ daily: { journalPageId: string; proposalIds: string[] } }>(recallRead, {
+          op: "daily",
+          date: day,
+        });
+      const { daily } = await readDay();
+      expect(daily.journalPageId).toBeTruthy();
+      expect(daily.journalPageId).not.toBe(entry.id);
+      expect(daily.proposalIds).toHaveLength(1);
+      expect((await readDay()).daily.journalPageId).toBe(daily.journalPageId);
+      expect((await search()).hits).toEqual([]);
+      const accept = { op: "accept", id: daily.proposalIds[0], requestId: randomUUID() };
+      const { page } = await post<Receipt>(recallWrite, accept);
+      expect(page).toMatchObject({ kind: "preference", visibility: "owner" });
+      expect(await post<Receipt>(recallWrite, accept)).toMatchObject({ replayed: true, page });
+      expect((await search()).hits).toHaveLength(1);
+      const { proposal } = await post<{ proposal: { id: string } }>(recallWrite, {
+        op: "propose",
+        requestId: randomUUID(),
+        kind: "note",
+        title: "Another note",
+        markdown: "Choose fruit for the next walk.",
+        evidence: [{ source: "authored", pageId: entry.id, revision: entry.revision }],
+      });
+      await post(command, {
+        op: "patch",
+        id: entry.id,
+        expectedRevision: entry.revision,
+        markdown: "I prefer plums.",
+        requestId: randomUUID(),
+      });
+      expect(
+        await portalRequest(url, owner, "POST", recallWrite, {
+          op: "accept",
+          id: proposal.id,
+          requestId: randomUUID(),
+        }),
+      ).toMatchObject({ status: 409 });
+      await post(command, {
+        op: "archive",
+        id: page.id,
+        expectedRevision: page.revision,
+        requestId: randomUUID(),
+      });
+      expect((await search()).hits).toEqual([]);
+    } finally {
+      await gateway.destroy();
+    }
+  },
+  3 * gatewayBootBudgetMs(),
+);
