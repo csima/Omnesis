@@ -175,6 +175,7 @@ import {
 } from "./http/routes/documents.js";
 import { mountMailRoutes } from "./http/routes/mail.js";
 import { mountDevAnnotationsRoutes } from "./http/routes/dev-annotations.js";
+import { authoredModuleEnabled, createAuthoredApi } from "./authored/api/index.js";
 import { mountWebCapturePolicyRoutes } from "./http/routes/web-capture-policy.js";
 import { WebCapturePolicyService } from "./sources/web/capture-policy.js";
 import { registerWebPreviewAdmission } from "./sources/web/preview-admission.js";
@@ -2282,6 +2283,16 @@ export function createServer(
   // data-quality feedback channel. Each handler 404s unless dev mode is on.
   mountDevAnnotationsRoutes(app, { db, writeGate: w });
 
+  // Authored pages (OMNESIS_AUTHORED=1 at boot): the owner's portal routes,
+  // and scoped tools on /mcp for connections the owner granted in the
+  // config dir's authored-grants.json. Off, or without a config dir, neither
+  // the routes nor the tools exist.
+  const authoredApi =
+    opts?.configDir && authoredModuleEnabled()
+      ? createAuthoredApi({ db, writeGate: w, configDir: opts.configDir })
+      : null;
+  authoredApi?.mount(app);
+
   // Watch V2's shadow runtime. Mounted only when the subsystem exists, and
   // gated again inside so a runtime toggle does not need a restart.
   if (opts?.watchV2Routes) mountWatchV2Routes(app, opts.watchV2Routes);
@@ -2391,6 +2402,7 @@ export function createServer(
           }
         : undefined,
     ...(opts?.connectionWatches ? { connectionWatches: opts.connectionWatches } : {}),
+    ...(authoredApi ? { toolRegistrars: [authoredApi.mcp] } : {}),
     ...(opts?.connectionWatches && opts.mcpEventsTransport
       ? {
           mcpEvents: {
