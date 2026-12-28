@@ -149,6 +149,16 @@ export function parseRoute() {
     return { view: "recordings", recordingId };
   }
 
+  // /portal/authored[/new|/<id>] — owner-authored decision records
+  // (opt-in, shown only when the gateway serves the authored contract): the
+  // list, the create form, or one record with its history.
+  const authoredMatch = path.match(/^\/portal\/authored(?:\/([^/]+))?\/?$/);
+  if (authoredMatch) {
+    if (!authoredMatch[1]) return { view: "authored", authoredId: null, authoredNew: false };
+    if (authoredMatch[1] === "new") return { view: "authored", authoredId: null, authoredNew: true };
+    return { view: "authored", authoredId: decodePathSegment(authoredMatch[1]), authoredNew: false };
+  }
+
   if (path === "/portal/approvals" || path === "/portal/approvals/") return { view: "approvals" };
 
   if (path === "/portal/capture" || path === "/portal/capture/") {
