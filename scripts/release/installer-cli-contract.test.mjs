@@ -134,6 +134,23 @@ describe("the pairing code from a file", () => {
   });
 });
 
+describe("the macOS setup permission check", () => {
+  test("is called only once a probe has found it in `service --help`", () => {
+    const older = structuredClone(released);
+    older.commands.service.subcommands = older.commands.service.subcommands.filter(
+      (name) => name !== "setup-permissions",
+    );
+    delete older.commands["service setup-permissions"];
+    expect(checkInstaller(installer, older)).toEqual([]);
+
+    const probe = `"$OMNESIS_BIN" service --help </dev/null 2>/dev/null | grep -q -- 'setup-permissions' &&`;
+    expect(installer).toContain(probe);
+    const violations = checkInstaller(installer.replace(probe, ""), older);
+    expect(violations.length).toBeGreaterThan(0);
+    expect(violations.every((v) => v.problem.missing === "setup-permissions")).toBe(true);
+  });
+});
+
 describe("reading a call", () => {
   test("stops at the shell operator after its words", () => {
     const words = shellWords(`"$X" keyring status --json 2>/dev/null || true`, 4);

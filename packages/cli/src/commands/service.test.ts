@@ -48,6 +48,7 @@ describe("service command surface", () => {
       "install",
       "logs",
       "restart",
+      "setup-permissions",
       "start",
       "status",
       "stop",
