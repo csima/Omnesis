@@ -59,7 +59,7 @@ function epoch(iso: string): number {
 }
 
 /** The rows the owner may read and recall may cite, in order. */
-function citable(db: Db, rows: DocumentRow[]): DocumentRow[] {
+function citable<T extends DocumentRow>(db: Db, rows: T[]): T[] {
   const eligible = rows.filter((row) => !isCognitionAuthoredDocument(row.source_id));
   const readable = knowledgeDocumentsReadable(
     db,
@@ -127,40 +127,68 @@ export function documentEvidence(
 export interface DayDocumentRow {
   id: string;
   sourceId: string;
+  /**
+   * What kind of source the row came from, as the source registry records it
+   * (the document's provider when the registry no longer has the source).
+   * Source ids may be opaque, so this is what names the service.
+   */
+  sourceType: string;
   title: string;
   text: string;
   contentHash: string;
   at: number;
 }
 
+interface DayRow extends DocumentRow {
+  source_type: string;
+}
+
+/** `iso` as epoch milliseconds in SQL, offsets honoured; NULL when unparseable. */
+const SQL_EPOCH_MS =
+  "CAST(round((julianday(d.source_created_at) - 2440587.5) * 86400000) AS INTEGER)";
+
 /**
  * The owner's readable documents created in `[startMs, endMs)`, oldest
  * first, bounded in count and in text per row.
  */
 export function documentsOfDay(db: Db, startMs: number, endMs: number): DayDocumentRow[] {
-  const exclusion = cognitionAuthoredSqlExclusion("source_id");
-  // `source_created_at` is ISO text; widen the indexed range by a day each
-  // side for offset spellings, then hold every row to the exact window.
+  const exclusion = cognitionAuthoredSqlExclusion("d.source_id");
+  // `source_created_at` is ISO text in any offset: the indexed text range is
+  // widened by a day each side so every spelling of the window is read, and
+  // the exact instant then holds each row to the window before the LIMIT, so
+  // a busy neighbouring day can never take the rows the asked day needs.
+  // Only a bounded prefix of each row's text leaves SQLite.
   const lo = new Date(startMs - 86_400_000).toISOString();
   const hi = new Date(endMs + 86_400_000).toISOString();
   const rows = db
-    .prepare<(string | number)[], DocumentRow>(
-      `SELECT ${DOCUMENT_COLUMNS} FROM documents
-        WHERE source_created_at >= ? AND source_created_at < ?
+    .prepare<(string | number)[], DayRow>(
+      `SELECT d.id, d.source_id, d.title,
+              substr(d.content, 1, ?) AS content,
+              d.content_hash, d.source_created_at, d.source_updated_at,
+              COALESCE(s.type, d.provider_id) AS source_type
+         FROM documents d
+         LEFT JOIN sources s ON s.id = d.source_id
+        WHERE d.source_created_at >= ? AND d.source_created_at < ?
+          AND ${SQL_EPOCH_MS} >= ? AND ${SQL_EPOCH_MS} < ?
           ${exclusion.sql ? `AND ${exclusion.sql}` : ""}
-        ORDER BY source_created_at, id
+        ORDER BY ${SQL_EPOCH_MS}, d.id
         LIMIT ?`,
     )
-    .all(lo, hi, ...exclusion.params, RECALL_LIMITS.dayDocumentsMax * 3);
-  const inWindow = rows.filter((row) => {
-    const at = epoch(row.source_created_at);
-    return at >= startMs && at < endMs;
-  });
-  return citable(db, inWindow)
+    .all(
+      RECALL_LIMITS.dayItemTextMax,
+      lo,
+      hi,
+      startMs,
+      endMs,
+      ...exclusion.params,
+      RECALL_LIMITS.dayDocumentsMax * 3,
+    );
+  return citable(db, rows)
     .slice(0, RECALL_LIMITS.dayDocumentsMax)
     .map((row) => ({
       id: row.id,
       sourceId: row.source_id,
+      sourceType: row.source_type,
       title: row.title,
       text: row.content.slice(0, RECALL_LIMITS.dayItemTextMax),
       contentHash: row.content_hash,

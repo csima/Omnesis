@@ -24,6 +24,7 @@ import { createRecallService } from "./service.js";
 import { applyRecallCommand, listRecallProposals, readDailyStatus } from "./store.js";
 import { OWNER, archivePage, insertDoc, recallDb, removeSource, seedPage } from "./test-utils.js";
 import { addDays, dayWindow, latestCompletedDay, localDay, parseDay } from "./time.js";
+import { RECALL_LIMITS } from "./types.js";
 import type { Db } from "../../data/types.js";
 
 const DAY = "2026-12-20";
@@ -113,6 +114,81 @@ describe("collecting a day", () => {
   });
 });
 
+describe("a day's documents", () => {
+  /** Registers `sourceId` in the source registry as a source of `type`. */
+  function registerSource(db: Db, sourceId: string, type: string): void {
+    db.prepare(
+      "INSERT OR IGNORE INTO devices (id, name, kind, paired_at) VALUES ('dev-fixture', 'Fixture', 'desktop', 1)",
+    ).run();
+    db.prepare(
+      "INSERT INTO sources (id, type, account_id, device_id, created_at, updated_at) VALUES (?, ?, 'fixture-account', 'dev-fixture', 1, 1)",
+    ).run(sourceId, type);
+  }
+
+  it("holds rows to the exact window before the limit, so a busy day before cannot starve it", () => {
+    const db = recallDb();
+    const busy = db.transaction(() => {
+      for (let i = 0; i < RECALL_LIMITS.dayDocumentsMax * 3 + 5; i += 1) {
+        const at = new Date(Date.UTC(2026, 11, 19, 1) + i * 60_000).toISOString();
+        insertDoc(db, { id: `prior-${String(i).padStart(4, "0")}`, createdAt: at });
+      }
+    });
+    busy();
+    insertDoc(db, { id: "doc-late", createdAt: "2026-12-20T22:00:00.000Z" });
+    // Offset spellings name the instant, not the text: 23:00Z on the 20th is
+    // inside, 01:30Z on the 21st is not.
+    insertDoc(db, { id: "doc-east", createdAt: "2026-12-21T01:00:00+02:00" });
+    insertDoc(db, { id: "doc-west", createdAt: "2026-12-20T20:30:00-05:00" });
+
+    const { items } = collectDayItems(db, DAY, "UTC");
+    expect(items.map((item) => item.id)).toEqual([
+      documentItemId("doc-late"),
+      documentItemId("doc-east"),
+    ]);
+  });
+
+  it("reads only a bounded prefix of each document's text", () => {
+    const db = recallDb();
+    insertDoc(db, {
+      id: "doc-long",
+      createdAt: "2026-12-20T08:00:00.000Z",
+      content: "word ".repeat(RECALL_LIMITS.dayItemTextMax),
+    });
+    const [item] = collectDayItems(db, DAY, "UTC").items;
+    expect(item?.text).toHaveLength(RECALL_LIMITS.dayItemTextMax);
+  });
+
+  it("labels an opaque source id with its registered type, so the digest leaves out a sensitive provider", () => {
+    const db = recallDb();
+    registerSource(db, "src-7f3a91", "apple-health");
+    registerSource(db, "src-02bc44", "fixture-notes");
+    insertDoc(db, {
+      id: "doc-steps",
+      sourceId: "src-7f3a91",
+      title: "Daily summary",
+      content: "I prefer walking to the office in the morning.",
+      createdAt: "2026-12-20T07:00:00.000Z",
+    });
+    insertDoc(db, {
+      id: "doc-note",
+      sourceId: "src-02bc44",
+      title: "Trip notes",
+      content: "I prefer trains to planes.",
+      createdAt: "2026-12-20T09:00:00.000Z",
+    });
+
+    const { items } = collectDayItems(db, DAY, "UTC");
+    expect(items.find((i) => i.id === documentItemId("doc-steps"))?.source).toBe(
+      "apple-health src-7f3a91",
+    );
+    expect(items.find((i) => i.id === documentItemId("doc-note"))?.source).toBe(
+      "fixture-notes src-02bc44",
+    );
+    const digest = recallDigestEngine.buildDay(DAY, items);
+    expect(digest.entries.map((entry) => entry.id)).toEqual([documentItemId("doc-note")]);
+  });
+});
+
 describe("query plans", () => {
   /** Every statement a call prepares, with the plan SQLite chose for it. */
   function plans(db: Db, call: (db: Db) => unknown): Array<{ sql: string; plan: string }> {
@@ -150,6 +226,8 @@ describe("query plans", () => {
       expect(plan).not.toMatch(/SCAN documents(?! USING)/);
     }
     expect(documents[0]?.plan).toMatch(/idx_documents_source_created_at/);
+    // Only a bounded prefix of the text is selected, never the whole content.
+    expect(documents[0]?.sql).toMatch(/substr\(d\.content, 1, \?\)/);
     expect(endMs - startMs).toBe(86_400_000);
   });
 

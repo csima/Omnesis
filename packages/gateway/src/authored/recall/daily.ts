@@ -54,6 +54,12 @@ export function authoredItemId(pageId: string, revision: number): string {
   return `authored:${pageId}:${revision}`;
 }
 
+/** A document's source as the digest reads it: its type, then its id when that adds anything. */
+function sourceLabel(type: string, sourceId: string): string {
+  const label = !type || sourceId.includes(type) ? sourceId : `${type} ${sourceId}`;
+  return label.slice(0, SOURCE_LABEL_MAX) || "source";
+}
+
 export function documentItemId(documentId: string): string {
   return `document:${documentId}`;
 }
@@ -83,8 +89,9 @@ export function collectDayItems(db: Db, day: string, timeZone: string): DayItems
       title: doc.title,
       text: doc.text,
       timestamp: doc.at,
-      // The engine leaves out sources that name sensitive services.
-      source: doc.sourceId.slice(0, SOURCE_LABEL_MAX) || "source",
+      // The engine leaves out sources that name sensitive services, and an
+      // opaque source id names none: the label leads with the source's type.
+      source: sourceLabel(doc.sourceType, doc.sourceId),
       kind: "document",
     });
   }
