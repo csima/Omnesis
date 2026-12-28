@@ -19,3 +19,5 @@ export { AUTHORED_MIGRATIONS } from "./store/migrations.js";
 export { authoredGateFromCall, directAuthoredGate } from "./store/gate.js";
 export type { AuthoredWriteGate } from "./store/gate.js";
 export { applyAuthoredCommand } from "./store/commands.js";
+export { readAuthored } from "./store/repository.js";
+export { validateCommand, validateQuery } from "./domain/validate.js";

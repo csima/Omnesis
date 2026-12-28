@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 Adrien Conrath
 
+import { applyAuthoredCommand } from "./commands.js";
 import type { Db } from "../../data/types.js";
 import type { AuthoredActor, AuthoredCommand, AuthoredWriteResult } from "../domain/types.js";
-import { applyAuthoredCommand } from "./commands.js";
 
 /** The write-gate slice of the authored module. */
 export interface AuthoredWriteGate {
