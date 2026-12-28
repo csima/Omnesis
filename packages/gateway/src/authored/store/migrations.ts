@@ -77,6 +77,8 @@ export function createAuthoredCoreTables(db: Db): void {
       created_at INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_authored_events_page ON authored_events(page_id, seq);
-    CREATE INDEX IF NOT EXISTS idx_authored_pages_namespace ON authored_pages(namespace, slug);
+    -- UNIQUE (namespace, slug) already indexes slug lookups and namespace
+    -- listings; an early draft added this duplicate, so converge without it.
+    DROP INDEX IF EXISTS idx_authored_pages_namespace;
   `);
 }
