@@ -11,7 +11,7 @@ import { runSchemaSetup } from "../../data/schema.js";
 import { applyAuthoredCommand } from "../store/commands.js";
 import { readAuthored } from "../store/repository.js";
 import { counts, create, EDITOR, OUTSIDER, OWNER, READER } from "./helpers.js";
-import type { AuthoredActor, AuthoredCommand } from "../domain/types.js";
+import type { AuthoredActor, AuthoredCommand, AuthoredRevision } from "../domain/types.js";
 
 let dir: string;
 let db: Database.Database;
@@ -335,6 +335,59 @@ describe("access", () => {
     expect(
       write({ id: "o2", owner: true, namespaces: [], write: false }, create()).page.revision,
     ).toBe(1);
+  });
+});
+
+describe("history authorship", () => {
+  it("shows the owner who wrote each revision and why, and nothing to anyone else", () => {
+    const created = seed(EDITOR);
+    write(
+      OWNER,
+      patch(created.id, 1, { title: "Use local inference v2", reason: "Clarify <scope>" }),
+    );
+    const owner = read(OWNER, { op: "history", id: created.id }) as {
+      pages: AuthoredRevision[];
+    };
+    expect(
+      owner.pages.map(({ revision, actorId, reason }) => ({ revision, actorId, reason })),
+    ).toEqual([
+      { revision: 2, actorId: "owner", reason: "Clarify <scope>" },
+      { revision: 1, actorId: "editor", reason: undefined },
+    ]);
+    // A revision without a reason has no reason field at all.
+    expect(owner.pages[1]).not.toHaveProperty("reason");
+
+    for (const actor of [EDITOR, READER]) {
+      const { pages } = read(actor, { op: "history", id: created.id }) as {
+        pages: AuthoredRevision[];
+      };
+      expect(pages).toHaveLength(2);
+      for (const page of pages) {
+        expect(page).not.toHaveProperty("actorId");
+        expect(page).not.toHaveProperty("reason");
+      }
+    }
+  });
+
+  it("never adds authorship to a get or a list, even for the owner", () => {
+    const created = seed();
+    write(OWNER, patch(created.id, 1, { markdown: "v2", reason: "Synthetic reason" }));
+    const { page } = read(OWNER, { op: "get", id: created.id }) as { page: object };
+    const { pages } = read(OWNER, { op: "list" }) as { pages: object[] };
+    for (const value of [page, ...pages]) {
+      expect(value).not.toHaveProperty("actorId");
+      expect(value).not.toHaveProperty("reason");
+    }
+  });
+
+  it("bounds a reason at the store's 500 characters", () => {
+    const created = seed();
+    expect(() =>
+      write(OWNER, patch(created.id, 1, { markdown: "v2", reason: "r".repeat(501) })),
+    ).toThrow(/AUTHORED_INVALID/);
+    expect(
+      write(OWNER, patch(created.id, 1, { markdown: "v2", reason: "r".repeat(500) })).page.revision,
+    ).toBe(2);
   });
 });
 

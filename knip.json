@@ -268,7 +268,8 @@
     "scripts/desktop/fixture-openssl.d.mts",
     "extension/scripts/build-safari.d.mts",
     "ios/Sources/OmnesisSafariExtension/Resources/**",
-    "scripts/lib/check-process.d.mts"
+    "scripts/lib/check-process.d.mts",
+    "scripts/lib/instance-token.d.mts"
   ],
   "rules": {
     "files": "error",

@@ -404,6 +404,39 @@ describe("authored MCP tools: an allowed caller", () => {
     }
   });
 
+  it("never gives an agent a revision's actor or reason, and offers no capability probe", async () => {
+    const { app, store } = fixture({
+      grants: new MutableGrants([
+        grant({
+          id: "g",
+          operations: ["get", "list", "history", "create", "patch", "archive", "restore", "revert"],
+        }),
+      ]),
+    });
+    const page = store.seed("research", "alpha");
+    // A store that wrongly returned owner authorship to an agent.
+    const read = store.read.bind(store);
+    store.read = (actor, query) => {
+      const result = read(actor, query);
+      if (!("pages" in result)) return result;
+      return {
+        pages: result.pages.map((p) => ({
+          ...p,
+          actorId: "owner",
+          reason: "Synthetic owner note",
+        })),
+      };
+    };
+    const client = await connect(app, "conn");
+    const history = await call(client, "authored_history", { id: page.id });
+    expect(code(history)).toBe("ok");
+    const text = JSON.stringify(history);
+    expect(text).not.toContain("actorId");
+    expect(text).not.toContain("Synthetic owner note");
+    expect((history.structuredContent as { pages: unknown[] }).pages).toEqual([page]);
+    expect((await authoredTools(client)).some((name) => name.includes("capabilit"))).toBe(false);
+  });
+
   it("replays a retried create and reports a stale revision as a conflict, without the store's words", async () => {
     const { app, store } = fixture({ grants: new MutableGrants([grant({ id: "g" })]) });
     store.workerShaped = true;

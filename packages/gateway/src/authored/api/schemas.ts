@@ -45,7 +45,13 @@ const authoredFields = {
 
 const f = authoredFields;
 
+/**
+ * The owner's queries: the store's `get`, `history` and `list`, and
+ * `capabilities`, which says whether the routes are mounted and what they
+ * offer without reading the store. The MCP tools have no such operation.
+ */
 export const authoredQueryBody = z.discriminatedUnion("op", [
+  z.strictObject({ op: z.literal("capabilities") }),
   z.strictObject({ op: z.literal("get"), id: f.id }),
   z.strictObject({ op: z.literal("history"), id: f.id }),
   z.strictObject({ op: z.literal("list"), namespace: f.namespace.optional() }),

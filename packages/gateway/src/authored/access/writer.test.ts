@@ -72,7 +72,12 @@ function seedActiveAuthority(): void {
 }
 
 function writeGrants(
-  overrides: { namespaces?: string[]; operations?: string[]; revoked?: boolean } = {},
+  overrides: {
+    namespaces?: string[];
+    operations?: string[];
+    revoked?: boolean;
+    expiresAt?: number;
+  } = {},
 ): void {
   const path = join(dir, AUTHORED_GRANTS_FILE);
   writeFileSync(
@@ -120,6 +125,31 @@ function create(slug = "field-notes"): AuthoredCommand {
     title: "Field notes",
     markdown: "Synthetic body.",
   };
+}
+
+/**
+ * The same database, except that a write transaction first waits for the
+ * write lock, as it does behind other writes in the writer's queue, and the
+ * synthetic clock moves on while it waits.
+ */
+function waitingForTheLock(target: Database.Database, wait: () => void): Database.Database {
+  return new Proxy(target, {
+    get(db, key) {
+      if (key === "transaction") {
+        return (fn: (...args: unknown[]) => unknown) => {
+          const transaction = db.transaction(fn);
+          return Object.assign((...args: unknown[]) => transaction(...args), {
+            immediate: (...args: unknown[]) => {
+              wait();
+              return transaction.immediate(...args);
+            },
+          });
+        };
+      }
+      const value: unknown = Reflect.get(db, key, db);
+      return typeof value === "function" ? value.bind(db) : value;
+    },
+  });
 }
 
 function refusal(run: () => unknown): unknown {
@@ -207,6 +237,25 @@ describe("an agent's authored write in the writer", () => {
       ),
     ).toBe(true);
     expect(counts(db).pages).toBe(0);
+  });
+
+  test("checks a grant's expiry at the time the write gets the lock, not when it was asked", () => {
+    let clock = NOW;
+    writeGrants({ expiresAt: NOW + 1_000 });
+    // Asked while the grant holds; it expires while the write waits for the lock.
+    const waiting = waitingForTheLock(db, () => (clock = NOW + 2_000));
+    const before = counts(db);
+    const error = refusal(() =>
+      applyAuthoredWrite(waiting, AGENT, create(), authority("create"), () => clock),
+    );
+    expect(isAuthoredAccessChanged(error)).toBe(true);
+    expect(counts(db)).toEqual(before);
+
+    // A wait that ends before the expiry commits, stamped with the time under the lock.
+    clock = NOW;
+    const brief = waitingForTheLock(db, () => (clock = NOW + 500));
+    const result = applyAuthoredWrite(brief, AGENT, create(), authority("create"), () => clock);
+    expect(result.page).toMatchObject({ revision: 1, createdAt: NOW + 500, updatedAt: NOW + 500 });
   });
 
   test("leaves the owner's write, which carries no authority, to the store alone", () => {

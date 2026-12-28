@@ -130,6 +130,21 @@ describe("owner authored routes: who may call", () => {
     expect(store.writes).toEqual([]);
   });
 
+  it.each([
+    ["no CSRF token", { Cookie: "portal=owner" }, 403],
+    [
+      "a portal session without admin",
+      { Cookie: "portal=reader", [PORTAL_CSRF_HEADER]: CSRF },
+      403,
+    ],
+    ["an admin bearer token", { Authorization: "Bearer admin-token" }, 403],
+    ["no credentials", {}, 401],
+  ])("refuses the capability probe to %s", async (_label, headers, status) => {
+    const response = await post("query", { op: "capabilities" }, headers);
+    expect(response.status).toBe(status);
+    expect(await response.text()).not.toContain("historyAuthorship");
+  });
+
   it("never lets the body choose the actor", async () => {
     const response = await post("command", {
       ...create,
@@ -154,7 +169,72 @@ describe("owner authored routes: requests and results", () => {
     };
     expect(filtered.pages.map((p) => p.namespace)).toEqual(["drafts"]);
     const history = await post("query", { op: "history", id: page.id });
-    expect(await history.json()).toEqual({ pages: [page] });
+    // The owner's history also says who saved each revision.
+    expect(await history.json()).toEqual({ pages: [{ ...page, actorId: "owner" }] });
+  });
+
+  it("answers the capability probe without reading the store or returning any page", async () => {
+    store.seed("research", "alpha", "Fictional private title");
+    const response = await post("query", { op: "capabilities" });
+    expect(response.status).toBe(200);
+    const text = await response.text();
+    expect(JSON.parse(text)).toEqual({
+      capabilities: {
+        version: 1,
+        query: ["get", "history", "list"],
+        command: ["create", "patch", "archive", "restore", "revert"],
+        historyAuthorship: true,
+        limits: { title: 200, markdown: 65_536, reason: 500 },
+      },
+    });
+    expect(text).not.toContain("Fictional private title");
+    expect(text).not.toContain("Synthetic body");
+    expect(store.reads).toEqual([]);
+  });
+
+  it("refuses a capability probe that carries anything else", async () => {
+    const response = await post("query", { op: "capabilities", namespace: "research" });
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ code: "AUTHORED_INVALID" });
+    expect(store.reads).toEqual([]);
+  });
+
+  it("passes the owner's history authorship through as the store returns it", async () => {
+    const page = store.seed("research", "alpha");
+    const revision = { ...page, actorId: "owner", reason: "Synthetic <b>reason</b>" };
+    const authored = {
+      read: () => ({ pages: [revision] }),
+      write: () => Promise.reject(new Error("unused")),
+    };
+    const routes = strictRoute(new Hono<AppEnv>());
+    routes.use("*", async (c, next) => {
+      c.set("auth", {
+        authMethod: "portal-session",
+        deviceId: null,
+        credentialDeviceId: null,
+        tokenId: "portal-id" as TokenId,
+        scopes: ["admin"] as Scope[],
+        csrfToken: CSRF,
+      });
+      return next();
+    });
+    mountAuthoredRoutes(routes, { store: authored });
+    const response = await routes.request("https://omnesis.test/api/authored/v1/query", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Cookie: "portal=owner",
+        [PORTAL_CSRF_HEADER]: CSRF,
+      },
+      body: JSON.stringify({ op: "history", id: page.id }),
+    });
+    expect(await response.json()).toEqual({ pages: [revision] });
+  });
+
+  it("bounds a reason at the store's 500 characters", async () => {
+    expect((await post("command", { ...create, reason: "r".repeat(501) })).status).toBe(400);
+    expect((await post("command", { ...create, reason: "r".repeat(500) })).status).toBe(200);
+    expect(store.writes).toHaveLength(1);
   });
 
   it("runs every command and reports a replay", async () => {

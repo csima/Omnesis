@@ -36,8 +36,16 @@ every command.
 | Route                           | Body                                                                              | Result                    |
 | ------------------------------- | --------------------------------------------------------------------------------- | ------------------------- |
 | `POST /api/authored/v1/query`   | `{ op: "get", id }` · `{ op: "history", id }` · `{ op: "list", namespace? }`      | `{ page }` or `{ pages }` |
+| `POST /api/authored/v1/query`   | `{ op: "capabilities" }`                                                          | `{ capabilities }`        |
 | `POST /api/authored/v1/command` | `{ op: "create" \| "patch" \| "archive" \| "restore" \| "revert", requestId, … }` | `{ page, replayed }`      |
 
+- **Capabilities.** `{ op: "capabilities" }` is answered without reading the
+  store: a static `{ version, query, command, historyAuthorship, limits }`
+  that names no page. The portal probes with it before showing its editor.
+  The MCP tools have no such operation.
+- **Owner history.** Each `history` row for the owner also carries the
+  revision's `actorId` and, when one was given, its `reason`. `get`, `list`
+  and every agent read return the bare page snapshot.
 - **Who can call.** Both routes use `scope.portalAdmin()`. The caller needs a
   portal session with admin scope and its CSRF token in the portal CSRF header.
   - A bearer token is refused with 403, even one with admin scope.
@@ -65,7 +73,7 @@ every command.
   whether it arrives as `code` or as a message prefix, on the error itself or
   on its `cause`; the writer worker wraps an error that way.
 
-The portal UI needs no grant management. Agent access is configured in the file
+The portal UI (the Decisions editor, `docs/authored-editor.md`) needs no grant management. Agent access is configured in the file
 described next.
 
 ## Agents: the `authored_*` MCP tools

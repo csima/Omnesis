@@ -18,8 +18,20 @@ const shared = new Set([
     "http/routes/mcp-streamable.ts",
     "access/store-audit.ts",
   ].map((path) => gateway + path),
+  // Portal registration for the Decisions editor: navigation, routes, styles and catalogs.
+  ...[
+    "js/app.js",
+    "js/lib/router.js",
+    "js/lib/navigation.js",
+    "css/style.css",
+    ...["de", "en", "es", "fr", "it", "ja", "ko", "pt", "ru", "zh"].map(
+      (lang) => `js/i18n/${lang}.js`,
+    ),
+  ].map((path) => "packages/gateway/portal/" + path),
   "scripts/release/released-migrations.json",
   "scripts/release/released-http.json",
+  "scripts/nx/bundles.mjs",
+  "docs/e2e-suites.md",
 ]);
 
 function git(...args) {
