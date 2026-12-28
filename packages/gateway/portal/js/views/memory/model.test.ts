@@ -187,7 +187,7 @@ describe("calendar days", () => {
 describe("the memory list", () => {
   const pages = [
     fixture({ id: "1", kind: "fact", title: "Office wifi", markdown: "Second floor", updatedAt: 3 }),
-    fixture({ id: "2", kind: "person", title: "Sam Rivera", markdown: "Met at the fictional fair", updatedAt: 5 }),
+    fixture({ id: "2", kind: "person", title: "Sam", markdown: "Met at the fictional fair", updatedAt: 5 }),
     fixture({ id: "3", kind: "fact", title: "Old fact", archived: true, updatedAt: 9 }),
     fixture({ id: "4", kind: "journal", title: "Diary", updatedAt: 7 }),
     fixture({ id: "5", title: "Legacy decision", updatedAt: 1 }),
