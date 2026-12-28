@@ -18,6 +18,7 @@
         "scripts/desktop/smoke-runtime.mjs",
         "scripts/desktop/sign-in-live.mjs",
         "scripts/upgrade-compat/*.mjs",
+        "scripts/fork/*.mjs",
         "scripts/ci/watch-plugin-compat/access.mjs",
         "scripts/ci/watch-plugin-compat/run.mjs",
         "scripts/site/*.mjs",
