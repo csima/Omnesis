@@ -4,7 +4,7 @@ The spawned-gateway suites under `packages/collector/src/e2e/` (and the two that
 
 One suite, or one group of related suites, per entry, each on its own line, so two pull requests that add suites do not conflict. Keep an entry to what the suite asserts; the file itself carries the detail.
 
-- `authored-owner.e2e.test.ts` (an isolated gateway accepts a portal owner edit, refuses an invalid CSRF token and a bare admin token, replays the receipt after restart, rejects one of two concurrent edits and preserves history through archive, restore and revert).
+- `authored-owner.e2e.test.ts` (an isolated gateway accepts a portal owner edit, refuses an invalid CSRF token and a bare admin token, replays the receipt after restart, rejects one of two concurrent edits and preserves history through archive, restore and revert; a second case creates an owner-only dated journal entry and memory preference, refuses an impossible date, links them and replays the link receipt after restart, shows the relationship from both pages, hides it once the memory is archived and lists the journal only on its own day).
 
 - `replay-scenarios.e2e.test.ts` (drives every replay-agent scenario via HTTP/SSE).
 

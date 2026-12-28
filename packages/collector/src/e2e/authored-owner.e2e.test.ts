@@ -115,3 +115,82 @@ test(
   },
   3 * gatewayBootBudgetMs(),
 );
+
+test(
+  "an owner can link a dated journal entry to a memory, restart and forget it",
+  async () => {
+    const gateway = new MultiCollectorHarness({ extraGatewayEnv: { OMNESIS_AUTHORED: "1" } });
+    try {
+      await gateway.start();
+      const url = gateway.gatewayUrl;
+      const login = () => loginPortal({ gatewayUrl: url, apiKey: gateway.bootstrapToken });
+      let owner = await login();
+      const write = (body: unknown) => portalJson<Receipt>(url, owner, command, body);
+      const graph = (id: string) =>
+        portalJson<{ edges: unknown[] }>(url, owner, query, { op: "graph", id });
+      const occurredOn = "2024-02-29";
+      const entry = {
+        op: "create",
+        kind: "journal",
+        occurredOn,
+        namespace: "journal",
+        slug: "evening-rehearsal",
+        title: "Evening rehearsal",
+        markdown: "I prefer to rehearse in the smaller studio.",
+        requestId: randomUUID(),
+      };
+      expect(
+        await portalRequest(url, owner, "POST", command, { ...entry, occurredOn: "2023-02-29" }),
+      ).toMatchObject({ status: 400 });
+      const { page: journal } = await write(entry);
+      const { page: memory } = await write({
+        op: "create",
+        namespace: "memory",
+        kind: "preference",
+        slug: "studio",
+        title: "Rehearsal space",
+        markdown: "Use the smaller studio for rehearsals.",
+        requestId: randomUUID(),
+      });
+      expect(journal).toMatchObject({ kind: "journal", visibility: "owner", occurredOn });
+      expect(memory).toMatchObject({ kind: "preference", visibility: "owner" });
+      const relation = {
+        op: "link",
+        id: memory.id,
+        expectedRevision: memory.revision,
+        toId: journal.id,
+        predicate: "mentions",
+        label: "Mentions",
+        requestId: randomUUID(),
+      };
+      const linked = await write(relation);
+      expect(linked.page.revision).toBe(memory.revision + 1);
+      await gateway.restartGateway();
+      owner = await login();
+      expect(await write(relation)).toMatchObject({ replayed: true, page: linked.page });
+      const edge = { fromId: memory.id, toId: journal.id, predicate: relation.predicate };
+      for (const id of [memory.id, journal.id]) {
+        expect(await graph(id)).toMatchObject({ edges: [edge] });
+      }
+
+      await write({
+        op: "archive",
+        id: memory.id,
+        expectedRevision: linked.page.revision,
+        requestId: randomUUID(),
+      });
+      expect(await graph(journal.id)).toMatchObject({ edges: [] });
+      const diary = (date: string) =>
+        portalJson<{ pages: Page[] }>(url, owner, query, {
+          op: "list",
+          kind: "journal",
+          occurredOn: date,
+        });
+      expect((await diary(occurredOn)).pages).toMatchObject([journal]);
+      expect((await diary("2024-03-01")).pages).toEqual([]);
+    } finally {
+      await gateway.destroy();
+    }
+  },
+  3 * gatewayBootBudgetMs(),
+);
