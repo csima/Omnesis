@@ -11,6 +11,7 @@ import { content } from "./pt/content.js";
 import { debug } from "./pt/debug.js";
 import { filters } from "./pt/filters.js";
 import { accessFlow } from "./pt/access-flow.js";
+import { authored } from "./pt/authored.js";
 
 export const pt = {
   ...shell,
@@ -22,6 +23,7 @@ export const pt = {
   ...debug,
   ...filters,
   ...accessFlow,
+  ...authored,
   "watches.estimate.unknown": "Ainda não há histórico suficiente para dizer com que frequência ele dispararia.",
   "watches.estimate.candidates": "Até cerca de {rate} por dia, pelo histórico recente. Só dispara em correspondências reais, então provavelmente menos.",
   "watches.estimate.firings": "Cerca de {rate} por dia, pelo histórico recente.",

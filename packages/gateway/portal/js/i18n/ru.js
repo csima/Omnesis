@@ -11,6 +11,7 @@ import { content } from "./ru/content.js";
 import { debug } from "./ru/debug.js";
 import { filters } from "./ru/filters.js";
 import { accessFlow } from "./ru/access-flow.js";
+import { authored } from "./ru/authored.js";
 
 export const ru = {
   ...shell,
@@ -22,6 +23,7 @@ export const ru = {
   ...debug,
   ...filters,
   ...accessFlow,
+  ...authored,
   "watches.estimate.unknown": "Пока недостаточно истории, чтобы сказать, как часто он будет срабатывать.",
   "watches.estimate.candidates": "Судя по недавней истории, не чаще примерно {rate} в день. Срабатывает только при настоящем совпадении, так что, вероятно, реже.",
   "watches.estimate.firings": "Судя по недавней истории, примерно {rate} в день.",

@@ -11,6 +11,7 @@ import { content } from "./ko/content.js";
 import { debug } from "./ko/debug.js";
 import { filters } from "./ko/filters.js";
 import { accessFlow } from "./ko/access-flow.js";
+import { authored } from "./ko/authored.js";
 
 export const ko = {
   ...shell,
@@ -22,6 +23,7 @@ export const ko = {
   ...debug,
   ...filters,
   ...accessFlow,
+  ...authored,
   "watches.estimate.unknown": "얼마나 자주 실행될지 말하기에는 아직 기록이 부족합니다.",
   "watches.estimate.candidates": "최근 기록으로 보면 하루 최대 약 {rate}회. 실제 일치에만 실행되므로 더 적을 수 있습니다.",
   "watches.estimate.firings": "최근 기록으로 보면 하루 약 {rate}회.",

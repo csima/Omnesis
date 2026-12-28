@@ -29,7 +29,7 @@ export function plainNavigation(href) {
 const LABEL_KEYS = {
   agent: "nav.label.agent", approvals: "shell.nav.approvals", search: "nav.label.search", document: "nav.label.document", people: "nav.label.people",
   sources: "nav.label.sources", "source-recent": "nav.label.sourceRecent", capture: "nav.label.capture",
-  tasks: "nav.label.tasks", watches: "nav.label.watches", recordings: "nav.label.recordings", privacy: "nav.label.privacy", debug: "nav.label.debug", settings: "nav.label.settings",
+  tasks: "nav.label.tasks", watches: "nav.label.watches", recordings: "nav.label.recordings", authored: "nav.label.authored", privacy: "nav.label.privacy", debug: "nav.label.debug", settings: "nav.label.settings",
   "browser-find": "nav.label.browserFind", "browser-notes": "nav.label.browserNotes",
 };
 const SECTION_KEYS = {
@@ -49,6 +49,8 @@ export function routeLabel(route, conversationTitle) {
   if (route.view === "people" && route.personId) return t("nav.route.person");
   if (route.view === "sources" && route.addSource) return t("nav.route.addSource");
   if (route.view === "recordings" && route.recordingId) return t("nav.route.recording");
+  if (route.view === "authored" && route.authoredNew) return t("nav.route.authoredNew");
+  if (route.view === "authored" && route.authoredId) return t("nav.route.authoredRecord");
   if (route.view === "privacy" && route.directTab) return t("nav.route.directAudit");
   if (route.view === "privacy" && (route.approvalId || route.conversationId)) return t("nav.route.reviewAudit");
   if (route.view === "settings" || route.view === "debug") {
@@ -66,7 +68,7 @@ export function routeLabel(route, conversationTitle) {
 
 /** Route identity deliberately excludes queries, filters and canonical rewrites. */
 export function routeDestination(route) {
-  const keys = ["view", "tab", "id", "personId", "sourceId", "convoId", "taskView", "modelsSection", "addSource", "sourceType", "recordingId", "deviceAction",
+  const keys = ["view", "tab", "id", "personId", "sourceId", "convoId", "taskView", "modelsSection", "addSource", "sourceType", "recordingId", "authoredId", "authoredNew", "deviceAction",
     "approvalId", "conversationId", "taskId", "directTab", "directSessionId", "accessAuthorizationId",
     "accessLevelId", "accessNewLevel", "accessConnect", "accessApprovalHook", "policyId", "watchApprovalId", "watchId", "watchFiringId",
     "cognitionTab", "cognitionId", "calendarId", "watchDebugId", "watchDebugSeq"];

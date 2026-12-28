@@ -11,6 +11,7 @@ import { content } from "./zh/content.js";
 import { debug } from "./zh/debug.js";
 import { filters } from "./zh/filters.js";
 import { accessFlow } from "./zh/access-flow.js";
+import { authored } from "./zh/authored.js";
 
 export const zh = {
   ...shell,
@@ -22,6 +23,7 @@ export const zh = {
   ...debug,
   ...filters,
   ...accessFlow,
+  ...authored,
   "watches.estimate.unknown": "历史数据还不足以估计它多久触发一次。",
   "watches.estimate.candidates": "根据近期历史，每天最多约 {rate} 次。仅在真正匹配时触发，因此实际可能更少。",
   "watches.estimate.firings": "根据近期历史，每天约 {rate} 次。",
