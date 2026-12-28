@@ -3,6 +3,7 @@
 
 import AppKit
 import DesktopCore
+import Omnesis
 import ServiceManagement
 import SwiftUI
 
@@ -12,9 +13,18 @@ struct DesktopGeneralSettingsView: View {
     @Environment(DesktopStore.self) private var store
     @State private var showSleepSteps = false
     @State private var showConnection = false
-    @State private var showCollecting = false
+    @State private var setupCollecting = false
     @State private var confirmingStop = false
-    var openLoginItems: () -> Void = { SMAppService.openSystemSettingsLoginItems() }
+    @State private var relay: CloudRelayStatus?
+    var openLoginItems: () -> Void
+
+    init(
+        relay: CloudRelayStatus? = nil,
+        openLoginItems: @escaping () -> Void = { SMAppService.openSystemSettingsLoginItems() }
+    ) {
+        _relay = State(initialValue: relay)
+        self.openLoginItems = openLoginItems
+    }
 
     private var home: Bool {
         store.state.mode == "home"
@@ -29,6 +39,8 @@ struct DesktopGeneralSettingsView: View {
     }
 
     var body: some View {
+        @Bindable var store = store
+        let collecting = store.state.canOpenLibrary ? $store.showCollecting : $setupCollecting
         DesktopSettingsPane {
             libraryCard
             DesktopSection(title: "This Mac") {
@@ -64,7 +76,7 @@ struct DesktopGeneralSettingsView: View {
                             detail: storageDetail,
                             symbol: "internaldrive",
                             status: badge(store.homeServices.storage, ready: "Ready", blocked: "Full"),
-                            open: { store.settingsTab = DesktopSettingsTab.storage.rawValue }
+                            open: store.homeServices.storage == .blocked ? { store.settingsTab = DesktopSettingsTab.storage.rawValue } : nil
                         )
                         .accessibilityIdentifier("settings-storage")
                         DesktopRowSeparator()
@@ -85,7 +97,7 @@ struct DesktopGeneralSettingsView: View {
                                 : "Adds this Mac’s mail, messages and files to your library.",
                             symbol: "tray.and.arrow.down",
                             status: store.state.usesLibraryOnly ? (.off, "Off") : (.ready, "On"),
-                            open: { showCollecting = true }
+                            open: { collecting.wrappedValue = true }
                         )
                         .accessibilityIdentifier("settings-collecting")
                     }
@@ -96,6 +108,17 @@ struct DesktopGeneralSettingsView: View {
                             busy: store.busy,
                             recheck: { store.command("status") }
                         )
+                    }
+                    if let account = Self.accountPage(relay) {
+                        DesktopRowSeparator()
+                        DesktopSettingsRow(
+                            title: "Manage my account",
+                            detail: "Opens your Omnesis account in your browser.",
+                            symbol: "person.crop.circle"
+                        ) {
+                            Button("Open account page") { NSWorkspace.shared.open(account) }
+                                .accessibilityIdentifier("settings-manage-account")
+                        }
                     }
                     DesktopRowSeparator()
                     DesktopSettingsRow(title: "Appearance", symbol: "circle.lefthalf.filled") {
@@ -156,6 +179,10 @@ struct DesktopGeneralSettingsView: View {
                         Button("Stop…") { confirmingStop = true }.disabled(store.busy).accessibilityIdentifier("settings-stop")
                     }
                     DesktopRowSeparator()
+                    if let role = DesktopResetRole(state: store.state) {
+                        DesktopResetRow(role: role)
+                        DesktopRowSeparator()
+                    }
                     DesktopSettingsRow(
                         title: "Remove Omnesis from this Mac",
                         detail: "Choose what to keep before anything is removed.",
@@ -173,7 +200,7 @@ struct DesktopGeneralSettingsView: View {
         }
         .desktopPage(isPresented: $showSleepSteps) { DesktopMacServerGuidanceView(observation: store.serverPower.observation) }
         .desktopPage(isPresented: $showConnection) { DesktopLibraryConnectionView() }
-        .desktopPage(isPresented: $showCollecting) { DesktopCollectingView().environment(store) }
+        .desktopPage(isPresented: collecting) { DesktopCollectingView().environment(store) }
         .desktopSettingsKeepsCurrent(every: { .seconds(30) }, id: store.state.mode) {
             store.automaticStartup.refresh()
             if home {
@@ -181,11 +208,23 @@ struct DesktopGeneralSettingsView: View {
                 store.homeServices.refreshClock()
             }
         }
+        .desktopSettingsKeepsCurrent(every: { .seconds(60) }, id: store.apiContext?.id) {
+            // Without the account there is no link to it; the rest of the page does not depend on it.
+            guard let context = store.apiContext else { return }
+            if let status = try? await context.perform({ try await $0.admin.cloudRelayStatus() }) { relay = status }
+        }
+        .onChange(of: store.apiContext?.id) { relay = nil }
         .confirmationDialog("Stop Omnesis on this Mac?", isPresented: $confirmingStop) {
             Button("Stop Omnesis", role: .destructive) { store.command("stop") }
         } message: {
             Text(Self.stopExplanation(home: home))
         }
+    }
+
+    /// The account pages of the service this library is connected through, once it is connected.
+    static func accountPage(_ status: CloudRelayStatus?) -> URL? {
+        guard status?.account?.linked == true else { return nil }
+        return CloudRelayPresentation.accountPageURL(relayUrl: status?.config?.relayUrl)
     }
 
     /// What stops working, said before the owner stops Omnesis, and how it comes back.
@@ -280,15 +319,11 @@ struct DesktopGeneralSettingsView: View {
 
     /// A laptop that sleeps is a supported library: it pauses, and devices catch up when it wakes.
     private var laptopPauses: Bool {
-        guard store.serverPower.laptop else { return false }
-        switch store.serverPower.status {
-        case .sleepEnabled, .onBattery, .unavailable: return true
-        case .ready, .checking, .needed: return false
-        }
+        store.serverPower.laptop && store.serverPower.status == .sleepEnabled
     }
 
     private var sleepStatus: (DesktopStatusKind, String) {
-        if laptopPauses { return (.paused, "Pauses asleep") }
+        if laptopPauses { return (.paused, "Can sleep") }
         return switch store.serverPower.status {
         case .ready: (.ready, "Ready")
         case .checking, .needed: (.working, "Checking")
@@ -308,7 +343,7 @@ struct DesktopGeneralSettingsView: View {
             : "Sleep is off while plugged in. The display can still turn off."
         case .checking, .needed: "Checking this Mac’s sleep settings…"
         case .sleepEnabled: "This Mac sleeps by itself. Show the steps to keep it awake."
-        case .onBattery: "Connect this Mac to power."
+        case .onBattery: DesktopMacServerPrerequisite.batteryDetail(store.serverPower.observation)
         case .unavailable: "Omnesis couldn’t read the sleep settings. Show the steps to check them."
         }
     }

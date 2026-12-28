@@ -4,7 +4,7 @@ import { h, render } from "preact";
 import { act } from "preact/test-utils";
 import { parseHTML } from "linkedom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-const api = vi.hoisted(() => ({ getKnowledgeStatus: vi.fn(), getKnowledgeBatches: vi.fn(), getKnowledgeBatch: vi.fn(), getDocumentSummariesBulk: vi.fn(), getKnowledgePendingWork: vi.fn(), getKnowledgeDecisionAudit: vi.fn() }));
+const api = vi.hoisted(() => ({ getKnowledgeStatus: vi.fn(), getKnowledgeBatches: vi.fn(), getKnowledgeBatch: vi.fn(), getDocumentSummariesBulk: vi.fn(), getKnowledgeNode: vi.fn(), getKnowledgePendingWork: vi.fn(), getKnowledgeDecisionAudit: vi.fn() }));
 vi.mock("../api.js", async (original) => ({ ...(await original<Record<string, unknown>>()), ...api }));
 // @ts-expect-error — portal modules are plain JavaScript.
 import { KnowledgeMaintenanceTab } from "./cognition-maintenance.js";
@@ -47,6 +47,50 @@ it("shows queue state without placing pending-input details ahead of the batch c
   await click("Batches");
   expect(host.querySelector('[aria-label="Maintenance batches"]')).not.toBeNull();
 });
+it("leads with every reason and links each batch and run separately", async () => {
+  api.getKnowledgeBatches.mockResolvedValueOnce({
+    items: [
+      { id: "batch/example", runId: "run/example", status: "deferred", tier: "soon", reasons: ["review", "change", "review"] },
+      { id: "older", status: "completed", tier: "routine", reasons: [] },
+    ],
+    nextCursor: null,
+  });
+  await mount();
+  const [recent, older] = host.querySelectorAll(".km-batch-entry");
+  expect(recent.querySelector("strong")?.textContent).toBe("Scheduled review · Evidence changes");
+  expect(recent.querySelector(".km-batch-state")?.textContent).toBe("Deferred");
+  expect([...recent.querySelectorAll("a")].map((link) => link.getAttribute("href"))).toEqual([
+    "/portal/debug/brain/maintenance/batch%2Fexample",
+    "/portal/debug/brain/runs/run%2Fexample",
+  ]);
+  expect(older.querySelector("strong")?.textContent).toBe("Batch older");
+  expect(older.querySelector("a.km-run-link")).toBeNull();
+});
+
+it("renders batch titles from the snapshot without fetching individual inputs", async () => {
+  api.getKnowledgeBatch.mockResolvedValueOnce({
+    tier: "routine", status: "completed", frontier: [
+      { nodeId: "page", inputFingerprint: "first", status: "changed", subjectRef: { kind: "wiki", title: "Workshop notes" } },
+      { nodeId: "source:doc", inputFingerprint: "second", status: "skipped", subjectRef: null },
+    ],
+  });
+  await mount("batch_example");
+  expect(host.querySelector(".km-node-list")?.textContent).toContain("Workshop notes");
+  expect(api.getDocumentSummariesBulk).not.toHaveBeenCalled();
+  expect(api.getKnowledgeNode).not.toHaveBeenCalled();
+});
+
+it("keeps timing and identifiers when a deep link points outside the first batch page", async () => {
+  api.getKnowledgeBatch.mockResolvedValueOnce({
+    createdAt: Date.UTC(2024, 7, 1), finishedAt: Date.UTC(2025, 3, 1),
+    tier: "routine", status: "completed", frontier: [], runId: "run_earlier",
+  });
+  await mount("batch_earlier");
+  expect(host.querySelector(".km-detail-date")?.textContent).toMatch(/2024.*2025/);
+  expect(host.querySelector(".km-identifiers")?.textContent).toContain("batch_earlier");
+  expect(host.querySelector(".km-transcript")?.textContent).toContain("run_earlier");
+});
+
 it("opens the selected batch with its outcome and transcript link even before another selection", async () => {
   await mount("batch_example");
   expect(host.querySelector('[aria-label="Selected batch"]')).not.toBeNull();

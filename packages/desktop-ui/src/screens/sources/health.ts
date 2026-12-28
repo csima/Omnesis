@@ -186,6 +186,47 @@ export function sourceStatus(
   }
 }
 
+/**
+ * The state to show beside a source: what the owner just asked for, unless something is wrong, which
+ * a request that was only accepted does not change.
+ */
+export function shownStatus(
+  known: Status | undefined,
+  progress?: { readonly label: string; readonly busy: boolean },
+): Status {
+  if (progress?.busy) return { kind: "working", label: progress.label };
+  const needsOwner = known?.kind === "attention" || known?.kind === "failed";
+  if (progress && !needsOwner && progress.label !== known?.label) {
+    return { kind: "info", label: progress.label };
+  }
+  return known ?? { kind: "off", label: "Waiting for news" };
+}
+
+/** One state for every source together, as far as each has reported. */
+export function overallStatus(
+  sources: readonly (Status | undefined)[],
+  reachable: boolean,
+): Status {
+  if (!reachable) return { kind: "off", label: "Last known status" };
+  const known = sources.filter((status) => status !== undefined);
+  const needing = known.filter(({ kind }) => kind === "attention" || kind === "failed").length;
+  if (needing > 0) {
+    return {
+      kind: "attention",
+      label: needing === 1 ? "1 source needs you" : `${needing} sources need you`,
+    };
+  }
+  const working = known.find(({ kind }) => kind === "working");
+  if (working) return working;
+  const [first] = known;
+  if (!first || known.length < sources.length) return { kind: "off", label: "Waiting for updates" };
+  if (known.every(({ kind }) => kind === "ready"))
+    return { kind: "ready", label: "All up to date" };
+  return known.every(({ label }) => label === first.label)
+    ? first
+    : { kind: "off", label: "Some sources aren’t collecting" };
+}
+
 export interface SourceProblem {
   readonly kind: "access" | "signIn" | "failure" | "expiring";
   readonly deviceId: string;

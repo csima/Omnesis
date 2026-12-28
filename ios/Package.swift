@@ -76,10 +76,13 @@ let package = Package(
                 "TaskFanControllerTests.swift",
                 // Exercises MarkdownCache and real clipboard controls through UIKit.
                 "MarkdownCacheTests.swift",
+                // Share composer and image preparation require UIKit.
+                "ShareComposerTests.swift",
                 // Exercises AppearanceStore, which is UIKit-gated in the library.
                 "AppearanceTests.swift",
                 // Exercises GatewayErrorView (a SwiftUI view), UIKit-gated.
                 "GatewayErrorViewTests.swift",
+                "HostedImageStoreTests.swift",
                 // Exercises AdminCoordinator (a UIKit-gated coordinator).
                 "AdminCoordinatorReconnectTests.swift",
                 "AdminCoordinatorPendingAccessTests.swift",
@@ -88,6 +91,8 @@ let package = Package(
                 "AdminCoordinatorResyncTests.swift",
                 // Hosts the search breadcrumbs' UIKit text views in a window.
                 "SearchBreadcrumbInteractionTests.swift",
+                // Hosts the Sources screen in a window and opens Add a source over it.
+                "SourcesViewLoadingTests.swift",
                 // Hosts the Timeline drawer's UIKit blur in a window.
                 "CitationsDrawerScrimTests.swift",
                 // Drive the transport clients against a spawned live gateway.
@@ -98,6 +103,7 @@ let package = Package(
                 "GatewayLiveE2EFindingTests.swift",
                 "GatewayLiveE2EPoliciesTests.swift",
                 "GatewayLiveE2ESettingsTests.swift",
+                "GatewayLiveE2EShareTests.swift",
                 "GatewayLiveE2ESourceAdminTests.swift",
                 "GatewayLiveE2EWatchesTests.swift",
                 // Opt-in microphone capture needs a hosted iOS audio session.

@@ -9110,6 +9110,83 @@ p.privacy-diff-note {
 }
 .privacy-policy-code-editor .text-editor { flex: 1; min-width: 0; display: flex; }
 
+/* A policy a part at a time: the rules table, then the sections in words. */
+.policy-sections { display: grid; gap: 24px; }
+.policy-sections h3 { margin: 0 0 8px; color: var(--text-primary); font-size: 14px; font-weight: 600; }
+.policy-sections .privacy-banner { align-items: center; margin-bottom: 0; }
+.privacy-banner p { margin: 0; }
+.privacy-banner p + p { margin-top: 6px; }
+.policy-section-note { margin: 0 0 10px; color: var(--text-secondary); font-size: 12.5px; line-height: 1.5; max-width: 75ch; }
+.policy-rules-table { table-layout: fixed; }
+.portal-table.policy-rules-table th:first-child { width: 37%; }
+.portal-table.policy-rules-table td { vertical-align: middle; overflow-wrap: anywhere; }
+.policy-rule-row { cursor: pointer; }
+.policy-rule-open {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text-primary);
+  font: inherit;
+  font-weight: 500;
+  text-align: start;
+  cursor: pointer;
+}
+.policy-rule-row:hover .policy-rule-open { color: var(--accent); }
+.policy-decision { color: var(--text-secondary); }
+.policy-section-list {
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+  list-style: none;
+}
+.policy-section-list li + li { border-top: 1px solid var(--border); }
+.policy-section-list button {
+  display: grid;
+  gap: 3px;
+  width: 100%;
+  padding: 11px 14px;
+  border: 0;
+  background: none;
+  color: var(--text-primary);
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+.policy-section-list button:hover { background: var(--bg-tertiary); }
+.policy-section-list button:focus-visible { outline-offset: -2px; }
+.policy-section-list strong { font-size: 13px; font-weight: 500; }
+.policy-section-list span {
+  display: -webkit-box;
+  overflow: hidden;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+.policy-rule-dialog, .policy-section-dialog { display: grid; gap: 18px; }
+.policy-rule-dialog .policy-section-note, .policy-section-dialog .policy-section-note { margin: 0; }
+.policy-rule-choices { display: grid; gap: 10px; min-width: 0; margin: 0; padding: 0; border: 0; }
+.policy-rule-choices legend { padding: 0; color: var(--text-primary); font-size: 13px; font-weight: 600; }
+.policy-rule-choices > p { margin: 3px 0 0; color: var(--text-secondary); font-size: 12px; }
+.policy-rule-choices label { display: flex; align-items: flex-start; gap: 9px; cursor: pointer; }
+.policy-rule-choices input { margin: 2px 0 0; }
+.policy-rule-choices label strong { display: block; color: var(--text-primary); font-size: 12.5px; font-weight: 500; }
+.policy-rule-choices label small { color: var(--text-secondary); font-size: 12px; }
+.policy-credential-question p { margin: 0; }
+.policy-credential-question p + p { margin-top: 8px; }
+/* On a phone each kind of information is a block that names its own columns. */
+@media (max-width: 640px) {
+  .policy-rules-table thead { display: none; }
+  .policy-rules-table, .policy-rules-table tbody { display: block; }
+  .policy-rule-row { display: grid; gap: 3px; padding: 10px 0; border-bottom: 1px solid var(--border); }
+  .policy-rules-table .policy-rule-row:last-child { border-bottom: 0; }
+  .portal-table.policy-rules-table .policy-rule-row td { display: flex; gap: 8px; padding: 0 4px; border: 0; }
+  .policy-rule-row td[data-column]::before { content: attr(data-column); flex: 0 0 45%; color: var(--text-muted); }
+}
+
 /* Version history sits under the editor as a plain section — no rule above
    it, the editor's own frame is the divider — and spans the editor's width so
    the two share one left and right edge. */
@@ -10865,7 +10942,6 @@ div.source-activity-popover-link:hover {
   border: 1px solid var(--border);
   font-size: 12px;
   font-weight: 600;
-  letter-spacing: 0.5px;
   flex-shrink: 0;
 }
 .overview-pill-dot {
@@ -10882,7 +10958,6 @@ div.source-activity-popover-link:hover {
 .overview-pill-pct {
   font-variant-numeric: tabular-nums;
   font-weight: 700;
-  letter-spacing: 0;
 }
 .overview-pill-eta {
   font-size: 11px;
@@ -10929,7 +11004,6 @@ div.source-activity-popover-link:hover {
 .overview-stat-error { color: var(--danger); }
 .overview-stat-error strong { color: var(--danger); }
 .overview-stat-muted { color: var(--text-muted); }
-.overview-stat-muted strong { color: var(--text-secondary); font-weight: 500; }
 .overview-stat-sub { color: var(--text-muted); font-size: 12px; }
 
 /* "On disk" total — hover or keyboard focus opens the per-store breakdown
@@ -10984,17 +11058,6 @@ div.source-activity-popover-link:hover {
   border-top: 1px solid var(--border);
   font-weight: 600;
 }
-
-.overview-model {
-  flex-basis: 100%;
-  display: flex;
-  gap: 8px;
-  align-items: center;
-  font-size: 11px;
-  color: var(--text-muted);
-}
-.overview-model-label { text-transform: uppercase; letter-spacing: 0.5px; }
-.overview-model-path { font-family: var(--font-mono); color: var(--text-secondary); }
 
 /* Index migration / build readout (epic #1011) — a separate background-progress
    element for a graceful embedder swap. Sits below the OverviewBar, which keeps
@@ -11208,8 +11271,7 @@ div.source-activity-popover-link:hover {
   overflow-wrap: break-word;
   max-width: 100%;
 }
-/* The state line under a tile's name: what the gateway already lists of the
-   source, and what picking the tile does about it (add, join, move). */
+/* The line under a tile's name: add it, or what is added already. */
 .add-source-tile-state {
   font-size: 10px;
   line-height: 1.2;
@@ -11221,34 +11283,21 @@ div.source-activity-popover-link:hover {
   -webkit-box-orient: vertical;
   overflow: hidden;
 }
-/* States whose line says the tile does something other than add — the reader
-   has to notice them, so they lift out of the muted default. `is-add` and
-   `is-accounts` keep the muted colour by design: for those the tile does the
-   obvious thing and the line is only a count. */
-.add-source-tile.is-join .add-source-tile-state,
-.add-source-tile.is-paused .add-source-tile-state,
-.add-source-tile.is-exclusive .add-source-tile-state {
-  color: var(--text-secondary);
+/* A type already added opens a page instead of starting a setup: the arrow
+   and the stronger line tell it from the tiles that add. */
+.add-source-tile.is-added .add-source-tile-state { color: var(--text-secondary); }
+.add-source-accounts {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
 }
-/* A single-instance source that is already set up. Left in the grid rather
-   than filtered out, so the catalogue stays stable and the user can see the
-   source is present and configured — but not clickable, because there is no
-   second instance to add. */
-.add-source-tile.is-configured {
-  cursor: default;
-  opacity: 0.55;
-}
-.add-source-tile.is-configured:hover {
-  border-color: var(--border);
-  background: var(--bg-secondary);
-}
-.add-source-tile-check {
+.add-source-account-arrow { flex-shrink: 0; color: var(--text-muted); }
+.add-source-account-further { color: var(--accent); }
+.add-source-tile-arrow {
   position: absolute;
-  top: 4px;
-  right: 5px;
-  font-size: 11px;
-  line-height: 16px;
-  color: var(--success);
+  top: 8px;
+  right: 8px;
+  color: var(--text-muted);
 }
 /* Subtle amber pill flagging a not-yet-battle-tested source — used in the
    breadcrumb header once an experimental source is selected. In the picker
@@ -11373,6 +11422,8 @@ div.source-activity-popover-link:hover {
   z-index: 200;
   backdrop-filter: blur(2px);
 }
+/* A question asked from inside a dialog stands in front of it. */
+.modal-backdrop ~ .confirm-modal-backdrop { z-index: 1000; }
 .confirm-modal {
   background: var(--bg-secondary);
   border: 1px solid var(--border);
@@ -11628,6 +11679,7 @@ div.source-activity-popover-link:hover {
   line-height: 1.5;
   color: var(--text-secondary);
 }
+.add-source-sign-in { align-self: flex-start; text-decoration: none; }
 .add-source-continue-here a.btn-tiny { display: inline-block; margin-bottom: 10px; }
 
 .add-source-auth-card {
@@ -11832,7 +11884,17 @@ div.source-activity-popover-link:hover {
   border-radius: 3px;
   padding: 1px 4px;
 }
-.source-recent-actions { margin-left: auto; }
+.source-recent-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-left: auto;
+}
+@media (max-width: 720px) {
+  .source-recent-header { flex-wrap: wrap; }
+  .source-recent-actions { flex-basis: 100%; justify-content: flex-start; }
+}
 .source-recent-limit {
   font-size: 12px;
   color: var(--text-secondary);
@@ -13388,7 +13450,7 @@ div.source-activity-popover-link:hover {
 }
 
 .mr-chevron {
-  /* Matches the Candidates tab's cluster collapse arrow (.mc-collapse-btn). */
+  /* Matches the Possible duplicates tab's cluster collapse arrow (.mc-collapse-btn). */
   color: var(--text-muted);
   font-size: 12px;
   width: 18px;
@@ -13526,7 +13588,7 @@ div.source-activity-popover-link:hover {
   text-decoration: underline;
 }
 
-/* ───── Merge candidates — duplicate-cluster triage queue ─────────── */
+/* ───── Possible duplicates ───────────────────────────────────────── */
 
 .mc-explainer {
   font-size: 12.5px;
@@ -13571,8 +13633,9 @@ div.source-activity-popover-link:hover {
 }
 .mc-cluster-header {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
+  gap: 8px 10px;
   padding: 12px 14px;
   border-bottom: 1px solid var(--border-light);
 }
@@ -13587,6 +13650,9 @@ div.source-activity-popover-link:hover {
   font-size: 15px;
   font-weight: 600;
   color: var(--text-primary);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 .mc-cluster-count {
@@ -13620,7 +13686,7 @@ div.source-activity-popover-link:hover {
   flex: 0 0 auto;
 }
 
-/* Candidate Merge / Dismiss buttons (green / red outline). */
+/* Merge / Dismiss buttons (green / red outline). */
 .candidate-accept-btn,
 .candidate-reject-btn {
   font-size: 12.5px;
@@ -13663,41 +13729,29 @@ div.source-activity-popover-link:hover {
   flex-direction: column;
   padding: 4px 14px 10px;
 }
-/* The background agent's recorded take on a still-pending cluster — normally
-   an "unsure" verdict with the model's reason, shown so the operator's manual
-   review starts from what the assistant already weighed. */
-.mc-adjudication {
-  display: flex;
-  gap: 8px;
-  align-items: baseline;
-  padding: 6px 14px 10px;
-  border-top: 1px dashed var(--border-light);
-  font-size: 11px;
+/* What Omnesis makes of a pair in the group: a sentence, why, and the check
+   behind it folded under "Technical details". */
+.mc-opinion {
+  padding: 10px 14px;
+  border-top: 1px solid var(--border-light);
+  font-size: 13px;
+  line-height: 1.5;
 }
-.mc-adjudication-verdict {
-  color: var(--text-secondary);
-  font-weight: 600;
-  white-space: nowrap;
-}
-/* The assistant has said all it can about the current evidence and will not
-   re-judge this pair; the decision is the operator's. */
-.mc-adjudication-await {
-  color: var(--warning, var(--text-secondary));
-  border: 1px solid currentColor;
-  border-radius: 3px;
-  padding: 0 5px;
-  font-weight: 600;
-  white-space: nowrap;
-}
-.mc-adjudication-reason {
+.mc-opinion-pair {
+  font-size: 12px;
   color: var(--text-muted);
-  font-style: italic;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
 }
+.mc-opinion-sentence { color: var(--text-primary); }
+.mc-opinion-reason { color: var(--text-secondary); }
+.merge-technical { margin-top: 4px; }
+.merge-technical > summary {
+  width: fit-content;
+  color: var(--text-secondary);
+  font-size: 12px;
+  cursor: pointer;
+}
+.merge-technical > summary:hover { color: var(--text-primary); }
+.merge-technical > .decision-card { margin-top: 8px; }
 .mc-member {
   display: flex;
   gap: 12px;
@@ -13751,7 +13805,6 @@ div.source-activity-popover-link:hover {
   white-space: nowrap;
 }
 .mc-member-title:hover { text-decoration: underline; }
-.mc-member.unchecked .mc-member-title { color: var(--text-muted); }
 
 .mc-attr-line {
   display: flex;
@@ -14360,7 +14413,8 @@ div.source-activity-popover-link:hover {
 .creds-wizard-link:hover { background: var(--bg-tertiary, var(--bg-secondary)); }
 
 .creds-wizard-form { margin: 0; }
-.creds-wizard-field { margin-bottom: 14px; }
+.creds-wizard-field { display: block; margin-bottom: 14px; }
+.creds-wizard-field .form-hint { margin-top: 6px; font-size: 12px; line-height: 1.5; }
 .creds-wizard-field-label {
   display: block;
   font-size: 12px;
@@ -14456,11 +14510,14 @@ div.source-activity-popover-link:hover {
 .models-overview {
   display: flex;
   flex-direction: column;
-  align-items: flex-start;
   gap: 16px;
 }
-.models-overview .cap-grid {
-  align-self: stretch;
+.models-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
 }
 
 .cap-card {
@@ -19615,7 +19672,7 @@ summary.decision-card-head {
    The left-aligned column bounds both the composer and the notes for reading. */
 
 .capture-view {
-  max-width: 760px;
+  max-width: 880px;
   display: flex;
   flex-direction: column;
   gap: 16px;
@@ -19641,7 +19698,7 @@ summary.decision-card-head {
   display: flex;
   flex-direction: column;
   gap: 10px;
-  padding: 12px;
+  padding: 10px 14px;
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
   background: var(--bg-secondary);
@@ -19666,6 +19723,16 @@ summary.decision-card-head {
   outline: none;
   border-color: var(--accent);
 }
+
+.capture-composer:focus-within { border-color: var(--accent); }
+.capture-composer .capture-input {
+  min-height: 64px;
+  padding: 2px 0;
+  border: none;
+  background: transparent;
+}
+.capture-composer .capture-actions { flex-wrap: wrap; }
+.capture-composer .btn-primary { margin-inline-start: auto; }
 
 .capture-error {
   margin-bottom: 0;
@@ -19718,13 +19785,6 @@ summary.decision-card-head {
   margin-top: 8px;
 }
 
-.capture-history-title {
-  margin: 0;
-  font-size: 15px;
-  font-weight: 600;
-  color: var(--text-primary);
-}
-
 .capture-seed-banner {
   display: flex;
   align-items: center;
@@ -19732,8 +19792,8 @@ summary.decision-card-head {
   flex-wrap: wrap;
 }
 
-.capture-day-group {
-  margin-top: 20px;
+.capture-day-group + .capture-day-group {
+  margin-top: 16px;
 }
 
 .capture-day-header {
@@ -19742,7 +19802,8 @@ summary.decision-card-head {
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 8px 20px;
-  margin-bottom: 8px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--border);
 }
 
 .capture-day-heading,
@@ -19840,13 +19901,15 @@ summary.decision-card-head {
 .notes-table { table-layout: fixed; width: 100%; }
 .notes-table td {
   vertical-align: top;
-  padding: 8px 0;
+  padding: 14px 0;
   border-bottom: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
 }
 .notes-table tbody tr:hover { background: transparent; }
 /* Border-box sizing counts the padding in the width: 28px trigger + 8px gap. */
 .notes-table .portal-table-actions-col { width: 36px; padding-left: 8px; }
 .notes-table .row-action-trigger {
+  display: inline-grid;
+  place-items: center;
   width: 28px;
   height: 28px;
   padding: 0;
@@ -19862,6 +19925,110 @@ summary.decision-card-head {
   .note-reference-row { gap: 4px 10px; }
   .note-reference-count { font-size: 11px; }
 }
+
+.note-entry {
+  display: grid;
+  grid-template-columns: 6em minmax(0, 1fr);
+  gap: 14px;
+}
+.note-time {
+  padding-top: 3px;
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.note-body { min-width: 0; }
+@media (min-width: 641px) {
+  .note-row:has(.shared-items:first-child) .portal-table-actions-col { padding-top: 20px; }
+  .note-row:has(.shared-items:first-child) .note-time { padding-top: 5px; }
+}
+.note-reply { margin-top: 6px; font-size: 12px; color: var(--text-muted); }
+.note-reply summary { width: fit-content; cursor: pointer; }
+.note-reply summary:hover { color: var(--text-primary); }
+@media (max-width: 640px) {
+  .note-entry { grid-template-columns: minmax(0, 1fr); gap: 6px; }
+}
+
+.shared-items {
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+.note-item-text + .shared-items { margin-top: 8px; }
+.shared-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.shared-item + .shared-item {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid color-mix(in srgb, var(--border) 50%, transparent);
+}
+.shared-item-main {
+  display: flex;
+  align-items: center;
+  flex: 1;
+  min-width: 0;
+  gap: 12px;
+  padding-block: 3px;
+  border-radius: var(--radius-md);
+  color: var(--text-primary);
+}
+a.shared-item-main:hover { color: var(--text-link); text-decoration: none; }
+.shared-item-icon, .shared-download {
+  display: grid;
+  place-items: center;
+  flex: none;
+  color: var(--text-link);
+}
+.shared-item-icon {
+  width: 38px;
+  height: 38px;
+  border-radius: var(--radius-md);
+  background: var(--bg-secondary);
+}
+.shared-download { width: 28px; height: 28px; border-radius: var(--radius-md); }
+.shared-download:hover { background: var(--bg-hover); }
+.shared-item-copy { min-width: 0; }
+.shared-item-copy strong {
+  display: -webkit-box;
+  font-size: 14px;
+  line-height: 1.4;
+  font-weight: 600;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+@media (max-width: 640px) {
+  .shared-item-copy strong { -webkit-line-clamp: 3; }
+  .shared-item { gap: 2px; }
+  .shared-item-main { gap: 8px; }
+}
+.shared-item-detail {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 10px;
+  color: var(--text-muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.shared-item-detail > span + span:not(.shared-item-busy) { color: var(--text-secondary); }
+.shared-item-busy { color: var(--text-link); }
+.shared-item-busy::before {
+  content: "";
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  margin-inline-end: 5px;
+  border: 1.5px solid;
+  border-inline-end-color: transparent;
+  border-radius: 50%;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .shared-item-busy::before { animation: shared-spin 1s linear infinite; }
+}
+@keyframes shared-spin { to { transform: rotate(360deg); } }
 
 .note-item-text {
   margin: 0;

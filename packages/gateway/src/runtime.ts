@@ -183,7 +183,7 @@ import {
   scheduleTranscriptionVocabulary,
 } from "./scheduler/tasks/transcription-vocabulary.js";
 import { appleRuntimes } from "./apple/native-runtimes.js";
-import { OcrService } from "./ocr/index.js";
+import { availableNativeOcr, OcrService } from "./ocr/index.js";
 import { ConfigBootError, ConfigStore, defaultConfigPath } from "./config-store.js";
 import { ManagedInstallationService } from "./http/services/ManagedInstallationService.js";
 import { OperatorInstructionsStore } from "./instructions/store.js";
@@ -1454,7 +1454,7 @@ export async function startGateway(boot: GatewayBootContext): Promise<void> {
     // manager bring the gateway back.
     onFatal: () => requestShutdown(1),
   });
-  await analyticsDb.open();
+  await withActivity("startup.analytics", () => analyticsDb.open());
   complete("analytics");
   // A rekey changes temporal projection ids in DuckDB; the annotations linking
   // them live in SQLite and follow through the move ledger. Draining it at boot
@@ -1643,7 +1643,7 @@ export async function startGateway(boot: GatewayBootContext): Promise<void> {
   // server starts. Establish its first immutable revision before mounting any
   // route so overview, consent, token issuance, and invocation all observe the
   // same initialized authorization state on a fresh gateway.
-  await subscriptionsPolicyStore.get();
+  await withActivity("startup.privacyPolicy", () => subscriptionsPolicyStore.get());
 
   // Decision model — typed judgements (TypeSafe, a local or HTTP chat model read
   // through its token probabilities, or recorded replay). The Brain's worth gate
@@ -1789,7 +1789,7 @@ export async function startGateway(boot: GatewayBootContext): Promise<void> {
   boot.ownCleanup(new OptionalServiceCleanup("Storage history cleanup", () => historyCleanupOwner));
   // Restore only the small set of unfinished ownership fences before any
   // AgentService can admit a resume; deletion remains background work.
-  await historyCleanup.initialize();
+  await withActivity("startup.historyCleanup", () => historyCleanup.initialize());
   phase("agent");
   const conversationCleanupOwner = {
     cleanupFailure: (): unknown => {
@@ -1818,7 +1818,7 @@ export async function startGateway(boot: GatewayBootContext): Promise<void> {
   );
   try {
     boot.signal.throwIfAborted();
-    await agentLifecycle.bootAgent();
+    await withActivity("startup.agent", () => agentLifecycle.bootAgent());
   } finally {
     // The lifecycle may install its service asynchronously. Enroll only after
     // that operation settles, so partial cleanup cannot memoize an empty owner.
@@ -2244,6 +2244,7 @@ export async function startGateway(boot: GatewayBootContext): Promise<void> {
         isInstalled: (id) => modelManager.isInstalled(id),
         isDownloading: (id) => modelManager.isDownloading(id),
         install: (id) => void modelManager.install(id),
+        nativeOcr: availableNativeOcr,
         runtimeAvailable: async (role) => role !== "transcriber" || whisperDepsAvailable(),
       })
     : undefined;
@@ -2251,10 +2252,6 @@ export async function startGateway(boot: GatewayBootContext): Promise<void> {
   const resumingModels = localModelSetup?.plannedModelIds() ?? new Set<string>();
   await modelManager.reconcileOnStartup({ keepPartial: (id) => resumingModels.has(id) });
   complete("models");
-  if (localModelSetup) {
-    void localModelSetup.run();
-    setInterval(() => void localModelSetup.run(), 10 * 60_000).unref();
-  }
   phase("services");
 
   // Per-capability model history for the picker's "Recently used" section.
@@ -2583,6 +2580,7 @@ export async function startGateway(boot: GatewayBootContext): Promise<void> {
   // flushAll() then dispose(), beside the omnesis-chat runtime's teardown.
   let omnesisNotesRuntime:
     import("./sources/omnesis-notes/index.js").OmnesisNotesRuntime | undefined;
+  let shareService: import("./shares/service.js").ShareService | undefined;
   let voiceNoteService: import("./voice-notes/index.js").VoiceNoteService | undefined;
   let recordingService: import("./recordings/index.js").RecordingTranscriptionService | undefined;
   // Preparation follows current reviewed choices; paused restoration never loads voice models.
@@ -3378,6 +3376,9 @@ export async function startGateway(boot: GatewayBootContext): Promise<void> {
       // Nudge the date-enrichment pass to pick up freshly ingested docs promptly.
       dateEnrichment.kick();
     },
+    onShareService: (service) => {
+      shareService = service;
+    },
     onVoiceNoteService: (service) => {
       voiceNoteService = service;
     },
@@ -4025,6 +4026,13 @@ export async function startGateway(boot: GatewayBootContext): Promise<void> {
   configStore.onChange((_before, after) => {
     inferenceRegistry.loadConfig(after);
   });
+
+  // An installed model or native OCR can be assigned immediately. Start
+  // after subscribing so the first assignment works without a restart.
+  if (localModelSetup) {
+    void localModelSetup.run();
+    setInterval(() => void localModelSetup.run(), 10 * 60_000).unref();
+  }
 
   // Re-verify the transcriber when its assignment or any backend changes, so
   // the role's "configured, but unavailable" reason is current and the log says
@@ -4920,6 +4928,7 @@ export async function startGateway(boot: GatewayBootContext): Promise<void> {
     await ownedProcessShutdown.join(conversationCleanup);
     // Voice notes: stop picking up queued notes. One being transcribed right now
     // is not awaited — it stays queued and is transcribed again after restart.
+    await shareService?.dispose();
     voiceNoteService?.dispose();
     recordingService?.dispose();
     stopVoicePolicy();

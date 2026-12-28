@@ -14,13 +14,19 @@ const { discoverMock, localUrlMock } = vi.hoisted(() => ({
 
 vi.mock("@omnesis/core", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@omnesis/core")>();
-  return { ...actual, discoverGatewayViaMdns: discoverMock, localGatewayRequestUrl: localUrlMock };
+  return {
+    ...actual,
+    readPairingTokenFile: vi.fn(actual.readPairingTokenFile),
+    discoverGatewayViaMdns: discoverMock,
+    localGatewayRequestUrl: localUrlMock,
+  };
 });
 
 import {
   makeCommand,
   parseResponsePayload,
   readCollectorPairingState,
+  readPairingTokenFile,
   tokenFingerprint,
   writeCollectorPairingState,
   writeCollectorTokenFile,
@@ -238,7 +244,29 @@ describe("waitForGateway", () => {
 });
 
 describe("handleSourceSyncCommand", () => {
-  test("routes the requested source to the engine and maps its buckets to protocol counts", () => {
+  const manager = { retryUnhostedSources: vi.fn().mockResolvedValue(undefined) };
+
+  test("tries again to run a source that could not be set up before asking for its sync", async () => {
+    const steps: string[] = [];
+    await handleSourceSyncCommand(
+      {
+        triggerSync: () => {
+          steps.push("sync");
+          return { triggered: [], skipped: [], disabled: [], restarting: [], unhosted: [] };
+        },
+      },
+      {
+        retryUnhostedSources: async (pattern) => {
+          await Promise.resolve();
+          steps.push(`retry ${pattern}`);
+        },
+      },
+      { sourceId: "local-notes:local" },
+    );
+    expect(steps).toEqual(["retry local-notes:local", "sync"]);
+  });
+
+  test("routes the requested source to the engine and maps its buckets to protocol counts", async () => {
     const triggerSync = vi.fn().mockReturnValue({
       triggered: ["local-notes:local"],
       skipped: ["calendar:local"],
@@ -247,7 +275,9 @@ describe("handleSourceSyncCommand", () => {
       unhosted: [],
     });
 
-    const response = handleSourceSyncCommand({ triggerSync }, { sourceId: "local-notes:local" });
+    const response = await handleSourceSyncCommand({ triggerSync }, manager, {
+      sourceId: "local-notes:local",
+    });
 
     expect(response).toEqual({
       ok: true,
@@ -260,7 +290,7 @@ describe("handleSourceSyncCommand", () => {
     expect(parseResponsePayload("source.sync", response).ok).toBe(true);
   });
 
-  test("preserves a no-match error with zero counts", () => {
+  test("preserves a no-match error with zero counts", async () => {
     const triggerSync = vi.fn().mockReturnValue({
       triggered: [],
       skipped: [],
@@ -270,8 +300,9 @@ describe("handleSourceSyncCommand", () => {
       error: "No sources match: missing-source",
     });
 
-    const response = handleSourceSyncCommand(
+    const response = await handleSourceSyncCommand(
       { triggerSync },
+      manager,
       makeCommand("source.sync", { sourceId: "missing-source" }),
     );
 
@@ -422,6 +453,23 @@ describe("resolveCollectorToken", () => {
       outcome: "needs-pairing",
     });
     expect(requests.every((url) => !url.includes("/admin/devices"))).toBe(true);
+  });
+
+  test("never bootstraps past an unconfirmed collector token read", async () => {
+    process.env.OMNESIS_TOKEN = "omn_fictional_admin";
+    const failure = new Error("unreadable token", {
+      cause: Object.assign(new Error("helper timed out"), {
+        code: "ENOENT",
+        cleanupFailure: undefined,
+      }),
+    });
+    vi.mocked(readPairingTokenFile).mockRejectedValueOnce(failure);
+    const request = vi.fn<typeof fetch>();
+    globalThis.fetch = request;
+
+    await expect(resolveCollectorToken(GATEWAY, dir)).rejects.toBe(failure);
+    expect(readPairingTokenFile).toHaveBeenLastCalledWith(dir, "collector-token");
+    expect(request).not.toHaveBeenCalled();
   });
 
   test("keeps a saved token the gateway still accepts, and records that it worked", async () => {

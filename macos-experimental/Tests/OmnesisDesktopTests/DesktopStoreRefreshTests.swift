@@ -126,6 +126,66 @@ final class DesktopStoreRefreshTests: XCTestCase {
         XCTAssertEqual(refreshes, 1, "An old library request cannot trigger recovery on a replacement library")
     }
 
+    func testRegistrationKeepsTheOpenPageAndDraftUntilTheCollectorChanges() throws {
+        let bridge = RuntimeBridge()
+        let store = DesktopStore(startRuntime: false, runtimeBridge: bridge, nativeOwnerVerified: true)
+        let client = try api()
+        store.state = DesktopState(
+            phase: .ready, mode: "home", connection: client.connection, encrypted: true, installationId: "desktop-0000000000000001"
+        )
+        store.api = client
+        let context = try XCTUnwrap(store.apiContext)
+        let epoch = store.apiContextEpoch
+        let descriptor = try JSONDecoder().decode(DesktopDescriptor.self, from: Data(
+            #"{"id":"fixture","name":"Folder","description":"A test folder","hasAuthFlow":false,"hasDiscover":false}"#.utf8
+        ))
+        let flow = store.sourceDraft(descriptor, api: client)
+        flow.params["folder"] = "Unfinished folder"
+        context.notes.draft = "In progress"
+
+        func status(_ collector: String?) throws -> BridgeEnvelope {
+            var connection = ["url": "http://localhost", "token": "fixture-token", "deviceId": "app"]
+            connection["collectorDeviceId"] = collector
+            let result: [String: Any] = [
+                "phase": "ready", "mode": "home", "encrypted": true,
+                "installationId": "desktop-0000000000000001", "connection": connection,
+            ]
+            let data = try JSONSerialization.data(withJSONObject: ["version": 1, "ok": true, "result": result])
+            return try JSONDecoder().decode(BridgeEnvelope.self, from: data)
+        }
+
+        for collector in [nil, "first", "first"] {
+            try bridge.onEnvelope?(status(collector))
+            XCTAssertEqual(store.api?.connection.deviceId, "app")
+            XCTAssertEqual(store.api?.connection.collectorDeviceId, collector)
+            XCTAssertTrue(store.apiContext === context)
+            XCTAssertEqual(store.apiContextEpoch, epoch)
+            XCTAssertTrue(flow === store.sourceDraft(descriptor, api: client))
+            XCTAssertEqual(flow.params["folder"], "Unfinished folder")
+            XCTAssertEqual(context.notes.draft, "In progress")
+        }
+
+        store.state = try XCTUnwrap(status("replacement").result)
+        XCTAssertFalse(context.isCurrent)
+        XCTAssertTrue(context.notes.draft.isEmpty)
+        XCTAssertNil(store.api)
+    }
+
+    func testRegistrationCannotReplaceTransportOrAuthority() throws {
+        let before = try api().connection
+        let next = try api(collectorDeviceId: "fixture").connection
+        XCTAssertTrue(next.completesRegistration(of: before))
+        XCTAssertFalse(before.completesRegistration(of: next))
+        for (field, value) in [
+            ("token", "rotated-token"), ("url", "http://localhost:18000"), ("certificatePEM", "replacement"),
+        ] {
+            var properties = ["url": "http://localhost", "token": "fixture-token", "collectorDeviceId": "fixture"]
+            properties[field] = value
+            let changed = try JSONDecoder().decode(DesktopConnection.self, from: JSONSerialization.data(withJSONObject: properties))
+            XCTAssertFalse(changed.completesRegistration(of: before))
+        }
+    }
+
     func testLaterNativeOwnerLossKeepsOnlyPreviouslyVerifiedSameLibraryReads() throws {
         let bridge = RuntimeBridge()
         let store = DesktopStore(
@@ -278,7 +338,20 @@ final class DesktopStoreRefreshTests: XCTestCase {
         XCTAssertFalse(store.requiredSetupReady, "Observed source access cannot substitute for required startup")
         startupStatus = .enabled
         startup.refresh()
-        XCTAssertTrue(store.requiredSetupReady, "No chosen local sources means no local permission request")
+        XCTAssertFalse(store.requiredSetupReady, "An empty library can open before this Mac pairs")
+        XCTAssertFalse(store.requiredSetupNeedsAction)
+        XCTAssertTrue(store.state.canOpenLibrary)
+        try await DesktopSnapshotRenderer.render(
+            DesktopSetupChecklist(loadStatus: false).environment(store),
+            name: "setup-awaiting-collector",
+            size: CGSize(width: 900, height: 720)
+        ) { view in
+            XCTAssertTrue(try DesktopAccessibilityDriver.contains("Connecting this Mac to collect…", in: view))
+            XCTAssertFalse(try DesktopAccessibilityDriver.contains("You’re all set", in: view))
+        }
+        store.observeCollectorPairing(at: ContinuousClock.now + .seconds(181))
+        XCTAssertTrue(store.requiredSetupNeedsAction)
+        XCTAssertEqual(DesktopSetupRepair.attentionTitle(in: store), "This Mac needs to reconnect")
         startupStatus = .disabled
         startup.refresh()
         XCTAssertFalse(store.requiredSetupReady)
@@ -346,7 +419,7 @@ final class DesktopStoreRefreshTests: XCTestCase {
             serverPower: power,
             nativeOwnerVerified: true
         )
-        let api = try api()
+        let api = try api(collectorDeviceId: "local")
         let deadline = floor(Date().timeIntervalSince1970 * 1000) + 60000
         store.state = DesktopState(
             phase: .ready,
@@ -570,8 +643,24 @@ final class DesktopStoreRefreshTests: XCTestCase {
 
     func testConcurrentPrerequisiteRefreshCoalescesAndFailureCannotRetainVerifiedMetadata() async throws {
         _ = StoreRefreshFixtureProtocol.take()
-        let store = DesktopStore(startRuntime: false)
-        store.api = try api()
+        let startup = DesktopAutomaticStartup(read: { .enabled }, register: {})
+        let store = DesktopStore(startRuntime: false, automaticStartup: startup, nativeOwnerVerified: true)
+        let api = try api()
+        store.state = DesktopState(
+            phase: .ready, mode: "joined", connection: api.connection,
+            encrypted: true, installationId: "desktop-0000000000000001", collecting: false
+        )
+        store.api = api
+        startup.refresh()
+        // The independent health request can finish while the roster is still loading.
+        let observation = Task { await store.collectionHealth.observe(api: api, refreshInterval: .seconds(60)) }
+        defer { observation.cancel() }
+        try await waitForRequests(1)
+        for request in StoreRefreshFixtureProtocol.take() { request.reply(#"{"items":[]}"#) }
+        let deadline = ContinuousClock.now + .seconds(2)
+        while !store.collectionHealth.loaded, ContinuousClock.now < deadline { await Task.yield() }
+        XCTAssertTrue(store.collectionHealth.loaded)
+        XCTAssertFalse(DesktopLibraryStatus.of(store).needsPerson)
         let first = Task { await store.refreshPrerequisiteMetadata() }
         try await waitForRequests(4)
         let second = Task { await store.refreshPrerequisiteMetadata() }
@@ -584,7 +673,36 @@ final class DesktopStoreRefreshTests: XCTestCase {
         await second.value
         XCTAssertFalse(store.sourcesLoaded)
         XCTAssertFalse(store.sourceAccessReady)
+        XCTAssertNil(store.sourceMetadataFailure)
+        XCTAssertTrue(store.retryingInitialMetadata)
+        XCTAssertFalse(store.requiredSetupReady)
+        XCTAssertFalse(store.requiredSetupNeedsAction)
+        XCTAssertEqual(DesktopLibraryStatus.of(store).kind, .working)
+
+        let retry = Task { await store.refreshPrerequisiteMetadata() }
+        try await waitForRequests(4)
+        for request in StoreRefreshFixtureProtocol.take() {
+            request.reply(#"{"error":"Still unavailable"}"#, status: 503)
+        }
+        await retry.value
         XCTAssertNotNil(store.sourceMetadataFailure)
         XCTAssertNil(store.failure, "A recurring check must not replace the current screen with a generic error")
+        XCTAssertTrue(DesktopLibraryStatus.of(store).needsPerson)
+        XCTAssertEqual(DesktopSetupRepair.attentionTitle(in: store), "Check your library connection")
+        try await DesktopSnapshotRenderer.render(
+            DesktopSetupReadinessView().environment(store),
+            name: "setup-source-connection-failed",
+            size: CGSize(width: 740, height: 460)
+        ) { view in
+            XCTAssertNotNil(try DesktopAccessibilityDriver.element("setup-source-connection", in: view))
+        }
+
+        let recovery = Task { await store.refreshPrerequisiteMetadata() }
+        try await waitForRequests(4)
+        for request in StoreRefreshFixtureProtocol.take() { request.reply(#"{"items":[]}"#) }
+        await recovery.value
+        XCTAssertNil(store.sourceMetadataFailure)
+        XCTAssertTrue(store.requiredSetupReady)
+        XCTAssertFalse(store.requiredSetupNeedsAction)
     }
 }

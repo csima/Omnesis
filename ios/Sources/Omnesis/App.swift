@@ -1930,7 +1930,7 @@ public final class AppStore {
                     spkiFingerprint: pending.spkiFingerprint,
                     directRoute: pending.directRoute
                 )
-                session = resolved === URLSession.shared ? resolved : GatewayOwnedSession(resolved)
+                session = resolved === OmnesisURLSession.systemTrust ? resolved : GatewayOwnedSession(resolved)
             }
             do {
                 try await AdminClient(
@@ -2484,6 +2484,14 @@ public final class AppStore {
     /// sheet, notification shade) cannot move the one-hour clock.
     func homeTabChanged(_ tab: HomeTab) {
         currentHomeTab = tab
+    }
+
+    /// The owner picked a destination in the menu. On a slow launch the menu can
+    /// be used before the scene reports itself active, and their choice stands:
+    /// this foreground episode opens no conversation over it.
+    func homeDestinationChosen() {
+        foregroundDecisionPending = false
+        foregroundConversationRequest = nil
     }
 
     private func applyForegroundConversationPolicyIfNeeded() {

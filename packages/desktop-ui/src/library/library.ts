@@ -50,6 +50,8 @@ export const deviceRow = z.looseObject({
   pairedAt: z.number().nullish(),
   revokedAt: z.number().nullish(),
   needsPairing: z.boolean().nullish(),
+  /** Null until the device has opened its connection and said what it can do. */
+  protocolVersion: z.number().nullish(),
   capabilities: z.looseObject({ sourceSettings: z.boolean().nullish() }).nullish().catch(null),
 });
 export type DeviceRow = z.infer<typeof deviceRow>;
@@ -63,6 +65,7 @@ const sourceList = z.object({
 });
 
 const REFRESH_MS = 30_000;
+const UNCHECKED = "The current sources and devices could not be checked. Omnesis keeps trying.";
 
 /** One open library: its connection and what every page needs to know about it. */
 export class Library extends Model {
@@ -177,13 +180,32 @@ export class Library extends Model {
       if (this.disposed || turn < this.#answered) return;
       this.#answered = turn;
       this.#sources = sources.items;
+      this.catalog.hold(sources.items.map(({ id }) => id));
       this.#removing = sources.pendingRemovals ?? [];
       this.#devices = devices.items;
       this.#failure = undefined;
     } catch (error) {
       if (isAbort(error) || this.disposed || turn < this.#answered) return;
-      this.#failure = "The current sources and devices could not be checked. Omnesis keeps trying.";
+      this.#failure = UNCHECKED;
     }
     this.changed();
+  }
+
+  /**
+   * Refreshes, and tells the owner when no answer came within `withinMs`: a request to a computer
+   * that went away can hang for much longer than that. An answer that still comes takes it back.
+   */
+  async check(withinMs: number): Promise<void> {
+    const turn = this.#asked + 1;
+    const timer = setTimeout(() => {
+      if (this.disposed || this.#answered >= turn) return;
+      this.#failure = UNCHECKED;
+      this.changed();
+    }, withinMs);
+    try {
+      await this.refresh();
+    } finally {
+      clearTimeout(timer);
+    }
   }
 }

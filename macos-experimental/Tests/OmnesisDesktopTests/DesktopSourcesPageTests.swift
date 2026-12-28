@@ -138,6 +138,57 @@ final class DesktopSourcesPageTests: XCTestCase {
         XCTAssertEqual(DesktopSourceStatus.make(source: paused, health: nil, devices: devices)?.label, "Paused")
     }
 
+    func testSuggestionsHideConnectedDevicesAndRetainedSources() throws {
+        let descriptors = try decode([DesktopDescriptor].self, SourceRenderFixtures.descriptorsJSON())
+        func options(
+            _ devices: String,
+            sources: String = "[]",
+            safari: DesktopSafariCaptureProgress = .init()
+        ) throws
+            -> DesktopSourceSuggestions {
+            try DesktopSourceSuggestions(
+                devices: decode([DesktopDevice].self, devices), sources: decode([DesktopSource].self, sources),
+                descriptors: descriptors, capture: safari, assistant: false
+            )
+        }
+        let connected = #"[{"id":"p","name":"Handset","kind":"ios","online":false},{"id":"b","name":"Browser","kind":"browser"}]"#
+        XCTAssertEqual(try options(connected, safari: .init(extensionState: .on, pageSeen: true)).count, 0)
+        let removed = #"[{"id":"p","name":"Handset","kind":"android","revokedAt":10}]"#
+        XCTAssertEqual(try options(removed, safari: .init(extensionState: .off)).count, 3)
+        let retained = """
+        [{"id":"health:a","type":"health","accountId":"a","enabled":false,"deviceId":"p"},
+         {"id":"web:b","type":"web","accountId":"b","enabled":true,"deviceId":"b"}]
+        """
+        XCTAssertEqual(try options(removed, sources: retained).count, 0)
+        XCTAssertFalse(try options(#"[{"id":"p","name":"Handset","kind":"android"}]"#).phone)
+    }
+
+    func testAssistantSuggestionRequiresOAuthAndNoCurrentPrincipal() throws {
+        func visible(_ principals: String, oauth: String = #"{"resource":"https://library.example.com/mcp"}"#) throws -> Bool {
+            let access = try decode(DesktopAccessEnvelope.self, """
+            {"principals":[\(principals)],"sources":[],"policyFamilies":[],"oauth":\(oauth)}
+            """)
+            return access.canConnectFirstAssistant
+        }
+        XCTAssertTrue(try visible(""))
+        XCTAssertFalse(try visible("", oauth: "null"))
+        XCTAssertTrue(try visible(#"{"id":"a","name":"Example","kind":"agent","grants":[],"revokedAt":1}"#))
+        XCTAssertFalse(try visible(#"{"id":"a","name":"Example","kind":"agent","grants":[]}"#))
+        XCTAssertEqual(DesktopSourceSuggestions.assistants, [.claude, .chatgpt, .grok, .muse, .antigravity, .openclaw, .hermes])
+    }
+
+    func testStarterSuggestionsIncludeQuickPairingEvenWhenItSortsLast() throws {
+        let descriptors = try decode([DesktopDescriptor].self, """
+        [
+          {"id":"files","name":"Files","description":"Local","hasAuthFlow":false,"hasDiscover":false},
+          {"id":"lab","name":"Lab","description":"Preview","hasAuthFlow":true,"hasDiscover":false,"authType":"qr","experimental":true},
+          {"id":"chat","name":"Web Chat","description":"Scan","hasAuthFlow":true,"hasDiscover":false,"authType":"qr"}
+        ]
+        """)
+        XCTAssertEqual(DesktopAddSourceCatalog.suggestions(descriptors, limit: 1).map(\.id), ["chat"])
+        XCTAssertEqual(DesktopAddSourceCatalog.suggestions(descriptors).map(\.id), ["chat", "files"])
+    }
+
     func testAddSourceCatalogGroupsByWhatEachDescriptorDeclares() throws {
         let descriptors = try decode([DesktopDescriptor].self, SourceRenderFixtures.descriptorsJSON())
         let byId = Dictionary(uniqueKeysWithValues: descriptors.map { ($0.id, $0) })
@@ -174,8 +225,12 @@ final class DesktopSourcesPageTests: XCTestCase {
             .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { measured = $0 }
         let hosting = NSHostingView(rootView: table)
         hosting.sizingOptions = []
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1100, height: 300),
-                              styleMask: [.borderless], backing: .buffered, defer: false)
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1100, height: 300),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
         window.contentView = hosting
         defer { window.contentView = nil }
         for width in [CGFloat(1100), 540, 960, 560] {
@@ -207,6 +262,7 @@ final class DesktopSourcesPageTests: XCTestCase {
             size: CGSize(width: 1000, height: 820)
         ) { hosting in
             XCTAssertNoThrow(try DesktopAccessibilityDriver.element("sources-table", in: hosting))
+            XCTAssertTrue(try DesktopAccessibilityDriver.contains("5 sources · 74,977 documents", in: hosting))
             let mail = try DesktopAccessibilityDriver.element("source-row-mail:maya", in: hosting).accessibilityLabel() ?? ""
             for fact in [
                 "Mail",
@@ -300,6 +356,48 @@ final class DesktopSourcesPageTests: XCTestCase {
         }
     }
 
+    /// A type that is there opens what there is of it: its one source, or the list of its accounts.
+    func testAddSourceOpensWhatIsThereAlready() async throws {
+        let sources = "[" + [
+            SourceRenderFixtures.source("mail:maya", "mail", account: "maya.reeves@example.com"),
+            SourceRenderFixtures.source("mail:team", "mail", account: "team@example.org"),
+            SourceRenderFixtures.source("notes:local", "notes", account: "local", enabled: false),
+        ].joined(separator: ",") + "]"
+        let library = try SourceRenderFixtures.library(sources: sources)
+        defer { library.close() }
+        let store = await store(library.api)
+        try await DesktopSnapshotRenderer.render(
+            NavigationStack { DesktopAddSourcePage() }.environment(store), name: "add-source-added", size: CGSize(width: 1000, height: 820)
+        ) { hosting in
+            @MainActor func status(_ id: String) throws -> String? {
+                try DesktopAccessibilityDriver.element("add-source-\(id)", in: hosting).accessibilityTextValue()
+            }
+            XCTAssertEqual(try status("mail"), "2 accounts added")
+            XCTAssertEqual(try status("notes"), "Paused")
+            XCTAssertEqual(try status("calendar"), "Add")
+        }
+        let mail = try XCTUnwrap(store.descriptors.first { $0.id == "mail" })
+        let statuses = try SourceRenderFixtures.health(messagesNeedAccess: false)
+        try await DesktopSnapshotRenderer.render(
+            NavigationStack {
+                DesktopAddedSourcesPage(descriptor: mail, health: DesktopSourceHealthMonitor(initialStatuses: statuses))
+            }.environment(store),
+            name: "added-sources",
+            size: CGSize(width: 1000, height: 520)
+        ) { hosting in
+            XCTAssertNoThrow(try DesktopAccessibilityDriver.element("added-source-mail:maya", in: hosting))
+            XCTAssertNoThrow(try DesktopAccessibilityDriver.element("added-source-mail:team", in: hosting))
+            XCTAssertNoThrow(try DesktopAccessibilityDriver.element("added-sources-another", in: hosting))
+        }
+        try await checkDesktopNestedPage(
+            DesktopAddSourcePage(), store: store, action: "add-source-notes", destination: "Notes is paused"
+        )
+        try await checkDesktopNestedPage(
+            DesktopAddSourcePage(), store: store, action: "add-source-mail", destination: "team@example.org",
+            childPages: [("added-source-mail:maya", "Manage")]
+        )
+    }
+
     func testSourceDetailPage() async throws {
         let library = try SourceRenderFixtures.library()
         defer { library.close() }
@@ -325,6 +423,7 @@ final class DesktopSourcesPageTests: XCTestCase {
             XCTAssertTrue(try DesktopAccessibilityDriver.contains("Folders to collect", in: hosting))
             XCTAssertNoThrow(try DesktopAccessibilityDriver.element("source-setting-syncInterval", in: hosting))
             XCTAssertNoThrow(try DesktopAccessibilityDriver.element("source-settings-collect", in: hosting))
+            XCTAssertNoThrow(try DesktopAccessibilityDriver.element("source-settings-another-account", in: hosting))
             XCTAssertNoThrow(try DesktopAccessibilityDriver.element("source-settings-remove", in: hosting))
             let buttons = try DesktopAccessibilityDriver.elements(in: hosting).filter { $0.accessibilityRole() == .button }
                 .compactMap { $0.accessibilityTextValue() ?? $0.accessibilityLabel() }
@@ -391,12 +490,16 @@ final class DesktopSourcesPageTests: XCTestCase {
         try await DesktopSnapshotRenderer.render(
             NavigationStack {
                 ScrollView {
-                    SourceCompanionGuideView(descriptor: web, openLink: { _ in }, pairingModel: pairing).padding(32)
+                    SourceCompanionGuideView(
+                        descriptor: web, openLink: { _ in }, pairingModel: pairing,
+                        safariCapture: DesktopSafariCapture(preview: .init(extensionState: .off, skipped: true))
+                    ).padding(32)
                 }
             }.environment(store),
             name: "source-browser-extension",
-            size: CGSize(width: 760, height: 720)
+            size: CGSize(width: 760, height: 880)
         ) { hosting in
+            XCTAssertTrue(try DesktopAccessibilityDriver.element("safari-capture-tile", in: hosting).isAccessibilityEnabled())
             XCTAssertEqual(try DesktopAccessibilityDriver.element("source-guide-link-0", in: hosting).accessibilityRole(), .button)
             XCTAssertTrue(try DesktopAccessibilityDriver.contains("Install browser extension", in: hosting))
             XCTAssertTrue(try DesktopAccessibilityDriver.contains("Already installed? Pair it", in: hosting))
@@ -464,6 +567,125 @@ final class DesktopSourcesPageTests: XCTestCase {
             XCTAssertNoThrow(try DesktopAccessibilityDriver.element("source-auth-copy-link", in: hosting))
             XCTAssertTrue(try DesktopAccessibilityDriver.contains("Finish this sign-in on", in: hosting))
             XCTAssertTrue(try DesktopAccessibilityDriver.contains("Continue here anyway", in: hosting))
+        }
+    }
+
+    func testASignInForAnotherComputerComesBackToThisMacAndKeepsPastingFoldedAway() async throws {
+        let library = try SourceRenderFixtures.library()
+        defer { library.close() }
+        let store = await store(library.api)
+        let mail = try XCTUnwrap(store.descriptors.first { $0.id == "mail" })
+        let auth = try decode(
+            AuthSnapshot.self,
+            #"{"state":"awaiting-user","pendingChallenge":{"id":"q","expectsAnswer":true,"challenge":{"kind":"redirect","title":"Allow Omnesis to read your mail","instructions":"Sign in and approve the access Omnesis asks for.","url":"https://accounts.example.com/authorize?state=s&redirect_uri=http%3A%2F%2Flocalhost%3A38518%2Fcb","via":"loopback","catchable":true}}}"#
+        )
+        let states: [(name: String, openedAt: Date?, paste: Bool, shown: Set<String>)] = [
+            ("start", nil, false, ["source-auth-open"]),
+            ("waiting", Date(), false, ["source-auth-waiting", "source-auth-reopen", "source-auth-paste-instead"]),
+            ("paste", Date(), true, [
+                "source-auth-waiting", "source-auth-reopen", "source-auth-paste-instead", "source-auth-answer", "source-auth-submit",
+            ]),
+        ]
+        for state in states {
+            let flow = DesktopSourceFlow(descriptor: mail, api: library.api, hostId: "studio")
+            flow.auth = auth
+            try await DesktopSnapshotRenderer.render(
+                NavigationStack {
+                    VStack(alignment: .leading, spacing: 16) {
+                        SourceSignInStep(flow: flow, auth: auth, openedAt: state.openedAt, showingPaste: state.paste)
+                    }.frame(width: 600).padding(32).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                }.environment(store),
+                name: "source-sign-in-here-\(state.name)",
+                size: CGSize(width: 700, height: 420)
+            ) { hosting in
+                let shown = try DesktopAccessibilityDriver.elements(in: hosting).compactMap { $0.accessibilityIdentifier() }
+                XCTAssertEqual(Set(shown.filter { $0.hasPrefix("source-auth-") }), state.shown, state.name)
+                XCTAssertFalse(try DesktopAccessibilityDriver.contains("Finish this sign-in on", in: hosting))
+            }
+        }
+    }
+
+    func testAnotherWayIsOfferedWhereTheSignInDidNotComeBack() async throws {
+        let library = try SourceRenderFixtures.library()
+        defer { library.close() }
+        let store = await store(library.api)
+        let mail = try XCTUnwrap(store.descriptors.first { $0.id == "mail" })
+        for (name, via, paste, offered) in [
+            ("waiting", "gateway", false, false), ("stuck", "gateway", true, true), ("elsewhere", "loopback", false, true),
+        ] {
+            let auth = try decode(
+                AuthSnapshot.self,
+                #"{"state":"awaiting-user","pendingChallenge":{"id":"q","expectsAnswer":true,"challenge":{"kind":"redirect","title":"Allow Omnesis to read your mail","instructions":"Sign in and approve the access Omnesis asks for.","url":"https://accounts.example.com/authorize","via":"\#(via)","otherWay":["way-1"],"catchable":true}}}"#
+            )
+            let flow = DesktopSourceFlow(descriptor: mail, api: library.api, hostId: "studio")
+            flow.auth = auth
+            try await DesktopSnapshotRenderer.render(
+                NavigationStack {
+                    VStack(alignment: .leading, spacing: 16) {
+                        SourceSignInStep(flow: flow, auth: auth, openedAt: Date(), showingPaste: paste)
+                    }.frame(width: 600).padding(32).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                }.environment(store),
+                name: "source-sign-in-another-way-\(name)",
+                size: CGSize(width: 700, height: 600)
+            ) { hosting in
+                let shown = try DesktopAccessibilityDriver.elements(in: hosting).compactMap { $0.accessibilityIdentifier() }
+                XCTAssertEqual(shown.contains("source-auth-other-way"), offered, name)
+                XCTAssertEqual(shown.contains("source-auth-answer"), offered, name)
+            }
+        }
+    }
+
+    func testAReturnAddressIsChosenOnItsStepAndNeverTyped() async throws {
+        let library = try SourceRenderFixtures.library()
+        defer { library.close() }
+        let store = await store(library.api)
+        let descriptor = try decode(
+            DesktopDescriptor.self,
+            #"{"id":"invented-mail","name":"Invented Mail","description":"Mail from an invented provider","hasAuthFlow":true,"hasDiscover":false,"provider":{"id":"invented","name":"Example Cloud"},"devices":[{"id":"local","name":"This Mac"}],"credentials":{"fileKey":"invented","required":true,"fields":[{"name":"client_id","label":"Client ID"},{"name":"address","label":"Return address","hidden":true,"default":"https://library.example.com/oauth/callback","options":[{"value":"https://library.example.com/oauth/callback","label":"library.example.com"},{"value":"https://signin.example.com/return","label":"signin.example.com"}]}],"wizard":{"intro":"Omnesis needs a client ID.","why":"The provider reviews apps that read mail.","estMinutes":5,"steps":[{"kind":"instruction","title":"Create a project","body":"Any name will do."},{"kind":"open-url","title":"Create the client","body":"Choose **Web app** and paste `https://library.example.com/oauth/callback` as its redirect address.","choose":"address","url":"https://console.cloud.example.com/credentials"}]}}}"#
+        )
+        let flow = DesktopSourceFlow(descriptor: descriptor, api: library.api)
+        flow.credentialsStep = 1
+        flow.credentials = ["address": "https://signin.example.com/return"]
+        try await DesktopSnapshotRenderer.render(
+            NavigationStack { SourceCredentialsView(flow: flow).padding(32).frame(width: 640) }.environment(store),
+            name: "source-credentials-choice",
+            size: CGSize(width: 700, height: 460)
+        ) { hosting in
+            XCTAssertNoThrow(try DesktopAccessibilityDriver.element("source-credentials-choice", in: hosting))
+            XCTAssertTrue(try DesktopAccessibilityDriver.contains("https://signin.example.com/return", in: hosting))
+            XCTAssertFalse(try DesktopAccessibilityDriver.contains("https://library.example.com/oauth/callback", in: hosting))
+            XCTAssertTrue(try DesktopAccessibilityDriver.contains("Copy https://signin.example.com/return", in: hosting))
+        }
+        flow.credentialsStep = 2
+        try await DesktopSnapshotRenderer.render(
+            NavigationStack { SourceCredentialsView(flow: flow).padding(32).frame(width: 640) }.environment(store),
+            name: "source-credentials-hidden",
+            size: CGSize(width: 700, height: 400)
+        ) { hosting in
+            XCTAssertTrue(try DesktopAccessibilityDriver.contains("Paste your Client ID", in: hosting))
+            XCTAssertFalse(try DesktopAccessibilityDriver.contains("Return address", in: hosting))
+        }
+    }
+
+    func testEveryValueToEnterElsewhereHasACopyButton() async throws {
+        let list = "Add every **address**:\n`http://localhost:3103/callback`\n  • `https://signin.example.com/return`\n\nThen click **Create**."
+        XCTAssertEqual(SourceStepText.parts(list), [
+            .text("Add every **address**:"),
+            .line("`http://localhost:3103/callback`", value: "http://localhost:3103/callback"),
+            .line("  • `https://signin.example.com/return`", value: "https://signin.example.com/return"),
+            .text("Then click **Create**."),
+        ])
+        XCTAssertEqual(SourceStepText.parts("Enter `a.example.com`,\nthen `b.example.com`."), [
+            .text("Enter `a.example.com`,\nthen `b.example.com`."), .value("a.example.com"), .value("b.example.com"),
+        ])
+        XCTAssertEqual(SourceStepText.parts("One.\n\nTwo."), [.text("One.\n\nTwo.")])
+        try await DesktopSnapshotRenderer.render(
+            SourceStepText(text: list).padding(32).frame(width: 640),
+            name: "source-credentials-values",
+            size: CGSize(width: 700, height: 300)
+        ) { hosting in
+            XCTAssertTrue(try DesktopAccessibilityDriver.contains("Copy http://localhost:3103/callback", in: hosting))
+            XCTAssertTrue(try DesktopAccessibilityDriver.contains("Copy https://signin.example.com/return", in: hosting))
         }
     }
 

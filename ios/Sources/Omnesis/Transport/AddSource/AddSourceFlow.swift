@@ -99,6 +99,7 @@ final class AddSourceFlow: SignInHost {
     func start() {
         guard !hasStarted else { return }
         hasStarted = true
+        SetupInProgress.begin(self)
         if offer.hasSetupGuide {
             stage = .guide(offer.setupGuide)
             return
@@ -106,7 +107,7 @@ final class AddSourceFlow: SignInHost {
         show(catalogue.state(of: offer))
     }
 
-    private func show(_ state: SourceTileState) {
+    private func show(_ state: SourceSetupState) {
         switch state {
         case .add: pick(from: offer.hosts)
         case .accounts(_, _, let free): pick(from: free ?? offer.hosts)
@@ -123,6 +124,7 @@ final class AddSourceFlow: SignInHost {
     /// Leaves the flow, and stops a sign-in that is still running.
     func leave() {
         hasLeft = true
+        SetupInProgress.end(self)
         signIn?.cancel()
         work?.cancel()
     }

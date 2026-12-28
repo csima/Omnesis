@@ -8,6 +8,17 @@ import XCTest
 
 @MainActor
 final class DesktopStartingScreenTests: XCTestCase {
+    func testNewWindowFitsCompactScreensAndKeepsItsPreferredSizeOnLargeOnes() {
+        let compact = OmnesisDesktopApp.initialSize(visible: CGSize(width: 1024, height: 700))
+        XCTAssertLessThanOrEqual(compact.width, 1024)
+        XCTAssertLessThan(compact.height, 700)
+        XCTAssertGreaterThanOrEqual(compact.width, 860)
+        XCTAssertGreaterThanOrEqual(compact.height, 600)
+        let preferred = CGSize(width: 1080, height: 740)
+        XCTAssertEqual(OmnesisDesktopApp.initialSize(visible: CGSize(width: 1600, height: 1000)), preferred)
+        XCTAssertEqual(OmnesisDesktopApp.initialSize(visible: nil), preferred)
+    }
+
     private func store(setUp: Bool) -> DesktopStore {
         let memory = DesktopSetupMemory(defaults: nil)
         if setUp { memory.markCompleted() }
@@ -91,6 +102,27 @@ final class DesktopStartingScreenTests: XCTestCase {
         store.state = DesktopState(phase: .waiting, mode: "home")
         store.presentSettings = true
         XCTAssertFalse(store.showsStartingScreen)
+    }
+
+    func testRetryDoesNotClaimToBeWaitingForARemoteComputer() async {
+        let bridge = RuntimeBridge(preparation: { _ in
+            try await Task.sleep(for: .seconds(30))
+            throw CancellationError()
+        })
+        let store = DesktopStore(startRuntime: false, runtimeBridge: bridge)
+        bridge.onStartupBlocked?(.unverifiedHelper)
+        store.failure = DesktopBackgroundObserver.StartupBlock.unverifiedHelper.localizedDescription
+        XCTAssertFalse(store.showsStartingScreen)
+        XCTAssertTrue(DesktopFailureNotice.isPlain(store.failure ?? ""))
+        store.failure = nil
+        store.start()
+        XCTAssertTrue(store.showsStartingScreen)
+        XCTAssertFalse(store.stateReported)
+        bridge.onStartupBlocked?(nil)
+        XCTAssertTrue(store.showsStartingScreen)
+        store.state = DesktopState(phase: .waiting, mode: "joined")
+        XCTAssertFalse(store.showsStartingScreen, "Only a real report can select the remote wait")
+        await store.cancelStartup()
     }
 
     func testReturningUserAlsoGetsHelpDuringALongLocalWait() async throws {

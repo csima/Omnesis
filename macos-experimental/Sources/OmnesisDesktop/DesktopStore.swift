@@ -41,14 +41,25 @@ final class DesktopStore {
             if state.canOpenLibrary { setupMemory.markCompleted() }
             let identityChanged = oldValue.installationId != nil && oldValue.installationId != state.installationId
             let roleChanged = oldValue.mode != nil && oldValue.mode != state.mode
+            if showCollecting, !state.keepsCollectingPage(from: oldValue) { showCollecting = false }
             if roleChanged, state.mode != nil { resetUpdateObservation() }
             if let identity = state.installationId {
                 if let previous = updateInstallationId, previous != identity { resetUpdateObservation() }
                 updateInstallationId = identity
             }
             if let api, identityChanged || roleChanged || api.connection != state.connection {
-                configuredConnection = nil
-                self.api = nil
+                if oldValue.canOpenLibrary, state.canOpenLibrary, installationIdentityReady,
+                   oldValue.installationId == state.installationId, !roleChanged,
+                   oldValue.connection == api.connection, let connection = state.connection,
+                   api.completeRegistration(connection) {
+                    // Registration finishes after the library can open. Keep the window,
+                    // drafts and outstanding writes in this same authenticated context.
+                    configuredConnection = connection
+                    safariCapture.follow(api)
+                } else {
+                    configuredConnection = nil
+                    self.api = nil
+                }
             }
             homeServices.receive(state)
             refreshApplicationInstallation()
@@ -61,8 +72,20 @@ final class DesktopStore {
     /// Whether this Mac finished setup before, so a later launch opens on a short starting screen.
     let setupMemory: DesktopSetupMemory
     let homeServices = DesktopHomeServiceReadiness()
-    var destination: Destination? = .ask
-    var settingsTab = "general"
+    var destination: Destination? = .ask {
+        didSet {
+            if destination != .settings { showCollecting = false }
+        }
+    }
+    var settingsTab = "general" {
+        didSet {
+            if settingsTab != oldValue { showCollecting = false }
+        }
+    }
+
+    /// A refreshed API rebuilds the library window. Keep only the route, never the
+    /// impact review or the owner's deletion choice, which belong to the old page.
+    var showCollecting = false
     /// Settings shown over setup, before the library opens and the sidebar exists.
     var presentSettings = false
     private(set) var nativeOwnerReady = false
@@ -123,6 +146,7 @@ final class DesktopStore {
     private var metadataTask: Task<Void, Never>?
     private var metadataTaskID = UUID()
     private(set) var sourceMetadataFailure: String?
+    private(set) var retryingInitialMetadata = false
     // Applying a restore retires the API and its navigation stack before the runtime can reply.
     var activeRestore: DesktopRestoreBackupFlow?
     var reviewModelsAfterRestore = false
@@ -138,6 +162,11 @@ final class DesktopStore {
     private var openedAccountPages: Set<URL> = []
     /// Opens a checked web page in the browser. Tests record it instead.
     var openURL: (URL) -> Void = { NSWorkspace.shared.open($0) }
+    /// Whether a page's connection is safe enough to sign in on. A test admits its own provider too.
+    var trustsPage: (URL) -> Bool = { url in
+        let local = ["localhost", "127.0.0.1", "::1", "[::1]"].contains(url.host?.lowercased() ?? "")
+        return url.scheme == "https" || (url.scheme == "http" && local)
+    }
     /// Account pages open in the system's sign-in sheet over the window, not in a browser tab.
     var openAccountPage: (URL) -> Void = { DesktopAccountSheet.shared.open($0) }
     var closeAccountPage: () -> Void = { DesktopAccountSheet.shared.close() }
@@ -151,7 +180,20 @@ final class DesktopStore {
     private(set) var awaitingUpdateRelaunch = false
     private(set) var reopeningUpdate = false
     private(set) var releaseChecked = false
+    var applyingUpdate: Bool {
+        reopeningUpdate || requests.pendingID(for: "updateApply") != nil || requests.pendingID(for: "updateApplyCurrent") != nil
+    }
+
     var checkingForUpdates: Bool { requests.pendingID(for: "updateCheck") != nil }
+    /// Only a check initiated while startup is held can switch to an installed replacement.
+    private var heldUpdateCheckID: String?
+    private var replacementAttempted = false
+    private var postUpdateStatusID: String?
+    var checkingHeldUpdate: Bool {
+        if heldUpdateCheckID != nil || postUpdateStatusID != nil { return true }
+        return failure == nil && !updateStatusRequested && update == nil && (launchingRuntime || requests.pendingID(for: "status") != nil)
+    }
+    var applyingReplacement: Bool { requests.pendingID(for: "updateApplyCurrent") != nil }
     /// The step the running update last reported.
     var updateProgress: DesktopUpdateProgress?
     /// Set when the app's own platform step failed, so its reason outlives the runtime's cancellation.
@@ -210,6 +252,8 @@ final class DesktopStore {
                 sourceArtwork.reset()
                 collectionHealth.invalidate(clear: true)
                 sourcesLoaded = false
+                collectorPairingStarted = nil
+                collectorPairingDelayed = false
                 for draft in sourceDrafts.values {
                     draft.invalidatePresentation()
                 }
@@ -223,6 +267,7 @@ final class DesktopStore {
                 metadataTask = nil
                 metadataTaskID = UUID()
                 sourceMetadataFailure = nil
+                retryingInitialMetadata = false
                 localDescriptors = []
             }
             rememberVerifiedReads()
@@ -265,9 +310,30 @@ final class DesktopStore {
         state.installationId?.range(of: "^desktop-[a-f0-9]{16}$", options: .regularExpression) != nil
     }
 
+    /// The protected library opens before its local collector finishes pairing, even with no sources.
+    var awaitingCollectorIdentity: Bool {
+        !state.usesLibraryOnly && api?.connection.collectorDeviceId == nil
+    }
+
+    private var collectorPairingStarted: ContinuousClock.Instant?
+    private(set) var collectorPairingDelayed = false
+
+    /// Give first pairing the same three minutes as the shared desktop checklist. Keep checking
+    /// on every metadata refresh so the warning clears as soon as the connection is identified.
+    func observeCollectorPairing(at now: ContinuousClock.Instant = ContinuousClock.now) {
+        if awaitingCollectorIdentity {
+            let start = collectorPairingStarted ?? now
+            collectorPairingStarted = start
+            collectorPairingDelayed = now - start >= .seconds(180)
+        } else {
+            collectorPairingStarted = nil
+            collectorPairingDelayed = false
+        }
+    }
+
     var localCollectionIdentityReady: Bool {
         guard sourcesLoaded else { return false }
-        guard !sources.isEmpty, !state.usesLibraryOnly else { return true }
+        guard !state.usesLibraryOnly else { return true }
         guard api?.connection.collectorDeviceId != nil else { return false }
         guard !localCollectionSources.isEmpty else { return true }
         return devices
@@ -298,8 +364,14 @@ final class DesktopStore {
             collectionAccess.flows.values
             .contains { $0.memberAccessProblem || $0.unresolvedDenial || [.denied, .unavailable, .unsupported].contains($0.shownState) } ||
             (sourcesLoaded && !localSourceDescriptorsReady) ||
-            sourceConnections == .needsAction || (collectionHealth.loaded && !localCollectionIdentityReady) ||
-            collectionHealth.failure != nil || sourceMetadataFailure != nil
+            sourceConnections == .needsAction ||
+            (sourcesLoaded && collectorPairingDelayed && awaitingCollectorIdentity) ||
+            (sourcesLoaded && collectionHealth.loaded && !awaitingCollectorIdentity && !localCollectionIdentityReady) ||
+            sourceCheckFailed
+    }
+
+    var sourceCheckFailed: Bool {
+        sourceMetadataFailure != nil || (sourcesLoaded && !localCollectionSources.isEmpty && collectionHealth.failure != nil)
     }
 
     enum SourceConnections: Equatable { case checking, ready, needsAction }
@@ -429,6 +501,7 @@ final class DesktopStore {
         self.automaticStartup.bindInstallation(nil)
         recoveryDraft = nil
         interaction = nil
+        if accountProgress?.waitsOnBrowser == true { closeAccountPage() }
         accountProgress = nil
         cancelledSignIn = nil
         setupProgress = nil
@@ -457,6 +530,7 @@ final class DesktopStore {
             retired: state.retired,
             retirement: state.retirement
         )
+        stateReported = false
     }
 
     private func recordRuntimeCleanupFailure() {
@@ -484,6 +558,8 @@ final class DesktopStore {
     func cancelPrerequisiteMetadata() {
         metadataGeneration = UUID()
         metadataTask?.cancel()
+        metadataTask = nil
+        metadataTaskID = UUID()
         sourcesLoaded = false
     }
 
@@ -507,6 +583,16 @@ final class DesktopStore {
                 }
             }
         }
+    }
+
+    func releaseErasedHelper() async throws {
+        guard state.retired == true, let selected = runtime.selectedRuntime else {
+            throw DesktopDataUsageLease.Failure.blocked
+        }
+        // Unregistering the login item may already have stopped the helper. Establish a
+        // verified idle owner in either case, then release it through the signed channel.
+        try await DesktopBackgroundObserver.ensureRunning(appBundle: Bundle.main.bundleURL, runtime: selected)
+        try await DesktopBackgroundRebind.releaseAfterErase(epoch: selected.lastPathComponent)
     }
 
     func prepareHome(in parent: URL?) {
@@ -750,9 +836,12 @@ final class DesktopStore {
             retired: proposed?.retired ?? state.retired,
             retirement: proposed?.retirement ?? state.retirement
         )
+        // This placeholder revokes reads. It is not a status report from a remote library.
+        stateReported = false
     }
 
     private func receive(_ envelope: BridgeEnvelope) {
+        if let id = postUpdateStatusID, id == envelope.id { postUpdateStatusID = nil }
         // The progress end and the Cancel acknowledgement can both precede the original connect reply.
         let cancelled = envelope.id != nil && envelope.id == cancelledSignIn?.request
         if cancelled { cancelledSignIn = nil }
@@ -798,13 +887,16 @@ final class DesktopStore {
         }
         if let id = envelope.id { requests.completed(id: id) }
         let automaticApply = command == "updateApply" && installingAutomatically
-        if automaticApply {
-            installingAutomatically = false
-            if envelope.ok != true {
-                // A cancelled download may already have recorded a verified candidate.
-                update = nil
-                updateStatusRequested = false
-            }
+        if automaticApply { installingAutomatically = false }
+        if command == "updateApplyCurrent" { replacementAttempted = true }
+        if envelope.ok == false, command == "updateApply" || command == "updateApplyCurrent" {
+            // Cancellation or a failed switch may already have advanced the journal.
+            // Read the new action without replaying the switch or losing its error.
+            update = nil
+            updateStatusRequested = false
+            updateStatusAttempts = 0
+            updateStatusNeedsRetry = false
+            relaunchAfterUpdate = false
         }
         if envelope.ok == true, command == "restart", envelope.result?.canOpenLibrary == true {
             restartGeneration += 1
@@ -916,6 +1008,8 @@ final class DesktopStore {
             } else { interaction = prompt }
         }
         if let next = envelope.state ?? envelope.result {
+            // A recovered status must not leave its old error above the library.
+            if state.phase == .error, next.phase != .error, failure == state.message { failure = nil }
             state = next
             if accountProgress?.finished == true, next.phase != .accountRequired { accountProgress = nil }
             let identity = next.canOpenLibrary && next.encrypted == true ? next.installationId : nil
@@ -939,7 +1033,8 @@ final class DesktopStore {
                 configuredConnection = connection
                 do {
                     api = try DesktopAPI(connection: connection)
-                    Task { await refresh() }
+                    // The prerequisite monitor already starts a read when the API changes.
+                    if prerequisiteMonitor == nil { Task { await refreshPrerequisiteMetadata() } }
                 } catch { failure = error.localizedDescription
                     configuredConnection = nil
                     api = nil
@@ -958,6 +1053,19 @@ final class DesktopStore {
         if command == "status", envelope.ok == true, envelope.result != nil { considerScheduledCheck() }
         if let scheduled, envelope.ok == true, let update {
             considerInstallation(update, schedule: scheduled.schedule, context: scheduled.context)
+        }
+        if let id = heldUpdateCheckID, id == envelope.id {
+            heldUpdateCheckID = nil
+            // Consume this check once. After a cancellation or failure only a user retry
+            // can start another handoff. The runtime verifies the signed app before switching.
+            if command == "updateStatus", envelope.ok == true, update?.phase == .applicationReplaced,
+               heldForReplacement, !replacementAttempted, failure == nil, !busy, interaction == nil {
+                self.command("updateApplyCurrent")
+                return
+            }
+        }
+        if command == "updateApplyCurrent", envelope.ok == true, commandAutomatically("status") {
+            postUpdateStatusID = requests.pendingID(for: "status")
         }
         continueUpdateAutomatically(after: envelope.ok == true ? command : nil)
     }
@@ -1027,6 +1135,9 @@ final class DesktopStore {
         updateProgress = nil
         updatePlatformFailure = nil
         relaunchAfterUpdate = false
+        heldUpdateCheckID = nil
+        replacementAttempted = false
+        postUpdateStatusID = nil
         updateStatusRequested = false
         updateStatusAttempts = 0
         updateStatusNeedsRetry = false
@@ -1034,6 +1145,13 @@ final class DesktopStore {
         updateStatusFailure = nil
         updateInstallationId = nil
         automaticUpdateFinish = nil
+    }
+
+    private var heldForReplacement: Bool {
+        guard !state.canOpenLibrary, state.retired != true, state.stopped != true,
+              state.pending != "restore", activeRestore == nil, !presentRemoval, removalPlan == nil,
+              !presentRecovery, accountProgress == nil, setupProgress == nil else { return false }
+        return state.pending == "update" || backgroundStartupBlock == .ownerMismatch || backgroundStartupBlock == .originRequired
     }
 
     /// Failed observations retry on ordinary successful status polls, at most three times per
@@ -1045,6 +1163,7 @@ final class DesktopStore {
         let retry = command == "status" && updateStatusNeedsRetry && updateStatusAttempts < 3
         if update == nil, !updateStatusRequested || retry, ready || held {
             if commandAutomatically("updateStatus") {
+                if heldForReplacement { heldUpdateCheckID = requests.pendingID(for: "updateStatus") }
                 updateStatusRequested = true
                 updateStatusAttempts += 1
                 updateStatusNeedsRetry = false
@@ -1088,18 +1207,25 @@ final class DesktopStore {
         // A progress update already in the pipe must not reopen a dismissed sign-in page.
         if cancelledSignIn?.progress == prompt.id { return }
         let leftBrowser = accountProgress?.waitsOnBrowser == true && !progress.waitsOnBrowser
+        let changedPage = accountProgress?.waitsOnBrowser == true &&
+            (accountProgress?.id != progress.id || accountProgress?.stage.browserURL != progress.stage.browserURL)
         if accountProgress?.id != progress.id { openedAccountPages = [] }
         accountProgress = progress
-        if leftBrowser || progress.finished { closeAccountPage() }
-        if let url = progress.stage.browserURL, openedAccountPages.insert(url).inserted { openAccountPageChecked(url) }
+        if changedPage || progress.finished { closeAccountPage() }
+        // macOS can leave its permission question up after the session ends. A person using
+        // another device should never have to answer that question just to see their code.
+        if !progress.offersOtherDevice, let url = progress.stage.browserURL, openedAccountPages.insert(url).inserted {
+            openAccountPageChecked(url)
+        }
         if progress.finished { accountConnected = progress }
         // Back from the browser: bring Omnesis forward to show what happens next.
         if leftBrowser || progress.finished { NSApplication.shared.activate() }
     }
 
-    /// Opens the current step's page again, for a window closed too early.
-    func reopenAccountPage() {
-        if let url = accountProgress?.stage.browserURL { openAccountPageChecked(url) }
+    /// A button from a finished step must never open the next step's page.
+    func showAccountPage(_ progress: DesktopAccountProgress) {
+        guard accountProgress == progress, let url = progress.stage.browserURL else { return }
+        openAccountPageChecked(url)
     }
 
     func cancelAccountConnection(_ progressID: String) {
@@ -1208,9 +1334,7 @@ final class DesktopStore {
 
     /// Opens a web page after checking it is HTTPS (or plain HTTP on this Mac); false if refused.
     @discardableResult func openBrowser(_ url: URL) -> Bool {
-        let local = ["localhost", "127.0.0.1", "::1", "[::1]"].contains(url.host?.lowercased() ?? "")
-        guard url.scheme == "https" || (url.scheme == "http" && local),
-              url.user == nil, url.password == nil else {
+        guard trustsPage(url), url.user == nil, url.password == nil else {
             failure = "Omnesis received an invalid sign-in link. Try starting sign-in again."
             return false
         }
@@ -1285,14 +1409,20 @@ final class DesktopStore {
             sourceArtwork.update(descriptors: result.2, sources: result.0.items)
             if let meta { sourceArtwork.apply(meta: meta, for: api) }
             localDescriptors = selectedTypes
+            observeCollectorPairing()
             sourcesLoaded = true
             if sourceScopeDigest != scope { sourceScopeDigest = scope
                 sourceContextRevision += 1
             }
             sourceMetadataFailure = nil
+            retryingInitialMetadata = false
         } catch {
             guard !Task.isCancelled, self.api === api, metadataGeneration == operation else { return }
+            // A joined Mac can reach the library before its collector is ready to describe
+            // sources. Keep Setup unverified while the monitor retries the first failed read.
+            retryingInitialMetadata = !reportFailure && !sourcesLoaded && sourceMetadataFailure == nil && !retryingInitialMetadata
             sourcesLoaded = false
+            if retryingInitialMetadata { return }
             sourceMetadataFailure = "The current source and computer settings could not be checked. Check the library connection and try again."
             if reportFailure { failure = error.localizedDescription }
         }
@@ -1317,5 +1447,20 @@ final class DesktopStore {
         )
         store.state = DesktopState(phase: phase, message: phase == .waiting ? "Start Omnesis on your library server, then try again." : nil)
         return store
+    }
+}
+
+extension DesktopState {
+    fileprivate func keepsCollectingPage(from previous: DesktopState) -> Bool {
+        guard canOpenLibrary, previous.canOpenLibrary, mode == "joined", previous.mode == mode,
+              stopped != true, installationId == previous.installationId, usesLibraryOnly == previous.usesLibraryOnly,
+              let connection, let old = previous.connection else { return false }
+        // The local transport and direct addresses can change without changing the
+        // paired library. Registration may also fill previously missing device IDs.
+        return connection.token == old.token &&
+            (connection.capture?.url ?? connection.url) == (old.capture?.url ?? old.url) &&
+            connection.capture?.fingerprint == old.capture?.fingerprint &&
+            (old.deviceId == nil || connection.deviceId == old.deviceId) &&
+            (old.collectorDeviceId == nil || connection.collectorDeviceId == old.collectorDeviceId)
     }
 }

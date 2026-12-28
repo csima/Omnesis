@@ -28,7 +28,7 @@ test("desktop CI runs the full native job independently on ARM and Intel", () =>
     "persist-credentials": false,
     ref: "${{ inputs.target_sha || github.sha }}",
   });
-  for (const step of job.steps.filter((step) => step.uses))
+  for (const step of job.steps.filter((step) => step.uses && !step.uses.startsWith("./")))
     expect(step.uses).toMatch(/@[a-f0-9]{40}$/u);
   expect(job.steps.map((step) => step.name)).toEqual(
     expect.arrayContaining([
@@ -87,7 +87,9 @@ test("the pinned analytics source build is cached and reused by packaging", () =
   expect(restore.with.path).toContain("!${{ runner.temp }}/desktop-analytics/sources");
   expect(save.with.path).toBe(restore.with.path);
   expect(save.with.key).toBe("${{ steps.analytics-cache.outputs.cache-primary-key }}");
-  expect(save.if).toBe("${{ steps.analytics-cache.outputs.cache-hit != 'true' }}");
+  expect(save.if).toBe(
+    "${{ github.ref == 'refs/heads/main' && steps.analytics-cache.outputs.cache-hit != 'true' }}",
+  );
   expect(build.run).toContain('--cache "$RUNNER_TEMP/desktop-analytics"');
   expect(assemble.run).toContain('--analytics-cache "$RUNNER_TEMP/desktop-analytics"');
   // Saved before the tests, so a failing test run still keeps the slow build.
@@ -119,7 +121,11 @@ test("architecture is checked with configured Node before any dependency or nati
 });
 
 test("each architecture retains distinct unsigned app and complete native evidence artifacts", () => {
-  const uploads = job.steps.filter((step) => step.uses?.startsWith("actions/upload-artifact@"));
+  const uploads = job.steps.filter(
+    (step) =>
+      step.uses?.startsWith("actions/upload-artifact@") &&
+      step.name !== "Retry unsigned build input upload",
+  );
   expect(uploads).toHaveLength(3);
   const names = matrix.flatMap(({ arch }) =>
     uploads.map((step) => {
@@ -247,7 +253,7 @@ test("desktop UI evidence can follow a completed Core failure but packaging requ
       "Install build dependencies",
       "Resolve SwiftPM packages",
       ...sequence.slice(2, 5),
-      ...sequence.slice(6),
+      ...sequence.slice(6, -1),
     ].map((name) => job.steps.find((step) => step.name === name)),
   ];
   for (const step of defaultGated) {
@@ -255,6 +261,25 @@ test("desktop UI evidence can follow a completed Core failure but packaging requ
     expect(step, step.name).not.toHaveProperty("if");
     expect(step, step.name).not.toHaveProperty("continue-on-error");
   }
+  // The upload keeps default success gating and gets exactly one retry, which
+  // fails the job if it fails too.
+  const upload = job.steps.find((step) => step.name === sequence.at(-1));
+  expect(upload).not.toHaveProperty("if");
+  expect(upload).toMatchObject({ id: "unsigned-upload", "continue-on-error": true });
+  const uploadIndex = job.steps.indexOf(upload);
+  const [wait, retry] = job.steps.slice(uploadIndex + 1, uploadIndex + 3);
+  const onFailure = "${{ steps.unsigned-upload.outcome == 'failure' }}";
+  expect(wait).toMatchObject({ if: onFailure, run: "sleep 30" });
+  expect(retry).toMatchObject({
+    name: "Retry unsigned build input upload",
+    if: onFailure,
+    uses: upload.uses,
+    with: { ...upload.with, overwrite: true },
+  });
+  expect(retry).not.toHaveProperty("continue-on-error");
+  expect(
+    job.steps.filter((step) => step.with?.name === upload.with.name).map((step) => step.name),
+  ).toEqual([upload.name, retry.name]);
 });
 
 test.skipIf(process.platform === "win32").each([
@@ -468,7 +493,7 @@ test("external AX diagnosis has an independent hosted job and runner-only opt-in
   expect(diagnostic["continue-on-error"]).toBe("${{ matrix.arch == 'x64' }}");
   expect(diagnostic).not.toHaveProperty("env");
   expect(diagnostic.steps[0].with).toEqual(job.steps[0].with);
-  for (const step of diagnostic.steps.filter((step) => step.uses))
+  for (const step of diagnostic.steps.filter((step) => step.uses && !step.uses.startsWith("./")))
     expect(step.uses).toMatch(/@[a-f0-9]{40}$/u);
   const selected = diagnostic.steps.find((step) => step.id === "control-test");
   expect(selected.env).toEqual({ TEST_RUNNER_OMNESIS_EXTERNAL_AX_CONTROL_DIAGNOSTIC: "1" });
@@ -934,4 +959,39 @@ test.runIf(desktopRuntimeHost)("the XcodeGen installer rejects a damaged downloa
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("the assembled application is driven through its journeys on Apple silicon, away from production", () => {
+  const { journeys } = workflow.jobs;
+  expect(journeys["runs-on"]).toBe("macos-26");
+  expect(journeys["continue-on-error"]).toBeUndefined();
+  expect(JSON.stringify(journeys)).not.toContain("secrets.");
+  for (const { uses } of journeys.steps)
+    if (uses && !uses.startsWith("./")) expect(uses).toMatch(/@[a-f0-9]{40}$/u);
+  const order = [
+    "production-network.sh isolate",
+    "npm-ci.sh",
+    "TestAuthority.xcconfig build",
+    "prepare-runtime.mjs",
+    "prepare-macos-journeys.mjs",
+    "macos-journeys.mts",
+    "production-network.sh verify",
+  ].map((part) => journeys.steps.findIndex((step) => step.run?.includes(part)));
+  expect(order).not.toContain(-1);
+  expect(order).toEqual([...order].sort((one, other) => one - other));
+  // The native job alone writes the caches that both read.
+  expect(journeys.steps.some(({ uses }) => /actions\/cache(?:\/save)?@/u.test(uses ?? ""))).toBe(
+    false,
+  );
+});
+
+test("only the journeys' own build trusts another authority than Apple", async () => {
+  const runs = Object.entries(workflow.jobs).flatMap(([name, { steps }]) =>
+    steps.filter(({ run }) => run?.includes("TestAuthority")).map(() => name),
+  );
+  expect(runs).toEqual(["journeys"]);
+  for (const file of ["macos-experimental/project.yml", ".github/workflows/release.yml"])
+    expect(await readFile(new URL(`../../${file}`, import.meta.url), "utf8")).not.toContain(
+      "TestAuthority",
+    );
 });

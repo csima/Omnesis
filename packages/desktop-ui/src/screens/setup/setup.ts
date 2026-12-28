@@ -9,6 +9,7 @@ import {
   waitsForLocalLibrary,
   type LibraryLocation,
   type LifecycleState,
+  startsSetup,
 } from "../../app/lifecycle.js";
 import { setupSteps, setupTitle, type AccountProgress } from "../../app/progress.js";
 import { ui, type Children, type UiNode } from "../../runtime/element.js";
@@ -29,6 +30,7 @@ type Step =
   | "question"
   | "settingUp"
   | "pending"
+  | "connecting"
   | "pairingRepair"
   | "failure"
   | "welcome"
@@ -61,6 +63,8 @@ class SetupScreen extends Screen {
   readonly #app: App;
   #choosingHome = false;
   #joining = false;
+  /** The owner answered a question of the running sign-in, which now finishes on its own. */
+  #answered = false;
   #home: "here" | "elsewhere" = "here";
   #collect: boolean | undefined;
   #intent: "create" | "existing" = "create";
@@ -93,7 +97,13 @@ class SetupScreen extends Screen {
     return ui.page(
       { key: "setup", title: view.title, hidesTitle: true, width: "reading" },
       ui.landing(
-        { key: view.key ?? step, name: `setup-${step}`, title: view.title, message: view.subtitle },
+        {
+          key: view.key ?? step,
+          name: `setup-${step}`,
+          title: view.title,
+          message: view.subtitle,
+          align: "start",
+        },
         ui.stack(
           { gap: "loose" },
           view.body,
@@ -103,7 +113,6 @@ class SetupScreen extends Screen {
             ui.text({
               name: "held-question-notice",
               tone: "secondary",
-              align: "center",
               text: "If setup finishes within two minutes, Omnesis will ask your question. After that, you choose when to send it.",
             }),
         ),
@@ -111,23 +120,20 @@ class SetupScreen extends Screen {
     );
   }
 
-  /** The way to a backup, the recovery key or the removal while the library can't open. */
+  /** The way to a backup, the recovery key or the removal while no library is open. */
   #settings(): UiNode {
     return this.#buttons(
       ui.button({
         name: "setup-settings",
         title: "Settings…",
-        style: "flat",
+        style: "link",
         onActivate: () => this.#app.show("settings"),
       }),
     );
   }
 
   #buttons(children: Children): UiNode {
-    return ui.stack(
-      { direction: "horizontal", gap: "normal", justify: "center", wrap: true },
-      children,
-    );
+    return ui.stack({ direction: "horizontal", gap: "normal", wrap: true }, children);
   }
 
   #step(): Step {
@@ -137,11 +143,11 @@ class SetupScreen extends Screen {
     if (setup) return "settingUp";
     if (!state) return failure && !busy ? "failure" : "starting";
     if (state.pending) return "pending";
-    if (needsPairingRepair(state))
-      return failure && failure !== state.message ? "failure" : "pairingRepair";
-    // On the first pages the choice stays readable and a failure sits above it.
+    if (busy && this.#answered) return "connecting";
+    if (needsPairingRepair(state)) return failure ? "failure" : "pairingRepair";
+    // Where the owner starts a step, the page stays readable and a failure sits above it.
     const first = state.phase === "welcome" || state.phase === "chooseHome";
-    const saysWhy = first || state.phase === "error" || state.pendingSignIn;
+    const saysWhy = startsSetup(state) || state.phase === "error" || state.pendingSignIn;
     if (failure && !saysWhy) return "failure";
     if (this.#joining && first) return "join";
     switch (state.phase) {
@@ -165,13 +171,13 @@ class SetupScreen extends Screen {
     const state = session.state;
     switch (step) {
       case "starting":
-        return this.#starting("Opening your library…");
+        return this.#starting("Opening Omnesis…");
       case "account":
         return this.#account(session.account!);
       case "question":
         return {
           title: this.#questionTitle(),
-          body: interactionContent(session, session.interaction!),
+          body: interactionContent(session, session.interaction!, "start"),
         };
       case "settingUp":
         return {
@@ -210,6 +216,14 @@ class SetupScreen extends Screen {
               ),
               leave: this.#settings(),
             };
+      case "connecting":
+        return {
+          title: "Connecting to your library…",
+          body: ui.progress({
+            name: "connecting-progress",
+            label: `Finishing on ${words.thisComputer}. This can take a minute.`,
+          }),
+        };
       case "pairingRepair":
         return {
           title: `Reconnect ${words.thisComputer}`,
@@ -249,7 +263,10 @@ class SetupScreen extends Screen {
       case "waiting":
         return this.#waiting(state!);
       case "verifying":
-        return this.#starting("Checking that your library is protected…");
+        return {
+          ...this.#starting("Checking that your library is protected…"),
+          leave: this.#settings(),
+        };
       case "error":
         return this.#error(state!);
     }
@@ -273,7 +290,8 @@ class SetupScreen extends Screen {
       title: "Welcome to Omnesis",
       subtitle: "Keep your information on one computer and use it across your devices.",
       body: [
-        this.#inlineFailure(),
+        // This page asks for nothing itself, so what can be tried again is the start.
+        this.#inlineFailure(() => void this.#app.session.command("status")),
         ui.group(
           {},
           ui.row({
@@ -303,7 +321,7 @@ class SetupScreen extends Screen {
             ui.button({
               name: "create-library",
               title: "Create a Separate Library",
-              style: "flat",
+              style: "link",
               onActivate: create,
             }),
             this.#primary("find-library", "Sign In to Find My Library", join),
@@ -312,7 +330,7 @@ class SetupScreen extends Screen {
             ui.button({
               name: "find-library",
               title: "I Already Have a Library",
-              style: "flat",
+              style: "link",
               onActivate: join,
             }),
             this.#primary("create-library", "Create My First Library", create),
@@ -465,8 +483,7 @@ class SetupScreen extends Screen {
             {
               value: "use",
               title: "Just use Omnesis here",
-              detail:
-                "Ask and search here. Omnesis won’t collect from this computer or change what other installations collect.",
+              detail: `Ask and search here. Omnesis won’t collect from ${words.thisComputer} or change what your other computers collect.`,
               icon: { symbol: "search" },
             },
           ],
@@ -507,16 +524,21 @@ class SetupScreen extends Screen {
     const accepted = terms !== undefined && this.#acceptedTerms === terms;
     const create = !closed && this.#intent === "create";
     const needsInvitation = create && policy !== "open";
+    const { restoring } = this.#app;
     const open = (url: string) => () => this.#app.run(this.#app.call("openUrl", { url }));
     return {
-      title: closed
-        ? "Do you already have an Omnesis account?"
-        : create
-          ? "Create your Omnesis account"
-          : "Sign in to Omnesis",
-      subtitle: closed
-        ? undefined
-        : "Your account connects your devices. Your private library stays on the computer where you keep it.",
+      title: restoring
+        ? "Connect your account to finish the restore"
+        : closed
+          ? "Do you already have an Omnesis account?"
+          : create
+            ? "Create your Omnesis account"
+            : "Sign in to Omnesis",
+      subtitle: restoring
+        ? "Your account is connected before the library starts. The restore is finished once Omnesis has checked that the library opens."
+        : closed
+          ? undefined
+          : "Your account connects your devices. Your private library stays on the computer where you keep it.",
       body: [
         this.#inlineFailure(),
         !terms &&
@@ -528,7 +550,8 @@ class SetupScreen extends Screen {
           }),
         !create &&
           ui.text({
-            text: `This connects a new library on ${words.thisComputer}. It won’t move or merge any libraries you already use.`,
+            name: "account-library-note",
+            text: `This connects ${restoring ? "the" : "a new"} library on ${words.thisComputer}${restoring ? " to your account" : ""}. It won’t move or merge any libraries you already use.`,
           }),
         closed &&
           ui.text({
@@ -561,17 +584,21 @@ class SetupScreen extends Screen {
             onChange: (value) =>
               this.#change(() => (this.#acceptedTerms = value ? terms : undefined)),
           }),
-          terms && ui.row({ title: "Read the terms", external: true, onActivate: open(terms) }),
-          ui.row({
-            title: "Privacy",
-            external: true,
-            onActivate: open("https://omnesis.dev/privacy"),
-          }),
         ),
+        ui.text({
+          name: "account-documents",
+          tone: "secondary",
+          spans: [
+            { text: "Read the " },
+            ...(terms ? [{ text: "terms", link: terms }, { text: " and the " }] : []),
+            { text: "privacy policy", link: "https://omnesis.dev/privacy" },
+            { text: "." },
+          ],
+          onLink: (url) => open(url)(),
+        }),
         ui.text({
           tone: "secondary",
           style: "caption",
-          align: "center",
           text: "Your browser opens for a secure sign-in. Omnesis moves on by itself when you’re done.",
         }),
       ],
@@ -580,7 +607,7 @@ class SetupScreen extends Screen {
           ui.button({
             name: "account-intent-switch",
             title: create ? "I Already Have an Account" : "Create an Account",
-            style: "flat",
+            style: "link",
             onActivate: () => this.#change(() => (this.#intent = create ? "existing" : "create")),
           }),
         this.#primary(
@@ -596,16 +623,8 @@ class SetupScreen extends Screen {
         ),
       ],
       // A library waits behind this page, chosen by mistake or unlinked from its account.
-      leave: ui.stack(
-        { direction: "horizontal", justify: "center" },
-        ui.button({
-          name: "account-review-removal",
-          title: "Remove Omnesis…",
-          style: "flat",
-          disabled: session.busy,
-          onActivate: () => this.#app.nav.push(removalScreen(this.#app)),
-        }),
-      ),
+      // A restore keeps the window to itself until it is finished.
+      leave: !restoring && this.#settings(),
     };
   }
 
@@ -765,30 +784,34 @@ class SetupScreen extends Screen {
     if (waitsForLocalLibrary(state)) {
       const view = this.#starting(
         `Starting your library on ${words.thisComputer}…`,
-        this.#prolonged &&
-          ui.statusCard({
-            name: "waiting-local-prolonged",
-            kind: "attention",
-            title: "Your library is taking longer to start",
-            message: "Omnesis keeps checking automatically. Your library is safe.",
-          }),
+        this.#prolonged
+          ? ui.statusCard({
+              name: "waiting-local-prolonged",
+              kind: "attention",
+              title: "Your library is taking longer to start",
+              message: `Omnesis keeps checking automatically. Your library is safe. If this lasts more than a few minutes, restart ${words.thisComputer} and open Omnesis again.`,
+            })
+          : ui.text({
+              tone: "secondary",
+              text: "Your library is safe. It opens by itself as soon as it’s ready.",
+            }),
       );
-      return { ...view, leave: this.#prolonged && this.#settings() };
+      return { ...view, leave: this.#settings() };
     }
     return {
       title: "Looking for your library",
       body: ui.statusCard({
         name: "waiting-disconnected-summary",
         kind: "working",
-        title: "Waiting for the computer that keeps your library",
-        message: `Make sure it’s on and connected to the same Omnesis account. ${words.ThisComputer} connects by itself as soon as it finds it.`,
+        title: `Waiting for ${state.homeName ?? "the computer that keeps your library"}`,
+        message: `Your library is kept there. Make sure it’s on, awake and connected to the same Omnesis account. ${words.ThisComputer} connects by itself as soon as it finds it.`,
       }),
       buttons:
         state.mode === undefined &&
         ui.button({
           name: "change-setup-choice",
           title: "Change Setup Choice",
-          style: "flat",
+          style: "link",
           onActivate: () => void session.command("status"),
         }),
       leave: state.mode !== undefined && this.#settings(),
@@ -832,21 +855,23 @@ class SetupScreen extends Screen {
       return {
         title: `Unlock ${words.keyStore}`,
         subtitle: "It holds the key to your library. Your library starts as soon as it’s unlocked.",
-        body: false,
+        body: this.#inlineFailure(),
         leave: this.#settings(),
         buttons: this.#primary("unlock-library", "Unlock", () => session.command("unlock")),
       };
     const search = state.searchModel?.state === "needs-download";
+    // What just failed here says more than the reason this page was already open.
+    const reason =
+      session.failure ?? failureText(state.message, "Omnesis couldn’t finish this step.");
     return {
       title: search ? "Finish setting up search" : "Something needs your attention",
       body: [
         this.#connectedNote(),
+        search && this.#inlineFailure(),
         ui.statusCard({
           name: "onboarding-error-explanation",
           kind: search ? "attention" : "failed",
-          title: search
-            ? "Search isn’t installed yet"
-            : failureText(state.message, "Omnesis couldn’t finish this step."),
+          title: search ? "Search isn’t installed yet" : reason,
           message: search ? `Omnesis downloads it to ${words.thisComputer}.` : undefined,
         }),
       ],
@@ -872,7 +897,7 @@ class SetupScreen extends Screen {
     );
   }
 
-  #inlineFailure(): Children {
+  #inlineFailure(again?: () => void): Children {
     const { session } = this.#app;
     return (
       session.failure &&
@@ -880,6 +905,14 @@ class SetupScreen extends Screen {
         name: "runtime-error",
         kind: "failed",
         title: session.failure,
+        actions:
+          again &&
+          ui.button({
+            name: "runtime-error-retry",
+            title: "Try Again",
+            disabled: session.busy,
+            onActivate: again,
+          }),
         onClose: () => session.dismissFailure(),
       })
     );
@@ -917,7 +950,8 @@ class SetupScreen extends Screen {
 
   /** Keeps the choices of the first pages while they are open, and starts them again afterwards. */
   #follow(): void {
-    const state = this.#app.session.state;
+    const { state, interaction, busy } = this.#app.session;
+    this.#answered = busy && (this.#answered || interaction !== undefined);
     if (state && !["welcome", "chooseHome", "error"].includes(state.phase)) {
       this.#choosingHome = false;
       this.#joining = false;

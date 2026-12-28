@@ -87,10 +87,24 @@ final class DesktopUpdateScheduleTests: XCTestCase {
         }
     }
 
+    func testRollbackAllowsDiscoveryButDoesNotReinstallTheFailedVersion() throws {
+        try withPreferences { schedule, _ in
+            schedule.installs = true
+            schedule.preventRetry("2.1.0")
+            let resumed = try update("resumed")
+            XCTAssertTrue(schedule.due(resumed, idle: false, now: now))
+            XCTAssertNil(schedule.candidate(resumed))
+            schedule.record(resumed, now: now)
+            XCTAssertFalse(schedule.due(resumed, idle: true, now: now))
+            XCTAssertNil(schedule.candidate(try update("available")))
+            XCTAssertEqual(schedule.candidate(try update("available", version: "2.2.0")), token)
+        }
+    }
+
     func testNoRecoveryOrUnconfirmedOfferCanStartAnInstall() throws {
         try withPreferences { schedule, _ in
             schedule.installs = true
-            for phase in ["verified", "stopping", "backed-up", "installer-opened", "candidate-started", "resumed",
+            for phase in ["verified", "stopping", "backed-up", "installer-opened", "candidate-started",
                           "application-replaced", "application-older", "recovery-required"] {
                 let state = try update(phase)
                 XCTAssertNil(schedule.candidate(state), phase)
@@ -122,6 +136,21 @@ final class DesktopUpdateScheduleTests: XCTestCase {
                           #""pairingRepairRequired":true"#, #""pendingSignIn":"pending""#] {
                 XCTAssertFalse(try accepts(valid + "," + issue), issue)
             }
+        }
+    }
+
+    func testUpdateNoticeOffersReviewAndDismissal() async throws {
+        var responses: [Bool] = []
+        try await DesktopSnapshotRenderer.render(
+            DesktopTheme.canvas.overlay(alignment: .bottomTrailing) {
+                DesktopUpdateNotice(version: "2.1.0") { responses.append($0) }.padding()
+            },
+            name: "update-notice", size: CGSize(width: 520, height: 220)
+        ) { view in
+            responses.removeAll()
+            try DesktopAccessibilityDriver.press("available-update-action", in: view)
+            try DesktopAccessibilityDriver.press("available-update-dismiss", in: view)
+            XCTAssertEqual(responses, [true, false])
         }
     }
 

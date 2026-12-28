@@ -3,8 +3,9 @@
 
 import { memberParamNames } from "../../library/descriptors.js";
 import { policyOf, type SourceActions } from "./actions.js";
+import { nextSetup, nextSetupTitles } from "./choices.js";
 import { HistoryImportScreen } from "./history.js";
-import { deviceInSentence } from "./identity.js";
+import { deviceInTitle } from "./identity.js";
 import { RecentItemsScreen } from "./recent.js";
 import { SourceSetupScreen } from "./setup.js";
 import type { App } from "../../app/app.js";
@@ -15,12 +16,13 @@ import type { MenuItem } from "../../protocol/shapes.js";
 export function sourceMenu(app: App, source: SourceRow): MenuItem[] {
   const policy = policyOf(app, source);
   const history = app.library.descriptors.get(source.type)?.historyImport;
+  const next = policy.historical ? undefined : nextSetup(app, source.type, policy.joinable);
   const items: (MenuItem | false | undefined)[] = [
-    { id: "recent", title: "Recent items", symbol: "clock" },
+    { id: "recent", title: "Recent Items", symbol: "clock" },
     policy.pulled &&
       source.enabled && {
         id: "sync",
-        title: "Collect now",
+        title: "Collect Now",
         symbol: "refresh",
         disabled: !policy.canSync,
       },
@@ -30,17 +32,18 @@ export function sourceMenu(app: App, source: SourceRow): MenuItem[] {
         : { id: "resume", title: "Resume", symbol: "play", disabled: !policy.canResume }),
     ...policy.joinable.map((id) => ({
       id: `join:${id}`,
-      title: `Also collect on ${deviceInSentence(app, id)}`,
+      title: `Also Collect on ${deviceInTitle(app, id)}`,
       symbol: "add" as const,
     })),
+    next && { id: "set-up", title: nextSetupTitles[next], symbol: "add" },
     ...policy.detachable.map((id) => ({
       id: `detach:${id}`,
-      title: `Stop collecting on ${deviceInSentence(app, id)}…`,
+      title: `Stop Collecting on ${deviceInTitle(app, id)}…`,
       symbol: "disconnect" as const,
     })),
     policy.canReadAgain && {
       id: "read-again",
-      title: "Read everything again…",
+      title: "Read Everything Again…",
       symbol: "history",
     },
     history != null &&
@@ -69,6 +72,8 @@ export function chooseInMenu(
       return actions.setEnabled(source, command === "resume");
     case "join":
       return joinSource(app, actions, source, deviceId);
+    case "set-up":
+      return app.nav.push(new SourceSetupScreen(app, source.type));
     case "detach":
       return app.run(actions.detach(source, deviceId));
     case "read-again":

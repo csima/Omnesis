@@ -111,7 +111,7 @@
     },
     {
       "value": "1234abcd-5678-uid@google.com",
-      "paths": ["packages/collector/src/attachments/extract-text.test.ts"],
+      "paths": ["packages/attachments/src/formats/extract-text.test.ts"],
       "reason": "reviewed existing fixture"
     },
     {
@@ -756,12 +756,12 @@
     },
     {
       "value": "event-1@google.com",
-      "paths": ["packages/collector/src/attachments/extract-text.test.ts"],
+      "paths": ["packages/attachments/src/formats/extract-text.test.ts"],
       "reason": "reviewed existing fixture"
     },
     {
       "value": "event-2@google.com",
-      "paths": ["packages/collector/src/attachments/extract-text.test.ts"],
+      "paths": ["packages/attachments/src/formats/extract-text.test.ts"],
       "reason": "reviewed existing fixture"
     },
     {
@@ -871,7 +871,7 @@
     },
     {
       "value": "jamesbond@outlook.com",
-      "paths": ["packages/collector/src/attachments/helpers.test.ts"],
+      "paths": ["packages/collector/src/attachments-helpers.test.ts"],
       "reason": "reviewed existing fixture"
     },
     {
@@ -920,8 +920,8 @@
     {
       "value": "jlopez@example.comwhat",
       "paths": [
-        "packages/collector/src/attachments/pdf-text-joiner.test.ts",
-        "packages/collector/src/attachments/pdf-text-joiner.ts",
+        "packages/attachments/src/formats/pdf-text-joiner.test.ts",
+        "packages/attachments/src/formats/pdf-text-joiner.ts",
         "packages/core/src/people-utils.test.ts",
         "packages/core/src/people-utils.ts"
       ],
@@ -978,7 +978,7 @@
     },
     {
       "value": "legal@employer.com",
-      "paths": ["packages/collector/src/attachments/helpers.test.ts"],
+      "paths": ["packages/collector/src/attachments-helpers.test.ts"],
       "reason": "reviewed existing fixture"
     },
     {
@@ -2364,10 +2364,11 @@
       "paths": [
         "android/AGENTS.md",
         "android/CLAUDE.md",
-        "android/app/src/androidTest/kotlin/dev/omnesis/android/journeys/JourneyGateway.kt",
+        "android/app/src/testing/kotlin/dev/omnesis/android/journeys/JourneyGateway.kt",
         "android/core-pairing/src/test/kotlin/dev/omnesis/android/pairing/PairingPayloadTest.kt",
         "android/core-transport/src/main/kotlin/dev/omnesis/android/transport/tls/LeafCertPinner.kt",
         "docs/mobile-journeys.md",
+        "scripts/ci/android-sign-in-e2e.sh",
         "scripts/run-mobile-journeys.sh"
       ],
       "reason": "reviewed existing fixture"
@@ -2922,6 +2923,22 @@
       "value": "Maya Elsewhere",
       "paths": ["packages/gateway/src/access/filter-editor-reads.test.ts"],
       "reason": "Invented unrelated directory entry for source scoping."
+    },
+    {
+      "value": "Maya Reeves",
+      "paths": [
+        "android/core-transport/src/test/resources/wire-fixtures/merge-suggestions.json",
+        "ios/Tests/OmnesisTests/wire-fixtures/merge-suggestions.json",
+        "packages/core/src/wire-fixtures.ts",
+        "packages/gateway/portal/js/views/merge-candidates.test.ts",
+        "wire-fixtures/merge-suggestions.json"
+      ],
+      "reason": "Invented person in the possible-duplicates fixtures; never corpus data."
+    },
+    {
+      "value": "Jamie Lopez",
+      "paths": ["packages/gateway/portal/js/views/merge-candidates.test.ts"],
+      "reason": "Invented person in the possible-duplicates fixtures; never corpus data."
     },
     {
       "value": "Maya Reeves",
@@ -4846,24 +4863,24 @@
         "packages/cli/src/unknown-flags.test.ts",
         "packages/cli/src/update/detect.test.ts",
         "packages/cli/src/utils.test.ts",
-        "packages/collector/src/attachments/extract-eml.test.ts",
-        "packages/collector/src/attachments/extract-legacy-office.test.ts",
-        "packages/collector/src/attachments/extract-legacy-office.ts",
-        "packages/collector/src/attachments/extract-ocr.test.ts",
-        "packages/collector/src/attachments/extract-office.test.ts",
-        "packages/collector/src/attachments/extract-opendocument.test.ts",
-        "packages/collector/src/attachments/extract-opendocument.ts",
-        "packages/collector/src/attachments/extract-pdf.interleave.test.ts",
-        "packages/collector/src/attachments/extract-pdf.test.ts",
-        "packages/collector/src/attachments/extract-pkpass.test.ts",
-        "packages/collector/src/attachments/extract-rtf.test.ts",
-        "packages/collector/src/attachments/extract-rtf.ts",
-        "packages/collector/src/attachments/extract-stt.test.ts",
-        "packages/collector/src/attachments/extract-text.test.ts",
-        "packages/collector/src/attachments/extract.test.ts",
-        "packages/collector/src/attachments/fixtures/gen-pkpass-fixtures.mjs",
-        "packages/collector/src/attachments/helpers.test.ts",
-        "packages/collector/src/attachments/pdf-text-joiner.test.ts",
+        "packages/attachments/src/formats/extract-eml.test.ts",
+        "packages/attachments/src/formats/extract-legacy-office.test.ts",
+        "packages/attachments/src/formats/extract-legacy-office.ts",
+        "packages/attachments/src/formats/extract-ocr.test.ts",
+        "packages/attachments/src/formats/extract-office.test.ts",
+        "packages/attachments/src/formats/extract-opendocument.test.ts",
+        "packages/attachments/src/formats/extract-opendocument.ts",
+        "packages/attachments/src/formats/extract-pdf.interleave.test.ts",
+        "packages/attachments/src/formats/extract-pdf.test.ts",
+        "packages/attachments/src/formats/extract-pkpass.test.ts",
+        "packages/attachments/src/formats/extract-rtf.test.ts",
+        "packages/attachments/src/formats/extract-rtf.ts",
+        "packages/attachments/src/formats/extract-stt.test.ts",
+        "packages/attachments/src/formats/extract-text.test.ts",
+        "packages/attachments/src/formats/extract.test.ts",
+        "packages/attachments/src/formats/fixtures/gen-pkpass-fixtures.mjs",
+        "packages/collector/src/attachments-helpers.test.ts",
+        "packages/attachments/src/formats/pdf-text-joiner.test.ts",
         "packages/collector/src/auth-subprocess-emit.test.ts",
         "packages/collector/src/auth-subprocess-protocol.test.ts",
         "packages/collector/src/auth-subprocess-stdin.test.ts",
@@ -6307,7 +6324,7 @@
     {
       "value": "Alice Smith",
       "paths": [
-        "packages/collector/src/attachments/extract-eml.test.ts",
+        "packages/attachments/src/formats/extract-eml.test.ts",
         "packages/gateway/src/merge-candidates.test.ts",
         "packages/gateway/src/people.test.ts",
         "packages/providers/google/src/gmail.test.ts",
@@ -6564,7 +6581,7 @@
     {
       "value": "Apple Wallet",
       "paths": [
-        "packages/collector/src/attachments/extract.test.ts",
+        "packages/attachments/src/formats/extract.test.ts",
         "packages/core/src/attachments.test.ts"
       ],
       "reason": "invented .pkpass test fixture (fictional vendor/person or common term flagged by the name heuristic)"
@@ -6668,7 +6685,7 @@
     },
     {
       "value": "Aurora Rail",
-      "paths": ["packages/collector/src/attachments/extract-pkpass.test.ts"],
+      "paths": ["packages/attachments/src/formats/extract-pkpass.test.ts"],
       "reason": "invented .pkpass test fixture (fictional vendor/person or common term flagged by the name heuristic)"
     },
     {
@@ -6790,7 +6807,7 @@
     },
     {
       "value": "Boarding Pass",
-      "paths": ["packages/collector/src/attachments/extract-pkpass.test.ts"],
+      "paths": ["packages/attachments/src/formats/extract-pkpass.test.ts"],
       "reason": "invented .pkpass test fixture (fictional vendor/person or common term flagged by the name heuristic)"
     },
     {
@@ -6924,7 +6941,7 @@
         "evals/universes/default/sources/onedrive/items.json",
         "evals/universes/e2e-minimal/sources/onedrive/items.json",
         "ios/Sources/Omnesis/UI/PreviewMocks.swift",
-        "packages/collector/src/attachments/helpers.test.ts",
+        "packages/collector/src/attachments-helpers.test.ts",
         "packages/collector/src/e2e/onedrive.e2e.test.ts",
         "packages/gateway/portal/js/views/agent-reducer.test.ts",
         "packages/gateway/src/search/pipeline.test.ts",
@@ -7273,12 +7290,12 @@
     },
     {
       "value": "Concert Ticket",
-      "paths": ["packages/collector/src/attachments/fixtures/gen-pkpass-fixtures.mjs"],
+      "paths": ["packages/attachments/src/formats/fixtures/gen-pkpass-fixtures.mjs"],
       "reason": "invented .pkpass test fixture (fictional vendor/person or common term flagged by the name heuristic)"
     },
     {
       "value": "Conference Room",
-      "paths": ["packages/collector/src/attachments/extract-text.test.ts"],
+      "paths": ["packages/attachments/src/formats/extract-text.test.ts"],
       "reason": "reviewed existing fixture"
     },
     {
@@ -7554,7 +7571,7 @@
     },
     {
       "value": "Default Extension",
-      "paths": ["packages/collector/src/attachments/extract-office.test.ts"],
+      "paths": ["packages/attachments/src/formats/extract-office.test.ts"],
       "reason": "reviewed existing fixture"
     },
     {
@@ -7804,7 +7821,7 @@
     },
     {
       "value": "Empty Co",
-      "paths": ["packages/collector/src/attachments/extract-pkpass.test.ts"],
+      "paths": ["packages/attachments/src/formats/extract-pkpass.test.ts"],
       "reason": "invented .pkpass test fixture (fictional vendor/person or common term flagged by the name heuristic)"
     },
     {
@@ -7872,7 +7889,7 @@
     },
     {
       "value": "Event Ticket",
-      "paths": ["packages/collector/src/attachments/extract-pkpass.test.ts"],
+      "paths": ["packages/attachments/src/formats/extract-pkpass.test.ts"],
       "reason": "invented .pkpass test fixture (fictional vendor/person or common term flagged by the name heuristic)"
     },
     {
@@ -8136,7 +8153,7 @@
     },
     {
       "value": "Good Air",
-      "paths": ["packages/collector/src/attachments/extract-pkpass.test.ts"],
+      "paths": ["packages/attachments/src/formats/extract-pkpass.test.ts"],
       "reason": "invented .pkpass test fixture (fictional vendor/person or common term flagged by the name heuristic)"
     },
     {
@@ -8392,8 +8409,8 @@
     {
       "value": "Hello World",
       "paths": [
-        "packages/collector/src/attachments/extract-office.test.ts",
-        "packages/collector/src/attachments/extract-pdf.test.ts",
+        "packages/attachments/src/formats/extract-office.test.ts",
+        "packages/attachments/src/formats/extract-pdf.test.ts",
         "packages/providers/notion/src/normalizer.test.ts",
         "packages/providers/notion/src/schema-mapper.test.ts",
         "packages/providers/outlook/src/outlook-email.test.ts"
@@ -8567,7 +8584,7 @@
     },
     {
       "value": "Important Subject",
-      "paths": ["packages/collector/src/attachments/extract-eml.test.ts"],
+      "paths": ["packages/attachments/src/formats/extract-eml.test.ts"],
       "reason": "reviewed existing fixture"
     },
     {
@@ -8731,7 +8748,7 @@
         "extension/src/capture/extract.test.ts",
         "ios/Sources/Omnesis/UI/PreviewMocks.swift",
         "packages/agent/src/__fixtures__/tool-result-contract.json",
-        "packages/collector/src/attachments/fixtures/gen-pkpass-fixtures.mjs",
+        "packages/attachments/src/formats/fixtures/gen-pkpass-fixtures.mjs",
         "packages/collector/src/e2e/brain-adjudication.e2e.test.ts",
         "packages/collector/src/e2e/brain-annotations.e2e.test.ts",
         "packages/collector/src/e2e/brain-bench/docs.ts",
@@ -9355,8 +9372,8 @@
         "packages/agent/src/__fixtures__/tool-result-contract.json",
         "packages/agent/src/specialists/verify-quotes.test.ts",
         "packages/agent/src/tools/loops.test.ts",
-        "packages/collector/src/attachments/extract-pkpass.test.ts",
-        "packages/collector/src/attachments/fixtures/gen-pkpass-fixtures.mjs",
+        "packages/attachments/src/formats/extract-pkpass.test.ts",
+        "packages/attachments/src/formats/fixtures/gen-pkpass-fixtures.mjs",
         "packages/collector/src/e2e/brain-adjudication.e2e.test.ts",
         "packages/collector/src/e2e/brain-annotations.e2e.test.ts",
         "packages/collector/src/e2e/brain-bench/docs.ts",
@@ -9593,7 +9610,7 @@
     },
     {
       "value": "Morning Standup",
-      "paths": ["packages/collector/src/attachments/extract-text.test.ts"],
+      "paths": ["packages/attachments/src/formats/extract-text.test.ts"],
       "reason": "reviewed existing fixture"
     },
     {
@@ -9747,7 +9764,7 @@
     {
       "value": "New York",
       "paths": [
-        "packages/collector/src/attachments/fixtures/gen-pkpass-fixtures.mjs",
+        "packages/attachments/src/formats/fixtures/gen-pkpass-fixtures.mjs",
         "packages/providers/whatsapp/src/message-extractor.test.ts",
         "packages/providers/whatsapp/src/normalizer.test.ts"
       ],
@@ -9799,7 +9816,7 @@
     },
     {
       "value": "No People Email",
-      "paths": ["packages/collector/src/attachments/helpers.test.ts"],
+      "paths": ["packages/collector/src/attachments-helpers.test.ts"],
       "reason": "reviewed existing fixture"
     },
     {
@@ -9858,8 +9875,8 @@
     {
       "value": "Northern Lights Live",
       "paths": [
-        "packages/collector/src/attachments/extract-pkpass.test.ts",
-        "packages/collector/src/attachments/fixtures/gen-pkpass-fixtures.mjs"
+        "packages/attachments/src/formats/extract-pkpass.test.ts",
+        "packages/attachments/src/formats/fixtures/gen-pkpass-fixtures.mjs"
       ],
       "reason": "invented .pkpass test fixture (fictional vendor/person or common term flagged by the name heuristic)"
     },
@@ -10670,7 +10687,7 @@
     },
     {
       "value": "Relationship Id",
-      "paths": ["packages/collector/src/attachments/extract-office.test.ts"],
+      "paths": ["packages/attachments/src/formats/extract-office.test.ts"],
       "reason": "reviewed existing fixture"
     },
     {
@@ -10814,14 +10831,14 @@
     {
       "value": "Riverside Coffee",
       "paths": [
-        "packages/collector/src/attachments/extract-pkpass.test.ts",
-        "packages/collector/src/attachments/fixtures/gen-pkpass-fixtures.mjs"
+        "packages/attachments/src/formats/extract-pkpass.test.ts",
+        "packages/attachments/src/formats/fixtures/gen-pkpass-fixtures.mjs"
       ],
       "reason": "invented .pkpass test fixture (fictional vendor/person or common term flagged by the name heuristic)"
     },
     {
       "value": "Riverside Coffee Loyalty",
-      "paths": ["packages/collector/src/attachments/fixtures/gen-pkpass-fixtures.mjs"],
+      "paths": ["packages/attachments/src/formats/fixtures/gen-pkpass-fixtures.mjs"],
       "reason": "invented .pkpass test fixture (fictional vendor/person or common term flagged by the name heuristic)"
     },
     {
@@ -10946,7 +10963,7 @@
     {
       "value": "San Francisco",
       "paths": [
-        "packages/collector/src/attachments/fixtures/gen-pkpass-fixtures.mjs",
+        "packages/attachments/src/formats/fixtures/gen-pkpass-fixtures.mjs",
         "packages/providers/strava/src/normalizer.test.ts"
       ],
       "reason": "reviewed existing fixture"
@@ -11299,15 +11316,15 @@
     {
       "value": "Stellar Air",
       "paths": [
-        "packages/collector/src/attachments/extract-pkpass.test.ts",
-        "packages/collector/src/attachments/extract.test.ts",
-        "packages/collector/src/attachments/fixtures/gen-pkpass-fixtures.mjs"
+        "packages/attachments/src/formats/extract-pkpass.test.ts",
+        "packages/attachments/src/formats/extract.test.ts",
+        "packages/attachments/src/formats/fixtures/gen-pkpass-fixtures.mjs"
       ],
       "reason": "invented .pkpass test fixture (fictional vendor/person or common term flagged by the name heuristic)"
     },
     {
       "value": "Stellar Air Boarding",
-      "paths": ["packages/collector/src/attachments/fixtures/gen-pkpass-fixtures.mjs"],
+      "paths": ["packages/attachments/src/formats/fixtures/gen-pkpass-fixtures.mjs"],
       "reason": "invented .pkpass test fixture (fictional vendor/person or common term flagged by the name heuristic)"
     },
     {
@@ -11388,7 +11405,7 @@
     },
     {
       "value": "Store Card",
-      "paths": ["packages/collector/src/attachments/extract-pkpass.test.ts"],
+      "paths": ["packages/attachments/src/formats/extract-pkpass.test.ts"],
       "reason": "invented .pkpass test fixture (fictional vendor/person or common term flagged by the name heuristic)"
     },
     {
@@ -11443,8 +11460,8 @@
         "packages/agent-integration/src/client.test.ts",
         "packages/agent-integration/src/protocol.test.ts",
         "packages/agent/src/__fixtures__/tool-result-contract.json",
-        "packages/collector/src/attachments/extract-pkpass.test.ts",
-        "packages/collector/src/attachments/fixtures/gen-pkpass-fixtures.mjs",
+        "packages/attachments/src/formats/extract-pkpass.test.ts",
+        "packages/attachments/src/formats/fixtures/gen-pkpass-fixtures.mjs",
         "packages/collector/src/e2e/brain-adjudication.e2e.test.ts",
         "packages/collector/src/e2e/brain-annotations.e2e.test.ts",
         "packages/collector/src/e2e/brain-bench/worth-gate-mail.ts",
@@ -11623,7 +11640,7 @@
     {
       "value": "Team Meeting",
       "paths": [
-        "packages/collector/src/attachments/extract-text.test.ts",
+        "packages/attachments/src/formats/extract-text.test.ts",
         "packages/providers/google/src/calendar.test.ts"
       ],
       "reason": "reviewed existing fixture"
@@ -11681,8 +11698,8 @@
     {
       "value": "Test Email",
       "paths": [
-        "packages/collector/src/attachments/extract-eml.test.ts",
-        "packages/collector/src/attachments/helpers.test.ts",
+        "packages/attachments/src/formats/extract-eml.test.ts",
+        "packages/collector/src/attachments-helpers.test.ts",
         "packages/gateway/src/db.test.ts",
         "packages/gateway/src/indexer/db.test.ts",
         "packages/gateway/src/links.test.ts",
@@ -11723,7 +11740,7 @@
     },
     {
       "value": "Test Org",
-      "paths": ["packages/collector/src/attachments/extract-pkpass.test.ts"],
+      "paths": ["packages/attachments/src/formats/extract-pkpass.test.ts"],
       "reason": "invented .pkpass test fixture (fictional vendor/person or common term flagged by the name heuristic)"
     },
     {
@@ -14157,8 +14174,8 @@
       "paths": [
         "ios/Sources/Omnesis/UI/PreviewMocks.swift",
         "packages/agent-integration/src/inbox.test.ts",
-        "packages/collector/src/attachments/extract-pkpass.test.ts",
-        "packages/collector/src/attachments/fixtures/gen-pkpass-fixtures.mjs",
+        "packages/attachments/src/formats/extract-pkpass.test.ts",
+        "packages/attachments/src/formats/fixtures/gen-pkpass-fixtures.mjs",
         "packages/collector/src/e2e/brain-adjudication.e2e.test.ts",
         "packages/collector/src/e2e/brain-annotations.e2e.test.ts",
         "packages/collector/src/e2e/brain-loops.e2e.test.ts",
@@ -14748,10 +14765,36 @@
       "reason": "Invented name in the tests of the names stored for the filter people picker; never personal corpus data."
     },
     {
+      "value": "Geo Coordinates",
+      "paths": ["packages/providers/google-activity/src/readers.test.ts"],
+      "reason": "Field name in Google's published places export format, not a person."
+    },
+    {
+      "value": "Channel Id",
+      "paths": ["packages/providers/google-activity/src/readers.test.ts"],
+      "reason": "Column name in Google's published YouTube subscriptions export, not a person."
+    },
+    {
+      "value": "Channel Url",
+      "paths": ["packages/providers/google-activity/src/readers.test.ts"],
+      "reason": "Column name in Google's published YouTube subscriptions export, not a person."
+    },
+    {
+      "value": "Playlist Video Creation",
+      "paths": ["packages/providers/google-activity/src/readers.test.ts"],
+      "reason": "Column name in Google's published YouTube playlist export, not a person."
+    },
+    {
+      "value": "Playlist Visibility",
+      "paths": ["packages/providers/google-activity/src/readers.test.ts"],
+      "reason": "Column name in Google's published YouTube playlist export, not a person."
+    },
+    {
       "value": "Maya Reeves",
       "paths": [
         "packages/desktop-ui/src/screens/library/document.test.ts",
         "packages/desktop-ui/src/screens/library/snippet.test.ts",
+        "packages/desktop-ui/src/screens/people/avatar.test.ts",
         "packages/desktop-ui/src/screens/people/people.test.ts"
       ],
       "reason": "Invented example name from CLAUDE.md in a desktop interface test."
@@ -14768,9 +14811,30 @@
       "value": "David Lin",
       "paths": [
         "packages/desktop-ui/src/screens/library/document.test.ts",
+        "packages/desktop-ui/src/screens/people/avatar.test.ts",
         "packages/desktop-ui/src/screens/people/people.test.ts"
       ],
       "reason": "Invented example name from CLAUDE.md in a desktop interface test."
+    },
+    {
+      "value": "Cancel Sign-In",
+      "paths": ["packages/desktop-ui/src/screens/sources/setup.test.ts"],
+      "reason": "Words of a button or a page title of the desktop interface, not a person."
+    },
+    {
+      "value": "Separate Library",
+      "paths": ["packages/desktop-ui/src/screens/setup/setup.test.ts"],
+      "reason": "Words of a button or a page title of the desktop interface, not a person."
+    },
+    {
+      "value": "Move Notes",
+      "paths": ["packages/desktop-ui/src/screens/sources/source.test.ts"],
+      "reason": "Words of a button or a page title of the desktop interface, not a person."
+    },
+    {
+      "value": "Set Up",
+      "paths": ["packages/desktop-ui/src/screens/sources/source.test.ts"],
+      "reason": "Words of a button or a page title of the desktop interface, not a person."
     }
   ],
   "secretFixtures": [

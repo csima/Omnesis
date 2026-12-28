@@ -23,8 +23,10 @@
  */
 
 import { createHash } from "node:crypto";
+import { createShareTables } from "../shares/storage.js";
 import {
   addRealtimeCallingLabFeature,
+  addSignInAnywhereLabFeature,
   addSourceFiltersLabFeature,
   initializeLabFlags,
 } from "../lab/store.js";
@@ -403,6 +405,37 @@ export const KEYED_MIGRATIONS: readonly KeyedMigration[] = [
       "store the names each record's mentions carry, for searches of the filter people picker",
     invalidatesSourceCursors: false,
     up: createDocumentFilterNamesTable,
+  },
+  {
+    key: "2026-12-26-sign-in-anywhere-lab",
+    description: "add the explicit Sign in from any device Lab opt-in",
+    invalidatesSourceCursors: false,
+    up: addSignInAnywhereLabFeature,
+  },
+  {
+    key: "2026-12-24-note-shares",
+    description: "Store ordered note attachments and pending share extraction work",
+    invalidatesSourceCursors: false,
+    up: createShareTables,
+  },
+  {
+    key: "2026-12-27-knowledge-decision-batch",
+    description: "look up decisions by maintenance batch without scanning the decision ledger",
+    invalidatesSourceCursors: false,
+    up(db) {
+      db.exec(`CREATE INDEX IF NOT EXISTS knowledge_decision_batch
+        ON knowledge_decisions(batch_id) WHERE batch_id IS NOT NULL`);
+    },
+  },
+  {
+    key: "2026-12-28-discovery-admission-counts",
+    description: "cover historical admission counts without fetching every source work row",
+    invalidatesSourceCursors: false,
+    up(db) {
+      db.exec(`CREATE INDEX IF NOT EXISTS knowledge_work_admission
+        ON knowledge_work(subject_kind,reason,status,last_error)
+        WHERE subject_kind='source' AND reason IN ('discovery','upgrade')`);
+    },
   },
 ];
 

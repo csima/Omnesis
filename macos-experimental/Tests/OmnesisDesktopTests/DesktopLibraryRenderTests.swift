@@ -432,8 +432,9 @@ final class DesktopLibraryRenderTests: XCTestCase {
         """)
         let model = DesktopDevicesModel(devices: devices, loaded: true)
         XCTAssertEqual(Set(model.people(appDeviceId: "app", thisMac: "mac").map(\.id)), ["mac", "term", "phone"])
-        // Without a collector of its own, the app's credential is how this Mac appears.
-        XCTAssertTrue(model.people(appDeviceId: "app", thisMac: nil).contains { $0.id == "app" })
+        XCTAssertEqual(Set(model.people(appDeviceId: "app", thisMac: nil).map(\.id)), ["mac", "term", "phone"])
+        // On a library-only Mac, the current device is the app itself.
+        XCTAssertTrue(model.people(appDeviceId: "app", thisMac: "app").contains { $0.id == "app" })
     }
 
     // MARK: Assistants
@@ -496,6 +497,17 @@ final class DesktopLibraryRenderTests: XCTestCase {
         XCTAssertFalse(marks.art(.bundled("claude.svg")).template, "Bundled marks keep their colours")
         XCTAssertNotNil(DesktopAssistantBrand.art(for: "Claude").image)
         XCTAssertNil(DesktopAssistantBrand.art(for: "Maya's research helper").image)
+
+        func watchArt(_ client: String?) -> DesktopIdentityArt {
+            let agent = PrivacyExternalAgent(displayName: "Example", integrationSlug: nil, source: .principal, clientName: client)
+            let event = WatchAgentActivity(
+                id: "activity", at: 1, connection: WatchActivityConnection(externalAgent: agent),
+                detail: .call(method: "example", outcome: "ok", subject: nil, webhookHost: nil)
+            )
+            return DesktopAuditEntryRow.art(for: .activity(event))
+        }
+        XCTAssertEqual(watchArt("ChatGPT 2"), marks.art(.provider("openai")))
+        XCTAssertEqual(watchArt(nil).symbol, "bell")
 
         let mcp = try XCTUnwrap(URL(string: "https://g-example.relay.example.com/mcp"))
         let gateway = try XCTUnwrap(URL(string: "https://g-example.relay.example.com"))
