@@ -283,7 +283,9 @@ export function toProposal(db: Db, row: ProposalRow, evidence?: RecallEvidence[]
 /**
  * The owner's proposals, newest first. Evidence is revalidated on every read,
  * so a pending proposal whose source changed shows it before anyone tries to
- * accept it.
+ * accept it. A proposal the owner has not accepted that cites a withdrawn
+ * source is left out: its text restates that source, and a withdrawn source
+ * is never shown again. (An accepted one is the owner's own Memory page now.)
  */
 export function listRecallProposals(
   db: Db,
@@ -301,7 +303,13 @@ export function listRecallProposals(
           `SELECT ${PROPOSAL_COLUMNS} FROM authored_recall_proposals ORDER BY created_at DESC, id LIMIT ?`,
         )
         .all(limit);
-  return rows.map((row) => toProposal(db, row));
+  return rows
+    .map((row) => toProposal(db, row))
+    .filter(
+      (proposal) =>
+        proposal.status === "accepted" ||
+        proposal.evidence.every((item) => item.status !== "withdrawn"),
+    );
 }
 
 function validKind(kind: unknown): kind is RecallProposalKind {
@@ -531,7 +539,7 @@ function daily(
   if (command.journal) {
     if (!validTitle(command.journal.title) || !validMarkdown(command.journal.markdown))
       throw invalid("journal page is malformed");
-      const create: TypedAuthoredCommand = {
+    const create: TypedAuthoredCommand = {
       op: "create",
       requestId: derivedRequestId(`authored-recall:daily:${command.day}`),
       namespace: RECALL_NAMESPACES.journal,

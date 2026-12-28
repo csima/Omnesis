@@ -256,11 +256,13 @@ describe("the daily runner and on-read digest", () => {
     const page = readPageRow(db, result.daily!.journalPageId!)!;
     expect(page.namespace).toBe("journal");
 
-    // Found by search, but never citable, and never digested again as a source.
+    // Never searched (it restates sources that may be withdrawn later), and
+    // never digested again as a source.
     const again = (await service.query({ op: "search", text: "river" })) as {
       hits: Array<{ ref: { pageId?: string }; citable: boolean }>;
     };
-    expect(again.hits.find((h) => h.ref.pageId === page.id)?.citable).toBe(false);
+    expect(again.hits.some((h) => h.ref.pageId === page.id)).toBe(false);
+    expect(again.hits.length).toBeGreaterThan(0);
     expect(collectDayItems(db, DAY, "UTC").items.some((item) => item.id.includes(page.id))).toBe(
       false,
     );

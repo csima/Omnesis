@@ -266,10 +266,15 @@ describe("recall store: accept", () => {
     expect(codeOf(() => run(db, { op: "accept", requestId: randomUUID(), id: withdrawn.id }))).toBe(
       "AUTHORED_CONFLICT",
     );
+    // The withdrawn one is stale too, but no longer listed: its text restates what was withdrawn.
     const stale = listRecallProposals(db, "stale", 10);
-    expect(stale.map((p) => p.id).sort()).toEqual([changed.id, withdrawn.id].sort());
-    expect(stale.find((p) => p.id === changed.id)?.staleReason).toMatch(/changed/);
-    expect(stale.find((p) => p.id === withdrawn.id)?.staleReason).toMatch(/withdrawn/);
+    expect(stale.map((p) => p.id)).toEqual([changed.id]);
+    expect(stale[0]?.staleReason).toMatch(/changed/);
+    expect(
+      db
+        .prepare("SELECT status, stale_reason FROM authored_recall_proposals WHERE id = ?")
+        .get(withdrawn.id),
+    ).toMatchObject({ status: "stale", stale_reason: expect.stringMatching(/withdrawn/) });
     expect(
       db.prepare("SELECT count(*) AS n FROM authored_pages WHERE namespace = 'memory'").get(),
     ).toEqual({ n: 0 });
@@ -285,8 +290,11 @@ describe("recall store: accept", () => {
     const proposal = propose(db, [
       { source: "document", documentId: "doc-2", contentHash: "hash-doc-2" },
     ]);
+    expect(listRecallProposals(db, "pending", 10).map((p) => p.id)).toEqual([proposal.id]);
     removeSource(db, "fixture-chat");
-    expect(listRecallProposals(db, "pending", 10)[0]?.evidence[0]?.status).toBe("withdrawn");
+    // Hidden from every read once its source is withdrawn, and never accepted.
+    expect(listRecallProposals(db, "pending", 10)).toEqual([]);
+    expect(listRecallProposals(db, undefined, 10)).toEqual([]);
     expect(codeOf(() => run(db, { op: "accept", requestId: randomUUID(), id: proposal.id }))).toBe(
       "AUTHORED_CONFLICT",
     );

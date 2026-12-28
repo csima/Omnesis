@@ -195,6 +195,29 @@ describe("authored search", () => {
     expect(hits.find((h) => h.namespace === "memory")?.citable).toBe(false);
     expect(hits.find((h) => h.namespace === "team")?.citable).toBe(true);
   });
+
+  it("never searches a daily recap", () => {
+    const db = recallDb();
+    const daily = applyRecallCommand(
+      db,
+      OWNER,
+      {
+        op: "daily",
+        day: "2026-12-19",
+        timeZone: "UTC",
+        journal: { title: "Daily summary 2026-12-19", markdown: "Harvest notes from a source." },
+        sources: [],
+        itemCount: 1,
+        proposals: [],
+      },
+      () => NOW,
+      true,
+    );
+    if (!("daily" in daily)) throw new Error("expected a recap");
+    expect(daily.daily.journalPageId).toBeTruthy();
+    seedPage(db, { namespace: "team", slug: "harvest", title: "Harvest" });
+    expect(search(db, "harvest").map((h) => h.namespace)).toEqual(["team"]);
+  });
 });
 
 describe("corpus hits and document evidence", () => {

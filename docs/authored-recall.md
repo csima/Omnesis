@@ -140,6 +140,11 @@ What `status` means for evidence:
 | `{ op: "daily", date? }`                                       | `{ daily }`                               |
 | `{ op: "settings" }`                                           | `{ settings }`                            |
 
+A proposal the owner has not accepted that cites a `withdrawn` source is left
+out of `proposals`: its title and text restate that source, and a withdrawn
+source is never shown again. Accepting it still returns 409. An accepted
+proposal stays listed; its text is the owner's own Memory page now.
+
 #### `search`
 
 - **`text`:** 1–200 characters, with at least one letter or digit.
@@ -151,6 +156,9 @@ What `status` means for evidence:
   (else its creation date), or a document's creation day in the owner's zone.
 - **Ranking:** each scope is ranked separately, then the lists are fused by
   reciprocal rank. Archived pages never appear.
+- **Daily recaps are not searched.** A recap restates the day's sources, and
+  one of them may since have been removed or archived; the sources
+  themselves are searched instead, each checked as it is read.
 - **`sources` in the result:** a status for each scope, `ok`, `unavailable`
   or `skipped`. A corpus failure degrades to `unavailable` and never fails
   the search.

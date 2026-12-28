@@ -55,6 +55,12 @@ function viewerFilter(viewer: RecallViewer): { sql: string; params: string[] } |
   };
 }
 
+/** A daily recap recall wrote: it restates sources that may since have been withdrawn. */
+const RECAP_SQL = `(
+  EXISTS (SELECT 1 FROM authored_recall_digests d WHERE d.journal_page_id = p.id)
+  OR json_extract(p.metadata, '$.origin') IS 'recall-daily'
+)`;
+
 const RECALL_WRITTEN_SQL = `(
   EXISTS (SELECT 1 FROM authored_recall_digests d WHERE d.journal_page_id = p.id)
   OR EXISTS (SELECT 1 FROM authored_recall_proposals r WHERE r.page_id = p.id)
@@ -89,7 +95,9 @@ export interface AuthoredSearchOptions {
 
 /**
  * Active pages the viewer may read that match at least one term, best first.
- * Archived pages are forgotten and never returned.
+ * Archived pages are forgotten and never returned. Recall's daily recaps are
+ * not searched: each restates the day's sources, and one of those may since
+ * have been withdrawn; the sources themselves are searched instead.
  */
 export function searchAuthoredPages(
   db: Db,
@@ -117,6 +125,7 @@ export function searchAuthoredPages(
       `SELECT ${SELECT_COLUMNS}, ${RECALL_WRITTEN_SQL} AS written
          FROM authored_pages p
         WHERE p.archived = 0 AND ${access.sql} AND (${match})${kindSql}
+          AND NOT ${RECAP_SQL}
         ORDER BY p.updated_at DESC, p.id
         LIMIT ?`,
     )
