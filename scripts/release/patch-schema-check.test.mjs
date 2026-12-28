@@ -164,6 +164,10 @@ describe("keyed migrations on a patch branch", () => {
         '  {\n    key: "2030-01-02-b",\n  },\n  {\n    key: "2030-01-01-a",\n  },\n',
       ),
     ).toEqual(["2030-01-02-b", "2030-01-01-a"]);
+    // A spread list's keys are not in the text, so the read refuses it.
+    expect(() =>
+      parseMigrationKeys('  {\n    key: "2030-01-01-a",\n  },\n  ...FORK_MIGRATIONS,\n];\n'),
+    ).toThrow(/spreads FORK_MIGRATIONS/u);
     // A tree from before keyed migrations, such as an older release branch,
     // has no such file.
     const own = join(repoRoot, KEYED_MIGRATIONS_FILE);

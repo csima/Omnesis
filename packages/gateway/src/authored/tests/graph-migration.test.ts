@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { KEYED_MIGRATIONS } from "../../data/keyed-migrations.js";
 import { runMigrations } from "../../data/migrations.js";
 import { runSchemaSetup } from "../../data/schema.js";
-import { AUTHORED_MIGRATIONS, createAuthoredGraphTables } from "../store/migrations.js";
+import { createAuthoredGraphTables } from "../store/migrations.js";
 import { readAuthored } from "../store/repository.js";
 import { OWNER, READER } from "./helpers.js";
 
@@ -84,7 +84,7 @@ describe("authored graph migration", () => {
     const keys = KEYED_MIGRATIONS.map((m) => m.key);
     expect(keys.filter((k) => k === KEY)).toHaveLength(1);
     expect(keys.indexOf(KEY)).toBeGreaterThan(keys.indexOf("2026-12-27-csima-authored-core"));
-    const graph = AUTHORED_MIGRATIONS.find((m) => m.key === KEY);
+    const graph = KEYED_MIGRATIONS.find((m) => m.key === KEY);
     expect(graph?.invalidatesSourceCursors).toBe(false);
     expect(graph?.up).toBe(createAuthoredGraphTables);
   });

@@ -1,23 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 Adrien Conrath
 
-import type { KeyedMigration } from "../../data/keyed-migrations.js";
 import type { Db } from "../../data/types.js";
 
-/**
- * Permanent keys of authored recall. Append only. The tables are new and
- * isolated; they only reference `authored_pages`, so they apply in any order
- * after the authored core tables and touch no source cursor.
- */
-export const AUTHORED_RECALL_MIGRATIONS: readonly KeyedMigration[] = [
-  {
-    key: "2026-12-29-csima-authored-recall",
-    description:
-      "add authored recall tables: owner-reviewed proposals, daily digest ledger, recall settings",
-    invalidatesSourceCursors: false,
-    up: createAuthoredRecallTables,
-  },
-];
+// Steps of authored recall. Its permanent key is registered in
+// `data/keyed-migrations.ts` with every other key, where the release checks
+// read them: append only. The tables are new and isolated; they only reference
+// `authored_pages`, so they apply in any order after the authored core tables
+// and touch no source cursor.
 
 /**
  * `authored_recall_proposals`: a proposed Memory page and the evidence it
