@@ -65,7 +65,7 @@ every command.
   whether it arrives as `code` or as a message prefix, on the error itself or
   on its `cause`; the writer worker wraps an error that way.
 
-The portal UI needs no grant management. Agent access is configured in the file
+The portal UI (the Decisions editor, `docs/authored-editor.md`) needs no grant management. Agent access is configured in the file
 described next.
 
 ## Agents: the `authored_*` MCP tools
