@@ -16,7 +16,7 @@ import {
 } from "./daily.js";
 import {
   DIGEST_MARKER,
-  minimalDigestEngine,
+  recallDigestEngine,
   type RecallDigestEngine,
   type RecallItem,
 } from "./digest-port.js";
@@ -75,7 +75,7 @@ describe("collecting a day", () => {
     );
     const journal = seedPage(
       db,
-      { namespace: "journal", slug: DAY, title: "My day" },
+      { namespace: "journal", slug: DAY, kind: "journal", occurredOn: DAY, title: "My day" },
       Date.UTC(2026, 11, 22),
     );
     seedPage(db, { namespace: "team", slug: "elsewhere" }, Date.UTC(2026, 11, 19, 10));
@@ -149,14 +149,14 @@ describe("building the daily command", () => {
     );
     const known = seedPage(
       db,
-      { namespace: "memory", slug: "fact-known", title: "Known" },
+      { namespace: "memory", slug: "fact-known", kind: "fact", title: "Known" },
       Date.UTC(2026, 11, 1),
     );
     const seen: RecallItem[][] = [];
     const engine: RecallDigestEngine = {
       buildDay(day, items) {
         seen.push([...items]);
-        const base = minimalDigestEngine.buildDay(day, items);
+        const base = recallDigestEngine.buildDay(day, items);
         return {
           ...base,
           entries: [
@@ -209,11 +209,11 @@ describe("the daily runner and on-read digest", () => {
     let calls = 0;
     const runner = createDailyRunner({
       db,
-      write: (command) => {
+      write: async (command) => {
         calls++;
         const result = applyRecallCommand(db, OWNER, command, () => IN_DAY, true);
-        if (!("daily" in result)) return Promise.reject(new Error("expected daily"));
-        return Promise.resolve(result.daily);
+        if (!("daily" in result)) throw new Error("expected daily");
+        return result.daily;
       },
     });
     const [a, b] = await Promise.all([runner.run(DAY, "UTC"), runner.run(DAY, "UTC")]);
@@ -236,8 +236,7 @@ describe("the daily runner and on-read digest", () => {
     );
     const service = createRecallService({
       db,
-      write: (actor, command) =>
-        Promise.resolve(applyRecallCommand(db, actor, command, () => now, true)),
+      write: async (actor, command) => applyRecallCommand(db, actor, command, () => now, true),
       now: () => now,
       defaultTimeZone: () => "UTC",
     });
@@ -273,8 +272,7 @@ describe("the daily runner and on-read digest", () => {
     const now = Date.UTC(2026, 11, 21, 9);
     const service = createRecallService({
       db,
-      write: (actor, command) =>
-        Promise.resolve(applyRecallCommand(db, actor, command, () => now, true)),
+      write: async (actor, command) => applyRecallCommand(db, actor, command, () => now, true),
       now: () => now,
       defaultTimeZone: () => "UTC",
     });
@@ -292,28 +290,6 @@ describe("the daily runner and on-read digest", () => {
       await service.command({ op: "digest", requestId: randomUUID(), date: "2026-12-15" }),
     ).toMatchObject({
       daily: { date: "2026-12-15", status: "empty" },
-    });
-  });
-
-  it("never writes on a store without typed records", async () => {
-    const db: Db = recallDb({ typedRecords: false });
-    const now = Date.UTC(2026, 11, 21, 9);
-    seedPage(db, { namespace: "team", slug: "walk", title: "Walk" }, IN_DAY);
-    const service = createRecallService({
-      db,
-      write: (actor, command) =>
-        Promise.resolve(applyRecallCommand(db, actor, command, () => now, true)),
-      now: () => now,
-      defaultTimeZone: () => "UTC",
-    });
-    await service.command({ op: "settings", requestId: randomUUID(), daily: true });
-    const result = (await service.query({ op: "search", text: "walk" })) as { daily?: unknown };
-    expect(result.daily).toBeUndefined();
-    expect(readDailyStatus(db, DAY)).toBeUndefined();
-    await expect(
-      service.command({ op: "digest", requestId: randomUUID(), date: DAY }),
-    ).rejects.toMatchObject({
-      code: "AUTHORED_FORBIDDEN",
     });
   });
 });

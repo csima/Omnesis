@@ -3,8 +3,7 @@
 
 /**
  * Fixtures for recall's tests: an in-memory database with the gateway's
- * schema, fictional pages and documents, and — until the typed-records
- * change is in the same tree — an emulation of the store side of it.
+ * schema (typed authored records included), fictional pages and documents.
  *
  * Every name and text here is invented.
  */
@@ -20,55 +19,11 @@ import type { Db } from "../../data/types.js";
 
 export const OWNER: AuthoredActor = { id: "owner", owner: true, namespaces: [], write: true };
 
-export function recallDb(options: { typedRecords?: boolean } = {}): Db {
+export function recallDb(): Db {
   const db = new Database(":memory:") as unknown as Db;
   db.pragma("foreign_keys = ON");
   runSchemaSetup(db);
-  if (options.typedRecords !== false) emulateTypedRecords(db);
   return db;
-}
-
-function hasColumn(db: Db, column: string): boolean {
-  return db
-    .prepare<[], { name: string }>("SELECT name FROM pragma_table_info('authored_pages')")
-    .all()
-    .some((row) => row.name === column);
-}
-
-/**
- * The typed-records change adds `kind`, `visibility`, `occurred_on` and
- * `metadata` to authored pages and has the store set them from the create
- * command. Where that change is not in the tree yet, this adds the same
- * columns and a trigger that sets them the way that store would for the
- * pages recall writes: `memory/<kind>-…` and `journal/daily-<day>` become
- * owner-only typed records. Where the change is present it does nothing.
- */
-function emulateTypedRecords(db: Db): void {
-  if (hasColumn(db, "visibility")) return;
-  db.exec(`
-    ALTER TABLE authored_pages ADD COLUMN kind TEXT NOT NULL DEFAULT 'decision';
-    ALTER TABLE authored_pages ADD COLUMN visibility TEXT NOT NULL DEFAULT 'shared'
-      CHECK (visibility IN ('owner', 'shared'));
-    ALTER TABLE authored_pages ADD COLUMN occurred_on TEXT;
-    ALTER TABLE authored_pages ADD COLUMN metadata TEXT NOT NULL DEFAULT '{}';
-    CREATE TRIGGER test_emulated_typed_records AFTER INSERT ON authored_pages
-      WHEN NEW.namespace IN ('memory', 'journal')
-      BEGIN
-        UPDATE authored_pages SET
-          visibility = 'owner',
-          kind = CASE
-            WHEN NEW.namespace = 'journal' THEN 'journal'
-            WHEN substr(NEW.slug, 1, instr(NEW.slug, '-') - 1)
-              IN ('fact', 'preference', 'note', 'person', 'company', 'commitment')
-              THEN substr(NEW.slug, 1, instr(NEW.slug, '-') - 1)
-            ELSE 'note' END,
-          occurred_on = CASE
-            WHEN NEW.slug GLOB 'daily-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]' THEN substr(NEW.slug, 7)
-            WHEN NEW.slug GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*' THEN substr(NEW.slug, 1, 10)
-            END
-        WHERE id = NEW.id;
-      END;
-  `);
 }
 
 /** Creates a page as the owner, at `at`. */
@@ -118,9 +73,18 @@ export function archivePage(db: Db, page: AuthoredPage, at: number): AuthoredPag
   ).page;
 }
 
-/** Sets a page's visibility directly: the emulation's stand-in for an owner-only create. */
-export function setVisibility(db: Db, pageId: string, visibility: "owner" | "shared"): void {
-  db.prepare("UPDATE authored_pages SET visibility = ? WHERE id = ?").run(visibility, pageId);
+/**
+ * Makes the store misrecord visibility: every new memory page lands `shared`
+ * whatever the command asked. Only for proving recall checks what the store
+ * actually recorded rather than trusting it.
+ */
+export function breakOwnerVisibility(db: Db): void {
+  db.exec(`
+    DROP TRIGGER authored_pages_record_immutable;
+    CREATE TRIGGER test_leaky_visibility AFTER INSERT ON authored_pages
+      WHEN NEW.namespace = 'memory'
+      BEGIN UPDATE authored_pages SET visibility = 'shared' WHERE id = NEW.id; END;
+  `);
 }
 
 export interface FixtureDoc {

@@ -25,18 +25,12 @@ a model.
 2. **Optional: the daily journal.** The owner opts in with the `settings`
    command. It is off by default.
 
-### What writing requires
+### What it writes
 
-Recall writes only pages that nobody but the owner can read. The authored
-store must keep typed records: the `kind`, `visibility`, `occurred_on` and
-`metadata` columns. Without them, recall refuses with `403 AUTHORED_FORBIDDEN`
-to accept a proposal or write a journal page, and the automatic digest does
-not run. Search, evidence, `propose` and `reject` still work.
-
-The `capabilities` query reports this as `typedRecords`.
-
-After every page it creates, recall checks that the store recorded the page
-as `visibility: "owner"`. If not, the whole command rolls back.
+Recall writes only pages that nobody but the owner can read: typed records
+(`docs/authored-records.md`) created with `visibility: "owner"`. After every
+page it creates, recall checks that the store recorded the page as
+`visibility: "owner"`. If not, the whole command rolls back.
 
 ## The owner: portal routes
 
@@ -226,12 +220,7 @@ trigger enforces both.
 
 ## The daily journal
 
-The daily journal runs only when both are true:
-
-- the owner opted in;
-- the store keeps typed records.
-
-On the first `search`, `proposals` or `daily` read after a local day ends,
+The daily journal runs only when the owner opted in. On the first `search`, `proposals` or `daily` read after a local day ends,
 recall digests that day. The read itself never fails because of the digest:
 an error is logged and the read answers anyway.
 
@@ -252,8 +241,10 @@ an error is logged and the read answers anyway.
    rows it came from.
    - The engine also gets the owner's known facts, preferences and
      commitments, so it does not suggest them again. These are never cited.
-   - Until `digest.ts` is bound in `digest-port.ts`, a minimal engine runs: it
-     writes the log and makes no suggestions.
+   - Suggestions come only from what the owner wrote by hand (journal and
+     note pages). Documents from connected sources appear in the log but
+     never become a suggestion.
+   - `digest-port.ts` binds the engine; tests substitute their own there.
 3. **Write one command.** The result goes to the writer as a single
    transaction:
    - **The journal page:** namespace `journal`, slug `daily-<day>`, kind

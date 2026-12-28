@@ -94,7 +94,6 @@ describe("recall routes", () => {
     expect(ok.status).toBe(200);
     expect(ok.body.capabilities).toMatchObject({
       version: 1,
-      typedRecords: true,
       sourcesAvailable: true,
     });
   });

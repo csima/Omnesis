@@ -21,6 +21,7 @@ import {
 import {
   OWNER,
   archivePage,
+  breakOwnerVisibility,
   insertDoc,
   patchPage,
   recallDb,
@@ -291,20 +292,9 @@ describe("recall store: accept", () => {
     );
   });
 
-  it("writes nothing on a store without typed records", () => {
-    const db = recallDb({ typedRecords: false });
-    const source = seedPage(db, { namespace: "team", slug: "legacy" });
-    const proposal = propose(db, [{ source: "authored", pageId: source.id, revision: 1 }]);
-    expect(codeOf(() => run(db, { op: "accept", requestId: randomUUID(), id: proposal.id }))).toBe(
-      "AUTHORED_FORBIDDEN",
-    );
-    expect(listRecallProposals(db, "pending", 10).map((p) => p.id)).toEqual([proposal.id]);
-    expect(db.prepare("SELECT count(*) AS n FROM authored_pages").get()).toEqual({ n: 1 });
-  });
-
   it("rolls the page back when the store does not record it owner-only", () => {
     const db = recallDb();
-    db.exec("DROP TRIGGER test_emulated_typed_records");
+    breakOwnerVisibility(db);
     const source = seedPage(db, { namespace: "team", slug: "leaky" });
     const proposal = propose(db, [{ source: "authored", pageId: source.id, revision: 1 }]);
     expect(codeOf(() => run(db, { op: "accept", requestId: randomUUID(), id: proposal.id }))).toBe(
@@ -449,10 +439,9 @@ describe("recall store: daily", () => {
     expect(skipped.journalPageId).toBeUndefined();
   });
 
-  it("refuses to write a journal page without typed records, and records nothing", () => {
-    const db = recallDb({ typedRecords: false });
-    expect(codeOf(() => daily(db))).toBe("AUTHORED_FORBIDDEN");
-    expect(readDailyStatus(db, DAY)).toBeUndefined();
+  it("refuses a malformed day and records nothing", () => {
+    const db = recallDb();
     expect(codeOf(() => daily(db, { day: "2026-02-30" }))).toBe("AUTHORED_INVALID");
+    expect(readDailyStatus(db, "2026-02-30")).toBeUndefined();
   });
 });

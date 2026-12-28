@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { MutableGrants } from "../api/test-utils.js";
 import { recallMcpRegistrar } from "./mcp.js";
-import { recallDb, seedPage, setVisibility } from "./test-utils.js";
+import { recallDb, seedPage } from "./test-utils.js";
 import type { Db } from "../../data/types.js";
 import type { McpToolRegistrationContext } from "../../http/routes/mcp-streamable.js";
 
@@ -106,13 +106,13 @@ describe("authored_recall tool", () => {
 
   it("returns only shared, active pages in namespaces the caller may get, under audit", async () => {
     seedPage(db, { namespace: "team", slug: "shared-river", title: "River rota" });
-    const ownerOnly = seedPage(db, {
+    seedPage(db, {
       namespace: "team",
       slug: "owner-river",
       title: "River secret",
+      visibility: "owner",
     });
-    setVisibility(db, ownerOnly.id, "owner");
-    seedPage(db, { namespace: "memory", slug: "fact-river", title: "River fact" });
+    seedPage(db, { namespace: "memory", slug: "fact-river", title: "River fact", kind: "fact" });
     seedPage(db, { namespace: "elsewhere", slug: "other-river", title: "River elsewhere" });
     const grants = new MutableGrants([
       {

@@ -17,13 +17,7 @@ import { AuthoredError } from "../domain/errors.js";
 import { createDailyRunner } from "./daily.js";
 import { revalidateEvidence } from "./evidence.js";
 import { recallEnabled } from "./flag.js";
-import {
-  OWNER_VIEWER,
-  queryTerms,
-  refKey,
-  searchAuthoredPages,
-  typedRecordsAvailable,
-} from "./pages.js";
+import { OWNER_VIEWER, queryTerms, refKey, searchAuthoredPages } from "./pages.js";
 import { documentHits, type RecallDocumentSearch } from "./sources.js";
 import {
   listRecallProposals,
@@ -135,7 +129,6 @@ export function createRecallService(deps: RecallServiceDeps): RecallService {
     const day = latestCompletedDay(now(), current.timeZone);
     const existing = readDailyStatus(deps.db, day);
     if (existing) return existing;
-    if (!typedRecordsAvailable(deps.db)) return undefined;
     try {
       return await daily.run(day, current.timeZone);
     } catch (error) {
@@ -234,8 +227,6 @@ export function createRecallService(deps: RecallServiceDeps): RecallService {
               command: ["settings", "propose", "accept", "reject", "digest"],
               scopes: RECALL_SCOPES,
               sourcesAvailable: deps.documents !== undefined,
-              /** False until the store keeps typed records: recall then writes nothing. */
-              typedRecords: typedRecordsAvailable(deps.db),
               kinds: RECALL_PROPOSAL_KINDS,
               limits: {
                 text: RECALL_LIMITS.textMax,
@@ -306,11 +297,6 @@ export function createRecallService(deps: RecallServiceDeps): RecallService {
             );
           const existing = readDailyStatus(deps.db, body.date);
           if (existing) return { daily: existing };
-          if (!typedRecordsAvailable(deps.db))
-            throw new AuthoredError(
-              "AUTHORED_FORBIDDEN",
-              "recall writes need typed authored records (owner-only visibility)",
-            );
           return { daily: await daily.run(body.date, current.timeZone) };
         }
       }

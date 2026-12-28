@@ -19,7 +19,6 @@ import {
   recallDb,
   removeSource,
   seedPage,
-  setVisibility,
 } from "./test-utils.js";
 import type { RecallHit, RecallScope } from "./types.js";
 import type { Db } from "../../data/types.js";
@@ -53,9 +52,9 @@ function search(
 function fakeDocuments(ids: string[]): RecallDocumentSearch & { calls: number } {
   const fake = {
     calls: 0,
-    search() {
+    async search() {
       fake.calls++;
-      return Promise.resolve(ids.map((documentId) => ({ documentId })));
+      return ids.map((documentId) => ({ documentId }));
     },
   };
   return fake;
@@ -93,18 +92,22 @@ describe("authored search", () => {
     seedPage(db, {
       namespace: "memory",
       slug: "fact-orchard",
+      kind: "fact",
       title: "Orchard watering",
       markdown: "Water the fictional orchard weekly.",
     });
     seedPage(db, {
       namespace: "journal",
       slug: "2026-12-20",
+      kind: "journal",
+      occurredOn: "2026-12-20",
       title: "Orchard day",
       markdown: "Pruned the orchard.",
     });
     const gone = seedPage(db, {
       namespace: "memory",
       slug: "note-orchard-old",
+      kind: "note",
       title: "Orchard (old)",
       markdown: "orchard",
     });
@@ -127,13 +130,18 @@ describe("authored search", () => {
   it("shows a non-owner only shared pages in namespaces it holds", () => {
     const db = recallDb();
     seedPage(db, { namespace: "team", slug: "shared-orchard", title: "Orchard rota" });
-    seedPage(db, { namespace: "memory", slug: "fact-orchard", title: "Private orchard fact" });
+    seedPage(db, {
+      namespace: "memory",
+      slug: "fact-orchard",
+      title: "Private orchard fact",
+      kind: "fact",
+    });
     const ownerOnly = seedPage(db, {
       namespace: "team",
       slug: "owner-orchard",
       title: "Orchard owner note",
+      visibility: "owner",
     });
-    setVisibility(db, ownerOnly.id, "owner");
     seedPage(db, { namespace: "other", slug: "other-orchard", title: "Orchard elsewhere" });
 
     const agent = { owner: false, namespaces: ["team", "memory"] };
@@ -146,14 +154,16 @@ describe("authored search", () => {
     expect(revalidateEvidence(db, [ref], OWNER_VIEWER)[0]?.status).toBe("current");
   });
 
-  it("reads a store without typed records as legacy shared decisions", () => {
-    const db = recallDb({ typedRecords: false });
-    seedPage(db, { namespace: "team", slug: "legacy-orchard", title: "Orchard legacy" });
+  it("filters by kind, reading pages written before kinds as decisions", () => {
+    const db = recallDb();
+    seedPage(db, { namespace: "team", slug: "plain-orchard", title: "Orchard plain" });
+    seedPage(db, { namespace: "team", slug: "fact-orchard", title: "Orchard fact", kind: "fact" });
     expect(search(db, "orchard", { owner: false, namespaces: ["team"] })).toMatchObject([
       { kind: "decision" },
     ]);
-    expect(search(db, "orchard", OWNER_VIEWER, { kind: "fact" })).toEqual([]);
+    expect(search(db, "orchard", OWNER_VIEWER, { kind: "fact" })).toMatchObject([{ kind: "fact" }]);
     expect(search(db, "orchard", OWNER_VIEWER, { kind: "decision" })).toHaveLength(1);
+    expect(search(db, "orchard", OWNER_VIEWER, { kind: "person" })).toEqual([]);
   });
 
   it("marks recall's own pages as not citable", () => {
@@ -277,8 +287,7 @@ describe("recall service search", () => {
   function service(db: Db, documents?: RecallDocumentSearch) {
     return createRecallService({
       db,
-      write: (actor, command) =>
-        Promise.resolve(applyRecallCommand(db, actor, command, () => NOW, true)),
+      write: async (actor, command) => applyRecallCommand(db, actor, command, () => NOW, true),
       ...(documents ? { documents } : {}),
       now: () => NOW,
       defaultTimeZone: () => "UTC",
@@ -353,17 +362,12 @@ describe("recall service search", () => {
     });
   });
 
-  it("reports capabilities, including whether typed records exist", async () => {
-    const typed = (await service(recallDb()).query({ op: "capabilities" })) as {
-      capabilities: { typedRecords: boolean; sourcesAvailable: boolean };
+  it("reports capabilities", async () => {
+    const result = (await service(recallDb()).query({ op: "capabilities" })) as {
+      capabilities: Record<string, unknown>;
     };
-    expect(typed.capabilities).toMatchObject({ typedRecords: true, sourcesAvailable: false });
-    const legacy = (await service(recallDb({ typedRecords: false })).query({
-      op: "capabilities",
-    })) as {
-      capabilities: { typedRecords: boolean };
-    };
-    expect(legacy.capabilities.typedRecords).toBe(false);
+    expect(result.capabilities).toMatchObject({ version: 1, sourcesAvailable: false });
+    expect(result.capabilities).not.toHaveProperty("typedRecords");
   });
 
   it("revalidates evidence on request", async () => {

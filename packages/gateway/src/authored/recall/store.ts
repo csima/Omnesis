@@ -24,7 +24,7 @@ import { applyAuthoredCommand } from "../store/commands.js";
 import { readPageAt, readPageRow } from "../store/repository.js";
 import { revalidateEvidence, firstNotCurrent, uniqueRefs } from "./evidence.js";
 import { recallEnabled } from "./flag.js";
-import { OWNER_VIEWER, pageIsOwnerOnly, typedRecordsAvailable } from "./pages.js";
+import { OWNER_VIEWER, pageIsOwnerOnly } from "./pages.js";
 import { parseDay } from "./time.js";
 import {
   RECALL_LIMITS,
@@ -52,7 +52,7 @@ type TypedAuthoredCommand = AuthoredCommand & {
 /** The owner deciding in the portal. */
 const OWNER_ACTOR: AuthoredActor = { id: "owner", owner: true, namespaces: [], write: true };
 /** The owner's opted-in daily digest. */
-const DAILY_ACTOR: AuthoredActor = {
+export const DAILY_ACTOR: AuthoredActor = {
   id: "owner:recall-daily",
   owner: true,
   namespaces: [],
@@ -112,18 +112,6 @@ const conflict = (detail: string) => new AuthoredError("AUTHORED_CONFLICT", deta
 export function derivedRequestId(seed: string): string {
   const hex = createHash("sha256").update(seed).digest("hex");
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-8${hex.slice(13, 16)}-a${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
-}
-
-/**
- * Recall writes only pages nobody but the owner may read. A store without
- * typed records cannot say that, so recall writes nothing there.
- */
-function requireTypedRecords(db: Db): void {
-  if (!typedRecordsAvailable(db))
-    throw new AuthoredError(
-      "AUTHORED_FORBIDDEN",
-      "recall writes need typed authored records (owner-only visibility)",
-    );
 }
 
 /** Refuses, rolling the whole command back, unless the page recall just wrote is owner-only. */
@@ -247,7 +235,7 @@ function storedRefs(row: ProposalRow): RecallEvidenceRef[] {
   }
 }
 
-function isRef(value: unknown): value is RecallEvidenceRef {
+export function isRef(value: unknown): value is RecallEvidenceRef {
   if (typeof value !== "object" || value === null) return false;
   const ref = value as Record<string, unknown>;
   if (ref.source === "authored")
@@ -272,7 +260,7 @@ function isRef(value: unknown): value is RecallEvidenceRef {
 }
 
 /** A stored proposal with its evidence as it stands now. */
-function toProposal(db: Db, row: ProposalRow, evidence?: RecallEvidence[]): RecallProposal {
+export function toProposal(db: Db, row: ProposalRow, evidence?: RecallEvidence[]): RecallProposal {
   const proposal: RecallProposal = {
     id: row.id,
     status: row.status,
@@ -438,7 +426,6 @@ function accept(
     return { stale: `the proposal's evidence is no longer current: ${reason}` };
   }
 
-  requireTypedRecords(db);
   const kind = command.kind ?? (row.kind as RecallProposalKind);
   const title = command.title ?? row.title;
   const markdown = command.markdown ?? row.markdown;
@@ -544,8 +531,7 @@ function daily(
   if (command.journal) {
     if (!validTitle(command.journal.title) || !validMarkdown(command.journal.markdown))
       throw invalid("journal page is malformed");
-    requireTypedRecords(db);
-    const create: TypedAuthoredCommand = {
+      const create: TypedAuthoredCommand = {
       op: "create",
       requestId: derivedRequestId(`authored-recall:daily:${command.day}`),
       namespace: RECALL_NAMESPACES.journal,

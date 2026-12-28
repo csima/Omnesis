@@ -5,11 +5,9 @@
  * Recall's reads of authored pages: scoped candidate search, the evidence an
  * authored ref names now, and the pages recall wrote itself.
  *
- * Typed pages (`kind`, `occurredOn`, `visibility`, `metadata`) arrive with the
- * typed-memory change. Until a database has those columns every page reads as
- * the legacy shape: a shared decision with no date. The columns are probed
- * once per connection, so this module reads either schema and the access rule
- * holds on both: a non-owner sees only `shared` pages in namespaces it holds.
+ * Pages are typed records (`kind`, `occurred_on`, `visibility`, `metadata`;
+ * see docs/authored-records.md). The access rule is the authored one: a
+ * non-owner sees only `shared` pages in namespaces it holds.
  */
 
 import { RECALL_LIMITS, RECALL_NAMESPACES } from "./types.js";
@@ -24,37 +22,6 @@ export interface RecallViewer {
 
 export const OWNER_VIEWER: RecallViewer = Object.freeze({ owner: true, namespaces: [] });
 
-interface PageFacetColumns {
-  kind: boolean;
-  occurredOn: boolean;
-  visibility: boolean;
-  metadata: boolean;
-}
-
-const facetCache = new WeakMap<Db, PageFacetColumns>();
-
-/** Which typed-page columns this database has. */
-function pageFacetColumns(db: Db): PageFacetColumns {
-  let facets = facetCache.get(db);
-  if (!facets) {
-    const columns = new Set(
-      db
-        .prepare<[], { name: string }>("SELECT name FROM pragma_table_info('authored_pages')")
-        .all()
-        .map((row) => row.name),
-    );
-    facets = {
-      kind: columns.has("kind"),
-      occurredOn: columns.has("occurred_on"),
-      visibility: columns.has("visibility"),
-      metadata: columns.has("metadata"),
-    };
-    // A schema without the columns may gain them on the next boot, never mid-run.
-    facetCache.set(db, facets);
-  }
-  return facets;
-}
-
 interface PageRow {
   id: string;
   namespace: string;
@@ -65,34 +32,27 @@ interface PageRow {
   archived: number;
   created_at: number;
   updated_at: number;
-  kind: string | null;
+  kind: string;
   occurred_on: string | null;
-  visibility: string | null;
+  visibility: string;
   origin: string | null;
 }
 
-function selectColumns(db: Db): string {
-  const f = pageFacetColumns(db);
-  return [
-    "p.id, p.namespace, p.slug, p.title, p.markdown, p.revision, p.archived, p.created_at, p.updated_at",
-    f.kind ? "p.kind AS kind" : "NULL AS kind",
-    f.occurredOn ? "p.occurred_on AS occurred_on" : "NULL AS occurred_on",
-    f.visibility ? "p.visibility AS visibility" : "NULL AS visibility",
-    f.metadata
-      ? "CASE WHEN json_valid(p.metadata) THEN json_extract(p.metadata, '$.origin') END AS origin"
-      : "NULL AS origin",
-  ].join(", ");
-}
+const SELECT_COLUMNS = [
+  "p.id, p.namespace, p.slug, p.title, p.markdown, p.revision, p.archived, p.created_at, p.updated_at",
+  "p.kind, p.occurred_on, p.visibility",
+  "CASE WHEN json_valid(p.metadata) THEN json_extract(p.metadata, '$.origin') END AS origin",
+].join(", ");
 
 /** The access filter for a viewer, as SQL over `authored_pages p`. */
-function viewerFilter(db: Db, viewer: RecallViewer): { sql: string; params: string[] } | null {
+function viewerFilter(viewer: RecallViewer): { sql: string; params: string[] } | null {
   if (viewer.owner) return { sql: "1", params: [] };
   const namespaces = [...new Set(viewer.namespaces)];
   if (namespaces.length === 0) return null;
-  const clauses = [`p.namespace IN (${namespaces.map(() => "?").join(",")})`];
-  // Legacy rows have no visibility and are shared; a typed row is shared only when it says so.
-  if (pageFacetColumns(db).visibility) clauses.push("ifnull(p.visibility, 'shared') = 'shared'");
-  return { sql: clauses.join(" AND "), params: namespaces };
+  return {
+    sql: `p.visibility = 'shared' AND p.namespace IN (${namespaces.map(() => "?").join(",")})`,
+    params: namespaces,
+  };
 }
 
 const RECALL_WRITTEN_SQL = `(
@@ -139,9 +99,8 @@ export function searchAuthoredPages(
   const wantMemory = options.scopes.has("memory");
   const wantJournal = options.scopes.has("journal");
   if (options.terms.length === 0 || (!wantMemory && !wantJournal)) return [];
-  const access = viewerFilter(db, viewer);
+  const access = viewerFilter(viewer);
   if (!access) return [];
-  const facets = pageFacetColumns(db);
   const match = options.terms
     .map(() => "(p.title LIKE ? ESCAPE '\\' OR p.markdown LIKE ? ESCAPE '\\')")
     .join(" OR ");
@@ -149,18 +108,13 @@ export function searchAuthoredPages(
   for (const term of options.terms) params.push(likeEscape(term), likeEscape(term));
   let kindSql = "";
   if (options.kind !== undefined) {
-    // Without the column every page is a legacy decision.
-    if (facets.kind) {
-      kindSql = " AND ifnull(p.kind, 'decision') = ?";
-      params.push(options.kind);
-    } else if (options.kind !== "decision") {
-      return [];
-    }
+    kindSql = " AND p.kind = ?";
+    params.push(options.kind);
   }
   params.push(RECALL_LIMITS.authoredCandidatesMax);
   const rows = db
     .prepare<(string | number)[], PageRow & { written: number }>(
-      `SELECT ${selectColumns(db)}, ${RECALL_WRITTEN_SQL} AS written
+      `SELECT ${SELECT_COLUMNS}, ${RECALL_WRITTEN_SQL} AS written
          FROM authored_pages p
         WHERE p.archived = 0 AND ${access.sql} AND (${match})${kindSql}
         ORDER BY p.updated_at DESC, p.id
@@ -186,7 +140,7 @@ export function searchAuthoredPages(
       updatedAt: row.updated_at,
       namespace: row.namespace,
       slug: row.slug,
-      kind: row.kind ?? "decision",
+      kind: row.kind,
       revision: row.revision,
       // Recall's own pages are found but never cited back.
       citable: !recallWritten(row, row.written === 1),
@@ -253,6 +207,16 @@ export function snippet(text: string, terms: readonly string[]): string {
   return `${start > 0 ? "…" : ""}${window}${start + max - 2 < plain.length ? "…" : ""}`;
 }
 
+/** The ids of pages recall wrote: daily journals and accepted proposals. */
+export function isRecallWrittenPage(db: Db, pageId: string): boolean {
+  const row = db
+    .prepare<[string], PageRow & { written: number }>(
+      `SELECT ${SELECT_COLUMNS}, ${RECALL_WRITTEN_SQL} AS written FROM authored_pages p WHERE p.id = ?`,
+    )
+    .get(pageId);
+  return !!row && recallWritten(row, row.written === 1);
+}
+
 /**
  * What an authored ref names now, for `viewer`. A page the viewer may not
  * read, an archived page, and a page recall wrote itself are all withdrawn,
@@ -263,11 +227,11 @@ export function authoredEvidence(
   ref: Extract<RecallEvidenceRef, { source: "authored" }>,
   viewer: RecallViewer,
 ): RecallEvidence {
-  const access = viewerFilter(db, viewer);
+  const access = viewerFilter(viewer);
   const row = access
     ? db
         .prepare<string[], PageRow & { written: number }>(
-          `SELECT ${selectColumns(db)}, ${RECALL_WRITTEN_SQL} AS written
+          `SELECT ${SELECT_COLUMNS}, ${RECALL_WRITTEN_SQL} AS written
              FROM authored_pages p WHERE p.id = ? AND ${access.sql}`,
         )
         .get(ref.pageId, ...access.params)
@@ -301,15 +265,11 @@ export interface DayPageRow {
  * except the pages recall wrote. Bounded; oldest first.
  */
 export function pagesOfDay(db: Db, day: string, startMs: number, endMs: number): DayPageRow[] {
-  const facets = pageFacetColumns(db);
-  const dated = facets.occurredOn ? " OR p.occurred_on = ?" : "";
-  const params: (string | number)[] = [startMs, endMs];
-  if (facets.occurredOn) params.push(day);
-  params.push(RECALL_LIMITS.dayPagesMax);
+  const params: (string | number)[] = [startMs, endMs, day, RECALL_LIMITS.dayPagesMax];
   const rows = db
     .prepare<(string | number)[], PageRow>(
-      `SELECT ${selectColumns(db)} FROM authored_pages p
-        WHERE p.archived = 0 AND ((p.updated_at >= ? AND p.updated_at < ?)${dated})
+      `SELECT ${SELECT_COLUMNS} FROM authored_pages p
+        WHERE p.archived = 0 AND ((p.updated_at >= ? AND p.updated_at < ?) OR p.occurred_on = ?)
           AND NOT ${RECALL_WRITTEN_SQL}
         ORDER BY p.updated_at, p.id
         LIMIT ?`,
@@ -323,24 +283,14 @@ export function pagesOfDay(db: Db, day: string, startMs: number, endMs: number):
       title: row.title,
       markdown: row.markdown,
       revision: row.revision,
-      kind: row.kind ?? "decision",
+      kind: row.kind,
       journal: isJournal(row),
       at: Math.min(Math.max(row.updated_at, startMs), endMs - 1),
     }));
 }
 
-/**
- * Whether this database stores typed records. Recall writes only owner-only
- * pages, so without a `visibility` column it writes nothing at all.
- */
-export function typedRecordsAvailable(db: Db): boolean {
-  const f = pageFacetColumns(db);
-  return f.kind && f.visibility && f.occurredOn && f.metadata;
-}
-
 /** True only when the page exists and no one but the owner may read it. */
 export function pageIsOwnerOnly(db: Db, pageId: string): boolean {
-  if (!pageFacetColumns(db).visibility) return false;
   const row = db
     .prepare<[string], { visibility: string | null }>(
       "SELECT visibility FROM authored_pages WHERE id = ?",
@@ -363,7 +313,6 @@ const KNOWN_MEMORY_KINDS = ["fact", "preference", "commitment"] as const;
 
 /** The owner's newest active fact, preference and commitment pages. Bounded. */
 export function knownMemory(db: Db, limit: number): KnownMemoryRow[] {
-  if (!pageFacetColumns(db).kind) return [];
   return db
     .prepare<
       [...string[], number],
