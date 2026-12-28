@@ -50,6 +50,8 @@ const groups: Record<
     "answer_workflow_grants",
     "answer_workflows",
     "applied_migrations",
+    // The daily recap is an owner opt-in on this installation; a backup never turns it on.
+    "authored_recall_settings",
     "direct_audit_events",
     "direct_audit_payloads",
     "direct_audit_sessions",
@@ -187,6 +189,11 @@ const groups: Record<
     "authored_events",
     "authored_pages",
     "authored_receipts",
+    // Recall's ledger travels with the pages it names: the owner-reviewed proposals
+    // (decided ones are immutable) and the days whose journal page recall wrote, so a
+    // restored recap is still known as recall's own and never cited back.
+    "authored_recall_digests",
+    "authored_recall_proposals",
     "authored_revisions",
     "cognition_consumption_edges",
     "cognition_coverage",

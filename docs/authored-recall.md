@@ -318,3 +318,24 @@ cursors:
 - **`authored_recall_settings`:** the owner's opt-in and time zone.
 
 Every write is one `authored.recall.command` task on the single writer.
+
+No read scans the corpus: a day's documents are read through the
+`source_created_at` index within the day's window and a row cap, corpus search
+goes through the gateway's search pipeline, and every "did recall write this
+page" check is an indexed lookup.
+
+### Restore and seeded state
+
+Each table has an exact, reviewed restore policy
+(`packages/gateway/src/restore/authority-policy.ts`):
+
+- `authored_recall_proposals` and `authored_recall_digests` are **imported
+  data**. They travel with the authored pages they name, so a restored recap
+  is still known as recall's own and never cited back, and decided proposals
+  stay decided (the triggers come back with the trusted schema).
+- `authored_recall_settings` is **kept from the destination**. The daily opt-in
+  belongs to the installation; a backup never turns it on.
+
+None of the three is ever copied into a seeded-state artifact: they are in its
+forbidden list (`scripts/seeded-state/artifact.mjs`) with the authored pages
+they point into.

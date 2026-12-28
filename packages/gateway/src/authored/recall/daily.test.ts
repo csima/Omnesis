@@ -113,6 +113,59 @@ describe("collecting a day", () => {
   });
 });
 
+describe("query plans", () => {
+  /** Every statement a call prepares, with the plan SQLite chose for it. */
+  function plans(db: Db, call: (db: Db) => unknown): Array<{ sql: string; plan: string }> {
+    const seen: string[] = [];
+    const spy = new Proxy(db, {
+      get(target, key, receiver) {
+        if (key === "prepare")
+          return (sql: string) => {
+            seen.push(sql);
+            return target.prepare(sql);
+          };
+        const value: unknown = Reflect.get(target, key, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    call(spy);
+    return seen.map((sql) => ({
+      sql,
+      plan: db
+        .prepare<unknown[], { detail: string }>(`EXPLAIN QUERY PLAN ${sql}`)
+        .all(...new Array<null>((sql.match(/\?/g) ?? []).length).fill(null))
+        .map((row) => row.detail)
+        .join(" | "),
+    }));
+  }
+
+  it("reads a day's documents through the creation index, never a corpus scan", () => {
+    const db = recallDb();
+    insertDoc(db, { id: "doc-a", createdAt: "2026-12-20T08:00:00.000Z" });
+    const { startMs, endMs } = dayWindow(DAY, "UTC");
+    const read = plans(db, (spy) => collectDayItems(spy, DAY, "UTC"));
+    const documents = read.filter((p) => /FROM documents/.test(p.sql));
+    expect(documents.length).toBeGreaterThan(0);
+    for (const { plan } of documents) {
+      expect(plan).not.toMatch(/SCAN documents(?! USING)/);
+    }
+    expect(documents[0]?.plan).toMatch(/idx_documents_source_created_at/);
+    expect(endMs - startMs).toBe(86_400_000);
+  });
+
+  it("answers whether recall wrote a page with an index lookup", () => {
+    const db = recallDb();
+    const plan = db
+      .prepare<[], { detail: string }>(
+        "EXPLAIN QUERY PLAN SELECT 1 FROM authored_recall_digests d WHERE d.journal_page_id = 'x'",
+      )
+      .all()
+      .map((row) => row.detail)
+      .join(" | ");
+    expect(plan).toMatch(/idx_authored_recall_digests_page/);
+  });
+});
+
 describe("rendering the journal page", () => {
   it("marks the page, escapes markup and stays within budget", () => {
     const out = renderJournal(DAY, "UTC", [

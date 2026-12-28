@@ -45,6 +45,8 @@ import {
   retireDeviceSources,
   sourceArchivedDevices,
 } from "../data/repositories/DeviceRetirementRepository.js";
+import { isRecallWrittenPage } from "../authored/recall/pages.js";
+import { applyRecallCommand, type RecallWriterCommand } from "../authored/recall/store.js";
 import { applyAuthoredCommand } from "../authored/store/commands.js";
 import { desktopRestoreReviewedTables } from "./authority-policy.js";
 import {
@@ -1341,6 +1343,98 @@ test("authored pages restore through encryption with their history, receipts and
       title: "Acme Invented Ltd",
     });
     expect(restored.prepare("SELECT max(seq) FROM authored_events").pluck().get()).toBe(4);
+  } finally {
+    restored.close();
+  }
+});
+
+test("recall proposals and recaps restore with their pages, but the daily opt-in stays the destination's", () => {
+  const owner: AuthoredActor = { id: "owner", owner: true, namespaces: [], write: true };
+  const at = () => 1_700_000_000_000;
+  const recall = (db: EncryptedSqliteDatabase, command: RecallWriterCommand) =>
+    applyRecallCommand(db as unknown as Db, owner, command, at, true);
+  const page = applyAuthoredCommand(
+    source as unknown as Db,
+    owner,
+    {
+      op: "create",
+      requestId: randomUUID(),
+      namespace: "garden",
+      slug: "orchard-invented",
+      title: "Invented orchard",
+      markdown: "The invented orchard is watered on Fridays.",
+    },
+    true,
+    at,
+  ).page;
+  const evidence = [{ source: "authored" as const, pageId: page.id, revision: 1 }];
+  const propose = (title: string) => {
+    const result = recall(source, {
+      op: "propose",
+      requestId: randomUUID(),
+      kind: "fact",
+      title,
+      markdown: `${title}.`,
+      evidence,
+    });
+    if (!("proposal" in result)) throw new Error("expected a proposal");
+    return result.proposal;
+  };
+  const accepted = propose("The invented orchard is watered on Fridays");
+  const acceptRequest = randomUUID();
+  recall(source, { op: "accept", requestId: acceptRequest, id: accepted.id });
+  recall(source, { op: "reject", requestId: randomUUID(), id: propose("Rejected fixture").id });
+  propose("Pending fixture");
+  const daily = recall(source, {
+    op: "daily",
+    day: "2023-11-13",
+    timeZone: "UTC",
+    journal: { title: "Invented day", markdown: "<!-- omnesis:digest -->\n\n- invented entry" },
+    sources: evidence,
+    itemCount: 1,
+    proposals: [],
+  });
+  if (!("daily" in daily) || !daily.daily.journalPageId) throw new Error("expected a recap");
+  const journalPageId = daily.daily.journalPageId;
+  recall(source, {
+    op: "settings",
+    requestId: randomUUID(),
+    daily: true,
+    timeZone: "Europe/Paris",
+  });
+  recall(target, { op: "settings", requestId: randomUUID(), daily: false, timeZone: "UTC" });
+
+  const ledger = (db: EncryptedSqliteDatabase) =>
+    ["authored_recall_proposals", "authored_recall_digests"].map((t) =>
+      db.prepare(`SELECT * FROM ${t} ORDER BY 1`).all(),
+    );
+  const settings = (db: EncryptedSqliteDatabase) =>
+    db.prepare("SELECT * FROM authored_recall_settings").all();
+  const expected = ledger(source);
+  expect(expected[0]).toHaveLength(3);
+  expect(expected[1]).toHaveLength(1);
+  const targetSettings = settings(target);
+
+  reconcile();
+
+  const restored = result();
+  try {
+    expect(ledger(restored)).toEqual(expected);
+    expect(settings(restored)).toEqual(targetSettings);
+    expect(settings(restored)).toMatchObject([{ daily: 0 }]);
+    // The restored recap is still recall's own, so it is never cited back.
+    expect(isRecallWrittenPage(restored as unknown as Db, journalPageId)).toBe(true);
+    // Decided proposals stay decided, and none is ever deleted.
+    expect(() =>
+      restored
+        .prepare("UPDATE authored_recall_proposals SET title = 'x' WHERE id = ?")
+        .run(accepted.id),
+    ).toThrow("immutable");
+    expect(() => restored.prepare("DELETE FROM authored_recall_proposals").run()).toThrow("kept");
+    // A retried accept is answered from what was restored.
+    expect(
+      recall(restored, { op: "accept", requestId: acceptRequest, id: accepted.id }),
+    ).toMatchObject({ replayed: true });
   } finally {
     restored.close();
   }

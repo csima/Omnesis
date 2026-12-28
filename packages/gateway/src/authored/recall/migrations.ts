@@ -77,6 +77,9 @@ export function createAuthoredRecallTables(db: Db): void {
       created_at INTEGER NOT NULL,
       CHECK ((status = 'written') = (journal_page_id IS NOT NULL))
     ) WITHOUT ROWID;
+    -- Every page read asks whether recall wrote it; this keeps that a lookup.
+    CREATE INDEX IF NOT EXISTS idx_authored_recall_digests_page
+      ON authored_recall_digests(journal_page_id) WHERE journal_page_id IS NOT NULL;
 
     CREATE TABLE IF NOT EXISTS authored_recall_settings (
       id INTEGER PRIMARY KEY CHECK (id = 1),
