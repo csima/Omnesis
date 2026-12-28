@@ -56,8 +56,8 @@ const proposal = (over: Record<string, unknown> = {}) => ({
   status: "pending",
   origin: "owner",
   kind: "fact",
-  title: "Maya Reeves prefers morning calls",
-  markdown: "Maya Reeves prefers calls before 10:00.",
+  title: "Maya prefers morning calls",
+  markdown: "Maya prefers calls before 10:00.",
   evidence: [{ ...AUTHORED_REF, status: "current", title: "Call notes" }],
   createdAt: 1_767_000_000_000,
   ...over,
@@ -215,9 +215,9 @@ describe("suggestions", () => {
   test("the accept command carries only what the owner changed", () => {
     const p = proposal();
     expect(acceptCommand(p, { title: p.title, markdown: p.markdown, kind: "fact" })).toEqual({ id: p.id });
-    expect(acceptCommand(p, { title: " Maya Reeves calls early ", markdown: p.markdown, kind: "preference" })).toEqual({
+    expect(acceptCommand(p, { title: " Maya calls early ", markdown: p.markdown, kind: "preference" })).toEqual({
       id: p.id,
-      title: "Maya Reeves calls early",
+      title: "Maya calls early",
       kind: "preference",
     });
     expect(acceptCommand(p, { kind: "decision" })).toEqual({ id: p.id });

@@ -72,8 +72,8 @@ const proposal = (over: Record<string, unknown> = {}) => ({
   status: "pending",
   origin: "owner",
   kind: "fact",
-  title: "Maya Reeves prefers morning calls",
-  markdown: "Maya Reeves prefers calls before 10:00.",
+  title: "Maya prefers morning calls",
+  markdown: "Maya prefers calls before 10:00.",
   evidence: [{ ...REF_A, status: "current", title: "Call notes" }],
   createdAt: 1_767_000_000_000,
   ...over,
@@ -82,8 +82,8 @@ const PAGE = {
   id: "pg_fictional_new",
   namespace: "memory",
   slug: "maya-reeves-mornings",
-  title: "Maya Reeves prefers morning calls",
-  markdown: "Maya Reeves prefers calls before 10:00.",
+  title: "Maya prefers morning calls",
+  markdown: "Maya prefers calls before 10:00.",
   revision: 1,
   archived: false,
   createdAt: 1_767_000_000_000,
@@ -291,11 +291,11 @@ describe("memory.search", () => {
     await click(button("Suggest as memory"));
     const title = host.querySelector(".recall-propose input[type=text]") as HTMLInputElement;
     expect(title.value).toBe("Call notes");
-    await typeInto(title, "Maya Reeves prefers morning calls");
+    await typeInto(title, "Maya prefers morning calls");
     await submit(host.querySelector(".recall-propose")!);
     expect(api.proposeMemory).toHaveBeenCalledTimes(1);
     const command = api.proposeMemory.mock.calls[0]![0];
-    expect(command).toMatchObject({ kind: "fact", title: "Maya Reeves prefers morning calls", evidence: [REF_A] });
+    expect(command).toMatchObject({ kind: "fact", title: "Maya prefers morning calls", evidence: [REF_A] });
     expect(typeof command.requestId).toBe("string");
     expect(text()).toContain("Suggested. Review it under Suggestions.");
   });
@@ -393,13 +393,13 @@ describe("memory.suggestions", () => {
     await mount(RecallSuggestionsPanel, { onChanged });
     await click(button("Accept…"));
     const title = host.querySelector(".recall-accept input[type=text]") as HTMLInputElement;
-    await typeInto(title, "Maya Reeves calls early");
+    await typeInto(title, "Maya calls early");
     await submit(host.querySelector(".recall-accept")!);
     const command = api.acceptProposal.mock.calls[0]![0];
-    expect(command).toMatchObject({ id: "prop_000000000000000000000001", title: "Maya Reeves calls early" });
+    expect(command).toMatchObject({ id: "prop_000000000000000000000001", title: "Maya calls early" });
     expect(command).not.toHaveProperty("markdown");
     expect(onChanged).toHaveBeenCalledTimes(1);
-    expect(text()).toContain("Kept “Maya Reeves prefers morning calls” in Memory.");
+    expect(text()).toContain("Kept “Maya prefers morning calls” in Memory.");
     expect(host.querySelector(".recall-notice a")?.getAttribute("href")).toBe("/portal/memory/pg_fictional_new");
     expect(api.listProposals).toHaveBeenCalledTimes(2);
   });

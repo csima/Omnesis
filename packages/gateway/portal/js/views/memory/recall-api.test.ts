@@ -30,12 +30,12 @@ import {
 afterEach(() => vi.unstubAllGlobals());
 
 const REF = { source: "authored", pageId: "pg_fictional_1", revision: 2 };
-const HIT = { ref: REF, scope: "memory", title: "Call notes", snippet: "Maya Reeves prefers mornings", score: 0.9, updatedAt: 1_767_000_000_000 };
+const HIT = { ref: REF, scope: "memory", title: "Call notes", snippet: "Maya prefers mornings", score: 0.9, updatedAt: 1_767_000_000_000 };
 const PAGE = {
   id: "pg_fictional_2",
   namespace: "memory",
   slug: "maya-reeves-mornings",
-  title: "Maya Reeves prefers mornings",
+  title: "Maya prefers mornings",
   markdown: "Prefers calls before 10:00.",
   revision: 1,
   archived: false,

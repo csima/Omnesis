@@ -59,7 +59,7 @@ describe("days and windows", () => {
   });
 
   it("names the latest completed local day", () => {
-    const at = Date.UTC(2026, 11, 21, 3); // 22:00 on the 20th in New York
+    const at = Date.UTC(2026, 11, 21, 3); // 22:00 on the 20th, five hours behind UTC
     expect(localDay(at, "America/New_York")).toBe("2026-12-20");
     expect(latestCompletedDay(at, "America/New_York")).toBe("2026-12-19");
     expect(latestCompletedDay(at, "UTC")).toBe("2026-12-20");
