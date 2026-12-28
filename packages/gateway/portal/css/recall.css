@@ -1,0 +1,493 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Copyright (c) 2026 Adrien Conrath */
+
+/* ─── Recall — search, suggestions and the daily recap ───────────────────
+   Panels mounted in the Memory and Journal pages' slots. Compact, built
+   from the shell's tokens; every state carries a word or a sign as well as
+   a colour, so it reads without colour too. */
+
+.recall-search,
+.recall-suggestions,
+.recall-provenance,
+.recall-daily {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.recall-muted {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+}
+
+.recall-empty {
+  padding: var(--space-3) 0;
+}
+
+.recall-notice {
+  margin: 0;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  font-size: var(--text-sm);
+}
+
+.recall-notice.warning {
+  border-color: var(--warning-border);
+  background: var(--warning-soft);
+  color: var(--text-warning);
+}
+
+.recall-notice.success {
+  border-color: var(--success-border);
+  background: var(--success-soft);
+  color: var(--text-success);
+}
+
+.recall-field-error {
+  margin: 0;
+  color: var(--danger);
+  font-size: var(--text-sm);
+}
+
+.recall-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.recall-danger {
+  color: var(--danger);
+}
+
+.recall-badge {
+  display: inline-block;
+  padding: 0 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  line-height: 18px;
+  white-space: nowrap;
+}
+
+.recall-badge.status-accepted {
+  border-color: var(--success-border);
+  color: var(--text-success);
+}
+
+.recall-badge.status-stale {
+  border-color: var(--warning-border);
+  color: var(--text-warning);
+}
+
+.recall-count {
+  display: inline-block;
+  min-width: 20px;
+  padding: 0 6px;
+  border-radius: 10px;
+  background: var(--accent);
+  color: var(--on-accent);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  line-height: 20px;
+  text-align: center;
+  vertical-align: middle;
+}
+
+/* ─── Search ─── */
+
+.recall-search-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.recall-search-input {
+  flex: 1 1 240px;
+  min-width: 0;
+}
+
+.recall-search-input,
+.recall-field input,
+.recall-field select,
+.recall-field textarea {
+  box-sizing: border-box;
+  min-height: var(--control-height);
+  padding: 6px 10px;
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-sm);
+  background: var(--surface-input);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: var(--text-sm);
+}
+
+.recall-search-input:focus-visible,
+.recall-field input:focus-visible,
+.recall-field select:focus-visible,
+.recall-field textarea:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+.recall-field [aria-invalid="true"] {
+  border-color: var(--danger-border);
+}
+
+.recall-scopes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+  flex-basis: 100%;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.recall-scope {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-height: 28px;
+  padding: 2px 10px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  cursor: pointer;
+}
+
+.recall-scope.on {
+  border-color: var(--accent);
+  background: var(--surface-selected);
+  color: var(--text-primary);
+}
+
+.recall-scope input {
+  margin: 0;
+}
+
+.recall-scope:focus-within {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+.recall-results,
+.recall-proposals,
+.recall-evidence {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.recall-results {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+}
+
+.recall-hit + .recall-hit {
+  border-top: 1px solid var(--border-light);
+}
+
+.recall-hit.selected {
+  background: var(--surface-selected);
+}
+
+.recall-hit-select {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 100%;
+  padding: var(--space-2) var(--space-3);
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+
+.recall-hit-select:hover {
+  background: var(--surface-hover);
+}
+
+.recall-hit-select:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+.recall-hit-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.recall-badge.scope-memory {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.recall-badge.scope-journal {
+  border-color: var(--type-event);
+  color: var(--type-event);
+}
+
+.recall-hit-date {
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+}
+
+.recall-hit-title {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.recall-hit-snippet {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+}
+
+.recall-detail {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: 0 var(--space-3) var(--space-3);
+}
+
+.recall-detail p {
+  margin: 0;
+  font-size: var(--text-sm);
+}
+
+.recall-detail-where {
+  color: var(--text-muted);
+}
+
+.recall-detail-status.current { color: var(--text-success); }
+.recall-detail-status.changed,
+.recall-detail-status.withdrawn { color: var(--text-warning); }
+
+/* ─── Forms ─── */
+
+.recall-propose,
+.recall-accept,
+.recall-reject {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+}
+
+.recall-fields {
+  display: grid;
+  grid-template-columns: minmax(120px, 180px) minmax(0, 1fr);
+  gap: var(--space-2) var(--space-3);
+}
+
+.recall-field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+  font-size: var(--text-sm);
+}
+
+.recall-field > span:first-child {
+  color: var(--text-secondary);
+}
+
+.recall-field-text {
+  grid-column: 1 / -1;
+}
+
+.recall-field textarea {
+  resize: vertical;
+  min-height: 72px;
+  line-height: 1.5;
+}
+
+/* ─── Suggestions ─── */
+
+.recall-section-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.recall-section-head h2 {
+  margin: 0;
+  font-size: var(--text-md);
+}
+
+.recall-proposals {
+  gap: var(--space-2);
+}
+
+.recall-proposal {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+}
+
+.recall-proposal.stale {
+  border-color: var(--warning-border);
+}
+
+.recall-proposal-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1) var(--space-2);
+}
+
+.recall-proposal-origin {
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+}
+
+.recall-proposal-title {
+  margin: 0;
+  font-size: var(--text-md);
+  overflow-wrap: anywhere;
+}
+
+.recall-proposal-text {
+  margin: 0;
+  max-height: 12em;
+  overflow: auto;
+  font-size: var(--text-sm);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.recall-proposal-evidence summary {
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  cursor: pointer;
+}
+
+.recall-proposal-evidence[open] summary {
+  margin-bottom: var(--space-1);
+}
+
+.recall-evidence {
+  gap: 2px;
+}
+
+.recall-evidence-item {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-1) 0;
+}
+
+.recall-evidence-mark {
+  font-weight: 700;
+  text-align: center;
+}
+
+.recall-evidence-item.current .recall-evidence-mark { color: var(--text-success); }
+.recall-evidence-item.changed .recall-evidence-mark,
+.recall-evidence-item.withdrawn .recall-evidence-mark { color: var(--text-warning); }
+
+.recall-evidence-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.recall-evidence-title {
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+}
+
+.recall-evidence-meta {
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+}
+
+/* ─── Provenance and daily recap ─── */
+
+.recall-provenance h3 {
+  margin: 0;
+  font-size: var(--text-md);
+}
+
+.recall-daily {
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+}
+
+.recall-daily-text {
+  display: flex;
+  flex: 1 1 280px;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.recall-daily-text h2 {
+  margin: 0;
+  font-size: var(--text-md);
+}
+
+.recall-daily-text p {
+  margin: 0;
+  font-size: var(--text-sm);
+}
+
+@media (max-width: 720px) {
+  .recall-fields {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .recall-search-form > .btn-secondary {
+    flex: 1 1 100%;
+  }
+
+  .recall-evidence-item {
+    grid-template-columns: 16px minmax(0, 1fr);
+  }
+
+  .recall-evidence-item .recall-open {
+    grid-column: 2;
+    justify-self: start;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .recall-hit-select {
+    transition: none;
+  }
+}

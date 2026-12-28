@@ -1,0 +1,11 @@
+{
+  "title": "Recall (search, suggested memories and the daily recap)",
+  "where": {
+    "portal": "yes",
+    "phones": "no: The recall routes accept only a portal admin session with its CSRF token and refuse device tokens, which is how the phone apps sign in; they are also off unless the gateway boots with OMNESIS_AUTHORED=1 and OMNESIS_AUTHORED_RECALL=1.",
+    "desktop": "no: The recall routes accept only a portal admin session with its CSRF token and refuse device tokens, which is how the desktop apps sign in; they are also off unless the gateway boots with OMNESIS_AUTHORED=1 and OMNESIS_AUTHORED_RECALL=1."
+  },
+  "files": {
+    "portal": ["views/memory/recall*.js"]
+  }
+}

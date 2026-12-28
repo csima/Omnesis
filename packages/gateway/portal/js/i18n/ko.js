@@ -15,6 +15,7 @@ import { filters } from "./ko/filters.js";
 import { accessFlow } from "./ko/access-flow.js";
 import { authored } from "./ko/authored.js";
 import { memory } from "./ko/memory.js";
+import { recall } from "./ko/recall.js";
 
 export const ko = {
   ...brainRuns,
@@ -40,6 +41,7 @@ export const ko = {
   ...accessFlow,
   ...authored,
   ...memory,
+  ...recall,
   "watches.estimate.unknown": "얼마나 자주 실행될지 말하기에는 아직 기록이 부족합니다.",
   "watches.estimate.candidates": "최근 기록으로 보면 하루 최대 약 {rate}회. 실제 일치에만 실행되므로 더 적을 수 있습니다.",
   "watches.estimate.firings": "최근 기록으로 보면 하루 약 {rate}회.",
