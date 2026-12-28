@@ -39,6 +39,7 @@ import {
 } from "../authored/authored.js";
 import { TITLE_MAX, createRetryIntent, titleProblem } from "../authored/model.js";
 import { RelatedPanel } from "./related.js";
+import "./panels.js";
 import { MEMORY_SLOTS, MemorySlot } from "./slots.js";
 import {
   JOURNAL_KIND,

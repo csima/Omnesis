@@ -37,11 +37,13 @@ says it is on.
 ## Panels and slots
 
 The Memory and Journal pages expose named slots (`registerMemorySlot` in
-`views/memory/slots.js`, part of the Memory & Journal page change). The
-recall module does not import them; the page installs it:
+`views/memory/slots.js`). The recall module does not import them; both
+pages import `views/memory/panels.js`, which installs it once, whichever
+page loads first:
 
 ```js
 import { installRecallPanels } from "./recall.js";
+import { registerMemorySlot } from "./slots.js";
 installRecallPanels(registerMemorySlot); // returns a function that removes all four
 ```
 

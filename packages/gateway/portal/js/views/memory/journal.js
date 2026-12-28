@@ -23,6 +23,7 @@ import { navigate } from "../../lib/router.js";
 import { AuthoredError, commandAuthored, listAuthored } from "../authored/api.js";
 import { failureText, useAnnouncer, useLeaveGuard } from "../authored/authored.js";
 import { createRetryIntent } from "../authored/model.js";
+import "./panels.js";
 import { MEMORY_SLOTS, MemorySlot } from "./slots.js";
 import {
   JOURNAL_KIND,
