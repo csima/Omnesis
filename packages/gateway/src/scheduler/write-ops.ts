@@ -24,6 +24,7 @@
 
 import { writeGateFromCall, type WriteGate, type WriterCallFn } from "../write-gate.js";
 import { KnowledgeStorageError } from "../brain/knowledge/types.js";
+import { rehydrateAuthoredError } from "../authored/domain/errors.js";
 import { rehydrateAnswerStoreError } from "../privacy/store.js";
 import { rehydrateSourceModeTransitionPrepareError } from "../data/repositories/SourceModeTransitionRepository.js";
 import { TaskExecutionError, type Priority, type Task } from "./types.js";
@@ -105,6 +106,7 @@ const WRITE_OP_DEFS: readonly WriteOpDef[] = [
   { name: "knowledge.exemptUnreadableClaims", priority: "background" },
   { name: "knowledge.finishBatch", priority: "background" },
 
+  { name: "authored.command", priority: "user" },
   { name: "vocabulary.advanceRebuild", priority: "background" },
   { name: "vocabulary.applyBatch", priority: "background" },
   // ── db.ts — bulk writes ────────────────────────────────────────────
@@ -845,6 +847,10 @@ export function writeGateFromScheduler(scheduler: Scheduler): WriteGate {
               code as KnowledgeStorageError["code"],
               error.cause.message,
             );
+        }
+        if (op.startsWith("authored.") && error instanceof TaskExecutionError) {
+          const authoredError = rehydrateAuthoredError(error.cause);
+          if (authoredError) throw authoredError;
         }
         if (
           op.startsWith("privacy.") &&

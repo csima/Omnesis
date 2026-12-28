@@ -74,6 +74,7 @@ import { createReplicaDeletionClaimsTable } from "./repositories/ReplicaDeletion
 import { createDeviceDoctorRunsTable } from "./repositories/DeviceDoctorRunRepository.js";
 import { createAppliedMigrationsTable } from "./keyed-migrations.js";
 import { createDocumentDeletionsTable } from "./document-deletions.js";
+import { createAuthoredCoreTables } from "../authored/store/migrations.js";
 import { createDocumentItemTables } from "./document-items.js";
 import type Database from "better-sqlite3";
 
@@ -772,6 +773,7 @@ function runSchemaSetupInTxn(db: Db): void {
   createDocumentFilterIndexQueue(db);
   createDocumentFilterValueTables(db);
   createDocumentFilterNamesTable(db);
+  createAuthoredCoreTables(db);
   db.exec(`
     CREATE TABLE IF NOT EXISTS snapshot_absence_cascade_outbox (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
