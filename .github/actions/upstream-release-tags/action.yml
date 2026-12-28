@@ -1,0 +1,78 @@
+name: Upstream release tags
+description: >-
+  Fork CI only. GitHub does not copy tags into a fork, so the jobs that start
+  from a published release (the site build, Watch plugin compatibility, the
+  installer release skew lanes and the Docker single-host lane) find none on a
+  fork. This fetches omnesis-dev/Omnesis's stable vX.Y.Z tags, up to and
+  including an explicitly pinned release, into this job's own checkout and
+  checks the pinned tag still names the pinned commit. It never pushes (the
+  checkout keeps no credentials), never changes origin, and is skipped on
+  omnesis-dev/Omnesis itself, whose checkouts carry their tags.
+inputs:
+  history:
+    description: >-
+      "true" fetches every stable tag up to the pin with its history (a
+      checkout made with fetch-depth 0). "false" fetches only the pinned tag,
+      at depth 1 (a shallow checkout that needs one release).
+    required: false
+    default: "true"
+outputs:
+  tag:
+    description: The pinned release tag, vX.Y.Z.
+    value: ${{ steps.fetch.outputs.tag }}
+  version:
+    description: The pinned release version, X.Y.Z.
+    value: ${{ steps.fetch.outputs.version }}
+runs:
+  using: composite
+  steps:
+    - name: Fetch upstream release tags up to the pinned release
+      id: fetch
+      shell: bash
+      env:
+        UPSTREAM_REPOSITORY: https://github.com/omnesis-dev/Omnesis.git
+        # The newest upstream release this branch's product version
+        # (packages/cli/package.json) has reached, so every baseline a lane
+        # starts from is at or below the checkout and no lane is asked to
+        # downgrade. Move both lines together when the fork syncs a newer
+        # upstream release.
+        PINNED_TAG: v0.10.5
+        PINNED_COMMIT: c1acac0598958d386a5ed69a442e54cedab56300
+        HISTORY: ${{ inputs.history }}
+      run: |
+        set -euo pipefail
+        fail() { echo "::error::$1"; exit 1; }
+        stable='^v[0-9]+\.[0-9]+\.[0-9]+$'
+        [[ "$PINNED_TAG" =~ $stable && "$PINNED_COMMIT" =~ ^[0-9a-f]{40}$ ]] ||
+          fail "the pinned release must be a vX.Y.Z tag and a 40-character commit"
+        # newer A B: version A sorts strictly after version B.
+        newer() { [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -n 1)" = "$1" ]; }
+
+        checkout="$(sed -n 's/^  "version": *"\([^"]*\)".*$/\1/p' packages/cli/package.json | head -n 1)"
+        [[ "$checkout" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]] || fail "cannot read this checkout's version from packages/cli/package.json"
+        checkout="${checkout%%[-+]*}"
+        ! newer "${PINNED_TAG#v}" "$checkout" ||
+          fail "the pinned upstream release $PINNED_TAG is newer than this checkout ($checkout); pin a release at or below it"
+        [ -z "$(git tag -l 'v*')" ] ||
+          fail "this checkout already has release tags; refusing to mix them with upstream's"
+
+        if [ "$HISTORY" = true ]; then
+          tags="$(git ls-remote --tags --refs "$UPSTREAM_REPOSITORY" 'refs/tags/v*' | sed 's#^.*refs/tags/##' |
+            while IFS= read -r tag; do
+              if [[ "$tag" =~ $stable ]] && ! newer "${tag#v}" "${PINNED_TAG#v}"; then echo "$tag"; fi
+            done)"
+          depth=()
+        else
+          tags="$PINNED_TAG"
+          depth=(--depth 1)
+        fi
+        printf '%s\n' "$tags" | grep -qx -- "$PINNED_TAG" || fail "$UPSTREAM_REPOSITORY has no $PINNED_TAG tag"
+        refspecs=()
+        while IFS= read -r tag; do refspecs+=("+refs/tags/$tag:refs/tags/$tag"); done <<<"$tags"
+        git fetch --no-tags --no-write-fetch-head ${depth[@]+"${depth[@]}"} "$UPSTREAM_REPOSITORY" "${refspecs[@]}"
+
+        [ "$(git rev-parse "refs/tags/$PINNED_TAG^{commit}")" = "$PINNED_COMMIT" ] ||
+          fail "upstream's $PINNED_TAG no longer names $PINNED_COMMIT"
+        echo "::notice::release tags from $UPSTREAM_REPOSITORY up to $PINNED_TAG ($PINNED_COMMIT): $(printf '%s\n' "$tags" | wc -l | tr -d ' ') tag(s), this checkout only"
+        echo "tag=$PINNED_TAG" >>"$GITHUB_OUTPUT"
+        echo "version=${PINNED_TAG#v}" >>"$GITHUB_OUTPUT"

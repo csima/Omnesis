@@ -8,7 +8,8 @@
 #
 # Both scenarios run this checkout's installer and Docker launcher as an
 # account with a group-writable umask (Ubuntu's 002), then:
-#   1. install the newest published release's images (--docker --combined);
+#   1. install the newest published release's images (--docker --combined),
+#      or the exact release E2E_DOCKER_BASELINE_VERSION names (linux only);
 #      on mac, after pulling them into Colima's VM (prefetch_images);
 #   2. capture a note and read the collector's device id;
 #   3. re-run the installer: on linux with --build, so the images become this
@@ -47,6 +48,17 @@ INSTALL_LOG="$E2E_WORK/install.log"
 REGISTRY_HOST=ghcr.io
 # The images a --combined install pulls.
 PUBLISHED_IMAGES="omnesis-combined omnesis-updater"
+# The release the first install starts from: the newest published one, unless
+# E2E_DOCKER_BASELINE_VERSION names an exact published X.Y.Z (a fork's CI,
+# whose checkout can trail upstream's newest release; the installer refuses
+# the --build re-run as a downgrade from a newer one). Linux only: the mac
+# scenario prefetches and re-runs over the newest images.
+BASELINE=()
+if [ -n "${E2E_DOCKER_BASELINE_VERSION:-}" ]; then
+  [ "$SCENARIO" = linux ] || die "E2E_DOCKER_BASELINE_VERSION applies to the linux scenario only"
+  expect_shape "E2E_DOCKER_BASELINE_VERSION" "$VERSION_SHAPE" "$E2E_DOCKER_BASELINE_VERSION"
+  BASELINE=(--version "$E2E_DOCKER_BASELINE_VERSION")
+fi
 
 installer() {
   set +e
@@ -141,11 +153,14 @@ project_containers() {
 [ "$SCENARIO" = linux ] || prefetch_images
 group "Install the newest published release (Docker, combined)"
 await_registry "$REGISTRY_HOST"
-installer || die "the published install failed"
+installer ${BASELINE[@]+"${BASELINE[@]}"} || die "the published install failed"
 endgroup
 serving
 PUBLISHED_TAG="$(sed -n 's/^OMNESIS_IMAGE_TAG=//p' "$CONFIG_DIR/.env")"
 log "installed image tag $PUBLISHED_TAG"
+if [ -n "${E2E_DOCKER_BASELINE_VERSION:-}" ] && [ "$PUBLISHED_TAG" != "$E2E_DOCKER_BASELINE_VERSION" ]; then
+  die "the first install runs $PUBLISHED_TAG, not the baseline release $E2E_DOCKER_BASELINE_VERSION"
+fi
 assert_container_telemetry_off "$CONFIG_DIR" "$("$OMNESIS" --version </dev/null | tr -d '\r')"
 if [ -n "$PREFETCHED_TAG" ] && [ "$PREFETCHED_TAG" != "$PUBLISHED_TAG" ]; then
   printf '::notice::the installer chose %s, not the prefetched %s (a release published during the run)\n' "$PUBLISHED_TAG" "$PREFETCHED_TAG"
