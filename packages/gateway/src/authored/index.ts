@@ -10,7 +10,6 @@ export type {
   AuthoredPage,
   AuthoredQuery,
   AuthoredReadResult,
-  AuthoredRevision,
   AuthoredWriteResult,
 } from "./domain/types.js";
 export { AUTHORED_ERROR_CODES, AUTHORED_LIMITS } from "./domain/types.js";
