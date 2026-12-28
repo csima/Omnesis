@@ -333,7 +333,19 @@ jobs:
       - uses: ./.github/actions/free-runner-disk
       - name: Preload public Docker images
         run: scripts/ci/docker-pull.sh --ci node:24-slim golang:1.27.4-trixie docker:28.5.2-cli
+      # A fork's checkout can trail upstream's newest published release, and
+      # the --build re-run refuses to downgrade from it. On a fork the first
+      # install takes the pinned upstream release instead, which is at or
+      # below this checkout's version.
+      - name: Pin the first install to an upstream release at or below this checkout (fork only)
+        id: release-tags
+        if: github.repository != 'omnesis-dev/Omnesis'
+        uses: ./.github/actions/upstream-release-tags
+        with:
+          history: "false"
       - name: Install, re-run with this checkout's images, doctor, backups, sudo, uninstall
+        env:
+          E2E_DOCKER_BASELINE_VERSION: ${{ steps.release-tags.outputs.version }}
         run: E2E_WORK="$RUNNER_TEMP/install-e2e" scripts/install-e2e/docker-host.sh linux
       - name: Containers (redacted)
         if: failure() || cancelled()
