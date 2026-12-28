@@ -13,8 +13,10 @@ The editor follows the authored module and is **off by default**.
 
 - Start the gateway with `OMNESIS_AUTHORED=1` (exactly `1`; read once at boot).
   Restart the gateway to turn it on or off.
-- On load, the portal sends one read-only `{ "op": "list" }` query. Only a 200
-  with a `pages` array adds **Decisions** to the navigation. Any other answer
+- On load, the portal sends one `{ "op": "capabilities" }` query, which the
+  gateway answers without reading any record. Only a 200 with a
+  `capabilities` object carrying an integer `version` adds **Decisions** to
+  the navigation. Any other answer
   (the route not mounted, 401/403, a network error) keeps the page hidden.
 - Only an admin portal session can use it. Bearer tokens and agents cannot
   reach the owner routes; agents use the `authored_*` MCP tools and the grants
@@ -51,10 +53,11 @@ The editor follows the authored module and is **off by default**.
   Nothing in the editor deletes a revision or a record. Archived records leave
   the active list (**Show archived** brings them back into view) and must be
   restored before they can be edited or rolled back.
-- **History metadata is owner-only.** The History tab shows each revision's
-  operation, actor, time, reason and `reverted from` source. These come from
-  the owner query route; agents never see other actors' metadata through
-  their tools.
+- **Who saved a revision is owner-only.** The History tab shows, under the
+  selected revision, who saved it (**Saved by**: `owner`, or the agent's
+  `mcp:…` actor id) and the reason given with it, as plain text. Only the
+  owner's history query carries `actorId` and `reason`; `get`, `list` and
+  every `authored_*` MCP tool return the bare page snapshot.
 
 ## Synthetic demo: a decision with revisions and a rollback
 
@@ -79,9 +82,12 @@ OMNESIS_AUTHORED=1 scripts/start-demo-gateway.sh start
    and offers **Compare with my draft**. Choose **Discard my draft**.
 5. **Compare.** History → select revisions 1 and 4. The compare view shows the
    title change and the added and removed lines.
-6. **Roll back.** History → revision 1 → **Bring back this version**. The gateway writes
-   **revision 5** with revision 1's title and text and `reverted from 1`;
-   revisions 2–4 stay in the history.
+6. **Roll back.** History → revision 1 → **Bring back this version**, with
+   the reason `back to the original`. The gateway writes
+   **revision 5** with revision 1's title and text (the store records it as
+   reverted from revision 1);
+   revisions 2–4 stay in the history, and revision 5 shows **Saved by**
+   `owner` and **Reason** `back to the original`.
 7. **Archive and restore.** Archive → the record leaves the active list
    (revision 6). Show archived → open it → Restore from archive (revision 7).
 
