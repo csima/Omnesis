@@ -87,7 +87,9 @@ describe("authored core migration", () => {
       .prepare<[], { name: string; unique: number }>("PRAGMA index_list(authored_pages)")
       .all();
     expect(indexes.map((i) => i.name)).not.toContain("idx_authored_pages_namespace");
-    expect(indexes.every((i) => i.unique === 1)).toBe(true);
+    // The records migration's (kind, occurred_on) index is the only other one.
+    const others = indexes.filter((i) => i.name !== "idx_authored_pages_kind");
+    expect(others.every((i) => i.unique === 1)).toBe(true);
     const plan = (sql: string) =>
       db
         .prepare<[], { detail: string }>(`EXPLAIN QUERY PLAN ${sql}`)

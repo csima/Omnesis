@@ -364,6 +364,7 @@ describe("authored MCP tools: an allowed caller", () => {
           namespace: "research",
           slug: "field-notes",
           title: "Field notes",
+          kind: "decision",
           revision: 1,
           archived: false,
           updatedAt: expect.any(Number),
@@ -942,5 +943,368 @@ describe("authored MCP tools: the writer's own authority check", () => {
     });
     expect(code(result)).toBe("AUTHORED_ACCESS_CHANGED");
     expect(revisions()).toBe(1);
+  });
+});
+
+describe("authored MCP tools: typed records and the graph", () => {
+  const OWNER_ACTOR = { id: "owner", owner: true, namespaces: [], write: true };
+  const MEMORY = ["memory", "journal"];
+
+  function ownerWrite(store: TestAuthoredStore, command: Record<string, unknown>) {
+    return applyAuthoredCommand(
+      store.db,
+      OWNER_ACTOR,
+      { requestId: crypto.randomUUID(), ...command } as Parameters<typeof applyAuthoredCommand>[2],
+      true,
+    );
+  }
+
+  function ownerRecord(
+    store: TestAuthoredStore,
+    namespace: string,
+    slug: string,
+    extra: Record<string, unknown> = {},
+  ) {
+    return ownerWrite(store, {
+      op: "create",
+      namespace,
+      slug,
+      title: `Fictional ${slug}`,
+      markdown: "Synthetic.",
+      kind: "person",
+      ...extra,
+    }).page;
+  }
+
+  it("offers no graph, link or unlink tool unless granted", async () => {
+    const { app } = fixture({
+      grants: new MutableGrants([
+        grant({ id: "g", operations: ["get", "list", "history", "create", "patch", "archive"] }),
+      ]),
+    });
+    const tools = await authoredTools(await connect(app, "conn"));
+    expect(tools).not.toContain("authored_graph");
+    expect(tools).not.toContain("authored_link");
+    expect(tools).not.toContain("authored_unlink");
+  });
+
+  it("offers graph read-only and link and unlink when granted", async () => {
+    const { app } = fixture({
+      grants: new MutableGrants([grant({ id: "g", operations: ["graph", "link", "unlink"] })]),
+    });
+    const client = await connect(app, "conn");
+    const tools = (await client.listTools()).tools.filter((t) => t.name.startsWith("authored_"));
+    expect(tools.map((t) => t.name).sort()).toEqual([
+      "authored_graph",
+      "authored_link",
+      "authored_unlink",
+    ]);
+    expect(tools.find((t) => t.name === "authored_graph")?.annotations?.readOnlyHint).toBe(true);
+    expect(tools.find((t) => t.name === "authored_link")?.annotations?.readOnlyHint).toBe(false);
+  });
+
+  it("hides the owner's private records exactly like missing pages", async () => {
+    const { app, store } = fixture({ grants: new MutableGrants([grant({ id: "g" })]) });
+    const own = ownerRecord(store, "research", "maya-reeves");
+    const shared = ownerRecord(store, "research", "studio-northstar", {
+      kind: "company",
+      visibility: "shared",
+      metadata: { city: "Example City" },
+    });
+    const client = await connect(app, "conn");
+    const listed = await call(client, "authored_list", {});
+    expect(listed.structuredContent).toEqual({
+      pages: [
+        {
+          id: shared.id,
+          namespace: "research",
+          slug: "studio-northstar",
+          title: "Fictional studio-northstar",
+          kind: "company",
+          revision: 1,
+          archived: false,
+          updatedAt: expect.any(Number),
+        },
+      ],
+    });
+    expect(JSON.stringify(listed)).not.toContain("maya-reeves");
+    const hidden = await call(client, "authored_get", { id: own.id });
+    const missing = await call(client, "authored_get", { id: crypto.randomUUID() });
+    expect(code(hidden)).toBe("AUTHORED_NOT_FOUND");
+    expect(hidden.structuredContent).toEqual(missing.structuredContent);
+    expect(code(await call(client, "authored_history", { id: own.id }))).toBe("AUTHORED_NOT_FOUND");
+    expect(
+      code(
+        await call(client, "authored_patch", {
+          requestId: requestId(),
+          id: own.id,
+          expectedRevision: 1,
+          title: "x",
+        }),
+      ),
+    ).toBe("AUTHORED_NOT_FOUND");
+    const got = await call(client, "authored_get", { id: shared.id });
+    expect(got.structuredContent).toMatchObject({
+      page: { kind: "company", visibility: "shared", metadata: { city: "Example City" } },
+    });
+    expect(
+      (await call(client, "authored_list", { kind: "company" })).structuredContent,
+    ).toMatchObject({ pages: [{ id: shared.id }] });
+    expect((await call(client, "authored_list", { kind: "person" })).structuredContent).toEqual({
+      pages: [],
+    });
+    expect(store.head(own.id)?.revision).toBe(1);
+  });
+
+  it("remembers, forgets and restores with the existing tools", async () => {
+    const { app, store } = fixture({
+      grants: new MutableGrants([
+        grant({
+          id: "g",
+          namespaces: MEMORY,
+          operations: ["get", "list", "create", "patch", "archive", "restore"],
+        }),
+      ]),
+    });
+    const client = await connect(app, "conn");
+    // A private memory: written, but only a receipt comes back.
+    const privateArgs = {
+      requestId: requestId(),
+      namespace: "memory",
+      slug: "prefers-tea",
+      title: "Prefers tea",
+      markdown: "Synthetic preference.",
+      kind: "preference",
+    };
+    const remembered = await call(client, "authored_create", privateArgs);
+    expect(remembered.structuredContent).toEqual({
+      receipt: { id: expect.any(String), namespace: "memory", revision: 1, archived: false },
+      replayed: false,
+    });
+    const privateId = (remembered.structuredContent!["receipt"] as { id: string }).id;
+    expect(store.head(privateId)).toMatchObject({ kind: "preference", visibility: "owner" });
+    expect((await call(client, "authored_create", privateArgs)).structuredContent).toMatchObject({
+      receipt: { id: privateId },
+      replayed: true,
+    });
+
+    // A shared memory reads back, and forget is a reversible archive.
+    const shared = await call(client, "authored_create", {
+      requestId: requestId(),
+      namespace: "memory",
+      slug: "studio-hours",
+      title: "Studio hours",
+      markdown: "Synthetic fact.",
+      kind: "fact",
+      visibility: "shared",
+    });
+    const page = shared.structuredContent!["page"] as { id: string; kind: string };
+    expect(page.kind).toBe("fact");
+    const forgotten = await call(client, "authored_archive", {
+      requestId: requestId(),
+      id: page.id,
+      expectedRevision: 1,
+    });
+    expect(forgotten.structuredContent).toMatchObject({ page: { archived: true, revision: 2 } });
+    const restored = await call(client, "authored_restore", {
+      requestId: requestId(),
+      id: page.id,
+      expectedRevision: 2,
+    });
+    expect(restored.structuredContent).toMatchObject({ page: { archived: false, revision: 3 } });
+  });
+
+  it("appends to the journal, which needs a day", async () => {
+    const { app, store } = fixture({
+      grants: new MutableGrants([
+        grant({ id: "g", namespaces: MEMORY, operations: ["get", "list", "create", "patch"] }),
+      ]),
+    });
+    const client = await connect(app, "conn");
+    const entry = {
+      requestId: requestId(),
+      namespace: "journal",
+      slug: "2026-12-27-standup",
+      title: "Standup",
+      markdown: "Synthetic entry.",
+      kind: "journal",
+      visibility: "shared",
+    };
+    // The tool's input schema refuses it before the store.
+    expect((await call(client, "authored_create", entry)).isError).toBe(true);
+    expect(store.revisionCount()).toBe(0);
+    const created = await call(client, "authored_create", { ...entry, occurredOn: "2026-12-27" });
+    expect(created.structuredContent).toMatchObject({
+      page: { kind: "journal", occurredOn: "2026-12-27", revision: 1 },
+    });
+    const id = (created.structuredContent!["page"] as { id: string }).id;
+    const appended = await call(client, "authored_patch", {
+      requestId: requestId(),
+      id,
+      expectedRevision: 1,
+      markdown: "Synthetic entry.\n\nLater: a second synthetic line.",
+    });
+    expect(appended.structuredContent).toMatchObject({ page: { revision: 2 } });
+    const day = await call(client, "authored_list", { kind: "journal", occurredOn: "2026-12-27" });
+    expect(day.structuredContent).toMatchObject({
+      pages: [{ id, kind: "journal", occurredOn: "2026-12-27" }],
+    });
+    const retyped = await call(client, "authored_patch", {
+      requestId: requestId(),
+      id,
+      expectedRevision: 2,
+      title: "x",
+      kind: "note",
+    });
+    expect(retyped.isError).toBe(true);
+    expect(store.head(id)).toMatchObject({ kind: "journal", revision: 2 });
+  });
+
+  it("links, reads the graph and unlinks, never showing provenance or hidden edges", async () => {
+    const { app, store } = fixture({
+      grants: new MutableGrants([
+        grant({ id: "g", operations: ["get", "graph", "link", "unlink"] }),
+      ]),
+    });
+    const maya = store.seed("research", "maya-reeves");
+    const studio = store.seed("research", "studio-northstar");
+    const secret = ownerRecord(store, "research", "quiet-partner");
+    const other = store.seed("elsewhere", "harbor-fund");
+    ownerWrite(store, {
+      op: "link",
+      id: secret.id,
+      expectedRevision: 1,
+      toId: studio.id,
+      predicate: "owns",
+      visibility: "shared",
+    });
+    ownerWrite(store, {
+      op: "link",
+      id: other.id,
+      expectedRevision: 1,
+      toId: studio.id,
+      predicate: "invested_in",
+      visibility: "shared",
+    });
+    ownerWrite(store, {
+      op: "link",
+      id: maya.id,
+      expectedRevision: 1,
+      toId: studio.id,
+      predicate: "advises",
+    });
+    const client = await connect(app, "conn");
+
+    const linked = await call(client, "authored_link", {
+      requestId: requestId(),
+      id: maya.id,
+      expectedRevision: 2,
+      toId: studio.id,
+      predicate: "Works at",
+      validFrom: "2024-01-01",
+      visibility: "shared",
+    });
+    expect(linked.structuredContent).toMatchObject({
+      page: { id: maya.id, revision: 3 },
+      replayed: false,
+      edge: { fromId: maya.id, toId: studio.id, predicate: "works_at", label: "Works at" },
+    });
+    expect(JSON.stringify(linked)).not.toMatch(/provenance|actorId/);
+
+    const graph = await call(client, "authored_graph", { id: studio.id });
+    const edges = graph.structuredContent!["edges"] as Array<Record<string, unknown>>;
+    expect(edges.map((e) => [e["direction"], e["predicate"]])).toEqual([["in", "works_at"]]);
+    expect(JSON.stringify(graph)).not.toMatch(
+      /provenance|actorId|quiet-partner|harbor-fund|advises/,
+    );
+    expect(
+      (await call(client, "authored_graph", { id: studio.id, asOf: "2023-12-31" }))
+        .structuredContent,
+    ).toEqual({ edges: [] });
+    expect(code(await call(client, "authored_graph", { id: secret.id }))).toBe(
+      "AUTHORED_NOT_FOUND",
+    );
+
+    expect(
+      code(
+        await call(client, "authored_link", {
+          requestId: requestId(),
+          id: maya.id,
+          expectedRevision: 3,
+          toId: other.id,
+          predicate: "knows",
+        }),
+      ),
+    ).toBe("AUTHORED_NOT_FOUND");
+    expect(
+      code(
+        await call(client, "authored_unlink", {
+          requestId: requestId(),
+          id: maya.id,
+          expectedRevision: 3,
+          toId: studio.id,
+          predicate: "advises",
+        }),
+      ),
+    ).toBe("AUTHORED_NOT_FOUND");
+
+    const unlinked = await call(client, "authored_unlink", {
+      requestId: requestId(),
+      id: maya.id,
+      expectedRevision: 3,
+      toId: studio.id,
+      predicate: "works_at",
+      validFrom: "2024-01-01",
+    });
+    expect(unlinked.structuredContent).toMatchObject({
+      page: { revision: 4 },
+      edge: { predicate: "works_at", retiredAt: expect.any(Number) },
+    });
+    expect((await call(client, "authored_graph", { id: studio.id })).structuredContent).toEqual({
+      edges: [],
+    });
+  });
+
+  it("returns a receipt and the edge to a caller that may link but not read", async () => {
+    const { app, store } = fixture({
+      grants: new MutableGrants([grant({ id: "g", operations: ["link"] })]),
+    });
+    const maya = store.seed("research", "maya-reeves");
+    const studio = store.seed("research", "studio-northstar");
+    const client = await connect(app, "conn");
+    const linked = await call(client, "authored_link", {
+      requestId: requestId(),
+      id: maya.id,
+      expectedRevision: 1,
+      toId: studio.id,
+      predicate: "works_at",
+    });
+    expect(linked.structuredContent).toMatchObject({
+      receipt: { id: maya.id, revision: 2 },
+      edge: { predicate: "works_at", visibility: "owner" },
+    });
+    expect(JSON.stringify(linked)).not.toContain("Synthetic body");
+  });
+
+  it("refuses in the writer a link whose target namespace was revoked while it waits", async () => {
+    const grants = new MutableGrants([
+      grant({ id: "g", namespaces: ["research", "people"], operations: ["get", "link"] }),
+    ]);
+    const { app, store } = fixture({ grants });
+    const maya = store.seed("people", "maya-reeves");
+    const studio = store.seed("research", "studio-northstar");
+    const client = await connect(app, "conn");
+    store.beforeWrite = () => {
+      grants.grants = [grant({ id: "g", namespaces: ["people"], operations: ["get", "link"] })];
+    };
+    const result = await call(client, "authored_link", {
+      requestId: requestId(),
+      id: maya.id,
+      expectedRevision: 1,
+      toId: studio.id,
+      predicate: "works_at",
+    });
+    expect(code(result)).toBe("AUTHORED_ACCESS_CHANGED");
+    expect(store.head(maya.id)?.revision).toBe(1);
   });
 });

@@ -24,6 +24,13 @@ export const AUTHORED_MIGRATIONS: readonly KeyedMigration[] = [
     invalidatesSourceCursors: false,
     up: createAuthoredGraphTables,
   },
+  {
+    key: "2026-12-28-csima-authored-records",
+    description:
+      "add authored page kind, visibility, occurred_on and metadata, and who retired an authored edge",
+    invalidatesSourceCursors: false,
+    up: addAuthoredRecordColumns,
+  },
 ];
 
 export function createAuthoredCoreTables(db: Db): void {
@@ -150,5 +157,59 @@ export function createAuthoredGraphTables(db: Db): void {
     CREATE TRIGGER IF NOT EXISTS authored_edges_no_delete
       BEFORE DELETE ON authored_edges
       BEGIN SELECT RAISE(ABORT, 'authored edges are retired, not deleted'); END;
+  `);
+}
+
+function hasColumn(db: Db, table: string, column: string): boolean {
+  return db
+    .prepare<[string], { name: string }>("SELECT name FROM pragma_table_info(?)")
+    .all(table)
+    .some((row) => row.name === column);
+}
+
+/**
+ * Typed records on authored pages, and who retired an edge. Additive and
+ * idempotent: every column is added only when missing, with a default that
+ * keeps a page written before this migration exactly as it was — a `decision`
+ * any namespace grant may see (`shared`), with no date and no metadata.
+ *
+ * `kind` is checked for shape here and for the known list in code, so a later
+ * kind needs no table rebuild. Kind, visibility, day and metadata are fixed at
+ * create: a trigger refuses any change to them.
+ */
+export function addAuthoredRecordColumns(db: Db): void {
+  const pageColumns: Array<[string, string]> = [
+    [
+      "kind",
+      "TEXT NOT NULL DEFAULT 'decision' CHECK (length(kind) BETWEEN 1 AND 32 AND kind GLOB '[a-z]*' AND kind NOT GLOB '*[^a-z]*')",
+    ],
+    ["visibility", "TEXT NOT NULL DEFAULT 'shared' CHECK (visibility IN ('owner', 'shared'))"],
+    ["occurred_on", "TEXT CHECK (occurred_on IS NULL OR date(occurred_on) IS occurred_on)"],
+    [
+      "metadata",
+      "TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(metadata) AND json_type(metadata) = 'object')",
+    ],
+  ];
+  for (const [name, definition] of pageColumns) {
+    if (!hasColumn(db, "authored_pages", name))
+      db.exec(`ALTER TABLE authored_pages ADD COLUMN ${name} ${definition}`);
+  }
+  for (const name of ["retired_actor_id", "retired_request_id"]) {
+    if (!hasColumn(db, "authored_edges", name))
+      db.exec(`ALTER TABLE authored_edges ADD COLUMN ${name} TEXT`);
+  }
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_authored_pages_kind
+      ON authored_pages(kind, occurred_on);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_authored_edges_retired_request
+      ON authored_edges(retired_actor_id, retired_request_id)
+      WHERE retired_request_id IS NOT NULL;
+    CREATE TRIGGER IF NOT EXISTS authored_pages_record_immutable
+      BEFORE UPDATE OF kind, visibility, occurred_on, metadata ON authored_pages
+      WHEN NEW.kind IS NOT OLD.kind
+        OR NEW.visibility IS NOT OLD.visibility
+        OR NEW.occurred_on IS NOT OLD.occurred_on
+        OR NEW.metadata IS NOT OLD.metadata
+      BEGIN SELECT RAISE(ABORT, 'authored record kind, visibility, day and metadata are immutable'); END;
   `);
 }

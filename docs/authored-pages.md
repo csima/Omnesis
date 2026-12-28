@@ -10,6 +10,9 @@ PR01/02 deliver the store and command contract only. HTTP, MCP, grants and the
 portal are separate PRs and must call `readAuthored` / `WriteGate.writeAuthored`
 with an actor derived from the trusted caller, never from request input.
 
+Typed records (kind, visibility, day, metadata) and the page graph
+(`link`/`unlink`/`graph`) are described in `docs/authored-records.md`.
+
 ## Layout
 
 | Path                | Role                                                                       |
@@ -35,9 +38,13 @@ Migration key `2026-12-27-csima-authored-core` (permanent; `invalidatesSourceCur
 | `authored_receipts`  | `(actor_id, request_id)` primary key; input digest, page, revision, change sequence.                                                   |
 | `authored_events`    | Append-only change sequence (audit/outbox feed for later PRs). No bodies.                                                              |
 
+Later keys add the edge table (`2026-12-28-csima-authored-graph`) and record
+columns (`2026-12-28-csima-authored-records`); see `docs/authored-records.md`.
+
 ## Behavior
 
-- Commands: `create | patch | archive | restore | revert`. Every command needs a
+- Commands: `create | patch | archive | restore | revert`, plus `link | unlink`
+  (`docs/authored-records.md`). Every command needs a
   UUID `requestId`; updates need `expectedRevision` equal to the head
   (compare-and-set). Create's precondition is that the namespace/slug is absent.
 - One `BEGIN IMMEDIATE` transaction per command: receipt lookup, access and

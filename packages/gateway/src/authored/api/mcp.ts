@@ -3,8 +3,9 @@
 
 /**
  * The authored page tools on `/mcp`: `authored_list`, `authored_get`,
- * `authored_history`, `authored_create`, `authored_patch`,
- * `authored_archive`, `authored_restore` and `authored_revert`.
+ * `authored_history`, `authored_graph`, `authored_create`, `authored_patch`,
+ * `authored_archive`, `authored_restore`, `authored_revert`, `authored_link`
+ * and `authored_unlink`.
  *
  * A request's server lists them only when the call has Direct access (after
  * any host-agent intersection) and the owner's authored grants give the
@@ -32,6 +33,15 @@
  * only to a caller granted `get` in its namespace, and a write's result is a
  * receipt without the body otherwise. Errors are fixed sentences with the
  * store's public code; store messages never reach an agent.
+ *
+ * A page whose visibility is `owner` is the owner's alone: whatever the
+ * grants, an agent never lists, reads, links or changes it, and it is not
+ * found when named. An agent may create one (a typed record is `owner`
+ * unless it says `shared`); it then gets only the receipt. A graph shows an
+ * agent only `shared` edges between `shared`, unarchived pages in namespaces
+ * it holds `graph` in, and never who made an edge or how. A link or unlink
+ * needs the operation in the namespaces of both pages; the writer checks
+ * both again under the write lock.
  */
 
 import { createLogger } from "@omnesis/core";
@@ -60,7 +70,7 @@ import {
 import { authoredToolInputs } from "./schemas.js";
 import type { AuthoredStorePort } from "./port.js";
 import type { AuthoredConnectionAuthority } from "../access/writer.js";
-import type { AuthoredCommand, AuthoredPage, AuthoredWriteResult } from "../index.js";
+import type { AuthoredCommand, AuthoredEdge, AuthoredPage, AuthoredWriteResult } from "../index.js";
 import type { McpServer } from "@modelcontextprotocol/server";
 import type { McpToolInvocationAuditInput } from "../../access/types.js";
 import type {
@@ -114,7 +124,7 @@ const TOOL_TEXT: Record<AuthoredOperation, { title: string; description: string 
   list: {
     title: "AUTHORED — List pages",
     description:
-      "List authored pages you may list: id, namespace, slug, title, revision, archived and updatedAt (epoch ms), archived pages included. Name a namespace to list only it. Bodies are not included; use authored_get.",
+      "List authored pages you may list: id, namespace, slug, title, kind, occurredOn, revision, archived and updatedAt (epoch ms), archived pages included. Name a namespace, a kind or an occurredOn day (YYYY-MM-DD) to narrow it. Bodies are not included; use authored_get.",
   },
   get: {
     title: "AUTHORED — Read a page",
@@ -125,10 +135,15 @@ const TOOL_TEXT: Record<AuthoredOperation, { title: string; description: string 
     description:
       "Read every revision of one authored page, newest first, with each revision's body.",
   },
+  graph: {
+    title: "AUTHORED — Page relationships",
+    description:
+      "Read the relationships of one authored page, both directions: fromId, toId, predicate, label, validFrom/validTo (inclusive days), direction (out or in) and the other page's id, namespace, slug, title and kind. asOf (YYYY-MM-DD) keeps only relationships valid that day. Relationships you may not see are left out.",
+  },
   create: {
     title: "AUTHORED — Create a page",
     description:
-      "Create an authored page. namespace and slug are lowercase ASCII letters, digits and hyphens, starting with a letter or digit, at most 80; they never change. title is 1–200 characters, markdown 1–65 536. requestId is a UUID you generate; retrying with the same requestId and input returns the original result.",
+      "Create an authored page or record. namespace and slug are lowercase ASCII letters, digits and hyphens, starting with a letter or digit, at most 80; they never change. title is 1–200 characters, markdown 1–65 536. kind is decision (default), fact, preference, note, person, company, commitment or journal; a journal needs occurredOn (YYYY-MM-DD). visibility is owner (only the owner may read it; you get a receipt) or shared; it defaults to shared for a decision and owner otherwise. metadata is an optional JSON object. kind, occurredOn, visibility and metadata never change. requestId is a UUID you generate; retrying with the same requestId and input returns the original result. To remember something, create a fact, preference or note in namespace memory; to keep a day's journal, create a journal in namespace journal.",
   },
   patch: {
     title: "AUTHORED — Edit a page",
@@ -138,7 +153,7 @@ const TOOL_TEXT: Record<AuthoredOperation, { title: string; description: string 
   archive: {
     title: "AUTHORED — Archive a page",
     description:
-      "Archive an authored page; it stays in history and can be restored. expectedRevision is the revision you read. requestId is a UUID you generate, reused on retries.",
+      "Archive (forget) an authored page; it stays in history, its relationships are hidden, and authored_restore brings it back. expectedRevision is the revision you read. requestId is a UUID you generate, reused on retries.",
   },
   restore: {
     title: "AUTHORED — Restore a page",
@@ -149,6 +164,16 @@ const TOOL_TEXT: Record<AuthoredOperation, { title: string; description: string 
     title: "AUTHORED — Revert a page",
     description:
       "Make an earlier revision's content the page's new head. targetRevision is the revision to bring back; expectedRevision is the revision you read. requestId is a UUID you generate, reused on retries.",
+  },
+  link: {
+    title: "AUTHORED — Relate two pages",
+    description:
+      "Add a relationship from page id to page toId, such as works_at or invested_in. predicate is normalized to lowercase words joined by underscores; label keeps your wording. validFrom and validTo are optional inclusive days (YYYY-MM-DD). visibility defaults to owner (only the owner sees it). expectedRevision is the revision of page id you read; the page takes a new revision. requestId is a UUID you generate, reused on retries.",
+  },
+  unlink: {
+    title: "AUTHORED — Remove a relationship",
+    description:
+      "Retire the relationship from page id to page toId with that predicate (and validFrom, when it has one). It stays in history. expectedRevision is the revision of page id you read; the page takes a new revision. requestId is a UUID you generate, reused on retries.",
   },
 };
 
@@ -220,6 +245,8 @@ function registerAuthoredMcpTools(
       }
       case "history":
         return history(current, parse(authoredToolInputs.history, args).id);
+      case "graph":
+        return graph(current, parse(authoredToolInputs.graph, args));
       default:
         return write(current, op, args, authority);
     }
@@ -236,22 +263,54 @@ function registerAuthoredMcpTools(
       deps.store.read(actorFor(current, "list"), {
         op: "list",
         ...(input.namespace !== undefined ? { namespace: input.namespace } : {}),
+        ...(input.kind !== undefined ? { kind: input.kind } : {}),
+        ...(input.occurredOn !== undefined ? { occurredOn: input.occurredOn } : {}),
       }),
     );
     const pages = "pages" in result ? result.pages : [];
     return {
       pages: pages
-        .filter((page) => allows(current, "list", page.namespace))
+        .filter((page) => allows(current, "list", page.namespace) && shared(page))
         .filter((page) => input.namespace === undefined || page.namespace === input.namespace)
-        .map(({ id, namespace, slug, title, revision, archived, updatedAt }) => ({
+        .map(({ id, namespace, slug, title, kind, occurredOn, revision, archived, updatedAt }) => ({
           id,
           namespace,
           slug,
           title,
+          kind,
+          ...(occurredOn !== undefined ? { occurredOn } : {}),
           revision,
           archived,
           updatedAt,
         })),
+    };
+  }
+
+  async function graph(
+    current: AuthoredAccess,
+    input: z.infer<typeof authoredToolInputs.graph>,
+  ): Promise<Record<string, unknown>> {
+    await readVisible(current, "graph", input.id);
+    const result = await storeCall(
+      () =>
+        deps.store.read(actorFor(current, "graph"), {
+          op: "graph",
+          id: input.id,
+          ...(input.asOf !== undefined ? { asOf: input.asOf } : {}),
+        }),
+      true,
+    );
+    const edges = "edges" in result ? result.edges : [];
+    return {
+      edges: edges
+        .filter(
+          (edge) =>
+            (edge.fromId === input.id || edge.toId === input.id) &&
+            edge.visibility === "shared" &&
+            edge.peer.visibility === "shared" &&
+            allows(current, "graph", edge.peer.namespace),
+        )
+        .map(agentEdge),
     };
   }
 
@@ -263,7 +322,9 @@ function registerAuthoredMcpTools(
     const pages = "pages" in result ? result.pages : [];
     if (
       pages.length === 0 ||
-      pages.some((page) => page.id !== id || !allows(current, "history", page.namespace))
+      pages.some(
+        (page) => page.id !== id || !allows(current, "history", page.namespace) || !shared(page),
+      )
     ) {
       throw new AuthoredToolError("AUTHORED_NOT_FOUND");
     }
@@ -282,7 +343,7 @@ function registerAuthoredMcpTools(
       true,
     );
     const page = "page" in result ? result.page : undefined;
-    if (!page || page.id !== id || !allows(current, op, page.namespace)) {
+    if (!page || page.id !== id || !allows(current, op, page.namespace) || !shared(page)) {
       throw new AuthoredToolError("AUTHORED_NOT_FOUND");
     }
     return page;
@@ -317,14 +378,21 @@ function registerAuthoredMcpTools(
       byId,
     );
     log.info(
-      `connection ${context.connection.principalId}${caller.kind === "host-agent" ? ` agent ${caller.agent.agent}` : ""} ${op} page=${result.page.id} revision=${result.page.revision} grants=${before.grantIds.join(",")}${result.replayed ? " (replayed)" : ""}`,
+      `connection ${context.connection.principalId}${caller.kind === "host-agent" ? ` agent ${caller.agent.agent}` : ""} ${op} page=${result.page.id} revision=${result.page.revision}${result.edge ? ` edge=${result.edge.id}` : ""} grants=${before.grantIds.join(",")}${result.replayed ? " (replayed)" : ""}`,
     );
     if (result.page.namespace !== namespace) throw new AuthoredToolError("AUTHORED_ACCESS_CHANGED");
     const after = access();
     if (!allows(after, op, namespace)) throw new AuthoredToolError("AUTHORED_ACCESS_CHANGED");
-    if (allows(after, "get", namespace)) return { page: result.page, replayed: result.replayed };
+    const edge = result.edge;
+    if (edge && !allows(after, op, edge.peer.namespace)) {
+      throw new AuthoredToolError("AUTHORED_ACCESS_CHANGED");
+    }
+    const extra = edge ? { edge: agentEdge(edge) } : {};
+    if (allows(after, "get", namespace) && shared(result.page)) {
+      return { page: snapshot(result.page), replayed: result.replayed, ...extra };
+    }
     const { id, revision, archived } = result.page;
-    return { receipt: { id, namespace, revision, archived }, replayed: result.replayed };
+    return { receipt: { id, namespace, revision, archived }, replayed: result.replayed, ...extra };
   }
 }
 
@@ -352,10 +420,49 @@ function connectionAuthority(authority: McpToolInvocationAuditInput): AuthoredCo
   };
 }
 
-/** The page fields an agent may read: never a revision's actor or reason. */
+/** The page fields an agent may read: never a revision's actor, reason or op. */
 function snapshot(page: AuthoredPage): AuthoredPage {
-  const { id, namespace, slug, title, markdown, revision, archived, createdAt, updatedAt } = page;
-  return { id, namespace, slug, title, markdown, revision, archived, createdAt, updatedAt };
+  const {
+    id,
+    namespace,
+    slug,
+    title,
+    markdown,
+    revision,
+    archived,
+    createdAt,
+    updatedAt,
+    kind,
+    visibility,
+    occurredOn,
+    metadata,
+  } = page;
+  return {
+    id,
+    namespace,
+    slug,
+    title,
+    markdown,
+    revision,
+    archived,
+    createdAt,
+    updatedAt,
+    kind,
+    visibility,
+    ...(occurredOn !== undefined ? { occurredOn } : {}),
+    metadata,
+  };
+}
+
+/** Only a `shared` page is ever an agent's to see; an `owner` page is the owner's alone. */
+function shared(page: Pick<AuthoredPage, "visibility">): boolean {
+  return page.visibility === "shared";
+}
+
+/** An edge as an agent may read it: never who made it or how. */
+function agentEdge(edge: AuthoredEdge): AuthoredEdge {
+  const { actorId: _actorId, provenance: _provenance, ...rest } = edge;
+  return { ...rest, peer: { ...edge.peer } };
 }
 
 function authoredCaller(context: McpToolRegistrationContext): AuthoredMcpCaller {
@@ -392,6 +499,10 @@ function commandFor(op: AuthoredWriteOperation, args: unknown): AuthoredCommand 
       return { op, ...parse(authoredToolInputs.restore, args) };
     case "revert":
       return { op, ...parse(authoredToolInputs.revert, args) };
+    case "link":
+      return { op, ...parse(authoredToolInputs.link, args) };
+    case "unlink":
+      return { op, ...parse(authoredToolInputs.unlink, args) };
   }
 }
 

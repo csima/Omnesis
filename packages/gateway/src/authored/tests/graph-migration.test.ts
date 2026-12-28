@@ -303,6 +303,6 @@ describe("authored graph migration", () => {
     ];
     expect(JSON.stringify(owner)).not.toMatch(/advises|edge|"e1"/);
     const reader = readAuthored(db, READER, { op: "list" }, true);
-    expect(JSON.stringify(reader)).not.toMatch(/advises|ada|acme|fund/);
+    expect(JSON.stringify(reader)).not.toMatch(/advises|"ada"|acme|fund/);
   });
 });

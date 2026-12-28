@@ -13,7 +13,7 @@
 
 import { z } from "zod";
 
-import { AUTHORED_LIMITS } from "../domain/types.js";
+import { AUTHORED_KINDS, AUTHORED_LIMITS, AUTHORED_VISIBILITIES } from "../domain/types.js";
 import { AUTHORED_SLUG_PATTERN } from "../access/grants.js";
 
 /** The store's bound on a page id. */
@@ -41,6 +41,15 @@ const authoredFields = {
   requestId: z.uuid(),
   revision: z.number().int().positive(),
   reason: bounded(0, AUTHORED_LIMITS.reasonMax, "reason"),
+  kind: z.enum(AUTHORED_KINDS),
+  visibility: z.enum(AUTHORED_VISIBILITIES),
+  /** Shape only; the store checks it is a real calendar day. */
+  date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  /** A JSON object; the store bounds its size and depth. */
+  metadata: z.record(z.string(), z.unknown()),
+  /** As written; the store normalizes it. */
+  predicate: bounded(1, 200, "predicate"),
+  label: bounded(1, AUTHORED_LIMITS.labelMax, "label"),
 } as const;
 
 const f = authoredFields;
@@ -54,8 +63,57 @@ export const authoredQueryBody = z.discriminatedUnion("op", [
   z.strictObject({ op: z.literal("capabilities") }),
   z.strictObject({ op: z.literal("get"), id: f.id }),
   z.strictObject({ op: z.literal("history"), id: f.id }),
-  z.strictObject({ op: z.literal("list"), namespace: f.namespace.optional() }),
+  z.strictObject({
+    op: z.literal("list"),
+    namespace: f.namespace.optional(),
+    kind: f.kind.optional(),
+    occurredOn: f.date.optional(),
+  }),
+  z.strictObject({ op: z.literal("graph"), id: f.id, asOf: f.date.optional() }),
 ]);
+
+/** Create's fields, shared by the owner's command and the MCP tool. */
+const createFields = {
+  requestId: f.requestId,
+  namespace: f.namespace,
+  slug: f.slug,
+  title: f.title,
+  markdown: f.markdown,
+  reason: f.reason.optional(),
+  kind: f.kind.optional(),
+  occurredOn: f.date.optional(),
+  visibility: f.visibility.optional(),
+  metadata: f.metadata.optional(),
+};
+
+const linkFields = {
+  requestId: f.requestId,
+  id: f.id,
+  expectedRevision: f.revision,
+  toId: f.id,
+  predicate: f.predicate,
+  label: f.label.optional(),
+  validFrom: f.date.optional(),
+  validTo: f.date.optional(),
+  visibility: f.visibility.optional(),
+  reason: f.reason.optional(),
+};
+
+const unlinkFields = {
+  requestId: f.requestId,
+  id: f.id,
+  expectedRevision: f.revision,
+  toId: f.id,
+  predicate: f.predicate,
+  validFrom: f.date.optional(),
+  reason: f.reason.optional(),
+};
+
+const journalNeedsDay = {
+  check: (command: { op?: string; kind?: string; occurredOn?: string }) =>
+    command.kind !== "journal" || command.occurredOn !== undefined,
+  message: { message: "a journal requires occurredOn", path: ["occurredOn"] },
+};
 
 /**
  * Owner commands. Create names its namespace and slug and no id; the others
@@ -65,15 +123,7 @@ export const authoredQueryBody = z.discriminatedUnion("op", [
  */
 export const authoredCommandBody = z
   .discriminatedUnion("op", [
-    z.strictObject({
-      op: z.literal("create"),
-      requestId: f.requestId,
-      namespace: f.namespace,
-      slug: f.slug,
-      title: f.title,
-      markdown: f.markdown,
-      reason: f.reason.optional(),
-    }),
+    z.strictObject({ op: z.literal("create"), ...createFields }),
     z.strictObject({
       op: z.literal("patch"),
       requestId: f.requestId,
@@ -105,7 +155,10 @@ export const authoredCommandBody = z
       expectedRevision: f.revision,
       reason: f.reason.optional(),
     }),
+    z.strictObject({ op: z.literal("link"), ...linkFields }),
+    z.strictObject({ op: z.literal("unlink"), ...unlinkFields }),
   ])
+  .refine(journalNeedsDay.check, journalNeedsDay.message)
   .refine(
     (command) =>
       command.op !== "patch" || command.title !== undefined || command.markdown !== undefined,
@@ -120,17 +173,15 @@ export const authoredCommandBody = z
  * expectedRevision is required on every operation that changes a page.
  */
 export const authoredToolInputs = {
-  list: z.strictObject({ namespace: f.namespace.optional() }),
+  list: z.strictObject({
+    namespace: f.namespace.optional(),
+    kind: f.kind.optional(),
+    occurredOn: f.date.optional(),
+  }),
   get: z.strictObject({ id: f.id }),
   history: z.strictObject({ id: f.id }),
-  create: z.strictObject({
-    requestId: f.requestId,
-    namespace: f.namespace,
-    slug: f.slug,
-    title: f.title,
-    markdown: f.markdown,
-    reason: f.reason.optional(),
-  }),
+  graph: z.strictObject({ id: f.id, asOf: f.date.optional() }),
+  create: z.strictObject(createFields).refine(journalNeedsDay.check, journalNeedsDay.message),
   patch: z.strictObject({
     requestId: f.requestId,
     id: f.id,
@@ -158,4 +209,6 @@ export const authoredToolInputs = {
     expectedRevision: f.revision,
     reason: f.reason.optional(),
   }),
+  link: z.strictObject(linkFields),
+  unlink: z.strictObject(unlinkFields),
 } as const;

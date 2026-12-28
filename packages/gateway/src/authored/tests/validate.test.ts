@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 Adrien Conrath
 
+import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { AUTHORED_LIMITS } from "../domain/types.js";
 import {
   commandDigest,
+  normalizePredicate,
   validateActor,
   validateCommand,
   validateQuery,
@@ -103,5 +105,132 @@ describe("validateQuery and validateActor", () => {
     expect(() => validateActor({ id: "", owner: false, namespaces: [], write: false })).toThrow();
     expect(() => validateActor({ id: "a", owner: "yes", namespaces: [], write: false })).toThrow();
     expect(() => validateActor({ id: "a", owner: false, namespaces: [1], write: false })).toThrow();
+  });
+});
+
+describe("records and edges", () => {
+  const requestId = create().requestId;
+  const edge = { requestId, id: "p", expectedRevision: 1, toId: "q", predicate: "Works at" };
+
+  it("keeps the digest of a command without new fields byte-identical", () => {
+    const legacy = create({ reason: "why" });
+    const before = createHash("sha256")
+      .update(
+        JSON.stringify([
+          "create",
+          null,
+          legacy.namespace,
+          legacy.slug,
+          legacy.title,
+          legacy.markdown,
+          null,
+          null,
+          "why",
+        ]),
+      )
+      .digest("hex");
+    expect(commandDigest(validateCommand(legacy))).toBe(before);
+    expect(commandDigest(create({ kind: "fact" }))).not.toBe(commandDigest(create()));
+    expect(commandDigest(create({ metadata: { a: 1, b: 2 } }))).toBe(
+      commandDigest(create({ metadata: { b: 2, a: 1 } })),
+    );
+  });
+
+  it("normalizes predicates and refuses ones that cannot be", () => {
+    expect(normalizePredicate("  Works at ")).toBe("works_at");
+    expect(normalizePredicate("invested-in")).toBe("invested_in");
+    expect(normalizePredicate("__reports  TO__")).toBe("reports_to");
+    for (const raw of ["", "  ", "---", "9lives", "é", "x".repeat(65)])
+      expect(() => normalizePredicate(raw)).toThrow(/AUTHORED_INVALID/);
+  });
+
+  it("defaults a link's label to the predicate as typed", () => {
+    expect(validateCommand({ op: "link", ...edge })).toMatchObject({
+      predicate: "works_at",
+      label: "Works at",
+    });
+    expect(validateCommand({ op: "unlink", ...edge })).toMatchObject({ predicate: "works_at" });
+    expect(validateCommand({ op: "unlink", ...edge })).not.toHaveProperty("label");
+  });
+
+  it.each([
+    [
+      "kind on patch",
+      { op: "patch", requestId, id: "p", expectedRevision: 1, title: "x", kind: "fact" },
+    ],
+    [
+      "visibility on patch",
+      { op: "patch", requestId, id: "p", expectedRevision: 1, title: "x", visibility: "owner" },
+    ],
+    [
+      "metadata on archive",
+      { op: "archive", requestId, id: "p", expectedRevision: 1, metadata: {} },
+    ],
+    ["toId on create", { ...create(), toId: "q" }],
+    [
+      "predicate on patch",
+      { op: "patch", requestId, id: "p", expectedRevision: 1, title: "x", predicate: "a" },
+    ],
+    ["link without toId", { op: "link", requestId, id: "p", expectedRevision: 1, predicate: "a" }],
+    ["link without predicate", { op: "link", requestId, id: "p", expectedRevision: 1, toId: "q" }],
+    ["self link", { op: "link", ...edge, toId: "p" }],
+    ["title on link", { op: "link", ...edge, title: "x" }],
+    ["namespace on link", { op: "link", ...edge, namespace: "memory" }],
+    ["kind on link", { op: "link", ...edge, kind: "fact" }],
+    ["label on unlink", { op: "unlink", ...edge, label: "x" }],
+    ["validTo on unlink", { op: "unlink", ...edge, validTo: "2025-01-01" }],
+    ["visibility on unlink", { op: "unlink", ...edge, visibility: "shared" }],
+    ["reversed validity", { op: "link", ...edge, validFrom: "2025-01-02", validTo: "2025-01-01" }],
+    ["impossible day", { op: "link", ...edge, validFrom: "2025-02-29" }],
+    ["long label", { op: "link", ...edge, label: "l".repeat(201) }],
+    ["empty label", { op: "link", ...edge, label: "" }],
+    ["journal without day", { ...create(), kind: "journal" }],
+    ["unknown kind", { ...create(), kind: "Fact" }],
+    ["metadata array", { ...create(), metadata: [1] }],
+    ["metadata null", { ...create(), metadata: null }],
+  ])("rejects %s", (_name, input) => {
+    expect(bad(input)).toThrow(/AUTHORED_INVALID/);
+  });
+
+  it("accepts a typed create and a fully dated link", () => {
+    expect(
+      validateCommand({
+        ...create(),
+        kind: "journal",
+        occurredOn: "2024-02-29",
+        visibility: "shared",
+        metadata: { mood: "calm", n: [1, { x: null }] },
+      }),
+    ).toMatchObject({ kind: "journal", occurredOn: "2024-02-29" });
+    expect(
+      validateCommand({
+        op: "link",
+        ...edge,
+        label: "Lead",
+        validFrom: "2024-01-01",
+        validTo: "2024-01-01",
+        visibility: "shared",
+      }),
+    ).toMatchObject({ validFrom: "2024-01-01", validTo: "2024-01-01", visibility: "shared" });
+  });
+
+  it("checks the list filters and graph query", () => {
+    expect(validateQuery({ op: "list", kind: "journal", occurredOn: "2026-12-27" })).toEqual({
+      op: "list",
+      kind: "journal",
+      occurredOn: "2026-12-27",
+    });
+    expect(validateQuery({ op: "graph", id: "p", asOf: "2026-12-27" })).toEqual({
+      op: "graph",
+      id: "p",
+      asOf: "2026-12-27",
+    });
+    expect(() => validateQuery({ op: "graph" })).toThrow(/requires id/);
+    expect(() => validateQuery({ op: "list", kind: "nope" })).toThrow(/AUTHORED_INVALID/);
+    expect(() => validateQuery({ op: "list", asOf: "2026-12-27" })).toThrow(/AUTHORED_INVALID/);
+    expect(() => validateQuery({ op: "get", id: "p", kind: "fact" })).toThrow(/AUTHORED_INVALID/);
+    expect(() => validateQuery({ op: "graph", id: "p", asOf: "today" })).toThrow(
+      /AUTHORED_INVALID/,
+    );
   });
 });

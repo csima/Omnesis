@@ -40,6 +40,7 @@ import { createTranscriptionVocabularyTables } from "../transcribe/vocabulary/st
 import { createDocumentFilterNamesTable } from "../access/filter-names.js";
 import { createDocumentFilterValueTables } from "../access/filter-values.js";
 import {
+  addAuthoredRecordColumns,
   createAuthoredCoreTables,
   createAuthoredGraphTables,
 } from "../authored/store/migrations.js";
@@ -778,6 +779,7 @@ function runSchemaSetupInTxn(db: Db): void {
   createDocumentFilterNamesTable(db);
   createAuthoredCoreTables(db);
   createAuthoredGraphTables(db);
+  addAuthoredRecordColumns(db);
   db.exec(`
     CREATE TABLE IF NOT EXISTS snapshot_absence_cascade_outbox (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
