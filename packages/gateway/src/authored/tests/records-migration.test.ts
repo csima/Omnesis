@@ -8,7 +8,6 @@ import { runMigrations } from "../../data/migrations.js";
 import { runSchemaSetup } from "../../data/schema.js";
 import {
   addAuthoredRecordColumns,
-  AUTHORED_MIGRATIONS,
   createAuthoredCoreTables,
   createAuthoredGraphTables,
 } from "../store/migrations.js";
@@ -49,7 +48,7 @@ describe("authored records migration", () => {
     const keys = KEYED_MIGRATIONS.map((m) => m.key);
     expect(keys.filter((k) => k === KEY)).toHaveLength(1);
     expect(keys.indexOf(KEY)).toBeGreaterThan(keys.indexOf("2026-12-28-csima-authored-graph"));
-    const migration = AUTHORED_MIGRATIONS.find((m) => m.key === KEY);
+    const migration = KEYED_MIGRATIONS.find((m) => m.key === KEY);
     expect(migration?.invalidatesSourceCursors).toBe(false);
     expect(migration?.up).toBe(addAuthoredRecordColumns);
   });

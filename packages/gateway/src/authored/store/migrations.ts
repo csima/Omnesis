@@ -1,37 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 Adrien Conrath
 
-import type { KeyedMigration } from "../../data/keyed-migrations.js";
 import type { Db } from "../../data/types.js";
 
-/**
- * Permanent keys of the authored module. Append only; never rename or remove
- * a shipped key (see `data/keyed-migrations.ts`). Every table is new and
- * isolated, so no source cursor is affected.
- */
-export const AUTHORED_MIGRATIONS: readonly KeyedMigration[] = [
-  {
-    key: "2026-12-27-csima-authored-core",
-    description:
-      "add the isolated authored page tables: pages, immutable revisions, receipts, events",
-    invalidatesSourceCursors: false,
-    up: createAuthoredCoreTables,
-  },
-  {
-    key: "2026-12-28-csima-authored-graph",
-    description:
-      "add authored_edges: directed, dated, owner-only-by-default relationships between authored pages",
-    invalidatesSourceCursors: false,
-    up: createAuthoredGraphTables,
-  },
-  {
-    key: "2026-12-28-csima-authored-records",
-    description:
-      "add authored page kind, visibility, occurred_on and metadata, and who retired an authored edge",
-    invalidatesSourceCursors: false,
-    up: addAuthoredRecordColumns,
-  },
-];
+// Steps of the authored module. Their permanent keys are registered in
+// `data/keyed-migrations.ts` with every other key, where the release checks
+// read them: append only; never rename or remove a shipped key. Every table is
+// new and isolated, so no source cursor is affected.
 
 export function createAuthoredCoreTables(db: Db): void {
   db.exec(`

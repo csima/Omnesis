@@ -35,6 +35,8 @@ export const KEYED_MIGRATIONS_FILE = "packages/gateway/src/data/keyed-migrations
 // its head as LATEST_SCHEMA_VERSION.
 const NUMBERED_HEAD = /^export const (?:LEGACY_SCHEMA_HEAD|LATEST_SCHEMA_VERSION) = (\d+);$/mu;
 const KEY = /^\s*key: "(\d{4}-\d{2}-\d{2}-[a-z0-9]+(?:-[a-z0-9]+)*)",$/gmu;
+// A list spread into the keyed list hides its keys from a text read.
+const SPREAD = /^\s*\.\.\.([\w$.]+),?$/mu;
 
 /** The last numbered migration `source` declares, or null when it declares none. */
 export function parseNumberedHead(source) {
@@ -42,8 +44,19 @@ export function parseNumberedHead(source) {
   return match ? Number(match[1]) : null;
 }
 
-/** The keys of the keyed migrations `source` lists, in list order. */
+/**
+ * The keys of the keyed migrations `source` lists, in list order. Each must be
+ * written there as a literal; a spread list is refused rather than read as
+ * fewer keys than the gateway applies.
+ */
 export function parseMigrationKeys(source) {
+  const spread = source.match(SPREAD);
+  if (spread) {
+    throw new Error(
+      `${KEYED_MIGRATIONS_FILE} spreads ${spread[1]} into its list, so its keys cannot be read ` +
+        "without importing it: list each of those migrations there with its key written out.",
+    );
+  }
   return [...source.matchAll(KEY)].map((match) => match[1]);
 }
 

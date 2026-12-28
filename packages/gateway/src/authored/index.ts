@@ -24,7 +24,6 @@ export {
 } from "./domain/types.js";
 export { AuthoredError, rehydrateAuthoredError } from "./domain/errors.js";
 export { authoredEnabled } from "./flag.js";
-export { AUTHORED_MIGRATIONS } from "./store/migrations.js";
 export { authoredGateFromCall, directAuthoredGate } from "./store/gate.js";
 export type { AuthoredWriteGate } from "./store/gate.js";
 export { applyAuthoredCommand } from "./store/commands.js";

@@ -39,6 +39,11 @@ import {
 import { createSourceFilterIndexingTable } from "../access/filter-indexing.js";
 import { removeUnusedLegacyScopeFloor } from "../access/scope-storage-floor.js";
 import { createAnswerScopeSchema } from "../privacy/answer-scope-schema.js";
+import {
+  addAuthoredRecordColumns,
+  createAuthoredCoreTables,
+  createAuthoredGraphTables,
+} from "../authored/store/migrations.js";
 import { addFilterListEquivalence } from "./migration-filter-list-equivalence.js";
 import { addAnswerAgentAppApprovalsColumn } from "./migration-agent-app-approvals.js";
 import { invalidateFilterIdentifierProjections } from "./migration-filter-identifier-projection.js";
@@ -61,7 +66,6 @@ import { addSourceFilterLists } from "./migration-source-filter-lists.js";
 import { addSourceVersion } from "./migration-source-version.js";
 import { addInventoryFullRead } from "./migration-inventory-full-read.js";
 import { createWatchActivityByWatchIndexes } from "./migration-watch-activity-by-watch.js";
-import { AUTHORED_MIGRATIONS } from "../authored/store/migrations.js";
 import { KEYED_SCHEMA_VERSION } from "./schema-version.js";
 import { createDocumentDeletionsTable } from "./document-deletions.js";
 import { createDocumentItemTables } from "./document-items.js";
@@ -438,8 +442,29 @@ export const KEYED_MIGRATIONS: readonly KeyedMigration[] = [
         WHERE subject_kind='source' AND reason IN ('discovery','upgrade')`);
     },
   },
-  // Fork-owned authored module: its permanent keys live under authored/.
-  ...AUTHORED_MIGRATIONS,
+  // Fork-owned authored module: its steps live under authored/, its keys here
+  // with every other key, where the release checks read them.
+  {
+    key: "2026-12-27-csima-authored-core",
+    description:
+      "add the isolated authored page tables: pages, immutable revisions, receipts, events",
+    invalidatesSourceCursors: false,
+    up: createAuthoredCoreTables,
+  },
+  {
+    key: "2026-12-28-csima-authored-graph",
+    description:
+      "add authored_edges: directed, dated, owner-only-by-default relationships between authored pages",
+    invalidatesSourceCursors: false,
+    up: createAuthoredGraphTables,
+  },
+  {
+    key: "2026-12-28-csima-authored-records",
+    description:
+      "add authored page kind, visibility, occurred_on and metadata, and who retired an authored edge",
+    invalidatesSourceCursors: false,
+    up: addAuthoredRecordColumns,
+  },
 ];
 
 /**

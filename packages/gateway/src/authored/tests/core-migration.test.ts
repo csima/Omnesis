@@ -8,7 +8,7 @@ import { runMigrations } from "../../data/migrations.js";
 import { runSchemaSetup } from "../../data/schema.js";
 import { AuthoredError, rehydrateAuthoredError } from "../domain/errors.js";
 import { authoredEnabled } from "../flag.js";
-import { AUTHORED_MIGRATIONS, createAuthoredCoreTables } from "../store/migrations.js";
+import { createAuthoredCoreTables } from "../store/migrations.js";
 import { directAuthoredGate } from "../store/gate.js";
 
 let db: Database.Database;
@@ -51,10 +51,12 @@ describe("authored core migration", () => {
     const keys = KEYED_MIGRATIONS.map((m) => m.key);
     expect(keys.filter((k) => k === "2026-12-27-csima-authored-core")).toHaveLength(1);
     expect(new Set(keys).size).toBe(keys.length);
-    for (const m of AUTHORED_MIGRATIONS) {
-      expect(m.invalidatesSourceCursors).toBe(false);
-      expect(KEYED_MIGRATIONS).toContain(m);
-    }
+    const authored = KEYED_MIGRATIONS.filter((m) => m.key.includes("-csima-authored-"));
+    expect(authored.length).toBeGreaterThan(0);
+    for (const m of authored) expect(m.invalidatesSourceCursors).toBe(false);
+    expect(authored.find((m) => m.key === "2026-12-27-csima-authored-core")?.up).toBe(
+      createAuthoredCoreTables,
+    );
   });
 
   it("creates the isolated tables on a fresh schema and records the key", () => {
