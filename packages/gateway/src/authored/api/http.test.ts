@@ -2,24 +2,25 @@
 // Copyright (c) 2026 Adrien Conrath
 
 import { Hono } from "hono";
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { PORTAL_CSRF_HEADER } from "../../http/cookies.js";
 import { errorResponse, HttpError } from "../../http/errors.js";
 import { strictRoute } from "../../http/scope.js";
 import { mountAuthoredRoutes } from "./http.js";
-import { authoredFailure, FakeAuthoredStore, type ErrorStyle } from "./test-utils.js";
+import { AuthoredError } from "../domain/errors.js";
+import { TestAuthoredStore } from "./test-utils.js";
 import type { AppEnv } from "../../http/routes/types.js";
 import type { Scope, TokenId } from "@omnesis/types";
 
 const CSRF = "a".repeat(64);
 const REQUEST_ID = "6f9619ff-8b86-4011-b42d-00c04fc964ff";
 
-let store: FakeAuthoredStore;
+let store: TestAuthoredStore;
 let app: Hono<AppEnv>;
 
 beforeEach(() => {
-  store = new FakeAuthoredStore();
+  store = new TestAuthoredStore();
   app = strictRoute(new Hono<AppEnv>());
   app.onError((error, c) => {
     if (error instanceof HttpError) return errorResponse(c, error);
@@ -58,6 +59,10 @@ beforeEach(() => {
     return next();
   });
   mountAuthoredRoutes(app, { store });
+});
+
+afterEach(() => {
+  store.close();
 });
 
 function post(
@@ -160,8 +165,15 @@ describe("owner authored routes: requests and results", () => {
     const commands = [
       { op: "patch", requestId: uuid(2), id, expectedRevision: 1, title: "Renamed" },
       { op: "archive", requestId: uuid(3), id, expectedRevision: 2 },
-      { op: "restore", requestId: uuid(4), id },
-      { op: "revert", requestId: uuid(5), id, targetRevision: 1, reason: "Synthetic rollback" },
+      { op: "restore", requestId: uuid(4), id, expectedRevision: 3 },
+      {
+        op: "revert",
+        requestId: uuid(5),
+        id,
+        expectedRevision: 4,
+        targetRevision: 1,
+        reason: "Synthetic rollback",
+      },
     ];
     for (const [index, command] of commands.entries()) {
       const response = await post("command", command);
@@ -211,7 +223,28 @@ describe("owner authored routes: requests and results", () => {
     ],
     [
       "a revert without targetRevision",
-      { op: "revert", requestId: REQUEST_ID, id: "p" },
+      { op: "revert", requestId: REQUEST_ID, id: "p", expectedRevision: 2 },
+      "AUTHORED_INVALID",
+    ],
+    [
+      "an archive without expectedRevision",
+      { op: "archive", requestId: REQUEST_ID, id: "p" },
+      "AUTHORED_INVALID",
+    ],
+    [
+      "a restore without expectedRevision",
+      { op: "restore", requestId: REQUEST_ID, id: "p" },
+      "AUTHORED_INVALID",
+    ],
+    [
+      "a reason longer than the store keeps",
+      {
+        op: "archive",
+        requestId: REQUEST_ID,
+        id: "p",
+        expectedRevision: 1,
+        reason: "r".repeat(501),
+      },
       "AUTHORED_INVALID",
     ],
     [
@@ -226,16 +259,18 @@ describe("owner authored routes: requests and results", () => {
     expect(store.writes).toEqual([]);
   });
 
-  it("counts characters, not UTF-16 units", async () => {
-    const response = await post("command", { ...create, title: "😀".repeat(200) });
+  it("bounds lengths as the store does, so the store never sees a longer value", async () => {
+    // The store measures JavaScript string length: an astral character is two.
+    const response = await post("command", { ...create, title: "😀".repeat(100) });
     expect(response.status).toBe(200);
     const tooLong = await post("command", {
       ...create,
       requestId: uuid(9),
       slug: "other",
-      title: "😀".repeat(201),
+      title: `${"😀".repeat(100)}t`,
     });
     expect(tooLong.status).toBe(400);
+    expect(store.writes).toHaveLength(1);
   });
 
   it("refuses a body that is not JSON by type", async () => {
@@ -258,10 +293,11 @@ describe("owner authored routes: requests and results", () => {
 });
 
 describe("owner authored routes: store errors", () => {
-  const styles: ErrorStyle[] = ["code", "message", "worker-code", "worker-message"];
-
-  it.each(styles)("maps the store's codes to their statuses (%s)", async (style) => {
-    store.errorStyle = style;
+  it.each([
+    ["as the store throws them", false],
+    ["as the writer worker hands them back", true],
+  ])("maps the store's codes to their statuses, %s", async (_label, workerShaped) => {
+    store.workerShaped = workerShaped;
     const page = store.seed("research", "alpha");
     // Stale revision.
     let response = await post("command", {
@@ -285,12 +321,13 @@ describe("owner authored routes: store errors", () => {
       op: "revert",
       requestId: uuid(3),
       id: page.id,
+      expectedRevision: 1,
       targetRevision: 9,
     });
     expect(response.status).toBe(400);
     expect(await response.json()).toMatchObject({ code: "AUTHORED_INVALID" });
     // A store refusal.
-    store.failNext = authoredFailure("AUTHORED_FORBIDDEN", "refused", style);
+    store.failNext = new AuthoredError("AUTHORED_FORBIDDEN", "refused");
     response = await post("query", { op: "list" });
     expect(response.status).toBe(403);
     expect(await response.json()).toMatchObject({ code: "AUTHORED_FORBIDDEN" });

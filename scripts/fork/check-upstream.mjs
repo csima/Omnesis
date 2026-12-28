@@ -16,6 +16,7 @@ const shared = new Set([
     "write-gate.ts",
     "server.ts",
     "http/routes/mcp-streamable.ts",
+    "access/store-audit.ts",
   ].map((path) => gateway + path),
   "scripts/release/released-migrations.json",
   "scripts/release/released-http.json",

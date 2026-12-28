@@ -19,8 +19,11 @@
  *   2. the operation must be granted in the page's namespace; a page outside
  *      the granted namespaces is reported as not found, never as forbidden,
  *      so its existence does not leak;
- *   3. before a write, the grants and the connection's own authority (token,
- *      grant revision, Direct rule, host agent grants) are checked again;
+ *   3. before a write, the grants are checked again; the write then carries
+ *      the call's authority to the writer, which checks the grants and the
+ *      connection's own authority (token, grant revision, Direct rule, host
+ *      agent grants) once more inside the write transaction, so a revocation
+ *      that lands while the write waits refuses it and nothing is written;
  *   4. after a write, the grants are checked again, and the result is
  *      released only when the access-ledger row lands while the connection's
  *      authority still holds.
@@ -42,7 +45,11 @@ import {
   type AuthoredAccess,
   type AuthoredMcpCaller,
 } from "../access/authority.js";
-import { authoredErrorCode, type AuthoredErrorCode } from "../access/errors.js";
+import {
+  authoredErrorCode,
+  isAuthoredAccessChanged,
+  type AuthoredErrorCode,
+} from "../access/errors.js";
 import {
   AUTHORED_OPERATIONS,
   isAuthoredWriteOperation,
@@ -51,8 +58,9 @@ import {
   type AuthoredWriteOperation,
 } from "../access/grants.js";
 import { authoredToolInputs } from "./schemas.js";
-import type { AuthoredStorePort, AuthoredWriteResult } from "./port.js";
-import type { AuthoredCommand, AuthoredPage } from "../index.js";
+import type { AuthoredStorePort } from "./port.js";
+import type { AuthoredConnectionAuthority } from "../access/writer.js";
+import type { AuthoredCommand, AuthoredPage, AuthoredWriteResult } from "../index.js";
 import type { McpServer } from "@modelcontextprotocol/server";
 import type { McpToolInvocationAuditInput } from "../../access/types.js";
 import type {
@@ -66,12 +74,6 @@ const log = createLogger("gateway:authored-mcp");
 export interface AuthoredMcpDeps {
   store: AuthoredStorePort;
   grants: AuthoredGrantSource;
-  /**
-   * Whether the connection's own authority still holds before a write: the
-   * question the access ledger asks again at release. The gateway asks it of
-   * the reader with `mcpInvocationAuthorityHolds`.
-   */
-  connectionAuthorityHolds(authority: McpToolInvocationAuditInput, now: number): boolean;
   now?: () => number;
 }
 
@@ -300,14 +302,17 @@ function registerAuthoredMcpTools(
       namespace = command.namespace!;
       if (!allows(current, op, namespace)) throw new AuthoredToolError("AUTHORED_FORBIDDEN");
     }
-    // Final checks before the write: the owner's grants as they are now, and
-    // the connection's own authority as the ledger will check it at release.
+    // The owner's grants as they are now; the writer asks again, with the
+    // connection's own authority, under the write lock.
     const before = access();
-    if (!allows(before, op, namespace) || !deps.connectionAuthorityHolds(authority, now())) {
-      throw new AuthoredToolError("AUTHORED_ACCESS_CHANGED");
-    }
+    if (!allows(before, op, namespace)) throw new AuthoredToolError("AUTHORED_ACCESS_CHANGED");
     const result: AuthoredWriteResult = await storeCall(
-      () => deps.store.write(actorFor(before, op), command),
+      () =>
+        deps.store.write(actorFor(before, op), command, {
+          connection: connectionAuthority(authority),
+          caller,
+          operation: op,
+        }),
       byId,
     );
     log.info(
@@ -320,6 +325,30 @@ function registerAuthoredMcpTools(
     const { id, revision, archived } = result.page;
     return { receipt: { id, namespace, revision, archived }, replayed: result.replayed };
   }
+}
+
+/** The connection's identity as the writer checks it on the access ledger. */
+function connectionAuthority(authority: McpToolInvocationAuditInput): AuthoredConnectionAuthority {
+  const {
+    accessTokenId,
+    capability,
+    credentialId,
+    grantId,
+    grantRevision,
+    hostCaller,
+    oauthClientId,
+    principalId,
+  } = authority;
+  return {
+    accessTokenId,
+    capability,
+    credentialId,
+    grantId,
+    grantRevision,
+    hostCaller,
+    oauthClientId,
+    principalId,
+  };
 }
 
 function authoredCaller(context: McpToolRegistrationContext): AuthoredMcpCaller {
@@ -375,6 +404,7 @@ async function storeCall<T>(call: () => T | Promise<T>, hideForbidden = false): 
   try {
     return await call();
   } catch (error) {
+    if (isAuthoredAccessChanged(error)) throw new AuthoredToolError("AUTHORED_ACCESS_CHANGED");
     const code = authoredErrorCode(error);
     if (!code) throw error;
     throw new AuthoredToolError(

@@ -179,7 +179,7 @@ import {
 } from "./http/routes/documents.js";
 import { mountMailRoutes } from "./http/routes/mail.js";
 import { mountDevAnnotationsRoutes } from "./http/routes/dev-annotations.js";
-import { authoredModuleEnabled, createAuthoredApi } from "./authored/api/index.js";
+import { authoredEnabled, createAuthoredApi } from "./authored/index.js";
 import { mountWebCapturePolicyRoutes } from "./http/routes/web-capture-policy.js";
 import { WebCapturePolicyService } from "./sources/web/capture-policy.js";
 import { registerWebPreviewAdmission } from "./sources/web/preview-admission.js";
@@ -2316,7 +2316,7 @@ export function createServer(
   // config dir's authored-grants.json. Off, or without a config dir, neither
   // the routes nor the tools exist.
   const authoredApi =
-    opts?.configDir && authoredModuleEnabled()
+    opts?.configDir && authoredEnabled()
       ? createAuthoredApi({ db, writeGate: w, configDir: opts.configDir })
       : null;
   authoredApi?.mount(app);

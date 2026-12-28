@@ -7,8 +7,7 @@
  * `OMNESIS_AUTHORED=1` was set when the process started.
  */
 
-import { mcpInvocationAuthorityHolds } from "../../access/store-audit.js";
-import { readAuthored } from "../index.js";
+import { readAuthored } from "../store/repository.js";
 import { AuthoredGrantsFile, type AuthoredGrantSource } from "../access/grants.js";
 import { mountAuthoredRoutes } from "./http.js";
 import { authoredMcpRegistrar } from "./mcp.js";
@@ -17,13 +16,6 @@ import type { Db } from "../../data/types.js";
 import type { McpToolRegistrar } from "../../http/routes/mcp-streamable.js";
 import type { RouteApp } from "../../http/routes/types.js";
 import type { WriteGate } from "../../write-gate.js";
-
-const AUTHORED_ENV_VAR = "OMNESIS_AUTHORED";
-
-/** Whether the module is on: exactly `OMNESIS_AUTHORED=1`, read once at boot. */
-export function authoredModuleEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
-  return env[AUTHORED_ENV_VAR]?.trim() === "1";
-}
 
 export interface AuthoredApi {
   mount(app: RouteApp): void;
@@ -43,7 +35,12 @@ export function createAuthoredApi(deps: {
 }): AuthoredApi {
   const store: AuthoredStorePort = deps.store ?? {
     read: (actor, query) => readAuthored(deps.db, actor, query),
-    write: (actor, command) => deps.writeGate.writeAuthored(actor, command),
+    write: (actor, command, agent) =>
+      deps.writeGate.writeAuthored(
+        actor,
+        command,
+        agent && { ...agent, configDir: deps.configDir },
+      ),
   };
   const grants = deps.grants ?? new AuthoredGrantsFile(deps.configDir);
   return {
@@ -51,8 +48,6 @@ export function createAuthoredApi(deps: {
     mcp: authoredMcpRegistrar({
       store,
       grants,
-      connectionAuthorityHolds: (authority, now) =>
-        mcpInvocationAuthorityHolds(deps.db, authority, now),
       ...(deps.now ? { now: deps.now } : {}),
     }),
   };

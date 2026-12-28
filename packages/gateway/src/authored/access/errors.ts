@@ -10,16 +10,11 @@
  * message and `code`, so the whole cause chain is searched.
  */
 
-const AUTHORED_ERROR_CODES = [
-  "AUTHORED_CONFLICT",
-  "AUTHORED_INVALID",
-  "AUTHORED_NOT_FOUND",
-  "AUTHORED_FORBIDDEN",
-] as const;
+import { AUTHORED_ERROR_CODES, type AuthoredErrorCode } from "../domain/types.js";
 
-export type AuthoredErrorCode = (typeof AUTHORED_ERROR_CODES)[number];
+export type { AuthoredErrorCode };
 
-const CODE_IN_MESSAGE = /\bAUTHORED_(CONFLICT|INVALID|NOT_FOUND|FORBIDDEN)\b/;
+const CODE_IN_MESSAGE = new RegExp(`\\b(${AUTHORED_ERROR_CODES.join("|")})\\b`);
 const MAX_CAUSE_DEPTH = 8;
 
 export function authoredErrorCode(error: unknown): AuthoredErrorCode | null {
@@ -30,7 +25,7 @@ export function authoredErrorCode(error: unknown): AuthoredErrorCode | null {
       return code as AuthoredErrorCode;
     }
     const match = CODE_IN_MESSAGE.exec(current.message);
-    if (match) return `AUTHORED_${match[1]}` as AuthoredErrorCode;
+    if (match) return match[1] as AuthoredErrorCode;
     current = current.cause;
   }
   return null;
@@ -65,3 +60,34 @@ export const AUTHORED_HTTP_STATUS: Record<AuthoredErrorCode, 400 | 403 | 404 | 4
   AUTHORED_NOT_FOUND: 404,
   AUTHORED_FORBIDDEN: 403,
 };
+
+/**
+ * The writer refused an agent's write because the agent's authority no longer
+ * held when the write was about to commit: its connection's token, grant
+ * revision, Direct rule or host agent grants, or the owner's authored grant
+ * for that operation in that namespace. Nothing was written.
+ */
+const AUTHORED_ACCESS_CHANGED = "AUTHORED_ACCESS_CHANGED";
+
+export class AuthoredAccessChangedError extends Error {
+  readonly code = AUTHORED_ACCESS_CHANGED;
+  constructor(detail: string) {
+    super(`${AUTHORED_ACCESS_CHANGED}: ${detail}`);
+    this.name = "AuthoredAccessChangedError";
+  }
+}
+
+/** Whether `error`, or a cause the writer worker wrapped it in, is that refusal. */
+export function isAuthoredAccessChanged(error: unknown): boolean {
+  let current: unknown = error;
+  for (let depth = 0; depth < MAX_CAUSE_DEPTH && current instanceof Error; depth++) {
+    if (
+      (current as { code?: unknown }).code === AUTHORED_ACCESS_CHANGED ||
+      current.message.startsWith(`${AUTHORED_ACCESS_CHANGED}:`)
+    ) {
+      return true;
+    }
+    current = current.cause;
+  }
+  return false;
+}

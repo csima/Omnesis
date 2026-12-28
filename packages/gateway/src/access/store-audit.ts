@@ -143,8 +143,9 @@ function auditEventFromRow(row: AuditRow): AccessAuditEvent {
  * host agent grant it was authorized by to be live on the level revision it
  * read, and a call through a bound connection without one releases nothing.
  *
- * Exported so a tool that writes can ask the same question on the reader
- * before its write; the writer-transaction check above stays authoritative.
+ * Exported so a tool that writes can ask the same question inside its own
+ * writer transaction, before anything is written: the authored page writer
+ * does (`authored/access/writer.ts`).
  */
 export function mcpInvocationAuthorityHolds(
   db: Db,

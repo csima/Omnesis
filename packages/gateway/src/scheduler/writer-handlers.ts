@@ -775,7 +775,7 @@ import {
   type FilterValueWork,
 } from "../access/filter-values.js";
 import type { AuthoredActor, AuthoredCommand } from "../authored/domain/types.js";
-import { applyAuthoredCommand } from "../authored/store/commands.js";
+import { applyAuthoredWrite, type AuthoredWriteAuthority } from "../authored/access/writer.js";
 import { advanceTranscriptionVocabularyRebuild } from "../transcribe/vocabulary/rebuild.js";
 import type { ElectedSelf, SelfChoice } from "../domain/SelfIdentity.js";
 import type { DeviceForgetOptions } from "../data/repositories/DeviceRetirementRepository.js";
@@ -914,8 +914,12 @@ function guardedCanonicalMutation(
 
 export const writerHandlers = {
   "knowledge.canonicalMutation": guardedCanonicalMutation,
-  "authored.command": (db: Db, actor: AuthoredActor, command: AuthoredCommand) =>
-    applyAuthoredCommand(db, actor, command),
+  "authored.command": (
+    db: Db,
+    actor: AuthoredActor,
+    command: AuthoredCommand,
+    authority: AuthoredWriteAuthority | undefined,
+  ) => applyAuthoredWrite(db, actor, command, authority),
   ...knowledgeWriterHandlers,
   // ── db.ts ─────────────────────────────────────────────────────────
   // Note: `db.upsertDocuments` lives in `writerYieldableHandlers` below

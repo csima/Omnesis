@@ -7,9 +7,29 @@ semantics live in `packages/gateway/src/authored/` (`index.ts` and the store
 modules); the transport described here lives in `authored/access/` and
 `authored/api/`.
 
-The module is off unless the gateway process starts with `OMNESIS_AUTHORED=1`.
-The value is read once at boot. With the module off, neither the routes nor the
-tools exist.
+The module is off unless the gateway process starts with `OMNESIS_AUTHORED=1`
+(exactly `1`) and has a config directory. The value is read once at boot. With
+the module off, neither the routes nor the tools exist, and the store refuses
+every command.
+
+## Turning it on: the enable and grant model
+
+1. **Enable.** Start the gateway with `OMNESIS_AUTHORED=1`. Nothing else is
+   needed for the owner: the portal routes below work for an admin portal
+   session at once.
+2. **Grant an agent, per connection.** The agent's connection needs an Access
+   Level with **Direct**. Then the owner writes
+   `<config dir>/authored-grants.json` (owner-only, mode `0600`) with a grant
+   naming that connection's principal id, the namespaces and the operations.
+   With no file, or with a file the gateway refuses, no agent gets any tool.
+3. **Grant a host agent, per agent.** On a connection bound to an agent host,
+   the connection's grant is not enough: the calling agent (`issuer`, `person`,
+   `agent`) needs its own grant, and so does every agent that delegated to it.
+   The call gets only what all of them allow.
+4. **Revoke.** Set `revoked: true` (or remove the grant), let `expiresAt` pass,
+   or revoke the connection on the portal (token, credential, Access Level or
+   its Direct rule). The next call, and any write already waiting in the
+   writer, is refused.
 
 ## The owner: portal routes
 
@@ -25,6 +45,11 @@ tools exist.
 - **Who the actor is.** The actor is always the owner, and only the session
   decides that. The body cannot name an actor, and it may contain no key the
   contract does not define.
+- **What a body may say.** The schema follows the store: every command but
+  `create` names the `expectedRevision` it read, and lengths are the store's
+  `AUTHORED_LIMITS` (title 200, body 65,536, reason 500, namespace and slug
+  80), measured as JavaScript string length, so the store never refuses a body
+  the route accepted for its size.
 - **Failures** have the form `{ error, code }`, with these statuses:
 
   | Status | Code                                                                                    |
@@ -146,11 +171,21 @@ Each call checks access again:
    - a page in a namespace the caller may not see is reported as
      `AUTHORED_NOT_FOUND`, the same as a missing page;
    - a list shows only the granted namespaces and never shows bodies.
-3. Before a write, the gateway checks two things on the reader:
-   - the grants, read again;
+3. Before a write, the gateway reads the grants again. The write then carries
+   the call's authority (its connection identity, the caller and the
+   operation) to the single writer, which checks two things inside the
+   command's transaction, after it knows the page's namespace and before
+   anything is written (`authored/access/writer.ts`):
    - the connection's own authority, the same check the access ledger makes
      (`mcpInvocationAuthorityHolds`): the token, the grant revision, the
-     Direct rule and the host agent's grants.
+     Direct rule and the host agent's grants;
+   - the owner's grants file, read again, for that operation in that
+     namespace, for every party to the call; the actor must be the one the
+     caller resolves to.
+
+   If either fails, nothing is written, a replay of an earlier write
+   included, and the agent gets `AUTHORED_ACCESS_CHANGED`.
+
 4. After the write, the grants are read again. The result is released only
    once its access-ledger row lands while the connection's authority still
    holds. If either check fails, the agent gets `AUTHORED_ACCESS_CHANGED`. The
@@ -186,10 +221,11 @@ The log never includes a page body.
 
 ## Known limits
 
-- The grants are checked on the reader just before the write and again after
-  it. They are not checked inside the writer transaction, because the store's
-  contract has no hook for that. A revocation that lands between those two
-  points can therefore let one write commit, but its result is withheld from
-  the agent.
+- A revocation that lands after the writer's transaction commits, but before
+  the result is released, does not undo the write; its result is withheld
+  from the agent, and the message says the write may have been committed.
+- The writer reads the grants file inside the transaction, so a grants file
+  that becomes untrusted (wrong mode or owner, malformed) refuses every agent
+  write until it is fixed.
 - `/mcp` bodies are limited to 64 KiB, so a body near the contract's 65,536
   characters can be sent only through the owner's routes.

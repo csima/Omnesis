@@ -4,8 +4,9 @@
 /**
  * The authored tools end to end over `/mcp`: a real MCP client against the
  * gateway's Streamable HTTP route, with the authored registrar mounted the
- * way server.ts mounts it, an in-memory store with the contract's semantics,
- * and grants a test changes between and during calls.
+ * way server.ts mounts it, the real authored store on an in-memory database
+ * with the writer's own authority check, and grants a test changes between
+ * and during calls.
  */
 
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -36,12 +37,17 @@ import {
   type AuthoredGrant,
   type AuthoredGrantSource,
 } from "../access/grants.js";
-import { authoredMcpRegistrar, type AuthoredMcpDeps } from "./mcp.js";
-import { authoredFailure, FakeAuthoredStore, MutableGrants } from "./test-utils.js";
+import { AuthoredError } from "../domain/errors.js";
+import { applyAuthoredCommand } from "../store/commands.js";
+import { directAuthoredGate } from "../store/gate.js";
+import { authoredMcpRegistrar } from "./mcp.js";
+import { asWorkerFailure, MutableGrants, TestAuthoredStore } from "./test-utils.js";
 import { createAuthoredApi } from "./index.js";
+import type { AuthoredConnectionAuthority } from "../access/writer.js";
 import type { HostCallAuthority } from "../../access/host-call-authority.js";
 import type { AccessGrantCapability, McpToolInvocationAuditInput } from "../../access/types.js";
 import type { Db } from "../../data/types.js";
+import type { WriteGate } from "../../write-gate.js";
 import type { McpStreamableRoutesDeps } from "../../http/routes/mcp-streamable.js";
 import type { AppEnv, PrincipalOAuthAuthContext } from "../../http/routes/types.js";
 import type { OmnesisNotesRuntime } from "../../sources/omnesis-notes/index.js";
@@ -139,15 +145,19 @@ afterEach(async () => {
 interface FixtureOptions {
   grants?: AuthoredGrantSource;
   host?: () => HostCallAuthority;
-  connectionAuthorityHolds?: AuthoredMcpDeps["connectionAuthorityHolds"];
+  /** Whether the writer finds the connection's authority on the access ledger. */
+  connectionAuthorityHolds?: (connection: AuthoredConnectionAuthority, now: number) => boolean;
   recordMcpToolInvocation?: (input: McpToolInvocationAuditInput) => Promise<void>;
   registrar?: McpStreamableRoutesDeps["toolRegistrars"];
 }
 
 function fixture(options: FixtureOptions = {}) {
-  const store = new FakeAuthoredStore();
   const grants = options.grants ?? new MutableGrants();
+  // The writer reads the same grants the gateway does, as both read the file.
+  const store = new TestAuthoredStore(grants);
+  closeables.push(store);
   const connectionAuthorityHolds = vi.fn(options.connectionAuthorityHolds ?? (() => true));
+  store.connectionAuthorityHolds = connectionAuthorityHolds;
   const recordMcpToolInvocation = vi.fn(options.recordMcpToolInvocation ?? (async () => {}));
   const app = strictRoute(new Hono<AppEnv>());
   app.onError((error, c) => {
@@ -169,9 +179,7 @@ function fixture(options: FixtureOptions = {}) {
       authorize: async ({ connectionId }) =>
         connectionId === BOUND && options.host ? options.host() : { kind: "unbound" },
     },
-    toolRegistrars: options.registrar ?? [
-      authoredMcpRegistrar({ store, grants, connectionAuthorityHolds }),
-    ],
+    toolRegistrars: options.registrar ?? [authoredMcpRegistrar({ store, grants })],
   });
   closeables.push(runtime);
   return { app, store, grants, connectionAuthorityHolds, recordMcpToolInvocation };
@@ -325,14 +333,21 @@ describe("authored MCP tools: an allowed caller", () => {
       namespaces: ["research"],
       write: true,
     });
-    expect(connectionAuthorityHolds).toHaveBeenCalledWith(
-      expect.objectContaining({
+    // The write carried the call's authority, and the writer checked it.
+    expect(store.writes[0]!.agent).toEqual({
+      connection: expect.objectContaining({
         principalId: CONN,
         grantId: "conn-grant",
+        grantRevision: 1,
         accessTokenId: "conn-access",
+        credentialId: "conn-credential",
         capability: "direct",
-        tool: "authored_create",
       }),
+      caller: { kind: "connection", principalId: CONN },
+      operation: "create",
+    });
+    expect(connectionAuthorityHolds).toHaveBeenCalledWith(
+      store.writes[0]!.agent!.connection,
       expect.any(Number),
     );
 
@@ -391,7 +406,7 @@ describe("authored MCP tools: an allowed caller", () => {
 
   it("replays a retried create and reports a stale revision as a conflict, without the store's words", async () => {
     const { app, store } = fixture({ grants: new MutableGrants([grant({ id: "g" })]) });
-    store.errorStyle = "worker-message";
+    store.workerShaped = true;
     const client = await connect(app, "conn");
     const args = createArgs();
     const first = await call(client, "authored_create", args);
@@ -508,10 +523,8 @@ describe("authored MCP tools: a denied caller", () => {
     const result = await call(client, "authored_list", {});
     expect(code(result)).toBe("AUTHORED_UNAVAILABLE");
     expect(JSON.stringify(result)).not.toContain("/private/fictional");
-    store.failNext = authoredFailure(
-      "AUTHORED_INVALID",
-      "title has a forbidden char",
-      "worker-code",
+    store.failNext = asWorkerFailure(
+      new AuthoredError("AUTHORED_INVALID", "title has a forbidden char"),
     );
     const invalid = await call(client, "authored_create", createArgs());
     expect(code(invalid)).toBe("AUTHORED_INVALID");
@@ -600,16 +613,70 @@ describe("authored MCP tools: revocation", () => {
     expect(store.writes).toEqual([]);
   });
 
+  it("refuses in the writer a write whose grant is revoked while it waits", async () => {
+    const grants = new MutableGrants([grant({ id: "g" })]);
+    const { app, store } = fixture({ grants });
+    const page = store.seed("research", "alpha");
+    const client = await connect(app, "conn");
+    // The gateway's checks passed; the grant goes before the writer runs it.
+    store.beforeWrite = () => grants.revoke("g");
+    const result = await call(client, "authored_patch", {
+      requestId: requestId(),
+      id: page.id,
+      expectedRevision: 1,
+      title: "Queued",
+    });
+    expect(code(result)).toBe("AUTHORED_ACCESS_CHANGED");
+    expect(store.writes).toHaveLength(1);
+    expect(store.revisionCount()).toBe(1);
+    expect(store.head(page.id)).toMatchObject({ revision: 1, title: "Fictional alpha" });
+  });
+
+  it("refuses in the writer a write the grant no longer allows in the page's namespace", async () => {
+    const grants = new MutableGrants([grant({ id: "g" })]);
+    const { app, store } = fixture({ grants });
+    const page = store.seed("research", "alpha");
+    const client = await connect(app, "conn");
+    store.beforeWrite = () => {
+      grants.grants = [grant({ id: "g", namespaces: ["elsewhere"] })];
+    };
+    const result = await call(client, "authored_patch", {
+      requestId: requestId(),
+      id: page.id,
+      expectedRevision: 1,
+      title: "Moved away",
+    });
+    expect(code(result)).toBe("AUTHORED_ACCESS_CHANGED");
+    expect(store.revisionCount()).toBe(1);
+  });
+
   it("does not write when the connection itself lost its authority", async () => {
-    const { app, store } = fixture({
+    const { app, store, connectionAuthorityHolds } = fixture({
       grants: new MutableGrants([grant({ id: "g" })]),
       connectionAuthorityHolds: () => false,
     });
     const client = await connect(app, "conn");
-    expect(code(await call(client, "authored_create", createArgs()))).toBe(
-      "AUTHORED_ACCESS_CHANGED",
-    );
-    expect(store.writes).toEqual([]);
+    const result = await call(client, "authored_create", createArgs());
+    expect(code(result)).toBe("AUTHORED_ACCESS_CHANGED");
+    expect(connectionAuthorityHolds).toHaveBeenCalledTimes(1);
+    expect(store.revisionCount()).toBe(0);
+    expect(JSON.stringify(result)).not.toContain("no longer holds");
+  });
+
+  it("refuses to replay an earlier write once the connection's authority is gone", async () => {
+    let holds = true;
+    const { app, store } = fixture({
+      grants: new MutableGrants([grant({ id: "g" })]),
+      connectionAuthorityHolds: () => holds,
+    });
+    const client = await connect(app, "conn");
+    const args = createArgs();
+    expect(code(await call(client, "authored_create", args))).toBe("ok");
+    holds = false;
+    const replay = await call(client, "authored_create", args);
+    expect(code(replay)).toBe("AUTHORED_ACCESS_CHANGED");
+    expect(JSON.stringify(replay)).not.toContain("Synthetic.");
+    expect(store.revisionCount()).toBe(1);
   });
 
   it("withholds a committed write's result when the grant is revoked as it commits", async () => {
@@ -621,7 +688,7 @@ describe("authored MCP tools: revocation", () => {
     expect(code(result)).toBe("AUTHORED_ACCESS_CHANGED");
     expect(JSON.stringify(result)).not.toContain("Synthetic.");
     // The write landed; the message tells the agent so.
-    expect(store.writes).toHaveLength(1);
+    expect(store.revisionCount()).toBe(1);
     expect(result.structuredContent?.["error"]).toContain("may have been committed");
   });
 
@@ -693,11 +760,12 @@ describe("authored MCP tools: a verified host agent", () => {
   });
 });
 
-describe("authored MCP tools: the gateway's own authority check", () => {
+describe("authored MCP tools: the writer's own authority check", () => {
   let db: Db;
   let dir: string;
 
   beforeEach(() => {
+    vi.stubEnv("OMNESIS_AUTHORED", "1");
     db = new Database(":memory:") as unknown as Db;
     db.pragma("foreign_keys = ON");
     runSchemaSetup(db);
@@ -705,29 +773,60 @@ describe("authored MCP tools: the gateway's own authority check", () => {
   });
 
   afterEach(() => {
+    vi.unstubAllEnvs();
     db.close();
     rmSync(dir, { recursive: true, force: true });
   });
 
-  function mounted(principalId: string) {
-    const store = new FakeAuthoredStore();
-    const grants = new MutableGrants([grant({ id: "g", principalId })]);
-    const api = createAuthoredApi({ db, writeGate: {} as never, configDir: dir, store, grants });
-    return { store, built: fixture({ registrar: [api.mcp] }) };
+  /** The owner's grants file, as the gateway and the writer both read it. */
+  function writeGrantsFile(principalId: string, revoked = false) {
+    const path = join(dir, AUTHORED_GRANTS_FILE);
+    writeFileSync(
+      path,
+      JSON.stringify({
+        version: 1,
+        grants: [
+          {
+            id: "g",
+            principalId,
+            namespaces: ["research"],
+            operations: ["get", "list", "create", "patch"],
+            revoked,
+          },
+        ],
+      }),
+    );
+    chmodSync(path, 0o600);
   }
 
-  it("refuses a write for a connection the access store does not hold", async () => {
-    const { store, built } = mounted(CONN);
-    const page = store.seed("research", "alpha");
-    const client = await connect(built.app, "conn");
-    expect(code(await call(client, "authored_get", { id: page.id }))).toBe("ok");
-    expect(code(await call(client, "authored_create", createArgs()))).toBe(
-      "AUTHORED_ACCESS_CHANGED",
-    );
-    expect(store.writes).toEqual([]);
-  });
+  /** Mounted as server.ts mounts it: the reader for reads, the writer's handler for writes. */
+  function mounted(principalId: string) {
+    writeGrantsFile(principalId);
+    const writeGate = directAuthoredGate(db) as unknown as WriteGate;
+    const api = createAuthoredApi({ db, writeGate, configDir: dir });
+    return fixture({ registrar: [api.mcp] });
+  }
 
-  it("lets a live connection write, and stops it once its access grant is revoked", async () => {
+  const revisions = () =>
+    (db.prepare("SELECT COUNT(*) AS n FROM authored_revisions").get() as { n: number }).n;
+
+  function seed(slug: string) {
+    return applyAuthoredCommand(
+      db,
+      { id: "owner", owner: true, namespaces: [], write: true },
+      {
+        op: "create",
+        requestId: requestId(),
+        namespace: "research",
+        slug,
+        title: `Fictional ${slug}`,
+        markdown: "Synthetic body.",
+      },
+      true,
+    ).page;
+  }
+
+  function liveConnection(name: string) {
     const level = createAccessLevel(db, {
       name: "Fictional editor",
       rules: [{ capability: "direct", sources: { mode: "all", sourceIds: [] } }],
@@ -748,8 +847,8 @@ describe("authored MCP tools: the gateway's own authority check", () => {
         "SELECT id, grant_revision FROM oauth_access_tokens WHERE credential_id = ?",
       )
       .get(access.credentialId)!;
-    principals["live"] = {
-      ...principal("live", [rule("direct")]),
+    principals[name] = {
+      ...principal(name, [rule("direct")]),
       accessTokenId: token.id,
       principalId: access.principalId,
       grantId: access.grantId,
@@ -757,14 +856,58 @@ describe("authored MCP tools: the gateway's own authority check", () => {
       credentialId: access.credentialId,
       oauthClientId: access.clientId,
     };
-    const { store, built } = mounted(access.principalId);
+    closeables.push({ close: () => void delete principals[name] });
+    return access;
+  }
+
+  it("refuses a write for a connection the access store does not hold", async () => {
+    const page = seed("alpha");
+    const built = mounted(CONN);
+    const client = await connect(built.app, "conn");
+    expect(code(await call(client, "authored_get", { id: page.id }))).toBe("ok");
+    expect(code(await call(client, "authored_create", createArgs()))).toBe(
+      "AUTHORED_ACCESS_CHANGED",
+    );
+    expect(revisions()).toBe(1);
+  });
+
+  it("lets a live connection write, and stops it once its access grant is revoked", async () => {
+    const access = liveConnection("live");
+    const built = mounted(access.principalId);
     const client = await connect(built.app, "live");
-    expect(code(await call(client, "authored_create", createArgs()))).toBe("ok");
+    const args = createArgs();
+    expect(code(await call(client, "authored_create", args))).toBe("ok");
     revokeAccessGrant(db, access.grantId, "portal-token");
     expect(code(await call(client, "authored_create", createArgs("research", "second")))).toBe(
       "AUTHORED_ACCESS_CHANGED",
     );
-    expect(store.writes).toHaveLength(1);
-    delete principals["live"];
+    // Nor may it replay the write it made while it held authority.
+    expect(code(await call(client, "authored_create", args))).toBe("AUTHORED_ACCESS_CHANGED");
+    expect(revisions()).toBe(1);
+  });
+
+  it("refuses in the writer a write whose authored grant is revoked in the file while it waits", async () => {
+    const access = liveConnection("queued");
+    const page = seed("alpha");
+    writeGrantsFile(access.principalId);
+    const gate = directAuthoredGate(db);
+    // The owner revokes between the gateway's checks and the writer's turn.
+    const writeGate = {
+      writeAuthored: (...args: Parameters<typeof gate.writeAuthored>) => {
+        writeGrantsFile(access.principalId, true);
+        return gate.writeAuthored(...args);
+      },
+    } as unknown as WriteGate;
+    const api = createAuthoredApi({ db, writeGate, configDir: dir });
+    const built = fixture({ registrar: [api.mcp] });
+    const client = await connect(built.app, "queued");
+    const result = await call(client, "authored_patch", {
+      requestId: requestId(),
+      id: page.id,
+      expectedRevision: 1,
+      title: "Queued",
+    });
+    expect(code(result)).toBe("AUTHORED_ACCESS_CHANGED");
+    expect(revisions()).toBe(1);
   });
 });

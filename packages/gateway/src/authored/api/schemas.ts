@@ -6,45 +6,41 @@
  * and the MCP tools. They follow the shared contract; the store validates
  * again and stays authoritative.
  *
- * Lengths are counted in characters (code points), as the contract states.
+ * Lengths and bounds are the store's own (`AUTHORED_LIMITS`, measured as
+ * JavaScript string lengths), so a request the boundary accepts is one the
+ * store can accept.
  */
 
 import { z } from "zod";
 
+import { AUTHORED_LIMITS } from "../domain/types.js";
 import { AUTHORED_SLUG_PATTERN } from "../access/grants.js";
 
-const MAX_TITLE_CHARACTERS = 200;
-const MAX_MARKDOWN_CHARACTERS = 65_536;
-/** Not bounded by the contract; bounded here so a reason cannot become a second body. */
-const MAX_REASON_CHARACTERS = 2_000;
-const MAX_ID_LENGTH = 128;
+/** The store's bound on a page id. */
+const MAX_ID_LENGTH = 100;
 
-function characters(value: string): number {
-  let count = 0;
-  for (const _ of value) count++;
-  return count;
-}
-
-function boundedText(min: number, max: number, what: string) {
-  // The UTF-16 bound rejects an absurd value before it is walked.
-  return z
+/**
+ * A string of `min` to `max` UTF-16 units, as the store measures it. (Zod's
+ * own `max` counts code points, which would let an astral-plane value past
+ * the boundary that the store then refuses.)
+ */
+const bounded = (min: number, max: number, what: string) =>
+  z
     .string()
-    .max(max * 2)
-    .refine((value) => {
-      const length = characters(value);
-      return length >= min && length <= max;
-    }, `${what} must be ${min} to ${max} characters`);
-}
+    .refine(
+      (value) => value.length >= min && value.length <= max,
+      `${what} must be ${min} to ${max} characters`,
+    );
 
 const authoredFields = {
-  id: z.string().min(1).max(MAX_ID_LENGTH),
-  namespace: z.string().regex(AUTHORED_SLUG_PATTERN),
-  slug: z.string().regex(AUTHORED_SLUG_PATTERN),
-  title: boundedText(1, MAX_TITLE_CHARACTERS, "title"),
-  markdown: boundedText(1, MAX_MARKDOWN_CHARACTERS, "markdown"),
+  id: bounded(1, MAX_ID_LENGTH, "id"),
+  namespace: z.string().max(AUTHORED_LIMITS.nameMax).regex(AUTHORED_SLUG_PATTERN),
+  slug: z.string().max(AUTHORED_LIMITS.nameMax).regex(AUTHORED_SLUG_PATTERN),
+  title: bounded(1, AUTHORED_LIMITS.titleMax, "title"),
+  markdown: bounded(1, AUTHORED_LIMITS.markdownMax, "markdown"),
   requestId: z.uuid(),
   revision: z.number().int().positive(),
-  reason: boundedText(1, MAX_REASON_CHARACTERS, "reason"),
+  reason: bounded(0, AUTHORED_LIMITS.reasonMax, "reason"),
 } as const;
 
 const f = authoredFields;
@@ -58,7 +54,8 @@ export const authoredQueryBody = z.discriminatedUnion("op", [
 /**
  * Owner commands. Create names its namespace and slug and no id; the others
  * name an id and may never name a namespace or slug, which are immutable.
- * Patch must say which revision it read and change at least one field.
+ * Every command but create must say which revision it read, and patch must
+ * change at least one field.
  */
 export const authoredCommandBody = z
   .discriminatedUnion("op", [
@@ -84,14 +81,14 @@ export const authoredCommandBody = z
       op: z.literal("archive"),
       requestId: f.requestId,
       id: f.id,
-      expectedRevision: f.revision.optional(),
+      expectedRevision: f.revision,
       reason: f.reason.optional(),
     }),
     z.strictObject({
       op: z.literal("restore"),
       requestId: f.requestId,
       id: f.id,
-      expectedRevision: f.revision.optional(),
+      expectedRevision: f.revision,
       reason: f.reason.optional(),
     }),
     z.strictObject({
@@ -99,7 +96,7 @@ export const authoredCommandBody = z
       requestId: f.requestId,
       id: f.id,
       targetRevision: f.revision,
-      expectedRevision: f.revision.optional(),
+      expectedRevision: f.revision,
       reason: f.reason.optional(),
     }),
   ])
