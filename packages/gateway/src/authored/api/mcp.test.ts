@@ -1265,6 +1265,79 @@ describe("authored MCP tools: typed records and the graph", () => {
     });
   });
 
+  it("answers link and unlink the same whether or not the owner keeps a hidden edge", async () => {
+    // Each run has its own store with the same pages; only ids, times and the
+    // owner's own revision differ by construction.
+    const transcript = async (hidden: boolean) => {
+      const { app, store } = fixture({
+        grants: new MutableGrants([
+          grant({ id: "g", operations: ["get", "graph", "link", "unlink"] }),
+        ]),
+      });
+      const maya = store.seed("research", "maya-reeves");
+      const fund = store.seed("research", "harbor-fund");
+      if (hidden)
+        ownerWrite(store, {
+          op: "link",
+          id: maya.id,
+          expectedRevision: 1,
+          toId: fund.id,
+          predicate: "advises",
+        });
+      const base = store.head(maya.id)!.revision;
+      const ids = new Map([
+        [maya.id, "<maya>"],
+        [fund.id, "<fund>"],
+      ]);
+      const strip = (value: unknown): unknown =>
+        JSON.parse(
+          JSON.stringify(value)
+            .replace(/"[0-9a-f-]{36}"/g, (id) => `"${ids.get(id.slice(1, -1)) ?? "<edge>"}"`)
+            .replace(/"(createdAt|updatedAt|retiredAt)":\d+/g, '"$1":0')
+            .replace(/"revision":(\d+)/g, (_, n: string) => `"revision":${Number(n) - base}`),
+        );
+      const client = await connect(app, "conn");
+      const steps: unknown[] = [];
+      const send = async (tool: string, extra: Record<string, unknown>) => {
+        const result = await call(client, tool, {
+          requestId: requestId(),
+          id: maya.id,
+          expectedRevision: store.head(maya.id)!.revision,
+          toId: fund.id,
+          predicate: "advises",
+          ...extra,
+        });
+        steps.push({
+          isError: result.isError ?? false,
+          content: strip(result.structuredContent ?? result.content),
+        });
+      };
+      await send("authored_unlink", {});
+      await send("authored_link", { visibility: "shared" });
+      await send("authored_link", { visibility: "shared" });
+      await send("authored_link", {});
+      await send("authored_unlink", {});
+      await send("authored_unlink", {});
+      await send("authored_link", {});
+      await send("authored_link", {});
+      steps.push(strip((await call(client, "authored_graph", { id: maya.id })).structuredContent));
+      return steps;
+    };
+    const quiet = await transcript(false);
+    expect(await transcript(true)).toEqual(quiet);
+    expect(quiet.map((s) => (s as { isError?: boolean }).isError)).toEqual([
+      true,
+      false,
+      true,
+      true,
+      false,
+      true,
+      false,
+      true,
+      undefined,
+    ]);
+  });
+
   it("returns a receipt and the edge to a caller that may link but not read", async () => {
     const { app, store } = fixture({
       grants: new MutableGrants([grant({ id: "g", operations: ["link"] })]),

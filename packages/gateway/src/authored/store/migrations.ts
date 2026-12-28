@@ -198,6 +198,7 @@ export function addAuthoredRecordColumns(db: Db): void {
     if (!hasColumn(db, "authored_edges", name))
       db.exec(`ALTER TABLE authored_edges ADD COLUMN ${name} TEXT`);
   }
+  replaceActiveEdgeIndex(db);
   db.exec(`
     CREATE INDEX IF NOT EXISTS idx_authored_pages_kind
       ON authored_pages(kind, occurred_on);
@@ -211,5 +212,29 @@ export function addAuthoredRecordColumns(db: Db): void {
         OR NEW.occurred_on IS NOT OLD.occurred_on
         OR NEW.metadata IS NOT OLD.metadata
       BEGIN SELECT RAISE(ABORT, 'authored record kind, visibility, day and metadata are immutable'); END;
+  `);
+}
+
+/**
+ * One active edge per key and audience. A shared edge is unique by source,
+ * predicate, target and start day; an owner-only edge also by who added it.
+ * An agent may then add an edge the owner already keeps to themselves without
+ * colliding with it, so no write reveals that the hidden edge exists. The
+ * index keeps its name and leading columns, which graph reads use; it is
+ * replaced once and left alone after.
+ */
+function replaceActiveEdgeIndex(db: Db): void {
+  const current = db
+    .prepare<[], { sql: string | null }>(
+      "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_authored_edges_active'",
+    )
+    .get();
+  if (current?.sql?.includes("visibility")) return;
+  db.exec(`
+    DROP INDEX IF EXISTS idx_authored_edges_active;
+    CREATE UNIQUE INDEX idx_authored_edges_active
+      ON authored_edges(from_page_id, predicate, to_page_id, ifnull(valid_from, ''), visibility,
+        CASE visibility WHEN 'owner' THEN actor_id ELSE '' END)
+      WHERE retired_at IS NULL;
   `);
 }

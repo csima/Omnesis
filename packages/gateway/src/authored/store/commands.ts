@@ -265,6 +265,10 @@ function edgeTarget(
   return target;
 }
 
+/** One active edge key: source, target, predicate and start day. */
+const ACTIVE_EDGE =
+  "from_page_id = ? AND to_page_id = ? AND predicate = ? AND ifnull(valid_from, '') = ? AND retired_at IS NULL";
+
 /** Adds the edge `head → toId`; the source page takes the new revision. */
 function link(
   db: Db,
@@ -278,11 +282,20 @@ function link(
   if (head.archived === 1) throw conflict("the page is archived; restore it first");
   const target = edgeTarget(db, actor, command, authorize);
   if (target.archived === 1) throw conflict("the target page is archived; restore it first");
+  // An agent collides only with edges it may know of: shared ones and its own.
+  // The owner sees every edge, so any active one with that key is a duplicate.
   const existing = db
-    .prepare<[string, string, string, string], { id: string }>(
-      "SELECT id FROM authored_edges WHERE from_page_id = ? AND to_page_id = ? AND predicate = ? AND ifnull(valid_from, '') = ? AND retired_at IS NULL",
+    .prepare<[string, string, string, string, number, string], { id: string }>(
+      `SELECT id FROM authored_edges WHERE ${ACTIVE_EDGE} AND (? = 1 OR visibility = 'shared' OR actor_id = ?)`,
     )
-    .get(head.id, target.id, command.predicate!, command.validFrom ?? "");
+    .get(
+      head.id,
+      target.id,
+      command.predicate!,
+      command.validFrom ?? "",
+      actor.owner ? 1 : 0,
+      actor.id,
+    );
   if (existing) throw conflict("that edge already exists");
   const id = randomUUID();
   const provenance: Record<string, unknown> = {
@@ -314,8 +327,10 @@ function link(
 
 /**
  * Retires the active edge `head → toId` with that predicate and start day.
- * The row stays, frozen, with who retired it; an edge the actor may not see
- * is not found.
+ * The row stays, frozen, with who retired it. An agent retires the shared
+ * edge; one it may not see is not found, as if absent. The owner retires the
+ * oldest active edge with that key: an agent may have added a duplicate it
+ * could not know of, which a second unlink retires.
  */
 function unlink(
   db: Db,
@@ -328,11 +343,11 @@ function unlink(
   if (head.archived === 1) throw conflict("the page is archived; restore it first");
   const target = edgeTarget(db, actor, command, authorize);
   const edge = db
-    .prepare<[string, string, string, string], { id: string; visibility: string }>(
-      "SELECT id, visibility FROM authored_edges WHERE from_page_id = ? AND to_page_id = ? AND predicate = ? AND ifnull(valid_from, '') = ? AND retired_at IS NULL",
+    .prepare<[string, string, string, string, number], { id: string }>(
+      `SELECT id FROM authored_edges WHERE ${ACTIVE_EDGE} AND (? = 1 OR visibility = 'shared') ORDER BY created_at, id LIMIT 1`,
     )
-    .get(head.id, target.id, command.predicate!, command.validFrom ?? "");
-  if (!edge || (!actor.owner && edge.visibility !== "shared")) throw notFound("edge not found");
+    .get(head.id, target.id, command.predicate!, command.validFrom ?? "", actor.owner ? 1 : 0);
+  if (!edge) throw notFound("edge not found");
   db.prepare(
     "UPDATE authored_edges SET retired_at = ?, updated_at = ?, retired_actor_id = ?, retired_request_id = ? WHERE id = ?",
   ).run(at, at, actor.id, command.requestId, edge.id);

@@ -159,3 +159,44 @@ describe("authored records migration", () => {
     ).toThrow(/UNIQUE/);
   });
 });
+
+describe("active edge index", () => {
+  const insert = (db: Database.Database, id: string, visibility: string, actor: string) =>
+    db
+      .prepare(
+        "INSERT INTO authored_edges (id, from_page_id, to_page_id, predicate, visibility, provenance, actor_id, request_id, created_at, updated_at) VALUES (?, 'a', 'b', 'advises', ?, '{}', ?, ?, 1, 1)",
+      )
+      .run(id, visibility, actor, `r-${id}`);
+  const definition = (db: Database.Database) =>
+    db
+      .prepare<[], { sql: string }>(
+        "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_authored_edges_active'",
+      )
+      .get()!.sql;
+
+  it("replaces the graph index once, so a hidden owner-only edge never blocks an agent", () => {
+    // Before: any second active edge with the key collides, whoever may see it.
+    expect(() => insert(old, "s", "shared", "agent")).toThrow(/UNIQUE/);
+    addAuthoredRecordColumns(old);
+    const replaced = definition(old);
+    expect(replaced).toMatch(/visibility/);
+    addAuthoredRecordColumns(old);
+    expect(definition(old)).toBe(replaced);
+
+    insert(old, "s", "shared", "agent");
+    insert(old, "o", "owner", "agent");
+    expect(() => insert(old, "s2", "shared", "agent-2")).toThrow(/UNIQUE/);
+    expect(() => insert(old, "o2", "owner", "agent")).toThrow(/UNIQUE/);
+    expect(() => insert(old, "o3", "owner", "owner")).toThrow(/UNIQUE/);
+    old.prepare("UPDATE authored_edges SET retired_at = 2 WHERE id = 'e'").run();
+    insert(old, "o3", "owner", "owner");
+  });
+
+  it("is the same index on a fresh install", () => {
+    const fresh = new Database(":memory:");
+    runSchemaSetup(fresh);
+    addAuthoredRecordColumns(old);
+    expect(definition(fresh)).toBe(definition(old));
+    fresh.close();
+  });
+});

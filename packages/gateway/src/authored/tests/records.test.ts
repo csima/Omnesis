@@ -540,6 +540,80 @@ describe("graph", () => {
     expect(head(maya.id).revision).toBe(maya.revision);
   });
 
+  it("answers an agent the same whether or not the owner keeps a hidden edge", () => {
+    type Outcome = { revision: number; edge?: string[] } | { error: string };
+    const outcome = (fn: () => { page: AuthoredPage; edge?: AuthoredEdge }): Outcome => {
+      try {
+        const { page, edge } = fn();
+        return edge
+          ? { revision: page.revision, edge: [edge.predicate, edge.visibility] }
+          : { revision: page.revision };
+      } catch (error) {
+        return { error: String(error) };
+      }
+    };
+    const run = (prefix: string, hidden: boolean) => {
+      const maya = record(`${prefix}-maya`, { visibility: "shared" });
+      const fund = record(`${prefix}-fund`, { kind: "company", visibility: "shared" });
+      if (hidden) write(OWNER, link(maya, fund, { predicate: "advises" }));
+      const seen = () => head(maya.id);
+      const own = () => outcome(() => write(AGENT, link(seen(), fund, { predicate: "advises" })));
+      const shared = () =>
+        outcome(() =>
+          write(AGENT, link(seen(), fund, { predicate: "advises", visibility: "shared" })),
+        );
+      const retire = () =>
+        outcome(() => write(AGENT, unlink(seen(), fund, { predicate: "advises" })));
+      const steps = [retire(), shared(), shared(), own(), retire(), retire(), own(), own()];
+      return { maya, fund, steps, graph: graph(AGENT, maya.id) };
+    };
+    const quiet = run("quiet", false);
+    const kept = run("kept", true);
+    // Revisions differ by the owner's own link; everything else matches.
+    const shift = (steps: Outcome[], by: number) =>
+      steps.map((s) => ("revision" in s ? { ...s, revision: s.revision - by } : s));
+    expect(shift(kept.steps, 1)).toEqual(quiet.steps);
+    expect(kept.graph).toEqual([]);
+    expect(
+      quiet.steps.map((s) => ("error" in s ? s.error.match(/AUTHORED_\w+/)?.[0] : "ok")),
+    ).toEqual([
+      "AUTHORED_NOT_FOUND",
+      "ok",
+      "AUTHORED_CONFLICT",
+      "AUTHORED_CONFLICT",
+      "ok",
+      "AUTHORED_NOT_FOUND",
+      "ok",
+      "AUTHORED_CONFLICT",
+    ]);
+    // The agent retired only its shared edge: the owner's and its own owner-only edges stay.
+    const left = graph(OWNER, kept.maya.id).map((e) => [e.visibility, e.actorId]);
+    expect(left.sort()).toEqual([
+      ["owner", "agent"],
+      ["owner", "owner"],
+    ]);
+    // The owner retires one duplicate per unlink, oldest first.
+    const first = write(OWNER, unlink(head(kept.maya.id), kept.fund, { predicate: "advises" }));
+    expect(first.edge).toMatchObject({ actorId: "owner", retiredAt: expect.any(Number) });
+    const second = write(OWNER, unlink(head(kept.maya.id), kept.fund, { predicate: "advises" }));
+    expect(second.edge).toMatchObject({ actorId: "agent", retiredAt: expect.any(Number) });
+    expect(() =>
+      write(OWNER, unlink(head(kept.maya.id), kept.fund, { predicate: "advises" })),
+    ).toThrow(/edge not found/);
+  });
+
+  it("still refuses the owner a duplicate of any active edge", () => {
+    const maya = record("maya-reeves", { visibility: "shared" });
+    const fund = record("harbor-fund", { kind: "company", visibility: "shared" });
+    write(AGENT, link(maya, fund, { predicate: "advises" }));
+    expect(() => write(OWNER, link(head(maya.id), fund, { predicate: "advises" }))).toThrow(
+      /edge already exists/,
+    );
+    expect(() =>
+      write(OWNER, link(head(maya.id), fund, { predicate: "advises", visibility: "shared" })),
+    ).toThrow(/edge already exists/);
+  });
+
   it("does not show edges in get, list or history", () => {
     const { maya } = triangle();
     const text = JSON.stringify([

@@ -75,6 +75,15 @@ another (`toId`).
   target, normalized predicate and `validFrom`, and records who retired it and
   under which request. A retired edge is never returned. Linking again creates
   a new edge row.
+- **Duplicates are judged by what the writer may see.** An agent's `link`
+  collides only with a `shared` edge or with an edge it added itself, and its
+  `unlink` matches only the `shared` edge. An owner-only edge the agent cannot
+  see never changes the answer: the same link succeeds, the same unlink is not
+  found. The owner sees every edge, so the owner's `link` collides with any
+  active edge with that key. When the owner unlinks a key that has several
+  active edges (for example, an owner-only edge an agent added without knowing
+  the owner kept the same one), the oldest is retired and a second `unlink`
+  retires the next.
 - **Refusals:**
 
   | Case                                                                      | Result |
@@ -82,7 +91,7 @@ another (`toId`).
   | A self edge                                                               | 400    |
   | `validFrom` after `validTo`, an invalid date, or an unusable predicate    | 400    |
   | `label` or `validTo` on `unlink`                                          | 400    |
-  | A duplicate active edge (same source, target, predicate and `validFrom`)  | 409    |
+  | A duplicate active edge the writer may see (same key; see above)          | 409    |
   | An archived source or target on `link`, or an archived source on `unlink` | 409    |
   | A missing or invisible target                                             | 404    |
   | Nothing to unlink                                                         | 404    |
@@ -173,6 +182,10 @@ installs and upgraded installs converge.
 - `authored_edges` (the table from `2026-12-28-csima-authored-graph`) gains
   `retired_actor_id` and `retired_request_id`, unique per actor while they are
   set.
+- `idx_authored_edges_active` is replaced once, under the same name and with
+  the same leading columns, so that one active edge is unique per source,
+  predicate, target, start day and audience: a `shared` edge once, an `owner`
+  edge once per actor that added it.
 - The digest of a command that uses none of the new fields is byte-identical
   to before, so receipts written before the upgrade still replay.
 
@@ -186,3 +199,7 @@ installs and upgraded installs converge.
   opposite edge command.
 - Visibility is fixed at create. To share an `owner` record, create a shared
   copy and archive the original.
+- An owner-only `link` or `unlink` still advances the source page's revision.
+  An agent that reads a shared source page can see that the revision moved
+  with the same title and body (it is never told the `op`), and an
+  `expectedRevision` it read before is then stale.
