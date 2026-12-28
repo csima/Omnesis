@@ -38,7 +38,7 @@ const edge = {
   label: "about",
   visibility: "owner",
   direction: "out",
-  peer: { id: "auth_fictional_2", namespace: "memory", slug: "sam", title: "Sam Rivera", kind: "person", visibility: "owner" },
+  peer: { id: "auth_fictional_2", namespace: "memory", slug: "sam", title: "Sam", kind: "person", visibility: "owner" },
   createdAt: 1_700_000_200_000,
   updatedAt: 1_700_000_200_000,
 };

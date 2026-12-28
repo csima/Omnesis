@@ -483,4 +483,3 @@ function MemoryRecord({ id, features }) {
       onCancel=${() => setConfirmForget(false)} />
   </div>`;
 }
-

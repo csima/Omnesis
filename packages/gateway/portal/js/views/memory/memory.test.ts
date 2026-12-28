@@ -232,7 +232,7 @@ describe("one memory", () => {
 
   test("related items list both directions and add a link", async () => {
     api.getAuthored.mockResolvedValue(record({ revision: 2 }));
-    api.listAuthored.mockResolvedValue([record(), record({ id: "auth_person", title: "Sam Rivera", kind: "person" })]);
+    api.listAuthored.mockResolvedValue([record(), record({ id: "auth_person", title: "Sam", kind: "person" })]);
     api.graphAuthored.mockResolvedValue([{
       id: "edge_1",
       fromId: "auth_other",
@@ -260,7 +260,7 @@ describe("one memory", () => {
       toId: "auth_person",
       predicate: "related_to",
     });
-    expect(host.textContent).toContain("Linked to “Sam Rivera”.");
+    expect(host.textContent).toContain("Linked to “Sam”.");
   });
 
   test("related items are hidden where the gateway serves no graph", async () => {
