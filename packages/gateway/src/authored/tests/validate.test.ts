@@ -136,6 +136,37 @@ describe("records and edges", () => {
     );
   });
 
+  it("digests every pre-05 command exactly as the pre-05 code did", () => {
+    // Values printed by commandDigest at 4ff4dfec1, before typed records and edges.
+    const pre05: Array<[Record<string, unknown>, string]> = [
+      [
+        {
+          op: "create",
+          namespace: "decisions",
+          slug: "local-inference",
+          title: "Use local inference",
+          markdown: "Synthetic body.",
+          reason: "owner wrote it",
+        },
+        "ccaecfafd00eab1e41f3b107b37fdabf1a3f6a1009f6c5b5c237136be9ea8bbe",
+      ],
+      [
+        { op: "patch", id: "a", expectedRevision: 1, markdown: "Synthetic body, edited." },
+        "6e008797461a4c1ad99c5e59c8c7fc5517f66485b1f49681798e626786327e78",
+      ],
+      [
+        { op: "archive", id: "a", expectedRevision: 2 },
+        "525ed3e41c7f816010387317beea8b7d1ffca4752da08f574c7daebf79b5cec2",
+      ],
+      [
+        { op: "revert", id: "a", expectedRevision: 3, targetRevision: 1, reason: "back" },
+        "43928e9b7407f4a69b41ec6fef56a7bab58838de97666b2e6785038c5bd6e65f",
+      ],
+    ];
+    for (const [fields, digest] of pre05)
+      expect(commandDigest(validateCommand({ ...fields, requestId }))).toBe(digest);
+  });
+
   it("normalizes predicates and refuses ones that cannot be", () => {
     expect(normalizePredicate("  Works at ")).toBe("works_at");
     expect(normalizePredicate("invested-in")).toBe("invested_in");
