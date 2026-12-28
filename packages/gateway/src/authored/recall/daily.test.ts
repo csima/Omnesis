@@ -1,0 +1,319 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (c) 2026 Adrien Conrath
+
+import { randomUUID } from "node:crypto";
+
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { readPageRow } from "../store/repository.js";
+import {
+  authoredItemId,
+  buildDailyCommand,
+  collectDayItems,
+  createDailyRunner,
+  documentItemId,
+  renderJournal,
+} from "./daily.js";
+import {
+  DIGEST_MARKER,
+  minimalDigestEngine,
+  type RecallDigestEngine,
+  type RecallItem,
+} from "./digest-port.js";
+import { createRecallService } from "./service.js";
+import { applyRecallCommand, listRecallProposals, readDailyStatus } from "./store.js";
+import { OWNER, archivePage, insertDoc, recallDb, removeSource, seedPage } from "./test-utils.js";
+import { addDays, dayWindow, latestCompletedDay, localDay, parseDay } from "./time.js";
+import type { Db } from "../../data/types.js";
+
+const DAY = "2026-12-20";
+const IN_DAY = Date.UTC(2026, 11, 20, 10);
+
+beforeEach(() => {
+  vi.stubEnv("OMNESIS_AUTHORED", "1");
+  vi.stubEnv("OMNESIS_AUTHORED_RECALL", "1");
+});
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
+
+describe("days and windows", () => {
+  it("parses real dates only", () => {
+    expect(parseDay("2026-02-28")).toEqual({ year: 2026, month: 2, day: 28 });
+    expect(parseDay("2026-02-29")).toBeUndefined();
+    expect(parseDay("2026-2-28")).toBeUndefined();
+    expect(addDays("2026-12-31", 1)).toBe("2027-01-01");
+  });
+
+  it("gives DST days their real length", () => {
+    const spring = dayWindow("2026-03-08", "America/New_York");
+    expect(spring.endMs - spring.startMs).toBe(23 * 3_600_000);
+    const autumn = dayWindow("2026-11-01", "America/New_York");
+    expect(autumn.endMs - autumn.startMs).toBe(25 * 3_600_000);
+    expect(dayWindow(DAY, "UTC")).toEqual({
+      startMs: Date.UTC(2026, 11, 20),
+      endMs: Date.UTC(2026, 11, 21),
+    });
+  });
+
+  it("names the latest completed local day", () => {
+    const at = Date.UTC(2026, 11, 21, 3); // 22:00 on the 20th in New York
+    expect(localDay(at, "America/New_York")).toBe("2026-12-20");
+    expect(latestCompletedDay(at, "America/New_York")).toBe("2026-12-19");
+    expect(latestCompletedDay(at, "UTC")).toBe("2026-12-20");
+  });
+});
+
+describe("collecting a day", () => {
+  it("reads the day's active pages and readable documents, nothing else", () => {
+    const db = recallDb();
+    const note = seedPage(
+      db,
+      { namespace: "team", slug: "plan", title: "Plan", markdown: "Fictional plan." },
+      IN_DAY,
+    );
+    const journal = seedPage(
+      db,
+      { namespace: "journal", slug: DAY, title: "My day" },
+      Date.UTC(2026, 11, 22),
+    );
+    seedPage(db, { namespace: "team", slug: "elsewhere" }, Date.UTC(2026, 11, 19, 10));
+    const archived = seedPage(db, { namespace: "team", slug: "gone" }, IN_DAY);
+    archivePage(db, archived, IN_DAY);
+    insertDoc(db, {
+      id: "doc-a",
+      createdAt: "2026-12-20T08:00:00.000Z",
+      sourceId: "fixture-notes",
+    });
+    insertDoc(db, { id: "doc-b", createdAt: "2026-12-21T08:00:00.000Z" });
+    insertDoc(db, { id: "doc-c", createdAt: "2026-12-20T09:00:00.000Z", sourceId: "fixture-mail" });
+    removeSource(db, "fixture-mail");
+
+    const { items, refs } = collectDayItems(db, DAY, "UTC");
+    expect(items.map((item) => item.id).sort()).toEqual(
+      [authoredItemId(note.id, 1), authoredItemId(journal.id, 1), documentItemId("doc-a")].sort(),
+    );
+    expect(items.find((i) => i.id === authoredItemId(journal.id, 1))).toMatchObject({
+      source: "journal",
+      kind: "journal",
+    });
+    expect(items.find((i) => i.id === documentItemId("doc-a"))).toMatchObject({
+      source: "fixture-notes",
+      kind: "document",
+    });
+    expect(refs.get(documentItemId("doc-a"))).toEqual({
+      source: "document",
+      documentId: "doc-a",
+      contentHash: "hash-doc-a",
+    });
+    // A journal page dated today but edited later still sits inside the window.
+    const at = items.find((i) => i.id === authoredItemId(journal.id, 1))!.timestamp;
+    expect(at).toBeLessThan(Date.UTC(2026, 11, 21));
+  });
+});
+
+describe("rendering the journal page", () => {
+  it("marks the page, escapes markup and stays within budget", () => {
+    const out = renderJournal(DAY, "UTC", [
+      {
+        title: "A *bold* [link]",
+        summary: "line one\nline <two>",
+        timestamp: IN_DAY,
+        source: "authored",
+      },
+    ]);
+    expect(out.startsWith(DIGEST_MARKER)).toBe(true);
+    expect(out).toContain(
+      "- 10:00 **A \\*bold\\* \\[link\\]** — line one line \\<two\\> _(authored)_",
+    );
+    const many = Array.from({ length: 2000 }, (_, i) => ({
+      title: `Entry ${i}`,
+      summary: "x".repeat(100),
+      timestamp: IN_DAY,
+      source: "authored",
+    }));
+    const long = renderJournal(DAY, "UTC", many);
+    expect(long.length).toBeLessThanOrEqual(60_000);
+    expect(long).toMatch(/…and \d+ more$/);
+  });
+});
+
+describe("building the daily command", () => {
+  it("maps engine evidence ids to refs and drops anything it cannot cite", () => {
+    const db = recallDb();
+    const page = seedPage(
+      db,
+      { namespace: "team", slug: "tea", title: "Tea", markdown: "I prefer green tea." },
+      IN_DAY,
+    );
+    const known = seedPage(
+      db,
+      { namespace: "memory", slug: "fact-known", title: "Known" },
+      Date.UTC(2026, 11, 1),
+    );
+    const seen: RecallItem[][] = [];
+    const engine: RecallDigestEngine = {
+      buildDay(day, items) {
+        seen.push([...items]);
+        const base = minimalDigestEngine.buildDay(day, items);
+        return {
+          ...base,
+          entries: [
+            ...base.entries,
+            { id: "memory:x:1", title: "x", summary: "", timestamp: IN_DAY, source: "memory" },
+          ],
+          suggestions: [
+            {
+              id: "digest:preference:aaaaaaaaaaaaaaaa",
+              kind: "preference",
+              title: "Prefers green tea",
+              markdown: "Prefers green tea.",
+              evidence: [authoredItemId(page.id, 1), "memory:x:1"],
+            },
+            {
+              id: "digest:fact:bbbbbbbbbbbbbbbb",
+              kind: "fact",
+              title: "Uncited",
+              markdown: "Uncited.",
+              evidence: [`memory:${known.id}:1`],
+            },
+          ],
+        };
+      },
+    };
+    const command = buildDailyCommand(db, DAY, "UTC", engine);
+    expect(seen).toHaveLength(2);
+    expect(seen[1]?.some((item) => item.id === `memory:${known.id}:1`)).toBe(true);
+    expect(command.itemCount).toBe(1);
+    expect(command.sources).toEqual([{ source: "authored", pageId: page.id, revision: 1 }]);
+    expect(command.proposals).toEqual([
+      expect.objectContaining({
+        id: "digest:preference:aaaaaaaaaaaaaaaa",
+        evidence: [{ source: "authored", pageId: page.id, revision: 1 }],
+      }),
+    ]);
+    expect(command.journal?.markdown).toContain("Tea");
+  });
+
+  it("writes no page for an empty day", () => {
+    const db = recallDb();
+    const command = buildDailyCommand(db, DAY, "UTC");
+    expect(command).toMatchObject({ journal: null, itemCount: 0, proposals: [], sources: [] });
+  });
+});
+
+describe("the daily runner and on-read digest", () => {
+  it("runs one digest per day at a time", async () => {
+    const db = recallDb();
+    let calls = 0;
+    const runner = createDailyRunner({
+      db,
+      write: (command) => {
+        calls++;
+        const result = applyRecallCommand(db, OWNER, command, () => IN_DAY, true);
+        if (!("daily" in result)) return Promise.reject(new Error("expected daily"));
+        return Promise.resolve(result.daily);
+      },
+    });
+    const [a, b] = await Promise.all([runner.run(DAY, "UTC"), runner.run(DAY, "UTC")]);
+    expect(calls).toBe(1);
+    expect(a).toEqual(b);
+  });
+
+  it("writes yesterday's journal on the first read once the owner opted in, and never cites it back", async () => {
+    const db = recallDb();
+    const now = Date.UTC(2026, 11, 21, 9);
+    seedPage(
+      db,
+      {
+        namespace: "team",
+        slug: "walk",
+        title: "Morning walk",
+        markdown: "Walked by the fictional river.",
+      },
+      IN_DAY,
+    );
+    const service = createRecallService({
+      db,
+      write: (actor, command) =>
+        Promise.resolve(applyRecallCommand(db, actor, command, () => now, true)),
+      now: () => now,
+      defaultTimeZone: () => "UTC",
+    });
+
+    // Off by default: reads write nothing.
+    await service.query({ op: "search", text: "river" });
+    expect(readDailyStatus(db, DAY)).toBeUndefined();
+    expect(await service.query({ op: "daily" })).toEqual({
+      daily: { date: DAY, status: "disabled", proposalIds: [], itemCount: 0 },
+    });
+
+    await service.command({ op: "settings", requestId: randomUUID(), daily: true });
+    const result = (await service.query({ op: "search", text: "river" })) as {
+      daily?: { status: string; journalPageId?: string };
+    };
+    expect(result.daily).toMatchObject({ status: "written", journalPageId: expect.any(String) });
+    const page = readPageRow(db, result.daily!.journalPageId!)!;
+    expect(page.namespace).toBe("journal");
+
+    // Found by search, but never citable, and never digested again as a source.
+    const again = (await service.query({ op: "search", text: "river" })) as {
+      hits: Array<{ ref: { pageId?: string }; citable: boolean }>;
+    };
+    expect(again.hits.find((h) => h.ref.pageId === page.id)?.citable).toBe(false);
+    expect(collectDayItems(db, DAY, "UTC").items.some((item) => item.id.includes(page.id))).toBe(
+      false,
+    );
+    expect(listRecallProposals(db, undefined, 10)).toEqual([]);
+  });
+
+  it("lets the owner digest a past day explicitly, within bounds", async () => {
+    const db = recallDb();
+    const now = Date.UTC(2026, 11, 21, 9);
+    const service = createRecallService({
+      db,
+      write: (actor, command) =>
+        Promise.resolve(applyRecallCommand(db, actor, command, () => now, true)),
+      now: () => now,
+      defaultTimeZone: () => "UTC",
+    });
+    await expect(
+      service.command({ op: "digest", requestId: randomUUID(), date: "2026-12-21" }),
+    ).rejects.toMatchObject({
+      code: "AUTHORED_INVALID",
+    });
+    await expect(
+      service.command({ op: "digest", requestId: randomUUID(), date: "2026-10-01" }),
+    ).rejects.toMatchObject({
+      code: "AUTHORED_INVALID",
+    });
+    expect(
+      await service.command({ op: "digest", requestId: randomUUID(), date: "2026-12-15" }),
+    ).toMatchObject({
+      daily: { date: "2026-12-15", status: "empty" },
+    });
+  });
+
+  it("never writes on a store without typed records", async () => {
+    const db: Db = recallDb({ typedRecords: false });
+    const now = Date.UTC(2026, 11, 21, 9);
+    seedPage(db, { namespace: "team", slug: "walk", title: "Walk" }, IN_DAY);
+    const service = createRecallService({
+      db,
+      write: (actor, command) =>
+        Promise.resolve(applyRecallCommand(db, actor, command, () => now, true)),
+      now: () => now,
+      defaultTimeZone: () => "UTC",
+    });
+    await service.command({ op: "settings", requestId: randomUUID(), daily: true });
+    const result = (await service.query({ op: "search", text: "walk" })) as { daily?: unknown };
+    expect(result.daily).toBeUndefined();
+    expect(readDailyStatus(db, DAY)).toBeUndefined();
+    await expect(
+      service.command({ op: "digest", requestId: randomUUID(), date: DAY }),
+    ).rejects.toMatchObject({
+      code: "AUTHORED_FORBIDDEN",
+    });
+  });
+});

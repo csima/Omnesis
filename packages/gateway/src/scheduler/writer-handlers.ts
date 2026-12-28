@@ -776,6 +776,7 @@ import {
 } from "../access/filter-values.js";
 import type { AuthoredActor, AuthoredCommand } from "../authored/domain/types.js";
 import { applyAuthoredWrite, type AuthoredWriteAuthority } from "../authored/access/writer.js";
+import { applyRecallCommand, type RecallWriterCommand } from "../authored/recall/store.js";
 import { advanceTranscriptionVocabularyRebuild } from "../transcribe/vocabulary/rebuild.js";
 import type { ElectedSelf, SelfChoice } from "../domain/SelfIdentity.js";
 import type { DeviceForgetOptions } from "../data/repositories/DeviceRetirementRepository.js";
@@ -920,6 +921,8 @@ export const writerHandlers = {
     command: AuthoredCommand,
     authority: AuthoredWriteAuthority | undefined,
   ) => applyAuthoredWrite(db, actor, command, authority),
+  "authored.recall.command": (db: Db, actor: AuthoredActor, command: RecallWriterCommand) =>
+    applyRecallCommand(db, actor, command),
   ...knowledgeWriterHandlers,
   // ── db.ts ─────────────────────────────────────────────────────────
   // Note: `db.upsertDocuments` lives in `writerYieldableHandlers` below

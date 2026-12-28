@@ -88,7 +88,7 @@ export interface AuthoredMcpDeps {
 }
 
 /** A refusal or failure an agent may read: a public code and a fixed sentence. */
-class AuthoredToolError extends HttpError {
+export class AuthoredToolError extends HttpError {
   constructor(
     readonly authoredCode: AuthoredErrorCode | "AUTHORED_ACCESS_CHANGED" | "AUTHORED_UNAVAILABLE",
   ) {
@@ -465,7 +465,7 @@ function agentEdge(edge: AuthoredEdge): AuthoredEdge {
   return { ...rest, peer: { ...edge.peer } };
 }
 
-function authoredCaller(context: McpToolRegistrationContext): AuthoredMcpCaller {
+export function authoredCaller(context: McpToolRegistrationContext): AuthoredMcpCaller {
   const principalId = context.connection.principalId;
   switch (context.host.kind) {
     case "unbound":
@@ -531,7 +531,7 @@ async function storeCall<T>(call: () => T | Promise<T>, hideForbidden = false): 
   }
 }
 
-function toolRefusal(error: unknown): { code: string; message: string } {
+export function toolRefusal(error: unknown): { code: string; message: string } {
   if (error instanceof AuthoredToolError) {
     return { code: error.authoredCode, message: error.message };
   }

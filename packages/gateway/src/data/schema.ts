@@ -44,6 +44,7 @@ import {
   createAuthoredCoreTables,
   createAuthoredGraphTables,
 } from "../authored/store/migrations.js";
+import { createAuthoredRecallTables } from "../authored/recall/migrations.js";
 import { addStorageAuthority } from "./migration-219-storage-authority.js";
 import { createDeviceRetirementTables } from "./migration-222-device-retirement.js";
 import { addHistoryCleanup } from "./migration-220-history-cleanup.js";
@@ -780,6 +781,7 @@ function runSchemaSetupInTxn(db: Db): void {
   createAuthoredCoreTables(db);
   createAuthoredGraphTables(db);
   addAuthoredRecordColumns(db);
+  createAuthoredRecallTables(db);
   db.exec(`
     CREATE TABLE IF NOT EXISTS snapshot_absence_cascade_outbox (
       id INTEGER PRIMARY KEY AUTOINCREMENT,

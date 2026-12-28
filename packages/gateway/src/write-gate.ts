@@ -903,6 +903,11 @@ import {
   directAuthoredGate,
   type AuthoredWriteGate,
 } from "./authored/store/gate.js";
+import {
+  directRecallGate,
+  recallGateFromCall,
+  type RecallWriteGate,
+} from "./authored/recall/gate.js";
 import { advanceTranscriptionVocabularyRebuild } from "./transcribe/vocabulary/rebuild.js";
 import { applyTranscriptionVocabularyBatch } from "./transcribe/vocabulary/storage.js";
 import type {
@@ -910,7 +915,7 @@ import type {
   ExtractedVocabularyDocument,
 } from "./transcribe/vocabulary/types.js";
 
-export interface WriteGate extends KnowledgeWriteGate, AuthoredWriteGate {
+export interface WriteGate extends KnowledgeWriteGate, AuthoredWriteGate, RecallWriteGate {
   initializeLabFlags(flags: Partial<LabFlags>): Promise<void>;
   setLabFlag(id: LabFeatureId, enabled: boolean): Promise<void>;
   advanceTranscriptionVocabularyRebuild(
@@ -2902,6 +2907,7 @@ export function writeGateFromCall(call: WriterCallFn): WriteGate {
   const gate: WriteGate = {
     ...knowledgeGateFromCall(call),
     ...authoredGateFromCall(call),
+    ...recallGateFromCall(call),
     upsertDocuments: (
       docs,
       canonicalizers,
@@ -3584,6 +3590,7 @@ export function directWriteGate(db: Db): WriteGate {
   const gate: WriteGate = {
     ...directKnowledgeGate(db),
     ...directAuthoredGate(db),
+    ...directRecallGate(db),
     upsertDocuments: async (
       docs,
       canonicalizers,

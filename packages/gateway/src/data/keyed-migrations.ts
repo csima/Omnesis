@@ -62,6 +62,7 @@ import { addSourceVersion } from "./migration-source-version.js";
 import { addInventoryFullRead } from "./migration-inventory-full-read.js";
 import { createWatchActivityByWatchIndexes } from "./migration-watch-activity-by-watch.js";
 import { AUTHORED_MIGRATIONS } from "../authored/store/migrations.js";
+import { AUTHORED_RECALL_MIGRATIONS } from "../authored/recall/migrations.js";
 import { KEYED_SCHEMA_VERSION } from "./schema-version.js";
 import { createDocumentDeletionsTable } from "./document-deletions.js";
 import { createDocumentItemTables } from "./document-items.js";
@@ -440,6 +441,7 @@ export const KEYED_MIGRATIONS: readonly KeyedMigration[] = [
   },
   // Fork-owned authored module: its permanent keys live under authored/.
   ...AUTHORED_MIGRATIONS,
+  ...AUTHORED_RECALL_MIGRATIONS,
 ];
 
 /**

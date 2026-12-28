@@ -107,6 +107,7 @@ const WRITE_OP_DEFS: readonly WriteOpDef[] = [
   { name: "knowledge.finishBatch", priority: "background" },
 
   { name: "authored.command", priority: "user" },
+  { name: "authored.recall.command", priority: "user" },
   { name: "vocabulary.advanceRebuild", priority: "background" },
   { name: "vocabulary.applyBatch", priority: "background" },
   // ── db.ts — bulk writes ────────────────────────────────────────────
