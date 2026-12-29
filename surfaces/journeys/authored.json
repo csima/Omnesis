@@ -1,11 +1,11 @@
 {
-  "title": "Decisions (owner-authored records)",
+  "title": "Memory and Journal (owner-authored records)",
   "where": {
     "portal": "yes",
     "phones": "no: The owner routes accept only a portal admin session with its CSRF token and refuse device tokens, which is how the phone apps sign in; the module is also off unless the gateway boots with OMNESIS_AUTHORED=1.",
     "desktop": "no: The owner routes accept only a portal admin session with its CSRF token and refuse device tokens, which is how the desktop apps sign in; the module is also off unless the gateway boots with OMNESIS_AUTHORED=1."
   },
   "files": {
-    "portal": ["views/authored/"]
+    "portal": ["views/authored/", "views/memory/"]
   }
 }

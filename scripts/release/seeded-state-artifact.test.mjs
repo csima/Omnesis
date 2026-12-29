@@ -46,6 +46,11 @@ import { createTranscriptionVocabularyTables } from "../../packages/gateway/src/
 import { createSourceFilterListTables } from "../../packages/gateway/src/data/repositories/SourceFilterListRepository.js";
 import { createIndexDatabase } from "../../packages/gateway/src/indexer/db.js";
 import {
+  addAuthoredRecordColumns,
+  createAuthoredCoreTables,
+  createAuthoredGraphTables,
+} from "../../packages/gateway/src/authored/store/migrations.js";
+import {
   createLiveVoiceUsageTable,
   recordLiveVoiceUsage,
 } from "../../packages/gateway/src/realtime/live-voice-usage.js";
@@ -460,6 +465,64 @@ describe("seeded-state artifacts", () => {
       ).toThrow(/cannot be exported/);
     }
     output.close();
+  });
+
+  it("carries the authored schema into a clone without any owner-written content", () => {
+    const paths = fixture();
+    const authored = [
+      "authored_edges",
+      "authored_events",
+      "authored_pages",
+      "authored_receipts",
+      "authored_revisions",
+    ];
+    const source = new Database(paths.sourcePath);
+    createAuthoredCoreTables(source);
+    createAuthoredGraphTables(source);
+    addAuthoredRecordColumns(source);
+    source.exec(`
+      INSERT INTO authored_pages
+        (id, namespace, slug, title, markdown, revision, archived, created_at, updated_at)
+        VALUES
+        ('page-a', 'decisions', 'harbor', 'Harbor plan', 'private-page-text', 1, 0, 1, 1),
+        ('page-b', 'people', 'quill', 'Invented person', 'private-person-text', 1, 0, 1, 1);
+      INSERT INTO authored_revisions
+        (page_id, revision, op, title, markdown, archived, actor_id, reason, request_id, digest,
+         reverted_from, created_at)
+        VALUES ('page-a', 1, 'create', 'Harbor plan', 'private-page-text', 0, 'owner', NULL, 'req-1', 'd1', NULL, 1);
+      INSERT INTO authored_receipts
+        (actor_id, request_id, input_digest, page_id, revision, change_seq, created_at)
+        VALUES ('owner', 'req-1', 'd1', 'page-a', 1, 1, 1);
+      INSERT INTO authored_events (page_id, revision, op, actor_id, created_at)
+        VALUES ('page-a', 1, 'create', 'owner', 1);
+      INSERT INTO authored_edges
+        (id, from_page_id, to_page_id, predicate, provenance, actor_id, request_id, created_at, updated_at)
+        VALUES ('edge-1', 'page-b', 'page-a', 'works_at', '{}', 'owner', 'req-2', 1, 1);
+    `);
+    const supporting =
+      "SELECT type, name FROM sqlite_schema WHERE type IN ('index', 'trigger') " +
+      "AND tbl_name LIKE 'authored_%' AND sql IS NOT NULL ORDER BY name";
+    const sourceSupport = source.prepare(supporting).all();
+    source.close();
+    for (const table of authored) expect(seededStateTableSpec(table, ["markdown"])).toBeNull();
+
+    createSeededStateArtifact(spec(paths), paths.artifact);
+    const output = openFixtureDatabase(join(paths.artifact, "omnesis.db"), { readonly: true });
+    for (const table of authored) {
+      expect(output.prepare(`SELECT count(*) FROM ${table}`).pluck().get()).toBe(0);
+    }
+    expect(sourceSupport.some((row) => row.type === "trigger")).toBe(true);
+    expect(output.prepare(supporting).all()).toEqual(sourceSupport);
+    output.close();
+    const bytes = readFileSync(join(paths.artifact, "omnesis.db"));
+    expect(bytes.includes("private-page-text")).toBe(false);
+    expect(bytes.includes("private-person-text")).toBe(false);
+
+    for (const table of authored) {
+      expect(() =>
+        createSeededStateArtifact(spec(paths, ["documents", table]), join(paths.root, table)),
+      ).toThrow(/cannot be exported/u);
+    }
   });
 
   it("round-trips forgotten source provenance without reviving device credentials", () => {

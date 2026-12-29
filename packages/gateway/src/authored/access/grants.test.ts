@@ -196,3 +196,29 @@ describe("authored grants format", () => {
     expect(parseAuthoredGrants(text)).toEqual({ ok: false, reason: "malformed" });
   });
 });
+
+describe("authored grants for the graph", () => {
+  it("accepts graph, link and unlink only where a grant lists them", () => {
+    const parsed = parseAuthoredGrants(
+      JSON.stringify({
+        version: 1,
+        grants: [
+          { ...validFile.grants[0], operations: ["get", "graph", "link", "unlink"] },
+          { ...validFile.grants[1], operations: ["get"] },
+        ],
+      }),
+    );
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(parsed.grants[0]!.operations).toEqual(["get", "graph", "link", "unlink"]);
+    expect(parsed.grants[1]!.operations).toEqual(["get"]);
+  });
+
+  it("gives an existing grants file none of the new operations", () => {
+    const parsed = parseAuthoredGrants(JSON.stringify(validFile));
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    for (const grant of parsed.grants)
+      for (const op of ["graph", "link", "unlink"]) expect(grant.operations).not.toContain(op);
+  });
+});

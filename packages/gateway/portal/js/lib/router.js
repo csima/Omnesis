@@ -159,6 +159,14 @@ export function parseRoute() {
     return { view: "authored", authoredId: decodePathSegment(authoredMatch[1]), authoredNew: false };
   }
 
+  // /portal/memory[/<id>] — the owner's typed memories (facts, preferences,
+  // people, decisions…) over the same authored records; /portal/journal[/<day>]
+  // — the dated journal. Both are shown only when the gateway serves them.
+  const memoryMatch = path.match(/^\/portal\/memory(?:\/([^/]+))?\/?$/);
+  if (memoryMatch) return { view: "memory", memoryId: memoryMatch[1] ? decodePathSegment(memoryMatch[1]) : null };
+  const journalMatch = path.match(/^\/portal\/journal(?:\/(\d{4}-\d{2}-\d{2}))?\/?$/);
+  if (journalMatch) return { view: "journal", journalDay: journalMatch[1] ?? null };
+
   if (path === "/portal/approvals" || path === "/portal/approvals/") return { view: "approvals" };
 
   if (path === "/portal/capture" || path === "/portal/capture/") {

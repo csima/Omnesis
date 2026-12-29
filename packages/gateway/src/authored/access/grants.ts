@@ -38,8 +38,20 @@ export const AUTHORED_GRANTS_FILE = "authored-grants.json";
 /** A grants file bigger than this is refused rather than parsed. */
 const MAX_GRANTS_FILE_BYTES = 256 * 1024;
 
-const AUTHORED_READ_OPERATIONS = ["get", "history", "list"] as const;
-const AUTHORED_WRITE_OPERATIONS = ["create", "patch", "archive", "restore", "revert"] as const;
+/**
+ * `graph`, `link` and `unlink` came later. A grant gives only the operations
+ * it lists, so an existing file gains none of them.
+ */
+const AUTHORED_READ_OPERATIONS = ["get", "history", "list", "graph"] as const;
+const AUTHORED_WRITE_OPERATIONS = [
+  "create",
+  "patch",
+  "archive",
+  "restore",
+  "revert",
+  "link",
+  "unlink",
+] as const;
 export const AUTHORED_OPERATIONS = [
   ...AUTHORED_READ_OPERATIONS,
   ...AUTHORED_WRITE_OPERATIONS,

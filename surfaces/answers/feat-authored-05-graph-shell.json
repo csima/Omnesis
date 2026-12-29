@@ -1,0 +1,7 @@
+{
+  "journeys": ["shell"],
+  "notNeeded": {
+    "phones": "The navigation change adds the portal's Memory and Journal items (and moves Decisions under Memory) for the authored journey, which is portal only: its owner routes accept only a portal admin session and refuse the device tokens the phone apps sign in with, and the module is off unless the gateway boots with OMNESIS_AUTHORED=1. The phone menus have no authored page to point to.",
+    "desktop": "The navigation change adds the portal's Memory and Journal items (and moves Decisions under Memory) for the authored journey, which is portal only: its owner routes accept only a portal admin session and refuse the device tokens the desktop apps sign in with, and the module is off unless the gateway boots with OMNESIS_AUTHORED=1. The desktop sidebars have no authored page to point to."
+  }
+}

@@ -218,6 +218,13 @@ const FORBIDDEN_TABLES = new Set([
   "watch_instructions",
   // Approval forecasts belong to this installation's connection authority.
   "watch_compile_estimates",
+  // Owner-written pages are private content, not synthetic seed data: a clone
+  // gets their schema and none of the pages, revisions, receipts, events or edges.
+  "authored_edges",
+  "authored_events",
+  "authored_pages",
+  "authored_receipts",
+  "authored_revisions",
 ]);
 
 // Export is deliberately default-deny. Adding a production table requires an

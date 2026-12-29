@@ -170,7 +170,9 @@ describe("owner authored routes: requests and results", () => {
     expect(filtered.pages.map((p) => p.namespace)).toEqual(["drafts"]);
     const history = await post("query", { op: "history", id: page.id });
     // The owner's history also says who saved each revision.
-    expect(await history.json()).toEqual({ pages: [{ ...page, actorId: "owner" }] });
+    expect(await history.json()).toEqual({
+      pages: [{ ...page, actorId: "owner", op: "create" }],
+    });
   });
 
   it("answers the capability probe without reading the store or returning any page", async () => {
@@ -181,10 +183,21 @@ describe("owner authored routes: requests and results", () => {
     expect(JSON.parse(text)).toEqual({
       capabilities: {
         version: 1,
-        query: ["get", "history", "list"],
-        command: ["create", "patch", "archive", "restore", "revert"],
+        query: ["get", "history", "list", "graph"],
+        command: ["create", "patch", "archive", "restore", "revert", "link", "unlink"],
         historyAuthorship: true,
-        limits: { title: 200, markdown: 65_536, reason: 500 },
+        kinds: [
+          "decision",
+          "fact",
+          "preference",
+          "note",
+          "person",
+          "company",
+          "commitment",
+          "journal",
+        ],
+        visibilities: ["owner", "shared"],
+        limits: { title: 200, markdown: 65_536, reason: 500, label: 200, metadataBytes: 8192 },
       },
     });
     expect(text).not.toContain("Fictional private title");
@@ -424,3 +437,172 @@ describe("owner authored routes: store errors", () => {
 function uuid(n: number): string {
   return `6f9619ff-8b86-4011-b42d-${String(n).padStart(12, "0")}`;
 }
+
+describe("owner authored routes: records and the graph", () => {
+  const typed = (slug: string, extra: Record<string, unknown> = {}) => ({
+    op: "create",
+    requestId: crypto.randomUUID(),
+    namespace: "memory",
+    slug,
+    title: `Fictional ${slug}`,
+    markdown: "Synthetic.",
+    kind: "person",
+    ...extra,
+  });
+
+  async function made(body: unknown) {
+    const response = await post("command", body);
+    expect(response.status).toBe(200);
+    return (await response.json()) as {
+      page: { id: string; revision: number } & Record<string, unknown>;
+      replayed: boolean;
+      edge?: Record<string, unknown>;
+    };
+  }
+
+  it("creates typed records with their defaults and lists by kind and day", async () => {
+    const person = await made(typed("maya-reeves", { metadata: { role: "designer" } }));
+    expect(person.page).toMatchObject({
+      kind: "person",
+      visibility: "owner",
+      metadata: { role: "designer" },
+    });
+    const entry = await made(
+      typed("2026-12-27", { namespace: "journal", kind: "journal", occurredOn: "2026-12-27" }),
+    );
+    expect(entry.page).toMatchObject({ kind: "journal", occurredOn: "2026-12-27" });
+    const listed = (await (
+      await post("query", { op: "list", kind: "journal", occurredOn: "2026-12-27" })
+    ).json()) as { pages: Array<{ id: string }> };
+    expect(listed.pages.map((p) => p.id)).toEqual([entry.page.id]);
+  });
+
+  it.each([
+    ["a journal without a day", { kind: "journal" }],
+    ["an unknown kind", { kind: "secret" }],
+    ["a malformed day", { occurredOn: "2026-1-1" }],
+    ["a bad visibility", { visibility: "public" }],
+    ["non-object metadata", { metadata: ["x"] }],
+  ])("refuses %s before the store", async (_name, extra) => {
+    const response = await post("command", typed("x", extra));
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ code: "AUTHORED_INVALID" });
+    expect(store.writes).toEqual([]);
+  });
+
+  it("refuses any attempt to change a record's fixed fields", async () => {
+    const person = await made(typed("maya-reeves"));
+    for (const extra of [{ kind: "fact" }, { visibility: "shared" }, { metadata: {} }]) {
+      const response = await post("command", {
+        op: "patch",
+        requestId: crypto.randomUUID(),
+        id: person.page.id,
+        expectedRevision: 1,
+        title: "Renamed",
+        ...extra,
+      });
+      expect(response.status).toBe(400);
+    }
+    expect(store.head(person.page.id)).toMatchObject({ revision: 1, kind: "person" });
+  });
+
+  it("links, answers the graph in both directions and unlinks", async () => {
+    const maya = await made(typed("maya-reeves"));
+    const studio = await made(typed("studio-northstar", { kind: "company" }));
+    const link = {
+      op: "link",
+      requestId: crypto.randomUUID(),
+      id: maya.page.id,
+      expectedRevision: 1,
+      toId: studio.page.id,
+      predicate: "Works at",
+      validFrom: "2024-01-01",
+    };
+    const linked = await made(link);
+    expect(linked).toMatchObject({
+      page: { id: maya.page.id, revision: 2 },
+      replayed: false,
+      edge: {
+        fromId: maya.page.id,
+        toId: studio.page.id,
+        predicate: "works_at",
+        label: "Works at",
+        validFrom: "2024-01-01",
+        visibility: "owner",
+        actorId: "owner",
+        provenance: { op: "link", sourceRevision: 2 },
+      },
+    });
+    expect((await made(link)).replayed).toBe(true);
+    const conflict = await post("command", {
+      ...link,
+      requestId: crypto.randomUUID(),
+      expectedRevision: 2,
+    });
+    expect(conflict.status).toBe(409);
+
+    const graph = (await (await post("query", { op: "graph", id: studio.page.id })).json()) as {
+      edges: Array<Record<string, unknown>>;
+    };
+    expect(graph.edges).toHaveLength(1);
+    expect(graph.edges[0]).toMatchObject({
+      direction: "in",
+      peer: { id: maya.page.id, slug: "maya-reeves", kind: "person" },
+    });
+    const before = (await (
+      await post("query", { op: "graph", id: studio.page.id, asOf: "2023-12-31" })
+    ).json()) as { edges: unknown[] };
+    expect(before.edges).toEqual([]);
+
+    const unlinked = await made({
+      op: "unlink",
+      requestId: crypto.randomUUID(),
+      id: maya.page.id,
+      expectedRevision: 2,
+      toId: studio.page.id,
+      predicate: "works_at",
+      validFrom: "2024-01-01",
+    });
+    expect(unlinked.edge).toMatchObject({ retiredAt: expect.any(Number) });
+    const after = (await (await post("query", { op: "graph", id: maya.page.id })).json()) as {
+      edges: unknown[];
+    };
+    expect(after.edges).toEqual([]);
+    const history = (await (await post("query", { op: "history", id: maya.page.id })).json()) as {
+      pages: Array<{ op: string }>;
+    };
+    expect(history.pages.map((p) => p.op)).toEqual(["unlink", "link", "create"]);
+  });
+
+  it.each([
+    ["self link", { toId: "SAME" }],
+    ["unknown field", { extra: 1 }],
+    ["label on unlink", { op: "unlink", label: "x" }],
+    ["validTo on unlink", { op: "unlink", validTo: "2025-01-01" }],
+    ["reversed dates", { validFrom: "2025-01-02", validTo: "2025-01-01" }],
+    ["unusable predicate", { predicate: "---" }],
+    ["title on link", { title: "x" }],
+  ])("refuses a %s", async (_name, extra) => {
+    const maya = await made(typed("maya-reeves"));
+    const studio = await made(typed("studio-northstar"));
+    const body: Record<string, unknown> = {
+      op: "link",
+      requestId: crypto.randomUUID(),
+      id: maya.page.id,
+      expectedRevision: 1,
+      toId: studio.page.id,
+      predicate: "works_at",
+      ...extra,
+    };
+    if (body["toId"] === "SAME") body["toId"] = maya.page.id;
+    const response = await post("command", body);
+    expect(response.status).toBe(400);
+    expect(store.head(maya.page.id)?.revision).toBe(1);
+  });
+
+  it("refuses a graph query without an id or with a bad day", async () => {
+    expect((await post("query", { op: "graph" })).status).toBe(400);
+    expect((await post("query", { op: "graph", id: "x", asOf: "today" })).status).toBe(400);
+    expect((await post("query", { op: "graph", id: "x", kind: "person" })).status).toBe(400);
+  });
+});

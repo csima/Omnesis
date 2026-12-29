@@ -6,10 +6,12 @@
  *
  *   POST /api/authored/v1/query    { op: "get" | "history" | "list", … }
  *                                  → { page } | { pages }
+ *                                  { op: "graph", id, asOf? } → { edges }
  *                                  { op: "capabilities" } → { capabilities }
  *                                  (answered without reading the store)
- *   POST /api/authored/v1/command  { op: "create" | "patch" | "archive" | "restore" | "revert", … }
- *                                  → { page, replayed }
+ *   POST /api/authored/v1/command  { op: "create" | "patch" | "archive" | "restore" | "revert"
+ *                                        | "link" | "unlink", … }
+ *                                  → { page, replayed, edge? }
  *
  * Guarded by `scope.portalAdmin()`: a portal session with admin scope and
  * its CSRF synchronizer token. A bearer token, even an admin one, is
@@ -25,7 +27,7 @@ import { bodyLimit } from "hono/body-limit";
 import { AUTHORED_HTTP_STATUS, authoredErrorCode, authoredErrorMessage } from "../access/errors.js";
 import { HttpError } from "../../http/errors.js";
 import { scope } from "../../http/scope.js";
-import { AUTHORED_LIMITS } from "../index.js";
+import { AUTHORED_KINDS, AUTHORED_LIMITS, AUTHORED_VISIBILITIES } from "../index.js";
 import { authoredCommandBody, authoredQueryBody } from "./schemas.js";
 import type { AuthoredStorePort } from "./port.js";
 import type { AuthoredActor, AuthoredCommand, AuthoredQuery } from "../index.js";
@@ -54,14 +56,26 @@ const OWNER: AuthoredActor = Object.freeze({
  */
 const AUTHORED_OWNER_CAPABILITIES = Object.freeze({
   version: 1,
-  query: Object.freeze(["get", "history", "list"] as const),
-  command: Object.freeze(["create", "patch", "archive", "restore", "revert"] as const),
-  /** Owner history rows carry the revision's `actorId` and `reason`. */
+  query: Object.freeze(["get", "history", "list", "graph"] as const),
+  command: Object.freeze([
+    "create",
+    "patch",
+    "archive",
+    "restore",
+    "revert",
+    "link",
+    "unlink",
+  ] as const),
+  /** Owner history rows carry the revision's `actorId`, `reason` and `op`. */
   historyAuthorship: true,
+  kinds: AUTHORED_KINDS,
+  visibilities: AUTHORED_VISIBILITIES,
   limits: Object.freeze({
     title: AUTHORED_LIMITS.titleMax,
     markdown: AUTHORED_LIMITS.markdownMax,
     reason: AUTHORED_LIMITS.reasonMax,
+    label: AUTHORED_LIMITS.labelMax,
+    metadataBytes: AUTHORED_LIMITS.metadataMax,
   }),
 });
 
@@ -89,9 +103,13 @@ export function mountAuthoredRoutes(app: RouteApp, deps: { store: AuthoredStoreP
     try {
       const result = await deps.store.write(OWNER, command as AuthoredCommand);
       log.info(
-        `owner ${command.op} page=${result.page.id} revision=${result.page.revision}${result.replayed ? " (replayed)" : ""}`,
+        `owner ${command.op} page=${result.page.id} revision=${result.page.revision}${result.edge ? ` edge=${result.edge.id}` : ""}${result.replayed ? " (replayed)" : ""}`,
       );
-      return c.json({ page: result.page, replayed: result.replayed });
+      return c.json(
+        result.edge
+          ? { page: result.page, replayed: result.replayed, edge: result.edge }
+          : { page: result.page, replayed: result.replayed },
+      );
     } catch (error) {
       throw asHttpError(error);
     }

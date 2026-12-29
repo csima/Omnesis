@@ -7,6 +7,12 @@ talks to the two owner routes, `POST /api/authored/v1/query` and
 `POST /api/authored/v1/command`, with the signed-in portal session. It adds no
 gateway route, table or setting of its own.
 
+The navigation no longer has a **Decisions** item. **Memory** and **Journal**
+(`docs/authored-memory.md`) are now the everyday pages, and this editor is
+reached through **Memory → All records (advanced)** or a record's **Open in
+the full editor**. Every `/portal/authored` link still opens it, and it still
+shows every record with its namespace and slug.
+
 ## Feature toggle
 
 The editor follows the authored module and is **off by default**.
@@ -15,8 +21,8 @@ The editor follows the authored module and is **off by default**.
   Restart the gateway to turn it on or off.
 - On load, the portal sends one `{ "op": "capabilities" }` query, which the
   gateway answers without reading any record. Only a 200 with a
-  `capabilities` object carrying an integer `version` adds **Decisions** to
-  the navigation. Any other answer
+  `capabilities` object carrying an integer `version` adds **Memory** to
+  the navigation and opens this editor. Any other answer
   (the route not mounted, 401/403, a network error) keeps the page hidden.
 - Only an admin portal session can use it. Bearer tokens and agents cannot
   reach the owner routes; agents use the `authored_*` MCP tools and the grants
@@ -28,7 +34,7 @@ The editor follows the authored module and is **off by default**.
 
 | Action              | Where                                     | What is sent                                                    |
 | ------------------- | ----------------------------------------- | --------------------------------------------------------------- |
-| Open the list       | **Decisions** in the navigation           | `query list`                                                    |
+| Open the list       | **Memory** → **All records (advanced)**   | `query list`                                                    |
 | Create              | **New decision** (`/portal/authored/new`) | `command create` with namespace, slug, title, Markdown, reason  |
 | Read                | click a record (`/portal/authored/<id>`)  | `query get`                                                     |
 | Edit                | **Edit**, then **Save** (Ctrl+S / ⌘S)     | `command patch` with `expectedRevision` = the revision you read |

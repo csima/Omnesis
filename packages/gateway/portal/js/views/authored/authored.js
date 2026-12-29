@@ -68,7 +68,7 @@ const HEAD_POLL_MS = 20_000;
 const recordHref = (id) => `${LIST_HREF}/${encodeURIComponent(id)}`;
 
 /** A sentence for a failed call; the gateway's own words appear only as detail. */
-function failureText(error, { action = "load" } = {}) {
+export function failureText(error, { action = "load" } = {}) {
   const kind = error instanceof AuthoredError ? error.kind : "unexpected";
   switch (kind) {
     case "network": return action === "save" ? t("authored.error.networkSave") : t("authored.error.network");
@@ -88,12 +88,12 @@ function isSaveShortcut(event) {
   return (event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "s";
 }
 
-function when(ms) {
+export function when(ms) {
   return t("authored.when", { date: formatDate(ms, { year: "numeric", month: "short", day: "numeric" }), time: formatTime(ms) });
 }
 
 /** One polite announcement region per page, re-spoken on each new message. */
-function useAnnouncer() {
+export function useAnnouncer() {
   const [message, setMessage] = useState({ text: "", id: 0 });
   const announce = useCallback((text) => setMessage((prev) => ({ text, id: prev.id + 1 })), []);
   const region = html`<p class="sr-only" role="status" aria-live="polite" key=${message.id}>${message.text}</p>`;
@@ -101,10 +101,10 @@ function useAnnouncer() {
 }
 
 /** Ask before leaving with unsaved work, in the app and on reload. */
-function useLeaveGuard(active) {
+export function useLeaveGuard(active, messageKey = "authored.leaveGuard") {
   useEffect(() => {
     if (!active) return undefined;
-    setRouteLeaveGuard(() => t("authored.leaveGuard"));
+    setRouteLeaveGuard(() => t(messageKey));
     const warn = (event) => {
       event.preventDefault();
       event.returnValue = "";
@@ -114,7 +114,7 @@ function useLeaveGuard(active) {
       setRouteLeaveGuard(null);
       window.removeEventListener("beforeunload", warn);
     };
-  }, [active]);
+  }, [active, messageKey]);
 }
 
 export function AuthoredView({ authoredId = null, authoredNew = false }) {
@@ -223,12 +223,12 @@ function FieldError({ id, problem }) {
   return html`<span class="authored-field-error" id=${id}>${t(problem, { max: problem.endsWith("nameTooLong") ? NAME_MAX : problem.endsWith("titleTooLong") ? TITLE_MAX : MARKDOWN_MAX })}</span>`;
 }
 
-function MarkdownField({ id, value, onInput, problem }) {
+function MarkdownField({ id, value, onInput, problem, label = t("authored.field.markdown"), rows = 16 }) {
   const [preview, setPreview] = useState(false);
   const errorId = `${id}-error`;
   return html`<div class="authored-field authored-markdown">
     <div class="authored-markdown-head">
-      <label for=${id}>${t("authored.field.markdown")}</label>
+      <label for=${id}>${label}</label>
       <div class="segmented" role="group" aria-label=${t("authored.markdown.modeLabel")}>
         <button type="button" class=${preview ? "" : "active"} aria-pressed=${!preview} onClick=${() => setPreview(false)}>${t("authored.markdown.write")}</button>
         <button type="button" class=${preview ? "active" : ""} aria-pressed=${preview} onClick=${() => setPreview(true)}>${t("authored.markdown.preview")}</button>
@@ -238,7 +238,7 @@ function MarkdownField({ id, value, onInput, problem }) {
       ? html`<div class="authored-preview doc-content" tabindex="0" aria-label=${t("authored.markdown.previewLabel")}
           dangerouslySetInnerHTML=${{ __html: value.trim() ? renderMarkdown(value) : "" }}></div>
           ${value.trim() ? null : html`<p class="authored-hint">${t("authored.markdown.previewEmpty")}</p>`}`
-      : html`<textarea id=${id} value=${value} rows="16" spellcheck="true"
+      : html`<textarea id=${id} value=${value} rows=${rows} spellcheck="true"
           aria-invalid=${problem ? "true" : undefined} aria-describedby=${`${id}-hint${problem ? ` ${errorId}` : ""}`}
           onInput=${(e) => onInput(e.currentTarget.value)}></textarea>`}
     <span class="authored-hint" id=${`${id}-hint`}>${t("authored.markdown.hint", { count: [...value].length, max: MARKDOWN_MAX })}</span>
@@ -524,7 +524,20 @@ function AuthoredRecord({ id }) {
  * The edit form. `base` is the revision the draft started from; a save names
  * it, and a conflict replaces nothing the owner typed.
  */
-function AuthoredEditor({ page, announce, onSaved, onHeadChanged, onClose }) {
+// Message keys the editor uses that name the record; a page that shows
+// another kind of record passes its own.
+const EDITOR_WORDING = {
+  heading: "authored.edit.heading",
+  discardConfirm: "authored.edit.discardConfirm",
+  leaveGuard: "authored.leaveGuard",
+};
+
+/**
+ * `showNames: false` leaves out the fixed namespace and slug, for pages that
+ * keep those names to themselves.
+ */
+export function AuthoredEditor({ page, announce, onSaved, onHeadChanged, onClose, showNames = true, wording = EDITOR_WORDING }) {
+  const words = { ...EDITOR_WORDING, ...wording };
   const [base, setBase] = useState(page);
   const [draft, setDraft] = useState({ title: page.title, markdown: page.markdown, reason: "" });
   const [showProblems, setShowProblems] = useState(false);
@@ -543,7 +556,7 @@ function AuthoredEditor({ page, announce, onSaved, onHeadChanged, onClose }) {
   useEffect(() => { titleRef.current?.focus(); }, []);
 
   const dirty = isDirty(draft, base) || Boolean(draft.reason.trim());
-  useLeaveGuard(dirty && !saving);
+  useLeaveGuard(dirty && !saving, words.leaveGuard);
   const problems = draftProblems(draft);
   const visible = showProblems ? problems : {};
 
@@ -629,7 +642,7 @@ function AuthoredEditor({ page, announce, onSaved, onHeadChanged, onClose }) {
   };
 
   const cancel = () => {
-    if (dirty && !window.confirm(t("authored.edit.discardConfirm"))) return;
+    if (dirty && !window.confirm(t(words.discardConfirm))) return;
     setRouteLeaveGuard(null);
     onClose();
   };
@@ -640,7 +653,7 @@ function AuthoredEditor({ page, announce, onSaved, onHeadChanged, onClose }) {
       if (isSaveShortcut(e)) { e.preventDefault(); if (!conflict) save(); }
       else if (e.key === "Escape" && !e.defaultPrevented && !saving) { e.preventDefault(); cancel(); }
     }}>
-    <h2 class="sr-only">${t("authored.edit.heading")}</h2>
+    <h2 class="sr-only">${t(words.heading)}</h2>
     ${conflict ? html`<${ConflictPanel}
       conflict=${conflict} base=${base} draft=${draft} saving=${saving} comparing=${comparing}
       onCompare=${() => setComparing((value) => !value)}
@@ -648,10 +661,10 @@ function AuthoredEditor({ page, announce, onSaved, onHeadChanged, onClose }) {
       onDiscard=${discard} />` : null}
     ${error ? html`<div class="privacy-banner error" role="alert">${failureText(error, { action: "save" })}</div>` : null}
     <p class="authored-hint">${t("authored.edit.basedOn", { revision: base.revision })}</p>
-    <div class="authored-name-row">
+    ${showNames ? html`<div class="authored-name-row">
       <${TextField} id="authored-edit-namespace" label=${t("authored.field.namespace")} value=${page.namespace} readOnly hint=${t("authored.field.fixedHint")} />
       <${TextField} id="authored-edit-slug" label=${t("authored.field.slug")} value=${page.slug} readOnly hint=${t("authored.field.fixedHint")} />
-    </div>
+    </div>` : null}
     <div data-field="title">
       <${TextField} id="authored-edit-title" label=${t("authored.field.title")} value=${draft.title}
         onInput=${(v) => setDraft((prev) => ({ ...prev, title: v }))} problem=${visible.title} inputRef=${titleRef} />
@@ -764,7 +777,16 @@ export function RevisionAuthorship({ revision }) {
   </dl>`;
 }
 
-function AuthoredHistory({ page, announce, onReverted, onStale }) {
+// Message keys the history uses that name the record; a page that shows
+// another kind of record passes its own.
+const HISTORY_WORDING = {
+  emptyBody: "authored.history.emptyBody",
+  revertBody: "authored.history.revertBody",
+  revertConflict: "authored.history.revertConflict",
+};
+
+export function AuthoredHistory({ page, announce, onReverted, onStale, wording = HISTORY_WORDING }) {
+  const words = { ...HISTORY_WORDING, ...wording };
   const [history, setHistory] = useState(null);
   const [error, setError] = useState(null);
   const [selected, setSelected] = useState(page.revision);
@@ -796,7 +818,7 @@ function AuthoredHistory({ page, announce, onReverted, onStale }) {
 
   if (error) return html`<${PageState} title=${t("authored.history.failedTitle")} message=${failureText(error)} error=${error} onRetry=${load} />`;
   if (!history) return html`<${Loading} label=${t("authored.history.loading")} />`;
-  if (!history.length) return html`<${PageState} title=${t("authored.history.emptyTitle")} message=${t("authored.history.emptyBody")} />`;
+  if (!history.length) return html`<${PageState} title=${t("authored.history.emptyTitle")} message=${t(words.emptyBody)} />`;
 
   const head = history[0];
   const chosen = history.find((rev) => rev.revision === selected) ?? head;
@@ -842,7 +864,7 @@ function AuthoredHistory({ page, announce, onReverted, onStale }) {
       retry.current.settle(err instanceof AuthoredError && err.retryable);
       if (err instanceof AuthoredError && err.kind === "conflict") {
         setReverting(false);
-        announce(t("authored.history.revertConflict"));
+        announce(t(words.revertConflict));
         onStale();
       } else {
         setRevertError(err);
@@ -903,7 +925,7 @@ function AuthoredHistory({ page, announce, onReverted, onStale }) {
     <${ConfirmModal}
       open=${reverting}
       title=${t("authored.history.revertTitle", { revision: chosen.revision })}
-      body=${html`<p>${t("authored.history.revertBody", { revision: chosen.revision, next: head.revision + 1 })}</p>
+      body=${html`<p>${t(words.revertBody, { revision: chosen.revision, next: head.revision + 1 })}</p>
         <div class="authored-field">
           <label for="authored-revert-reason">${t("authored.field.reason")}</label>
           <input id="authored-revert-reason" value=${reason} maxLength=${REASON_MAX} onInput=${(e) => setReason(e.currentTarget.value)} />

@@ -8,7 +8,7 @@ import { runMigrations } from "../../data/migrations.js";
 import { runSchemaSetup } from "../../data/schema.js";
 import { AuthoredError, rehydrateAuthoredError } from "../domain/errors.js";
 import { authoredEnabled } from "../flag.js";
-import { AUTHORED_MIGRATIONS, createAuthoredCoreTables } from "../store/migrations.js";
+import { createAuthoredCoreTables } from "../store/migrations.js";
 import { directAuthoredGate } from "../store/gate.js";
 
 let db: Database.Database;
@@ -20,7 +20,13 @@ afterEach(() => {
   vi.unstubAllEnvs();
 });
 
-const TABLES = ["authored_events", "authored_pages", "authored_receipts", "authored_revisions"];
+const TABLES = [
+  "authored_edges",
+  "authored_events",
+  "authored_pages",
+  "authored_receipts",
+  "authored_revisions",
+];
 
 function authoredTables(): string[] {
   return db
@@ -45,10 +51,12 @@ describe("authored core migration", () => {
     const keys = KEYED_MIGRATIONS.map((m) => m.key);
     expect(keys.filter((k) => k === "2026-12-27-csima-authored-core")).toHaveLength(1);
     expect(new Set(keys).size).toBe(keys.length);
-    for (const m of AUTHORED_MIGRATIONS) {
-      expect(m.invalidatesSourceCursors).toBe(false);
-      expect(KEYED_MIGRATIONS).toContain(m);
-    }
+    const authored = KEYED_MIGRATIONS.filter((m) => m.key.includes("-csima-authored-"));
+    expect(authored.length).toBeGreaterThan(0);
+    for (const m of authored) expect(m.invalidatesSourceCursors).toBe(false);
+    expect(authored.find((m) => m.key === "2026-12-27-csima-authored-core")?.up).toBe(
+      createAuthoredCoreTables,
+    );
   });
 
   it("creates the isolated tables on a fresh schema and records the key", () => {
@@ -81,7 +89,9 @@ describe("authored core migration", () => {
       .prepare<[], { name: string; unique: number }>("PRAGMA index_list(authored_pages)")
       .all();
     expect(indexes.map((i) => i.name)).not.toContain("idx_authored_pages_namespace");
-    expect(indexes.every((i) => i.unique === 1)).toBe(true);
+    // The records migration's (kind, occurred_on) index is the only other one.
+    const others = indexes.filter((i) => i.name !== "idx_authored_pages_kind");
+    expect(others.every((i) => i.unique === 1)).toBe(true);
     const plan = (sql: string) =>
       db
         .prepare<[], { detail: string }>(`EXPLAIN QUERY PLAN ${sql}`)

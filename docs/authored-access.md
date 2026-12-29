@@ -33,14 +33,17 @@ every command.
 
 ## The owner: portal routes
 
-| Route                           | Body                                                                              | Result                    |
-| ------------------------------- | --------------------------------------------------------------------------------- | ------------------------- |
-| `POST /api/authored/v1/query`   | `{ op: "get", id }` · `{ op: "history", id }` · `{ op: "list", namespace? }`      | `{ page }` or `{ pages }` |
-| `POST /api/authored/v1/query`   | `{ op: "capabilities" }`                                                          | `{ capabilities }`        |
-| `POST /api/authored/v1/command` | `{ op: "create" \| "patch" \| "archive" \| "restore" \| "revert", requestId, … }` | `{ page, replayed }`      |
+| Route                           | Body                                                                                             | Result                     |
+| ------------------------------- | ------------------------------------------------------------------------------------------------ | -------------------------- |
+| `POST /api/authored/v1/query`   | `{ op: "get", id }` · `{ op: "history", id }` · `{ op: "list", namespace?, kind?, occurredOn? }` | `{ page }` or `{ pages }`  |
+| `POST /api/authored/v1/query`   | `{ op: "graph", id, asOf? }`                                                                     | `{ edges }`                |
+| `POST /api/authored/v1/query`   | `{ op: "capabilities" }`                                                                         | `{ capabilities }`         |
+| `POST /api/authored/v1/command` | `{ op: "create" \| "patch" \| "archive" \| "restore" \| "revert", requestId, … }`                | `{ page, replayed }`       |
+| `POST /api/authored/v1/command` | `{ op: "link" \| "unlink", requestId, id, expectedRevision, toId, predicate, … }`                | `{ page, replayed, edge }` |
 
 - **Capabilities.** `{ op: "capabilities" }` is answered without reading the
-  store: a static `{ version, query, command, historyAuthorship, limits }`
+  store: a static `{ version, query, command, historyAuthorship, kinds,
+visibilities, limits }`
   that names no page. The portal probes with it before showing its editor.
   The MCP tools have no such operation.
 - **Owner history.** Each `history` row for the owner also carries the
@@ -73,7 +76,7 @@ every command.
   whether it arrives as `code` or as a message prefix, on the error itself or
   on its `cause`; the writer worker wraps an error that way.
 
-The portal UI (the Decisions editor, `docs/authored-editor.md`) needs no grant management. Agent access is configured in the file
+The portal UI (Memory and Journal, `docs/authored-memory.md`, and the full editor, `docs/authored-editor.md`) needs no grant management. Agent access is configured in the file
 described next.
 
 ## Agents: the `authored_*` MCP tools
@@ -83,6 +86,9 @@ An agent reaches authored pages through tools on `/mcp`:
 - `authored_list`, `authored_get` and `authored_history` read pages.
 - `authored_create`, `authored_patch`, `authored_archive`, `authored_restore`
   and `authored_revert` change them.
+- `authored_graph` reads a page's edges; `authored_link` and `authored_unlink`
+  change them (`docs/authored-records.md`). They exist only where a grant
+  lists `graph`, `link` or `unlink`.
 
 Access is **default-deny** and kept **separate** from Access Levels. A
 connection gets authored tools only when both of these hold:
@@ -144,7 +150,9 @@ run `chmod 600`:
   token resolves to. It is never taken from anything the client sends.
 - **`namespaces`** and **`operations`** are explicit lists. There are no
   wildcards. Namespaces follow the slug rule. The operations are `list`,
-  `get`, `history`, `create`, `patch`, `archive`, `restore` and `revert`.
+  `get`, `history`, `create`, `patch`, `archive`, `restore` and `revert`,
+  plus `graph`, `link` and `unlink`, which no existing grant gains
+  implicitly.
 - **`agent`** is optional. A grant without it is the connection's own grant. A
   grant with it is for one verified agent of the agent host bound to that
   connection. The gateway normalizes the issuer, person and agent the same way
@@ -178,7 +186,10 @@ Each call checks access again:
 2. Pages are hidden when the caller may not see them:
    - a page in a namespace the caller may not see is reported as
      `AUTHORED_NOT_FOUND`, the same as a missing page;
-   - a list shows only the granted namespaces and never shows bodies.
+   - a list shows only the granted namespaces and never shows bodies;
+   - a page with `visibility: "owner"` is hidden from every agent, in any
+     namespace, exactly like a missing page, and an edge is shown only when it
+     and both its ends are shared and visible (`docs/authored-records.md`).
 3. Before a write, the gateway reads the grants again. The write then carries
    the call's authority (its connection identity, the caller and the
    operation) to the single writer, which checks two things inside the
@@ -198,8 +209,11 @@ Each call checks access again:
    once its access-ledger row lands while the connection's authority still
    holds. If either check fails, the agent gets `AUTHORED_ACCESS_CHANGED`. The
    write may already have been committed, and the message tells the agent so.
-5. A write returns the page only to a caller allowed `get` there. Otherwise it
-   returns a receipt with the id, namespace, revision and archived state.
+5. A write returns the page only to a caller allowed `get` there, and only
+   for a shared page. Otherwise it returns a receipt with the id, namespace,
+   revision and archived state. A link or unlink also returns the edge,
+   without its provenance. For a link or unlink the writer checks the target
+   page's namespace as well as the source's.
 
 The store receives an actor with these fields:
 

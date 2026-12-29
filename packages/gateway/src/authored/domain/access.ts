@@ -2,11 +2,31 @@
 // Copyright (c) 2026 Adrien Conrath
 
 import { AuthoredError } from "./errors.js";
-import type { AuthoredActor } from "./types.js";
+import type { AuthoredActor, AuthoredVisibility } from "./types.js";
 
 /** Owner bypasses; a non-owner must hold the namespace explicitly. */
 export function canSee(actor: AuthoredActor, namespace: string): boolean {
   return actor.owner || actor.namespaces.includes(namespace);
+}
+
+/**
+ * Whether the actor may see this page at all: the owner always; anyone else
+ * only a `shared` page in a namespace they hold. An `owner` page is the
+ * owner's alone, whatever namespace grants say.
+ */
+export function canSeePage(
+  actor: AuthoredActor,
+  page: { namespace: string; visibility: AuthoredVisibility },
+): boolean {
+  return actor.owner || (page.visibility === "shared" && canSee(actor, page.namespace));
+}
+
+/** Like `requireVisible`, for a page whose visibility is known. */
+export function requireVisiblePage(
+  actor: AuthoredActor,
+  page: { namespace: string; visibility: AuthoredVisibility },
+): void {
+  if (!canSeePage(actor, page)) throw new AuthoredError("AUTHORED_NOT_FOUND", "page not found");
 }
 
 /**
