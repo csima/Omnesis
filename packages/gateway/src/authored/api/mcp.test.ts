@@ -518,6 +518,15 @@ describe("authored MCP tools: a denied caller", () => {
     );
     // The store was asked only for the granted namespace.
     expect(store.reads.every((read) => read.actor.namespaces.join() === "research")).toBe(true);
+    // Paging is the owner's: the tool takes no cursor and returns none.
+    const reads = store.reads.length;
+    const paged = await client
+      .callTool({ name: "authored_list", arguments: { after: "research/alpha" } })
+      .then((result) => (result as ToolResult).isError === true)
+      .catch(() => true);
+    expect(paged).toBe(true);
+    expect(store.reads).toHaveLength(reads);
+    expect(Object.keys(listed.structuredContent as object)).toEqual(["pages"]);
   });
 
   it("offers a read-only grant no write tool, and passes the store a read-only actor", async () => {

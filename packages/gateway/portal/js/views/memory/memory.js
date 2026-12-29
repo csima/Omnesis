@@ -25,10 +25,10 @@ import { PageState } from "../../components/page-state.js";
 import { TabBar } from "../../components/tab-bar.js";
 import { t } from "../../lib/i18n.js";
 import { formatDate, formatNumber } from "../../lib/locale-format.js";
-import { renderMarkdown } from "../../lib/markdown.js";
 import { plainNavigation } from "../../lib/navigation.js";
 import { navigate } from "../../lib/router.js";
 import { AuthoredError, commandAuthored, getAuthored, listAuthored } from "../authored/api.js";
+import { renderAuthoredMarkdown } from "../authored/markdown.js";
 import {
   AuthoredEditor,
   AuthoredHistory,
@@ -38,6 +38,7 @@ import {
   when,
 } from "../authored/authored.js";
 import { TITLE_MAX, createRetryIntent, titleProblem } from "../authored/model.js";
+import { useRowWindow } from "../authored/row-window.js";
 import { RelatedPanel } from "./related.js";
 import "./panels.js";
 import { MEMORY_SLOTS, MemorySlot } from "./slots.js";
@@ -117,6 +118,7 @@ function MemoryList({ features }) {
   const forgottenCount = (pages ?? []).filter((page) => page.archived).length;
   const shown = useMemo(() => filterMemory(pages ?? [], { kind, text, forgotten }), [pages, kind, text, forgotten]);
   const total = (pages ?? []).length - forgottenCount;
+  const rows = useRowWindow(shown, `${kind}\n${text}\n${forgotten}`);
 
   const onAdded = (page) => {
     generation.current += 1;
@@ -161,8 +163,9 @@ function MemoryList({ features }) {
       ${forgotten ? html`<p class="authored-hint">${t("memory.list.forgottenHint")}</p>` : null}
       ${shown.length
         ? html`<ul class="memory-list" aria-label=${forgotten ? t("memory.list.forgottenLabel") : t("memory.list.label")}>
-            ${shown.map((page) => html`<${MemoryRow} key=${page.id} page=${page} fresh=${added?.id === page.id} />`)}
-          </ul>`
+            ${rows.visible.map((page) => html`<${MemoryRow} key=${page.id} page=${page} fresh=${added?.id === page.id} />`)}
+          </ul>
+          ${rows.more}`
         : html`<${PageState} title=${t("memory.list.noMatchesTitle")} message=${t("memory.list.noMatchesBody")} />`}
     `;
   }
@@ -460,7 +463,7 @@ function MemoryRecord({ id, features }) {
         <${TabBar} tabs=${tabs} active=${tab} onSelect=${setTab} label=${t("memory.tab.label")} />
         ${tab === "memory"
           ? html`<article class="authored-body doc-content" aria-label=${t("memory.record.bodyLabel")}
-                dangerouslySetInnerHTML=${{ __html: renderMarkdown(page.markdown) }}></article>
+                dangerouslySetInnerHTML=${{ __html: renderAuthoredMarkdown(page.markdown) }}></article>
               <${MemorySlot} name=${MEMORY_SLOTS.record} page=${page} features=${features} onChanged=${load}
                 onOpen=${(other) => navigate(memoryHref(other))} />
               ${features.graph ? html`<${RelatedPanel} page=${page} announce=${announce}

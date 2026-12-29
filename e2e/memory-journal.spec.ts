@@ -57,6 +57,7 @@ const CAPABILITIES = {
   limits: { title: 200, markdown: 65_536, reason: 500 },
 };
 
+const LIST_MAX = 1000;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 // Local noon, so "today" is the same day in every time zone the runner uses.
 const NOW = new Date(2026, 5, 10, 12, 0, 0);
@@ -166,7 +167,19 @@ class FakeTyped {
         let pages = [...this.records.values()].map((revisions) => revisions[revisions.length - 1]);
         if (body.kind) pages = pages.filter((p) => p.kind === body.kind);
         if (body.occurredOn) pages = pages.filter((p) => p.occurredOn === body.occurredOn);
-        return route.fulfill({ json: { pages } });
+        // As the gateway pages an owner's list: 1000 at a time by namespace and slug.
+        const key = (p: Record_) => `${p.namespace}\u0000${p.slug}`;
+        pages.sort((a, b) => (key(a) < key(b) ? -1 : 1));
+        if (typeof body.after === "string") {
+          const [ns, slug] = body.after.split("/");
+          pages = pages.filter((p) => key(p) > `${ns}\u0000${slug}`);
+        }
+        if (pages.length <= LIST_MAX) return route.fulfill({ json: { pages } });
+        const shown = pages.slice(0, LIST_MAX);
+        const last = shown[LIST_MAX - 1];
+        return route.fulfill({
+          json: { pages: shown, nextCursor: `${last.namespace}/${last.slug}` },
+        });
       }
       const revisions = this.records.get(String(body.id));
       if (!revisions) return fail(404, "AUTHORED_NOT_FOUND");
@@ -496,6 +509,97 @@ test("Journal: quick append, day navigation and the timeline", async ({ page }, 
     .click();
   await expect(page.getByRole("link", { name: /← Journal/ })).toBeVisible();
   await shoot(page, info, "journal-entry");
+});
+
+test("an imported library of 2,500 records lists in full and loads nothing remote", async ({
+  page,
+}, info) => {
+  await signIn(page);
+  const fake = await withFake(page);
+  const remote: string[] = [];
+  page.on("request", (request) => {
+    const host = new URL(request.url()).hostname;
+    if (host !== "localhost" && host !== "127.0.0.1") remote.push(request.url());
+  });
+  const TRACKER = "https://tracker.example.invalid";
+  const untrusted = [
+    "Imported from an old notebook.",
+    `![pixel](${TRACKER}/pixel.png)`,
+    `<img src="${TRACKER}/raw.png"> <video poster="${TRACKER}/poster.png"></video>`,
+    `<style>@import url(${TRACKER}/s.css);</style>`,
+    `[source](${TRACKER}/page)`,
+  ].join("\n\n");
+  const kinds = ["fact", "note", "person", "preference", "decision"];
+  // Seeds are three days apart; start far enough back that the newest is not in the future.
+  fake.clock = NOW.getTime() - 7_600 * 86_400_000;
+  for (let i = 0; i < 2_400; i++) {
+    fake.seed({
+      kind: kinds[i % kinds.length],
+      title: `Imported note ${String(i).padStart(4, "0")}`,
+    });
+  }
+  const tracked = fake.seed({
+    kind: "note",
+    title: "Imported with a tracker",
+    markdown: untrusted,
+  });
+  for (let i = 0; i < 100; i++) {
+    const day = `2026-0${1 + (i % 5)}-${String(1 + (i % 28)).padStart(2, "0")}`;
+    fake.seed({ kind: "journal", title: `Day ${i}`, markdown: `Day ${i}`, occurredOn: day });
+  }
+  fake.seed({
+    kind: "journal",
+    title: "Tracked day",
+    markdown: untrusted,
+    occurredOn: "2026-06-10",
+  });
+  fake.goLive();
+
+  await page.goto("/portal/memory");
+  await expect(page.getByRole("button", { name: "All (2,401)" })).toBeVisible();
+  const lists = fake.queries.filter((q) => q.op === "list" && !q.kind);
+  expect(lists.map((q) => q.after ?? null)).toEqual([null, expect.any(String), expect.any(String)]);
+  // A compact first window; scrolling to the end draws more.
+  await expect(page.locator(".memory-row")).toHaveCount(200);
+  await page.screenshot({ path: info.outputPath("memory-imported-top-desktop.png") });
+  await page.locator(".memory-row").last().scrollIntoViewIfNeeded();
+  await page.mouse.wheel(0, 20_000);
+  await expect(page.locator(".memory-row")).toHaveCount(400);
+  // Every record is reachable by search, not just the drawn rows.
+  await page.getByRole("searchbox", { name: "Find" }).fill("tracker");
+  await expect(page.locator(".memory-row")).toHaveCount(1);
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await shoot(page, info, "memory-imported-list");
+
+  await page.locator(".memory-row a").first().click();
+  const article = page.locator("article.doc-content");
+  await expect(article).toContainText("Imported from an old notebook.");
+  await expect(article).toContainText(`[pixel] (${TRACKER}/pixel.png)`);
+  await expect(article).toContainText(`<img src="${TRACKER}/raw.png">`);
+  await expect(article.locator("img, video, style, link")).toHaveCount(0);
+  await shoot(page, info, "memory-imported-record");
+
+  // The editor's record, its history and the Markdown preview.
+  await page.goto(`/portal/authored/${tracked.id}`);
+  await expect(page.locator("article.doc-content").first()).toContainText("[pixel]");
+  await page.getByRole("button", { name: "History", exact: true }).click();
+  const revisions = page.getByRole("list", { name: "Revisions, newest first" });
+  await expect(revisions).toBeVisible();
+  await page.getByRole("button", { name: "Show formatted text" }).click();
+  await expect(page.locator("article.doc-content").last()).toContainText("[pixel]");
+  await expect(page.locator("article.doc-content img")).toHaveCount(0);
+  await page.getByRole("button", { name: "Edit" }).click();
+  await page.getByRole("button", { name: "Preview" }).click();
+  await expect(page.locator(".authored-preview")).toContainText("[pixel]");
+  await expect(page.locator(".authored-preview img")).toHaveCount(0);
+  await shoot(page, info, "editor-imported-preview");
+
+  await page.goto("/portal/journal");
+  await expect(page.locator(".journal-entry")).toContainText("Imported from an old notebook.");
+  await expect(page.locator(".journal-entry img")).toHaveCount(0);
+  await shoot(page, info, "journal-imported");
+
+  expect(remote).toEqual([]);
 });
 
 test("a gateway with only decisions keeps Memory but offers no Journal", async ({ page }) => {

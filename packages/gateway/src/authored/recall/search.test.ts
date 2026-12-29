@@ -127,6 +127,64 @@ describe("authored search", () => {
     expect(search(db, "orchard", OWNER_VIEWER, { from: "2026-12-21" })).toEqual([]);
   });
 
+  it("narrows by scope and day and ranks titles before the candidate cap", () => {
+    const db = recallDb();
+    const OLD = Date.UTC(2024, 2, 5, 12);
+    const exact = seedPage(
+      db,
+      {
+        namespace: "memory",
+        slug: "fact-orchard",
+        kind: "fact",
+        title: "Orchard",
+        markdown: "Kept.",
+      },
+      OLD,
+    );
+    const quiet = seedPage(
+      db,
+      {
+        namespace: "memory",
+        slug: "note-shed",
+        kind: "note",
+        title: "Shed",
+        markdown: "By the orchard.",
+      },
+      OLD,
+    );
+    // More newer matches than the cap, each naming the term in its title and body.
+    for (let i = 0; i < 450; i++) {
+      const day = `2026-${String(1 + (i % 12)).padStart(2, "0")}-${String(1 + (i % 28)).padStart(2, "0")}`;
+      seedPage(
+        db,
+        {
+          namespace: "journal",
+          slug: `${day}-${i}`,
+          kind: "journal",
+          occurredOn: day,
+          title: `Orchard rounds ${i}`,
+          markdown: "Walked the orchard, then the orchard again.",
+        },
+        NOW - i * 1000,
+      );
+    }
+    const id = (hit: RecallHit) => (hit.ref as { pageId: string }).pageId;
+    // An exact title comes first, however old.
+    expect(id(search(db, "orchard")[0]!)).toBe(exact.id);
+    // A narrower scope or day reaches a page the newest 400 would have hidden.
+    const memory = search(db, "orchard", OWNER_VIEWER, { scopes: new Set(["memory"]) });
+    expect(memory.map(id)).toEqual([exact.id, quiet.id]);
+    const day = search(db, "orchard", OWNER_VIEWER, { from: "2024-03-05", to: "2024-03-05" });
+    expect(day.map(id).sort()).toEqual([exact.id, quiet.id].sort());
+    expect(search(db, "orchard", OWNER_VIEWER, { to: "2023-12-31" })).toEqual([]);
+    const journal = search(db, "orchard", OWNER_VIEWER, {
+      scopes: new Set(["journal"]),
+      limit: 500,
+    });
+    expect(journal).toHaveLength(400);
+    expect(journal.every((hit) => hit.scope === "journal")).toBe(true);
+  });
+
   it("shows a non-owner only shared pages in namespaces it holds", () => {
     const db = recallDb();
     seedPage(db, { namespace: "team", slug: "shared-orchard", title: "Orchard rota" });

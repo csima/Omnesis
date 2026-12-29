@@ -13,6 +13,7 @@ import {
   getAuthored,
   historyAuthored,
   isAuthoredPage,
+  AUTHORED_LIST_MAX_REQUESTS,
   listAuthored,
   probeAuthored,
   // @ts-expect-error — portal is plain JS without sibling declarations.
@@ -55,6 +56,41 @@ describe("authored client requests", () => {
     expect((await historyAuthored(page.id)).map((p: { revision: number }) => p.revision)).toEqual([2, 1]);
     expect(apiFetch).toHaveBeenLastCalledWith(AUTHORED_QUERY_PATH, { method: "POST", body: JSON.stringify({ op: "history", id: page.id }) });
     expect(AUTHORED_QUERY_PATH).toBe("/api/authored/v1/query");
+  });
+
+  test("a list follows nextCursor past 1000 records, keeping filters and dropping repeats", async () => {
+    const make = (from: number, n: number) =>
+      Array.from({ length: n }, (_, i) => ({ ...page, id: `auth_${from + i}`, slug: `r-${from + i}` }));
+    apiFetch
+      .mockResolvedValueOnce(json({ pages: make(0, 1000), nextCursor: "household/r-999" }))
+      .mockResolvedValueOnce(json({ pages: [...make(999, 1), ...make(1000, 1000)], nextCursor: "household/r-1999" }))
+      .mockResolvedValueOnce(json({ pages: make(2000, 600) }));
+    const listed = await listAuthored({ kind: "journal" });
+    expect(listed).toHaveLength(2600);
+    expect(new Set(listed.map((p: { id: string }) => p.id)).size).toBe(2600);
+    expect(apiFetch.mock.calls.map(([, init]) => JSON.parse(String(init?.body)))).toEqual([
+      { op: "list", kind: "journal" },
+      { op: "list", kind: "journal", after: "household/r-999" },
+      { op: "list", kind: "journal", after: "household/r-1999" },
+    ]);
+  });
+
+  test("a list fails instead of looping on a repeated, empty or endless cursor", async () => {
+    apiFetch
+      .mockResolvedValueOnce(json({ pages: [page], nextCursor: "a/b" }))
+      .mockResolvedValueOnce(json({ pages: [page], nextCursor: "a/b" }));
+    await expect(listAuthored()).rejects.toMatchObject({ kind: "unexpected" });
+    expect(apiFetch).toHaveBeenCalledTimes(2);
+
+    apiFetch.mockReset();
+    apiFetch.mockResolvedValueOnce(json({ pages: [], nextCursor: "a/b" }));
+    await expect(listAuthored()).rejects.toMatchObject({ kind: "unexpected" });
+
+    apiFetch.mockReset();
+    let n = 0;
+    apiFetch.mockImplementation(async () => json({ pages: [{ ...page, id: `p${n}` }], nextCursor: `a/c-${n++}` }));
+    await expect(listAuthored()).rejects.toMatchObject({ kind: "unexpected" });
+    expect(apiFetch).toHaveBeenCalledTimes(AUTHORED_LIST_MAX_REQUESTS);
   });
 
   test("commands post the caller's requestId and report replays", async () => {

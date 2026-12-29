@@ -113,6 +113,26 @@ async function submit(selector: string) {
 }
 
 describe("the memory list", () => {
+  test("draws a long list a window at a time and starts again on a new filter", async () => {
+    api.listAuthored.mockResolvedValue(
+      Array.from({ length: 2500 }, (_, i) =>
+        record({ id: `auth_fictional_${i}`, title: `Note ${i}`, kind: i % 2 ? "note" : "fact", updatedAt: 1_780_000_000_000 - i }),
+      ),
+    );
+    await mount({ features: TYPED });
+    const count = () => host.querySelectorAll(".memory-list .memory-row").length;
+    expect(count()).toBe(200);
+    expect(host.textContent).toContain("All (2,500)");
+    await click(button("Show more"));
+    expect(count()).toBe(400);
+    await click(button("Notes (1,250)"));
+    expect(count()).toBe(200);
+    await type(".memory-find input", "note 2499");
+    await settle();
+    expect(count()).toBe(1);
+    expect(button("Show more")).toBeUndefined();
+  });
+
   test("shows each record with its kind and filters by kind", async () => {
     api.listAuthored.mockResolvedValue([
       record(),

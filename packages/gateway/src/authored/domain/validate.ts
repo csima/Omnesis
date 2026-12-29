@@ -307,11 +307,14 @@ export function validateQuery(input: unknown): AuthoredQuery {
   const kind = optEnum<AuthoredKind>(input, "kind", AUTHORED_KINDS);
   const occurredOn = optDate(input, "occurredOn");
   const asOf = optDate(input, "asOf");
+  const after = optString(input, "after");
   if (namespace !== undefined) validateName("namespace", namespace);
   if (op === "list") {
     if (id !== undefined) throw invalid("list takes no id");
     if (asOf !== undefined) throw invalid("list takes no asOf");
+    if (after !== undefined) parseListCursor(after);
   } else {
+    if (after !== undefined) throw invalid(`${op} takes no after`);
     if (id === undefined || id.length < 1 || id.length > 100) throw invalid(`${op} requires id`);
     if (kind !== undefined || occurredOn !== undefined)
       throw invalid(`${op} takes no kind or occurredOn`);
@@ -323,7 +326,25 @@ export function validateQuery(input: unknown): AuthoredQuery {
   if (kind !== undefined) query.kind = kind;
   if (occurredOn !== undefined) query.occurredOn = occurredOn;
   if (asOf !== undefined) query.asOf = asOf;
+  if (after !== undefined) query.after = after;
   return query;
+}
+
+/**
+ * A list cursor is `namespace/slug` of the last page returned. Neither name
+ * can hold a `/`, so the split is unambiguous.
+ */
+export function parseListCursor(cursor: string): { namespace: string; slug: string } {
+  const parts = cursor.split("/");
+  if (parts.length !== 2) throw invalid("after must be a list cursor");
+  const [namespace, slug] = parts as [string, string];
+  validateName("namespace", namespace);
+  validateName("slug", slug);
+  return { namespace, slug };
+}
+
+export function listCursor(page: { namespace: string; slug: string }): string {
+  return `${page.namespace}/${page.slug}`;
 }
 
 /**

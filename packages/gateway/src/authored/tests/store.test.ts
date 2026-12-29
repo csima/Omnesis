@@ -402,6 +402,49 @@ describe("bounds", () => {
     ).toHaveLength(4);
   });
 
+  it("pages an owner's list past resultMax by namespace and slug, with no repeats", () => {
+    // Two namespaces, created out of order, so the cursor has to cross one.
+    const total = 2 * 1000 + 250;
+    for (let i = total - 1; i >= 0; i--) {
+      const ns = i % 2 === 0 ? "decisions" : "notes";
+      write(OWNER, create({ namespace: ns, slug: `r-${String(i).padStart(5, "0")}` }));
+    }
+    const seen: string[] = [];
+    let after: string | undefined;
+    let calls = 0;
+    do {
+      const result = read(OWNER, { op: "list", ...(after ? { after } : {}) }) as {
+        pages: AuthoredRevision[];
+        nextCursor?: string;
+      };
+      expect(result.pages.length).toBeLessThanOrEqual(1000);
+      seen.push(...result.pages.map((p) => `${p.namespace}/${p.slug}`));
+      after = result.nextCursor;
+      calls++;
+    } while (after && calls < 10);
+    expect(calls).toBe(3);
+    expect(seen).toHaveLength(total);
+    expect(new Set(seen).size).toBe(total);
+    expect(seen).toEqual([...seen].sort());
+
+    // Filters hold across pages, and a list that fits has no cursor.
+    const notes = read(OWNER, { op: "list", namespace: "notes" }) as { nextCursor?: string };
+    expect(notes.nextCursor).toBe("notes/r-01999");
+    const rest = read(OWNER, { op: "list", namespace: "notes", after: notes.nextCursor! });
+    expect(rest).toEqual({ pages: expect.any(Array) });
+    expect((rest as { pages: unknown[] }).pages).toHaveLength(125);
+  });
+
+  it("keeps the cursor the owner's and checks its shape", () => {
+    seed();
+    expect(() => read(EDITOR, { op: "list", after: "decisions/a" })).toThrow(/AUTHORED_FORBIDDEN/);
+    for (const after of ["", "decisions", "a/b/c", "Decisions/a", "x/'--"])
+      expect(() => read(OWNER, { op: "list", after })).toThrow(/AUTHORED_INVALID/);
+    expect(() => read(OWNER, { op: "get", id: "x", after: "a/b" })).toThrow(/AUTHORED_INVALID/);
+    // A non-owner list stays capped with no cursor, as before.
+    expect(read(EDITOR, { op: "list" })).toEqual({ pages: [expect.any(Object)] });
+  });
+
   it("refuses oversized input before touching storage", () => {
     expect(() => write(OWNER, create({ markdown: "x".repeat(65537) }))).toThrow(/AUTHORED_INVALID/);
     expect(counts(db).pages).toBe(0);

@@ -109,35 +109,67 @@ export function searchAuthoredPages(
   if (options.terms.length === 0 || (!wantMemory && !wantJournal)) return [];
   const access = viewerFilter(viewer);
   if (!access) return [];
+  const like = (column: string) => `${column} LIKE ? ESCAPE '\\'`;
   const match = options.terms
-    .map(() => "(p.title LIKE ? ESCAPE '\\' OR p.markdown LIKE ? ESCAPE '\\')")
+    .map(() => `(${like("p.title")} OR ${like("p.markdown")})`)
     .join(" OR ");
   const params: (string | number)[] = [...access.params];
   for (const term of options.terms) params.push(likeEscape(term), likeEscape(term));
-  let kindSql = "";
+  // Scope, kind and dates narrow in SQL, before the candidate cap, so a
+  // narrow query reaches pages older than the newest few hundred matches.
+  let filterSql = "";
+  if (wantMemory !== wantJournal) {
+    filterSql += ` AND ${wantJournal ? "" : "NOT "}(p.namespace = ? OR p.kind = 'journal')`;
+    params.push(RECALL_NAMESPACES.journal);
+  }
   if (options.kind !== undefined) {
-    kindSql = " AND p.kind = ?";
+    filterSql += " AND p.kind = ?";
     params.push(options.kind);
   }
+  // The day a page is about: its own, or the UTC day it was made.
+  const day = "COALESCE(p.occurred_on, date(p.created_at / 1000, 'unixepoch'))";
+  if (options.from !== undefined) {
+    filterSql += ` AND ${day} >= ?`;
+    params.push(options.from);
+  }
+  if (options.to !== undefined) {
+    filterSql += ` AND ${day} <= ?`;
+    params.push(options.to);
+  }
+  // The cap keeps the best candidates, not just the newest: the most terms in
+  // the title, a title that is the query itself, the most terms anywhere,
+  // then the newest.
+  const phrase = options.terms.join(" ");
+  const inTitle = options.terms.map(() => `(${like("p.title")})`).join(" + ");
+  const anywhere = options.terms
+    .map(() => `(${like("p.title")} OR ${like("p.markdown")})`)
+    .join(" + ");
+  for (const term of options.terms) params.push(likeEscape(term));
+  params.push(phrase);
+  for (const term of options.terms) params.push(likeEscape(term), likeEscape(term));
   params.push(RECALL_LIMITS.authoredCandidatesMax);
   const rows = db
     .prepare<(string | number)[], PageRow & { written: number }>(
       `SELECT ${SELECT_COLUMNS}, ${RECALL_WRITTEN_SQL} AS written
          FROM authored_pages p
-        WHERE p.archived = 0 AND ${access.sql} AND (${match})${kindSql}
+        WHERE p.archived = 0 AND ${access.sql} AND (${match})${filterSql}
           AND NOT ${RECAP_SQL}
-        ORDER BY p.updated_at DESC, p.id
+        ORDER BY (${inTitle}) DESC, (lower(trim(p.title)) = ?) DESC, (${anywhere}) DESC,
+                 p.updated_at DESC, p.id
         LIMIT ?`,
     )
     .all(...params);
 
   const hits: RecallHit[] = [];
+  const exact = new Set<string>();
   for (const row of rows) {
     const journal = isJournal(row);
+    // SQL has already narrowed scope and dates; these restate it.
     if (journal ? !wantJournal : !wantMemory) continue;
     const day = row.occurred_on ?? new Date(row.created_at).toISOString().slice(0, 10);
     if (options.from !== undefined && day < options.from) continue;
     if (options.to !== undefined && day > options.to) continue;
+    if (queryTerms(row.title).join(" ") === phrase) exact.add(row.id);
     const score = termScore(row.title, row.markdown, options.terms);
     if (score <= 0) continue;
     const hit: RecallHit = {
@@ -157,7 +189,15 @@ export function searchAuthoredPages(
     if (row.occurred_on) hit.occurredOn = row.occurred_on;
     hits.push(hit);
   }
-  hits.sort((a, b) => b.score - a.score || b.updatedAt - a.updatedAt || cmp(refKey(a), refKey(b)));
+  // A page titled exactly as asked comes first, however old.
+  const isExact = (hit: RecallHit) => (exact.has((hit.ref as { pageId: string }).pageId) ? 1 : 0);
+  hits.sort(
+    (a, b) =>
+      isExact(b) - isExact(a) ||
+      b.score - a.score ||
+      b.updatedAt - a.updatedAt ||
+      cmp(refKey(a), refKey(b)),
+  );
   return hits.slice(0, options.limit);
 }
 

@@ -68,6 +68,11 @@ export const authoredQueryBody = z.discriminatedUnion("op", [
     namespace: f.namespace.optional(),
     kind: f.kind.optional(),
     occurredOn: f.date.optional(),
+    /** The previous list's `nextCursor`; the store checks its shape. MCP has no paging. */
+    after: z
+      .string()
+      .max(2 * AUTHORED_LIMITS.nameMax + 1)
+      .optional(),
   }),
   z.strictObject({ op: z.literal("graph"), id: f.id, asOf: f.date.optional() }),
 ]);
