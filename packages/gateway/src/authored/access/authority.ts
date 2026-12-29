@@ -50,6 +50,8 @@ export interface AuthoredAccess {
   readonly allowed: AuthoredAccessMap;
   /** The operations to list as tools; for an unidentified call, what it could do once identified. */
   readonly discoverable: ReadonlySet<AuthoredOperation>;
+  /** `discoverable` per namespace, for a tool that needs several operations in one namespace. */
+  readonly discoverableIn: AuthoredAccessMap;
   /** The grants that contributed, for audit. */
   readonly grantIds: readonly string[];
 }
@@ -64,6 +66,7 @@ export function resolveAuthoredAccess(
     actorId,
     allowed: new Map(),
     discoverable: new Set(),
+    discoverableIn: new Map(),
     grantIds: [],
   };
   if (!snapshot.ok) return empty;
@@ -79,7 +82,7 @@ export function resolveAuthoredAccess(
   if (caller.kind === "unidentified") {
     const anyAgent = live.filter((grant) => grant.agent !== undefined);
     const possible = intersect([union(connection), union(anyAgent)]);
-    return { ...empty, discoverable: operationsOf(possible) };
+    return { ...empty, discoverable: operationsOf(possible), discoverableIn: possible };
   }
 
   const parties: AuthoredGrant[][] = [connection];
@@ -104,6 +107,7 @@ export function resolveAuthoredAccess(
     actorId,
     allowed,
     discoverable: operationsOf(allowed),
+    discoverableIn: allowed,
     grantIds: [...new Set(parties.flat().map((grant) => grant.id))].sort(),
   };
 }
@@ -113,6 +117,18 @@ export function namespacesFor(access: AuthoredAccess, op: AuthoredOperation): st
   const namespaces: string[] = [];
   for (const [namespace, operations] of access.allowed) {
     if (operations.has(op)) namespaces.push(namespace);
+  }
+  return namespaces.sort();
+}
+
+/** The namespaces in which every one of `ops` is allowed, sorted. */
+export function namespacesForAll(
+  map: AuthoredAccessMap,
+  ops: readonly AuthoredOperation[],
+): string[] {
+  const namespaces: string[] = [];
+  for (const [namespace, operations] of map) {
+    if (ops.every((op) => operations.has(op))) namespaces.push(namespace);
   }
   return namespaces.sort();
 }

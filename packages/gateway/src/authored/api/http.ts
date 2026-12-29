@@ -116,7 +116,10 @@ export function mountAuthoredRoutes(app: RouteApp, deps: { store: AuthoredStoreP
   });
 }
 
-async function parsed<S extends z.ZodTypeAny>(request: Request, schema: S): Promise<z.infer<S>> {
+export async function parsed<S extends z.ZodTypeAny>(
+  request: Request,
+  schema: S,
+): Promise<z.infer<S>> {
   const mediaType = request.headers.get("Content-Type")?.split(";", 1)[0]?.trim().toLowerCase();
   if (mediaType !== "application/json") {
     throw new HttpError(
@@ -147,7 +150,7 @@ async function parsed<S extends z.ZodTypeAny>(request: Request, schema: S): Prom
 }
 
 /** A store failure with a public code becomes its status; anything else is left to the gateway. */
-function asHttpError(error: unknown): unknown {
+export function asHttpError(error: unknown): unknown {
   const code = authoredErrorCode(error);
   if (!code) return error;
   return new HttpError(AUTHORED_HTTP_STATUS[code], code, authoredErrorMessage(error, code));

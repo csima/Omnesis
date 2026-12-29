@@ -98,6 +98,7 @@ test("authentication, account trust, consent and access authority always come fr
     "answer_workflow_grants",
     "subscription_grants",
     "lab_features",
+    "authored_recall_settings",
   ]) {
     expect(desktopRestoreTablePolicy(name)).toBe("keep-target");
   }

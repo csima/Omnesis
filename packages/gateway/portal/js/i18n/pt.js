@@ -15,6 +15,7 @@ import { filters } from "./pt/filters.js";
 import { accessFlow } from "./pt/access-flow.js";
 import { authored } from "./pt/authored.js";
 import { memory } from "./pt/memory.js";
+import { recall } from "./pt/recall.js";
 
 export const pt = {
   ...brainRuns,
@@ -40,6 +41,7 @@ export const pt = {
   ...accessFlow,
   ...authored,
   ...memory,
+  ...recall,
   "watches.estimate.unknown": "Ainda não há histórico suficiente para dizer com que frequência ele dispararia.",
   "watches.estimate.candidates": "Até cerca de {rate} por dia, pelo histórico recente. Só dispara em correspondências reais, então provavelmente menos.",
   "watches.estimate.firings": "Cerca de {rate} por dia, pelo histórico recente.",

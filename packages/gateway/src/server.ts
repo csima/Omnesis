@@ -2317,7 +2317,12 @@ export function createServer(
   // the routes nor the tools exist.
   const authoredApi =
     opts?.configDir && authoredEnabled()
-      ? createAuthoredApi({ db, writeGate: w, configDir: opts.configDir })
+      ? createAuthoredApi({
+          db,
+          writeGate: w,
+          configDir: opts.configDir,
+          ...(opts.searchPipeline ? { searchPipeline: opts.searchPipeline } : {}),
+        })
       : null;
   authoredApi?.mount(app);
 

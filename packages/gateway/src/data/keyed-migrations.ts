@@ -44,6 +44,7 @@ import {
   createAuthoredCoreTables,
   createAuthoredGraphTables,
 } from "../authored/store/migrations.js";
+import { createAuthoredRecallTables } from "../authored/recall/migrations.js";
 import { addFilterListEquivalence } from "./migration-filter-list-equivalence.js";
 import { addAnswerAgentAppApprovalsColumn } from "./migration-agent-app-approvals.js";
 import { invalidateFilterIdentifierProjections } from "./migration-filter-identifier-projection.js";
@@ -464,6 +465,13 @@ export const KEYED_MIGRATIONS: readonly KeyedMigration[] = [
       "add authored page kind, visibility, occurred_on and metadata, and who retired an authored edge",
     invalidatesSourceCursors: false,
     up: addAuthoredRecordColumns,
+  },
+  {
+    key: "2026-12-29-csima-authored-recall",
+    description:
+      "add authored recall tables: owner-reviewed proposals, daily digest ledger, recall settings",
+    invalidatesSourceCursors: false,
+    up: createAuthoredRecallTables,
   },
 ];
 

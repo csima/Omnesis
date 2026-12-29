@@ -15,6 +15,7 @@ import { filters } from "./ru/filters.js";
 import { accessFlow } from "./ru/access-flow.js";
 import { authored } from "./ru/authored.js";
 import { memory } from "./ru/memory.js";
+import { recall } from "./ru/recall.js";
 
 export const ru = {
   ...brainRuns,
@@ -40,6 +41,7 @@ export const ru = {
   ...accessFlow,
   ...authored,
   ...memory,
+  ...recall,
   "watches.estimate.unknown": "Пока недостаточно истории, чтобы сказать, как часто он будет срабатывать.",
   "watches.estimate.candidates": "Судя по недавней истории, не чаще примерно {rate} в день. Срабатывает только при настоящем совпадении, так что, вероятно, реже.",
   "watches.estimate.firings": "Судя по недавней истории, примерно {rate} в день.",

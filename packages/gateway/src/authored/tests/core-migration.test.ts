@@ -24,6 +24,9 @@ const TABLES = [
   "authored_edges",
   "authored_events",
   "authored_pages",
+  "authored_recall_digests",
+  "authored_recall_proposals",
+  "authored_recall_settings",
   "authored_receipts",
   "authored_revisions",
 ];
