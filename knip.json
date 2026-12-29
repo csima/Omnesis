@@ -19,6 +19,7 @@
         "scripts/desktop/sign-in-live.mjs",
         "scripts/upgrade-compat/*.mjs",
         "scripts/fork/*.mjs",
+        "scripts/fork/cbrain-import/importer.test.mjs",
         "scripts/ci/watch-plugin-compat/access.mjs",
         "scripts/ci/watch-plugin-compat/run.mjs",
         "scripts/site/*.mjs",

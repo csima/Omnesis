@@ -95,19 +95,48 @@ export function isAuthoredPage(page) {
 }
 
 /**
+ * A list follows the gateway's `nextCursor` this many times at most; past it
+ * the list fails rather than show part of the records as if it were all.
+ */
+export const AUTHORED_LIST_MAX_REQUESTS = 100;
+
+/**
  * Every record the owner can see, archived ones included. `kind` and
  * `occurredOn` narrow the list on a gateway that advertises typed records
- * (see `authoredCapabilities`); they are sent only when given.
+ * (see `authoredCapabilities`); they are sent only when given. The gateway
+ * returns at most 1000 records per call and a `nextCursor` when there are
+ * more; this follows it until the end. An older gateway sends no cursor and
+ * is read in one call, as before. A cursor seen twice, or a list that never
+ * ends, fails as `unexpected` instead of looping.
  */
 export async function listAuthored({ namespace, kind, occurredOn, signal } = {}) {
-  const json = await post(AUTHORED_QUERY_PATH, {
+  const filters = {
     op: "list",
     ...(namespace ? { namespace } : {}),
     ...(kind ? { kind } : {}),
     ...(occurredOn ? { occurredOn } : {}),
-  }, { signal });
-  if (!Array.isArray(json.pages)) throw new AuthoredError("unexpected");
-  return json.pages.filter(isAuthoredPage);
+  };
+  const pages = [];
+  const ids = new Set();
+  const cursors = new Set();
+  let after;
+  for (let call = 0; call < AUTHORED_LIST_MAX_REQUESTS; call++) {
+    const json = await post(AUTHORED_QUERY_PATH, after ? { ...filters, after } : filters, { signal });
+    if (!Array.isArray(json.pages)) throw new AuthoredError("unexpected");
+    for (const page of json.pages) {
+      if (!isAuthoredPage(page) || ids.has(page.id)) continue;
+      ids.add(page.id);
+      pages.push(page);
+    }
+    const next = json.nextCursor;
+    if (next === undefined || next === null) return pages;
+    if (typeof next !== "string" || !next || cursors.has(next) || json.pages.length === 0) {
+      throw new AuthoredError("unexpected");
+    }
+    cursors.add(next);
+    after = next;
+  }
+  throw new AuthoredError("unexpected");
 }
 
 /** One record at its current revision. */

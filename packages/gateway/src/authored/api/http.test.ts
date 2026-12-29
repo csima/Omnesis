@@ -175,6 +175,20 @@ describe("owner authored routes: requests and results", () => {
     });
   });
 
+  it("pages the owner's list past 1000 with after and nextCursor", async () => {
+    for (let i = 0; i < 1001; i++) store.seed("research", `r-${String(i).padStart(4, "0")}`);
+    const first = (await (await post("query", { op: "list" })).json()) as {
+      pages: Array<{ slug: string }>;
+      nextCursor?: string;
+    };
+    expect(first.pages).toHaveLength(1000);
+    expect(first.nextCursor).toBe("research/r-0999");
+    const second = await (await post("query", { op: "list", after: first.nextCursor })).json();
+    expect(second).toEqual({ pages: [expect.objectContaining({ slug: "r-1000" })] });
+    const bad = await post("query", { op: "list", after: "x".repeat(200) });
+    expect(bad.status).toBe(400);
+  });
+
   it("answers the capability probe without reading the store or returning any page", async () => {
     store.seed("research", "alpha", "Fictional private title");
     const response = await post("query", { op: "capabilities" });

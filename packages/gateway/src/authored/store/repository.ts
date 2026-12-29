@@ -3,7 +3,7 @@
 
 import { canSee, canSeePage, requireVisiblePage } from "../domain/access.js";
 import { AuthoredError } from "../domain/errors.js";
-import { validateActor, validateQuery } from "../domain/validate.js";
+import { listCursor, parseListCursor, validateActor, validateQuery } from "../domain/validate.js";
 import {
   AUTHORED_LIMITS,
   type AuthoredActor,
@@ -141,13 +141,25 @@ export function readAuthored(
       clauses.push("occurred_on = ?");
       params.push(query.occurredOn);
     }
+    // Keyset paging is the owner's: (namespace, slug) is unique, so the order
+    // is total and a cursor never repeats or skips a page.
+    if (query.after !== undefined) {
+      if (!actor.owner)
+        throw new AuthoredError("AUTHORED_FORBIDDEN", "only the owner pages a list");
+      const after = parseListCursor(query.after);
+      clauses.push("(namespace > ? OR (namespace = ? AND slug > ?))");
+      params.push(after.namespace, after.namespace, after.slug);
+    }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const max = AUTHORED_LIMITS.resultMax;
     const rows = db
       .prepare<string[], PageRow>(
-        `SELECT ${PAGE_COLUMNS} FROM authored_pages ${where} ORDER BY namespace, slug LIMIT ${AUTHORED_LIMITS.resultMax}`,
+        `SELECT ${PAGE_COLUMNS} FROM authored_pages ${where} ORDER BY namespace, slug LIMIT ${actor.owner ? max + 1 : max}`,
       )
       .all(...params);
-    return { pages: rows.map(toPage) };
+    const pages = rows.slice(0, max).map(toPage);
+    if (rows.length > max) return { pages, nextCursor: listCursor(pages[max - 1]!) };
+    return { pages };
   }
 
   const head = readPageRow(db, query.id!);

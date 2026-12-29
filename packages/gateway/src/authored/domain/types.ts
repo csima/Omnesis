@@ -110,6 +110,11 @@ export interface AuthoredQuery {
   kind?: AuthoredKind;
   /** List only. */
   occurredOn?: string;
+  /**
+   * List only, owner only: the `nextCursor` of the previous list, so the next
+   * list starts after it in `namespace, slug` order.
+   */
+  after?: string;
   /** Graph only: only edges valid on this day. */
   asOf?: string;
 }
@@ -150,7 +155,10 @@ export interface AuthoredEdge {
 }
 
 export type AuthoredReadResult =
-  { page: AuthoredPage } | { pages: AuthoredRevision[] } | { edges: AuthoredEdge[] };
+  | { page: AuthoredPage }
+  /** `nextCursor` is set only on an owner's list that stopped at `resultMax`. */
+  | { pages: AuthoredRevision[]; nextCursor?: string }
+  | { edges: AuthoredEdge[] };
 
 export interface AuthoredWriteResult {
   page: AuthoredPage;

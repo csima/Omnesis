@@ -30,7 +30,6 @@ import { PageState } from "../../components/page-state.js";
 import { TabBar } from "../../components/tab-bar.js";
 import { t } from "../../lib/i18n.js";
 import { formatDate, formatTime } from "../../lib/locale-format.js";
-import { renderMarkdown } from "../../lib/markdown.js";
 import { plainNavigation } from "../../lib/navigation.js";
 import { replaceRoute, setRouteLeaveGuard } from "../../lib/router.js";
 import { useVisiblePoll } from "../../lib/use-visible-poll.js";
@@ -41,6 +40,7 @@ import {
   historyAuthored,
   listAuthored,
 } from "./api.js";
+import { renderAuthoredMarkdown } from "./markdown.js";
 import {
   MARKDOWN_MAX,
   NAME_MAX,
@@ -58,6 +58,7 @@ import {
   revisionAuthorship,
   suggestSlug,
 } from "./model.js";
+import { useRowWindow } from "./row-window.js";
 
 const LIST_HREF = "/portal/authored";
 const NEW_HREF = "/portal/authored/new";
@@ -151,6 +152,7 @@ function AuthoredList() {
     [pages, text, namespace, showArchived],
   );
   const archivedCount = (pages ?? []).filter((page) => page.archived).length;
+  const rows = useRowWindow(shown, `${text}\n${namespace}\n${showArchived}`);
   const newButton = html`<a class="btn-primary authored-new" href=${NEW_HREF} onClick=${plainNavigation(NEW_HREF)}>${t("authored.list.new")}</a>`;
 
   let body;
@@ -182,8 +184,9 @@ function AuthoredList() {
       <p class="sr-only" role="status" aria-live="polite">${t("authored.list.shownCount", { count: shown.length })}</p>
       ${shown.length
         ? html`<ul class="authored-list" aria-label=${t("authored.list.label")}>
-            ${shown.map((page) => html`<${AuthoredRow} key=${page.id} page=${page} />`)}
-          </ul>`
+            ${rows.visible.map((page) => html`<${AuthoredRow} key=${page.id} page=${page} />`)}
+          </ul>
+          ${rows.more}`
         : html`<${PageState} title=${t("authored.list.noMatchesTitle")} message=${t("authored.list.noMatchesBody")} />`}
     `;
   }
@@ -236,7 +239,7 @@ function MarkdownField({ id, value, onInput, problem, label = t("authored.field.
     </div>
     ${preview
       ? html`<div class="authored-preview doc-content" tabindex="0" aria-label=${t("authored.markdown.previewLabel")}
-          dangerouslySetInnerHTML=${{ __html: value.trim() ? renderMarkdown(value) : "" }}></div>
+          dangerouslySetInnerHTML=${{ __html: value.trim() ? renderAuthoredMarkdown(value) : "" }}></div>
           ${value.trim() ? null : html`<p class="authored-hint">${t("authored.markdown.previewEmpty")}</p>`}`
       : html`<textarea id=${id} value=${value} rows=${rows} spellcheck="true"
           aria-invalid=${problem ? "true" : undefined} aria-describedby=${`${id}-hint${problem ? ` ${errorId}` : ""}`}
@@ -501,7 +504,7 @@ function AuthoredRecord({ id }) {
         <${TabBar} tabs=${tabs} active=${tab} onSelect=${setTab} label=${t("authored.tab.label")} />
         ${tab === "record"
           ? html`<article class="authored-body doc-content" aria-label=${t("authored.record.bodyLabel")}
-              dangerouslySetInnerHTML=${{ __html: renderMarkdown(page.markdown) }}></article>`
+              dangerouslySetInnerHTML=${{ __html: renderAuthoredMarkdown(page.markdown) }}></article>`
           : html`<${AuthoredHistory} key=${historyKey} page=${page} announce=${announce}
               onReverted=${(next) => { applySaved(next, t("authored.history.reverted", { revision: next.revision })); setTab("record"); }}
               onStale=${() => { load(); setHistoryKey((key) => key + 1); }} />`}`}
@@ -920,7 +923,7 @@ export function AuthoredHistory({ page, announce, onReverted, onStale, wording =
             afterLabel=${t("authored.revisionShort", { revision: Math.max(other.revision, chosen.revision) })} />`
         : html`<p class="authored-hint">${t("authored.history.firstRevision")}</p>`}
       ${showRendered ? html`<article class="authored-body doc-content" aria-label=${t("authored.history.renderedLabel", { revision: chosen.revision })}
-          dangerouslySetInnerHTML=${{ __html: renderMarkdown(chosen.markdown) }}></article>` : null}
+          dangerouslySetInnerHTML=${{ __html: renderAuthoredMarkdown(chosen.markdown) }}></article>` : null}
     </section>
     <${ConfirmModal}
       open=${reverting}

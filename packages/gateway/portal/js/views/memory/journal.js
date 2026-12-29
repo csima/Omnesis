@@ -17,7 +17,6 @@ import { Loading } from "../../components/loading.js";
 import { PageState } from "../../components/page-state.js";
 import { t } from "../../lib/i18n.js";
 import { formatDate, formatNumber, formatTime } from "../../lib/locale-format.js";
-import { renderMarkdown } from "../../lib/markdown.js";
 import { plainNavigation } from "../../lib/navigation.js";
 import { navigate } from "../../lib/router.js";
 import { AuthoredError, commandAuthored, listAuthored } from "../authored/api.js";
@@ -37,6 +36,7 @@ import {
   kindOf,
   shiftDay,
 } from "./model.js";
+import { renderAuthoredMarkdown } from "../authored/markdown.js";
 
 const MEMORY_HREF = "/portal/memory";
 const dayHref = (day) => `/portal/journal/${day}`;
@@ -170,7 +170,7 @@ function JournalEntry({ page }) {
       <time datetime=${new Date(page.createdAt).toISOString()}>${formatTime(page.createdAt)}</time>
       <a href=${href} onClick=${plainNavigation(href)} aria-label=${t("journal.openEntryLabel", { title: page.title })}>${t("journal.openEntry")}</a>
     </header>
-    <div class="doc-content journal-entry-body" dangerouslySetInnerHTML=${{ __html: renderMarkdown(page.markdown) }}></div>
+    <div class="doc-content journal-entry-body" dangerouslySetInnerHTML=${{ __html: renderAuthoredMarkdown(page.markdown) }}></div>
   </article>`;
 }
 
